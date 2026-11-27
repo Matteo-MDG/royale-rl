@@ -13,8 +13,8 @@ sys.path.insert(0, str(ROOT))
 from rl.cards import CardTable  # noqa: E402
 from rl.decks import ARCHETYPES, DeckEntry, to_internal  # noqa: E402
 from rl.engine import Player, Unit, backend_cmd  # noqa: E402
-from rl.env import (CELLS, GRID_C, H, MAX_UNITS, N_ACTIONS, N_SCALARS, RESUME, UNIT_F, W, WAIT_BASE,  # noqa: E402
-                    WAITS, Encoder)
+from rl.env import (CELLS, DELAYS, GRID_C, H, MAX_UNITS, N_ACTIONS, N_DELAYS, N_SCALARS, UNIT_F, W,  # noqa: E402
+                    ABILITY, PLAY_BASE, WAIT, WAITS, Encoder, play_action, tile_mask, wait_action)
 
 CARDS = CardTable()
 HOG = DeckEntry(to_internal(CARDS, ARCHETYPES["Hog 2.6 Cycle"]), "archetype", "hog")
@@ -81,29 +81,40 @@ class Encoding(unittest.TestCase):
         b, enc = FakeBattle(elixir=3.0), Encoder(CARDS)
         m = enc.action_mask(b, 0)
         self.assertEqual(m.shape, (N_ACTIONS,))
-        self.assertTrue(m[0])
-        self.assertFalse(m[1])
-        self.assertTrue(m[WAIT_BASE:RESUME].all())                        # timed waits are always legal
-        self.assertFalse(m[RESUME])                                       # nothing to resume
-        self.assertTrue(enc.action_mask(b, 0, wait_left=4)[RESUME])
-        knight = m[2:2 + CELLS].reshape(H, W)
+        self.assertTrue(m[:ABILITY].all() and ABILITY == len(WAITS))     # the waits: always
+        self.assertFalse(m[ABILITY])
+        knight = tile_mask(m, 0).reshape(H, W)
         self.assertTrue(knight[9].all() and not knight[20].any())       # own half only
         self.assertEqual(np.flatnonzero(knight[0]).tolist(), list(range(6, 12)))   # the 6 tiles behind the king
         self.assertFalse(knight[1:5, 7:11].any())                         # the king tower's tiles
         self.assertFalse(knight[5:8, 2:5].any() or knight[5:8, 13:16].any())   # princess towers standing
         self.assertTrue(knight[15, 2:4].all() and not knight[15, 5:13].any())  # bridge ends, not the river
-        self.assertFalse(m[2 + CELLS:2 + 2 * CELLS].any())               # Fireball unaffordable at 3
+        # a tile that is allowed is allowed with every delay, one that isn't with none
+        plays = m[PLAY_BASE:].reshape(4, CELLS, N_DELAYS)
+        self.assertTrue((plays == plays[:, :, :1]).all())
+        self.assertTrue(m[play_action(0, 9, 9, N_DELAYS - 1)] and not m[play_action(0, 9, 20, 3)])
+        self.assertFalse(tile_mask(m, 1).any())                           # Fireball unaffordable at 3
         b.players[0].elixir = 10.0
-        fire = enc.action_mask(b, 0)[2 + CELLS:2 + 2 * CELLS]
-        self.assertTrue(fire.all())                                      # a spell goes anywhere
+        self.assertTrue(tile_mask(enc.action_mask(b, 0), 1).all())        # a spell goes anywhere
 
     def test_decode_round_trip(self):
         enc = Encoder(CARDS)
-        a = 2 + 1 * CELLS + 7 * W + 4
-        self.assertEqual(enc.decode(0, a), (1, 4500, 7500))
-        self.assertEqual(enc.decode(1, a), (1, 4500, 32000 - 7500))
-        self.assertEqual(enc.decode(0, WAIT_BASE + 3), ("wait", WAITS[3]))
-        self.assertEqual(enc.decode(0, RESUME), ("resume",))
+        a = play_action(1, 4, 7)
+        self.assertEqual(a, PLAY_BASE + (1 * CELLS + 7 * W + 4) * N_DELAYS)
+        self.assertEqual(enc.decode(0, a), (1, 4500, 7500, 0))
+        self.assertEqual(enc.decode(1, a), (1, 4500, 32000 - 7500, 0))
+        self.assertEqual(enc.decode(0, play_action(3, 17, 31, 3)), (3, 17500, 31500, DELAYS[3]))
+        self.assertEqual(enc.decode(0, N_ACTIONS - 1), (3, 17500, 31500, DELAYS[-1]))
+        self.assertEqual(enc.decode(0, wait_action(20)), ("wait", 20))
+        self.assertEqual(enc.decode(1, WAIT), ("wait", 10))
+        self.assertEqual(enc.decode(0, ABILITY), ("ability",))
+
+    def test_scheduled_plays_in_observation(self):
+        b, enc = FakeBattle(), Encoder(CARDS)
+        sc = enc.observe(b, 0, scheduled=[(b.tick + 4, 2, "Knight", 3, 0, 0, 0)])["scalars"]
+        self.assertAlmostEqual(float(sc[28 + 2]), 5 / (DELAYS[-1] + 1))   # slot 2: goes out in 4 ticks
+        self.assertEqual(float(sc[28]) + float(sc[29]) + float(sc[31]), 0.0)
+        self.assertEqual(float(enc.observe(b, 0)["scalars"][28:32].sum()), 0.0)
 
 
 @unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
@@ -128,17 +139,27 @@ class WithBackend(unittest.TestCase):
         env.close()
 
     def test_wait_action(self):
+        """A wait decides again after exactly its ticks when nothing happens first, and is cut
+        short when something does (here: tick 90, when plays are first taken)."""
         from rl.env import TwoPlayerEnv
         env = TwoPlayerEnv(seed=4)
         obs, info = env.reset(seed=4)
-        t0 = env.battle.tick
-        obs, _, _, info = env.step([WAIT_BASE + WAITS.index(20), WAIT_BASE + WAITS.index(1)])
-        self.assertFalse(info[0]["acting"])           # player 0 waits 20 ticks
-        self.assertTrue(info[1]["acting"])            # player 1 waited one
-        self.assertEqual(env.battle.tick, t0 + 1)
-        while not info[0]["acting"]:
-            obs, _, _, info = env.step([0, 0])
-        self.assertEqual(env.battle.tick, t0 + 20)
+        b = env.battle
+        t0 = b.tick
+        obs, _, _, info = env.step([WAIT, WAIT])
+        self.assertEqual(b.tick, t0 + 10)
+        self.assertTrue(info[0]["acting"] and info[1]["acting"])
+        t0 = b.tick
+        obs, _, _, info = env.step([wait_action(3), wait_action(3)])
+        self.assertEqual(b.tick, t0 + 3)
+        t0 = b.tick
+        self.assertLess(t0 + 40, b.FIRST_PLAY_TICK)
+        obs, _, _, info = env.step([wait_action(40), wait_action(40)])
+        self.assertEqual(b.tick, t0 + 40)
+        while b.tick + 40 <= b.FIRST_PLAY_TICK:
+            obs, _, _, info = env.step([wait_action(20), wait_action(20)])
+        obs, _, _, info = env.step([wait_action(40), wait_action(40)])
+        self.assertEqual(b.tick, b.FIRST_PLAY_TICK)            # cut short by the first play tick
         env.close()
 
     def test_wait_ends_on_enemy_play(self):
@@ -146,42 +167,49 @@ class WithBackend(unittest.TestCase):
         env = TwoPlayerEnv(seed=6)
         obs, info = env.reset(seed=6)
         b = env.battle
-        self.assertFalse(any(env.action_masks()[1][2:WAIT_BASE]))     # no plays before the battle takes them
+        long = wait_action(40)
+        self.assertFalse(env.action_masks()[1][PLAY_BASE:].any())     # no plays before the battle takes them
         while b.tick < b.FIRST_PLAY_TICK:
-            obs, _, _, info = env.step([0, 0])
+            obs, _, _, info = env.step([long, long])
         slot = next(s for s in range(4) if env.cards.kind(b.players[1].hand[s]) != "spell" and b.slot_ready(1, s))
-        play = 2 + slot * CELLS + 8 * W + 9                      # player 1, its own half
         seen = lambda: {u.id for u in b.units if u.team == 1 and not u.tower}
-        obs, _, _, info = env.step([WAIT_BASE + WAITS.index(20), play])
+        obs, _, _, info = env.step([long, play_action(slot, 9, 8)])   # player 1 plays on its own half, now
         t_play = b.tick
         while not seen():
             self.assertLess(b.tick, t_play + 60)
-            if info[0]["acting"]:
-                obs, _, _, info = env.step([WAIT_BASE + WAITS.index(20), 0])
-            else:
-                obs, _, _, info = env.step([0, 0])
+            obs, _, _, info = env.step([long, long])
+        self.assertLess(b.tick, t_play + 40)                   # before player 0's 40-tick wait was up
         self.assertTrue(info[0]["acting"])                     # woken on the tick it appeared
         env.close()
 
-    def test_resume_after_event(self):
+    def test_scheduled_play(self):
+        """A play scheduled for later holds its slot and elixir at once and goes out on its tick."""
         from rl.env import TwoPlayerEnv
         env = TwoPlayerEnv(seed=7)
         obs, info = env.reset(seed=7)
         b = env.battle
-        while b.tick < b.FIRST_PLAY_TICK + 5:
-            obs, _, _, info = env.step([WAIT_BASE, WAIT_BASE])
-        slot = next(s for s in range(4) if b.slot_ready(1, s))
-        obs, _, _, info = env.step([WAIT_BASE + WAITS.index(30), 2 + slot * CELLS + 8 * W + 9])
-        t_end = b.tick - 1 + 30
-        while not info[0]["acting"]:
-            obs, _, _, info = env.step([0, 0])
-        self.assertLess(b.tick, t_end)                # woken early by player 1's card
-        self.assertEqual(round(obs[0]["scalars"][26] * WAITS[-1]), t_end - b.tick)
-        self.assertTrue(env.action_masks()[0][RESUME])
-        obs, _, _, info = env.step([RESUME, 0])
-        while not info[0]["acting"]:
-            obs, _, _, info = env.step([0, 0])
-        self.assertLessEqual(b.tick, t_end)
+        while b.tick < b.FIRST_PLAY_TICK + 5 or not info[1]["acting"]:
+            obs, _, _, info = env.step([WAIT, WAIT])
+        slot = next(s for s in range(4) if env.cards.kind(b.players[1].hand[s]) == "troop" and b.slot_ready(1, s))
+        card, cost, free = b.players[1].hand[slot], b.players[1].cost[slot], b.free_elixir(1)
+        t0 = b.tick
+        obs, _, _, info = env.step([WAIT, play_action(slot, 9, 8, DELAYS.index(5))])   # in 5 ticks
+        self.assertEqual(len(env.scheduled[1]), 1)
+        self.assertFalse(b.slot_ready(1, slot))                       # the slot is taken
+        self.assertFalse(tile_mask(env.action_masks()[1], slot).any())
+        self.assertLess(b.free_elixir(1), free - cost + 0.2)          # and so is its elixir
+        self.assertGreater(float(obs[1]["scalars"][28 + slot]), 0)    # the player sees it is scheduled
+        self.assertEqual([p for p in b.plays if p[1] == 1], [])       # nothing sent yet
+        while not [p for p in b.plays if p[1] == 1]:
+            self.assertLess(b.tick, t0 + 12)
+            obs, _, _, info = env.step([WAIT, WAIT])
+        sent = [p for p in b.plays if p[1] == 1][0]
+        self.assertEqual((sent[0], sent[2].replace("+", " ")), (t0 + 5, card))    # sent on its tick
+        self.assertEqual(env.scheduled[1], [])
+        while len(b.played[1]) == 0:
+            self.assertLess(b.tick, t0 + 45)
+            obs, _, _, info = env.step([WAIT, WAIT])
+        self.assertEqual((env.dropped, b.refused), ([0, 0], []))
         env.close()
 
     def test_opponent_view(self):
@@ -203,7 +231,7 @@ class WithBackend(unittest.TestCase):
         checked = 0
         while not b.over and b.tick < 3600:
             m = env.action_masks()
-            obs, _, done, info = env.step([bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else 0
+            obs, _, done, info = env.step([bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else WAIT
                                            for t in (0, 1)])
             for t in (0, 1):
                 v = env.views[t]
@@ -237,7 +265,7 @@ class WithBackend(unittest.TestCase):
                         self.assertEqual(o["cycle"][k], real[k])
                         checked += 1
             m = env.action_masks()
-            obs, _, done, info = env.step([bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else 0 for t in (0, 1)])
+            obs, _, done, info = env.step([bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else WAIT for t in (0, 1)])
         self.assertEqual(unknown_at_start, 3)                   # nothing played yet: all three unknown
         self.assertGreater(checked, 50)
         env.close()
@@ -257,7 +285,7 @@ class WithBackend(unittest.TestCase):
             b = env.battle
             while not b.over and b.tick < 2400:
                 m = env.action_masks()
-                obs, _, _, info = env.step([bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else 0 for t in (0, 1)])
+                obs, _, _, info = env.step([bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else WAIT for t in (0, 1)])
             self.assertGreater(sum(len(p) for p in b.played), 20)
             self.assertEqual(b.refused, [])
             env.close()

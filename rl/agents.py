@@ -11,11 +11,11 @@ import random
 
 import numpy as np
 
-from .env import CELLS, TILE, W, TwoPlayerEnv
+from .env import PLAY_BASE, TILE, WAIT, W, TwoPlayerEnv, play_action, tile_mask
 
 
 def _action(slot: int, col: int, row: int) -> int:
-    return 2 + slot * CELLS + row * W + col
+    return play_action(slot, col, row)          # played now (the rule-based bots don't schedule)
 
 
 def _nearest(mask, slot: int, col: int, row: int) -> int | None:
@@ -24,12 +24,12 @@ def _nearest(mask, slot: int, col: int, row: int) -> int | None:
     a = _action(slot, col, row)
     if mask[a]:
         return a
-    cells = np.flatnonzero(mask[2 + slot * CELLS:2 + (slot + 1) * CELLS])
+    cells = np.flatnonzero(tile_mask(mask, slot))
     if len(cells) == 0:
         return None
     r, c = np.divmod(cells, W)
     best = int(cells[np.argmin((r - row) ** 2 + (c - col) ** 2)])
-    return 2 + slot * CELLS + best
+    return play_action(slot, int(best % W), int(best // W))
 
 
 class _Bot:
@@ -48,10 +48,10 @@ class RandomAgent(_Bot):
         self.act_prob = act_prob
 
     def __call__(self, obs, mask, info):
-        legal = np.flatnonzero(mask[2:])
+        legal = np.flatnonzero(mask[PLAY_BASE:])           # the plays
         if len(legal) == 0 or self.rng.random() >= self.act_prob:
-            return 0
-        return int(2 + legal[self.rng.randrange(len(legal))])
+            return WAIT
+        return int(PLAY_BASE + legal[self.rng.randrange(len(legal))])
 
 
 class HeuristicAgent(_Bot):
@@ -69,14 +69,14 @@ class HeuristicAgent(_Bot):
     def __call__(self, obs, mask, info):
         b, team, enc = info["battle"], info["team"], info["encoder"]
         if info["t_ms"] < self._next_ms:
-            return 0
+            return WAIT
         self._next_ms = info["t_ms"] + self.think_ms
         if info["t_ms"] == 0:
             self._next_ms = self.think_ms
         pl = b.players[team]
-        slots = [s for s in range(4) if mask[2 + s * CELLS:2 + (s + 1) * CELLS].any()]
+        slots = [s for s in range(4) if tile_mask(mask, s).any()]
         if not slots:
-            return 0
+            return WAIT
         kinds = {s: enc.cards.kind(pl.hand[s]) for s in slots}
         enemies = [u for u in b.units if u.team != team and not u.tower]
         view = lambda u: (u.x, enc.view_y(team, u.y))
@@ -106,7 +106,7 @@ class HeuristicAgent(_Bot):
             a = _nearest(mask, s, col, 13)
             if a is not None:
                 return a
-        return 0
+        return WAIT
 
 
 def play_match(agent0, agent1, env: TwoPlayerEnv | None = None, decks=None, seed=None):

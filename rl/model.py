@@ -5,13 +5,15 @@
   hand (5 card ids), own cycle (3), opp (8 card ids seen from the opponent) -> embeddings
   scalars
   -> trunk -> value, and a factorised policy:
-       type: wait for an event / ability / each timed wait / resume / play hand slot 0..3
-       tile: for each hand slot, a map over the 32x18 board (per-cell features from the first
-             conv layer plus the trunk, scored against a query made from that slot's card)
+       type:  each wait / ability / play hand slot 0..3
+       tile:  for each hand slot, a map over the 32x18 board (per-cell features from the first
+              conv layer plus the trunk, scored against a query made from that slot's card)
+       delay: for each hand slot, when the play goes out (now or in 1, 2, 3 or 5 ticks)
 
-The two heads are composed into the flat action space of the env (N_ACTIONS logits):
-  logit(play slot s on tile c) = type[s] + log_softmax over the legal tiles of s (tile[s])[c]
-so a softmax over the legal flat actions is exactly P(type) * P(tile | slot). Sampling,
+The heads are composed into the flat action space of the env (N_ACTIONS logits):
+  logit(play slot s on tile c in d ticks) = type[s] + log_softmax over the legal tiles of s
+  (tile[s])[c] + log_softmax(delay[s])[d]
+so a softmax over the legal flat actions is exactly P(type) * P(tile | slot) * P(delay | slot). Sampling,
 log-probabilities, entropy and masking then work on the flat logits as before; the mask has
 to be passed to forward() so the tile distribution is normalised over the legal tiles.
 
@@ -24,10 +26,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as Fn
 
-from .env import CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, UNIT_F, W, WAIT_BASE
+from .env import CELLS, GRID_C, H, N_ACTIONS, N_DELAYS, N_SCALARS, N_SLOTS, PLAY_BASE, UNIT_F, WAIT, W
 
 OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars")
-N_OTHER = 2 + (N_ACTIONS - WAIT_BASE)     # wait-for-event, ability, timed waits, resume
+N_OTHER = PLAY_BASE                       # the waits, the ability
 N_TYPES = N_OTHER + N_SLOTS
 CELL_F = 32
 
@@ -50,17 +52,23 @@ class ClashNet(nn.Module):
         self.pi_type = nn.Linear(width, N_TYPES)
         nn.init.zeros_(self.pi_type.weight)
         with torch.no_grad():
-            # a fresh policy mostly waits for something to happen (~85%), plays a card about one
-            # decision in ten and rarely picks a timed wait; otherwise it spends elixir as it comes
+            # a fresh policy mostly takes the usual 10-tick wait (~85%), plays a card about one
+            # decision in ten and picks one of the other waits about one in fifty
             self.pi_type.bias.zero_()
-            self.pi_type.bias[0] = 3.5
-            self.pi_type.bias[2:N_OTHER] = -2.0
+            self.pi_type.bias[:N_OTHER] = -2.0
+            self.pi_type.bias[WAIT] = 3.5
         # tile head
         self.cell_ctx = nn.Linear(width, 32)
         self.cell = nn.Sequential(nn.Conv2d(32 + 32, 64, 1), nn.ReLU(), nn.Conv2d(64, CELL_F, 1))
         self.query = nn.Linear(width + 16, CELL_F)
         nn.init.zeros_(self.query.weight)       # tiles start uniform over the legal ones
         nn.init.zeros_(self.query.bias)
+        # delay head: a fresh policy plays now about two times in three
+        self.delay = nn.Linear(width + 16, N_DELAYS)
+        nn.init.zeros_(self.delay.weight)
+        with torch.no_grad():
+            self.delay.bias.zero_()
+            self.delay.bias[0] = 3.0
         self.pi = self.pi_type                  # (kept for code that reads the head)
 
     def forward(self, obs: dict, mask: torch.Tensor | None = None):
@@ -80,14 +88,17 @@ class ClashNet(nn.Module):
         t = self.pi_type(x)                                                   # [B, N_TYPES]
         ctx = self.cell_ctx(x)[:, :, None, None].expand(-1, -1, H, W)
         cells = self.cell(torch.cat([f1, ctx], 1)).flatten(2)                 # [B, CELL_F, CELLS]
-        q = self.query(torch.cat([x[:, None].expand(-1, N_SLOTS, -1), h[:, :N_SLOTS]], -1))   # [B, 4, CELL_F]
+        slot_in = torch.cat([x[:, None].expand(-1, N_SLOTS, -1), h[:, :N_SLOTS]], -1)        # [B, 4, width + 16]
+        q = self.query(slot_in)                                               # [B, 4, CELL_F]
         tile = torch.einsum("bsf,bfc->bsc", q, cells) / CELL_F ** 0.5         # [B, 4, CELLS]
         if mask is not None:
-            tm = mask[:, 2:2 + N_SLOTS * CELLS].reshape(B, N_SLOTS, CELLS).to(tile.device)
+            # a tile is legal for every delay alike: read the legal tiles at delay 0
+            tm = mask[:, PLAY_BASE:].reshape(B, N_SLOTS, CELLS, N_DELAYS)[..., 0].to(tile.device)
             tile = tile.masked_fill(~tm, -1e9)
         tile = Fn.log_softmax(tile, -1)
-        play = (t[:, N_OTHER:, None] + tile).reshape(B, N_SLOTS * CELLS)
-        logits = torch.cat([t[:, :2], play, t[:, 2:N_OTHER]], 1)
+        delay = Fn.log_softmax(self.delay(slot_in), -1)                       # [B, 4, N_DELAYS]
+        play = (t[:, N_OTHER:, None, None] + tile[:, :, :, None] + delay[:, :, None, :])
+        logits = torch.cat([t[:, :N_OTHER], play.reshape(B, N_SLOTS * CELLS * N_DELAYS)], 1)
         return logits, self.v(x).squeeze(-1)
 
 

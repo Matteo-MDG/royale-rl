@@ -40,7 +40,7 @@ sys.path.insert(0, str(ROOT))
 from rl.agents import HeuristicAgent, RandomAgent, evaluate  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.decks import DeckStage  # noqa: E402
-from rl.env import N_ACTIONS, RewardConfig, TwoPlayerEnv, Vocab  # noqa: E402
+from rl.env import N_ACTIONS, WAIT, RewardConfig, TwoPlayerEnv, Vocab  # noqa: E402
 from rl.model import OBS_KEYS, ClashNet, TorchAgent, masked_dist, to_torch  # noqa: E402
 
 # ----------------------------------------------------------------------------- workers
@@ -56,13 +56,13 @@ def _make_net(vocab):
     return ClashNet(len(vocab.units), len(vocab.cards))
 
 
-def _worker_init(wid, seed, heartbeat, reward_kw, n_envs, deck_spec, watch_dir=None):
+def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None):
     torch.set_num_threads(1)
     from rl.cards import CardTable
     from rl.decks import DeckStage
     data = CardTable()
     vocab = Vocab(data)
-    slots = [{"env": TwoPlayerEnv(data, heartbeat=heartbeat, reward=RewardConfig(**reward_kw),
+    slots = [{"env": TwoPlayerEnv(data, reward=RewardConfig(**reward_kw),
                                   seed=seed + wid * 1000 + j), "obs": None} for j in range(n_envs)]
     _W.update(slots=slots, vocab=vocab, net=_make_net(vocab), version=None, snaps=OrderedDict(),
               rng=random.Random(seed + wid), stage=DeckStage.parse(deck_spec, data), wid=wid)
@@ -153,7 +153,7 @@ def _rollout(args):
         batch += [(i, 1 - slots[i]["side"]) for i in range(len(slots))
                   if slots[i]["opp_kind"] == "self" and acting[i][1 - slots[i]["side"]]]
         acts, logps, vals = _policy(net, [slots[i]["obs"][t] for i, t in batch], [masks[i][t] for i, t in batch])             if batch else ([], [], [])
-        moves = [[0, 0] for _ in slots]
+        moves = [[WAIT, WAIT] for _ in slots]
         for (i, t), a in zip(batch, acts):
             moves[i][t] = a
         mine = {i: (acts[j], logps[j], vals[j]) for j, (i, t) in enumerate(batch) if t == slots[i]["side"]}
@@ -208,7 +208,7 @@ def _rollout(args):
                     w = b.winner()
                     finished.append({"ret": s["ep_ret"], "won": w == me, "draw": w in (None, -1),
                                      "opp": s["opp_kind"], "ticks": b.tick, "plays": len(b.played[me]),
-                                     "refused": len(b.refused)})
+                                     "refused": len(b.refused), "dropped": s["env"].dropped[me]})
                 s.pop("carry", None)
                 if "writer" in s:
                     s["writer"].end_battle(s["env"])
@@ -450,8 +450,6 @@ def main(argv=None):
                     help="refuse to start more backend processes than this (workers x envs-per-worker). Each takes "
                          "~140-165 MB in WSL (7.7 GB by default); 224 at once exhausted it and hung WSL (2026-11-26)")
     ap.add_argument("--iterations", type=int, default=1000)
-    ap.add_argument("--heartbeat", type=int, default=10,
-                    help="most ticks (50 ms) 'wait for something to happen' waits before deciding again")
     ap.add_argument("--lr", type=float, default=1e-4,
                     help="Adam step. At 3e-4 an update moved the policy by 3-7%% KL with 30-50%% of samples "
                          "clipped (measured); 1-2%% is the usual range")
@@ -546,7 +544,7 @@ def main(argv=None):
         log.write(json.dumps(row) + "\n")
         log.flush()
 
-    pool = Workers(a.workers, (a.seed, a.heartbeat, reward_kw, a.envs_per_worker, a.decks,
+    pool = Workers(a.workers, (a.seed, reward_kw, a.envs_per_worker, a.decks,
                                str(run / "live") if a.watch else None), a.stall_timeout, problem)
 
     def collect(it):
@@ -599,6 +597,7 @@ def main(argv=None):
                 row["plays"] = round(float(np.mean([e["plays"] for e in eps])), 1)
                 row["draws"] = sum(e["draw"] for e in eps)
                 row["refused"] = sum(e["refused"] for e in eps)
+                row["dropped"] = sum(e["dropped"] for e in eps)   # scheduled plays that could not go out
             if crashed:
                 row["crashed"] = crashed
             if (it + 1) % a.snapshot_every == 0:

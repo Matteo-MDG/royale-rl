@@ -134,7 +134,7 @@ def battle_loop(rec: Recorder, a):
     names = [Path(p).stem if p.endswith(".pt") else p for p in (a.p0, a.p1)]
     while True:
         rec.wait_for_viewer(gid)
-        env = TwoPlayerEnv(cards, seed=rng.randrange(2 ** 31), heartbeat=a.heartbeat, fast_wake=False)
+        env = TwoPlayerEnv(cards, seed=rng.randrange(2 ** 31), fast_wake=False)
         cards = env.cards
         decks = None
         if a.deck0 or a.deck1:
@@ -253,7 +253,6 @@ def main(argv=None):
     ap.add_argument("--speed", default=None,
                     help="playback speed the page starts at: 1 = real time, 'pace' = as fast as training played it "
                          "(default: 4, or 'pace' with --run)")
-    ap.add_argument("--heartbeat", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--run", help="runs/<name>: show the battles that training run plays (train_selfplay.py --watch) "
                                   "instead of playing its own")

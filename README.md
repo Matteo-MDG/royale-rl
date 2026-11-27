@@ -32,9 +32,9 @@ fly and troops dig.
   its effect does in the game). A Miner or Goblin Drill underground shows only its trail: not its
   target or HP (the engine routes it by a bridge, so many targets share the same path). It is
   told when these are played and again when they hit or surface.
-* **Decides:** to wait for something to happen (a card played, an enemy crossing, tower
-  damage, a card becoming affordable...), to wait an exact time (to time a play), or to play
-  one of its 4 cards on a tile. Only plays the game allows are offered: troops on its own half
+* **Decides:** to wait 1, 2, 3, 5, 10, 20 or 40 ticks (cut short when something happens: a
+  card played, an enemy crossing, tower damage, a card becoming affordable...), or to play one
+  of its 4 cards on a tile, now or in 1, 2, 3 or 5 ticks (so a play can be timed to the tick). Only plays the game allows are offered: troops on its own half
   (not on its towers), the bridge ends and the 6 tiles behind the king, plus the pocket once an
   enemy princess tower falls; buildings on its own half; spells anywhere; Miner and Goblin Drill
   wherever the game takes them; and only with the elixir left after plays still on their way.
