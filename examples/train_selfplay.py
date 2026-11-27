@@ -52,13 +52,13 @@ def _make_net(vocab):
     return ClashNet(len(vocab.units), len(vocab.cards))
 
 
-def _worker_init(seed, frame_skip, reward_kw, n_envs):
+def _worker_init(seed, heartbeat, reward_kw, n_envs):
     torch.set_num_threads(1)
     from rl.cards import CardTable
     data = CardTable()
     wid = mp.current_process()._identity[0]
     vocab = Vocab(data)
-    slots = [{"env": TwoPlayerEnv(data, frame_skip=frame_skip, reward=RewardConfig(**reward_kw),
+    slots = [{"env": TwoPlayerEnv(data, heartbeat=heartbeat, reward=RewardConfig(**reward_kw),
                                   seed=seed + wid * 1000 + j), "obs": None} for j in range(n_envs)]
     _W.update(slots=slots, vocab=vocab, net=_make_net(vocab), version=None, snaps=OrderedDict(),
               rng=random.Random(seed + wid))
@@ -129,10 +129,13 @@ def _rollout(args):
     finished = []
     for _ in range(max(1, n_steps // len(slots))):
         masks = [s["env"].action_masks() for s in slots]
-        # the learner's side of every battle, plus the opponents that are the current policy
-        batch = [(i, slots[i]["side"]) for i in range(len(slots))]
-        batch += [(i, 1 - slots[i]["side"]) for i in range(len(slots)) if slots[i]["opp_kind"] == "self"]
-        acts, logps, vals = _policy(net, [slots[i]["obs"][t] for i, t in batch], [masks[i][t] for i, t in batch])
+        acting = [[s["info"][t]["acting"] for t in (0, 1)] for s in slots]
+        # the learner's side of every battle, plus the opponents that are the current policy, for
+        # the players deciding this step (a player waiting out a wait action has no decision)
+        batch = [(i, slots[i]["side"]) for i in range(len(slots)) if acting[i][slots[i]["side"]]]
+        batch += [(i, 1 - slots[i]["side"]) for i in range(len(slots))
+                  if slots[i]["opp_kind"] == "self" and acting[i][1 - slots[i]["side"]]]
+        acts, logps, vals = _policy(net, [slots[i]["obs"][t] for i, t in batch], [masks[i][t] for i, t in batch])             if batch else ([], [], [])
         moves = [[0, 0] for _ in slots]
         for (i, t), a in zip(batch, acts):
             moves[i][t] = a
@@ -144,27 +147,38 @@ def _rollout(args):
                 by_snap.setdefault(s["opp"], []).append(i)
         for path, idx in by_snap.items():
             snap = _snapshot_net(path)
-            ops = [(i, 1 - slots[i]["side"]) for i in idx]
+            ops = [(i, 1 - slots[i]["side"]) for i in idx if acting[i][1 - slots[i]["side"]]]
+            if not ops:
+                continue
             a_op, _, _ = _policy(snap, [slots[i]["obs"][t] for i, t in ops], [masks[i][t] for i, t in ops])
             for (i, t), a in zip(ops, a_op):
                 moves[i][t] = a
         for i, s in enumerate(slots):
             me, op = s["side"], 1 - s["side"]
-            if s["opp_kind"] in ("heuristic", "random"):
+            if s["opp_kind"] in ("heuristic", "random") and acting[i][op]:
                 moves[i][op] = s["opp"](s["obs"][op], masks[i][op], s["info"][op])
             nobs, r, done, ninfo = s["env"].step(tuple(moves[i]))
-            a, lp, v = mine[i]
-            for k in OBS_KEYS:
-                x = s["obs"][me][k]
-                s["buf"][k].append(x.astype(np.float16) if x.dtype == np.float32 else x)
             tr = s["traj"]
-            tr["act"].append(a); tr["logp"].append(lp); tr["val"].append(v)
-            tr["rew"].append(r[me]); tr["done"].append(done); tr["mask"].append(np.packbits(masks[i][me]))
+            if i in mine:
+                a, lp, v = mine[i]
+                for k in OBS_KEYS:
+                    x = s["obs"][me][k]
+                    s["buf"][k].append(x.astype(np.float16) if x.dtype == np.float32 else x)
+                tr["act"].append(a); tr["logp"].append(lp); tr["val"].append(v)
+                tr["rew"].append(r[me] + s.pop("carry", 0.0)); tr["done"].append(done)
+                tr["mask"].append(np.packbits(masks[i][me]))
+            elif tr["rew"]:
+                # while the learner waits, what comes in belongs to its last decision
+                tr["rew"][-1] += r[me]
+                tr["done"][-1] = tr["done"][-1] or done
+            else:
+                s["carry"] = s.get("carry", 0.0) + r[me]
             s["ep_ret"] += r[me]
             if done:
-                b = s["env"].battle
-                finished.append({"ret": s["ep_ret"], "won": b.winner == me, "draw": b.winner is None,
+                w = s["env"].battle.winner()
+                finished.append({"ret": s["ep_ret"], "won": w == me, "draw": w in (None, -1),
                                  "opp": s["opp_kind"]})
+                s.pop("carry", None)
                 _new_episode(s, league, mix)
             else:
                 s["obs"], s["info"] = nobs, ninfo
@@ -172,6 +186,9 @@ def _rollout(args):
     segs = []
     for s, lv in zip(slots, last_v):
         tr = s.pop("traj")
+        if not tr["act"]:            # the learner waited through the whole segment
+            s.pop("buf")
+            continue
         segs.append({"obs": {k: np.stack(v) for k, v in s.pop("buf").items()}, "act": np.array(tr["act"]),
                      "logp": np.array(tr["logp"]), "val": np.array(tr["val"], np.float32),
                      "rew": np.array(tr["rew"], np.float32), "done": np.array(tr["done"]),
@@ -245,7 +262,8 @@ def main(argv=None):
     ap.add_argument("--steps", type=int, default=256, help="decisions per worker per iteration (all its battles)")
     ap.add_argument("--envs-per-worker", type=int, default=16, help="battles each worker plays side by side")
     ap.add_argument("--iterations", type=int, default=1000)
-    ap.add_argument("--frame-skip", type=int, default=5, help="ticks (50 ms) per decision")
+    ap.add_argument("--heartbeat", type=int, default=10,
+                    help="most ticks (50 ms) 'wait for something to happen' waits before deciding again")
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--gamma", type=float, default=0.997)
     ap.add_argument("--lam", type=float, default=0.95)
@@ -302,7 +320,7 @@ def main(argv=None):
     cpu_state = lambda: {k: v.detach().cpu() for k, v in net.state_dict().items()}     # noqa: E731
     eval_env = TwoPlayerEnv(seed=a.seed)
     with mp.get_context("spawn").Pool(a.workers, initializer=_worker_init,
-                                      initargs=(a.seed, a.frame_skip, reward_kw, a.envs_per_worker)) as pool:
+                                      initargs=(a.seed, a.heartbeat, reward_kw, a.envs_per_worker)) as pool:
         latest = run / "latest.pt"
 
         def collect(it):

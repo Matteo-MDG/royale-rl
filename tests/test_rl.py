@@ -13,10 +13,13 @@ sys.path.insert(0, str(ROOT))
 from rl.cards import CardTable  # noqa: E402
 from rl.decks import ARCHETYPES, DeckEntry, to_internal  # noqa: E402
 from rl.engine import Player, Unit, backend_cmd  # noqa: E402
-from rl.env import CELLS, GRID_C, H, MAX_UNITS, N_ACTIONS, N_SCALARS, UNIT_F, W, Encoder  # noqa: E402
+from rl.env import (CELLS, GRID_C, H, MAX_UNITS, N_ACTIONS, N_SCALARS, RESUME, UNIT_F, W, WAIT_BASE,  # noqa: E402
+                    WAITS, Encoder)
 
 CARDS = CardTable()
 HOG = DeckEntry(to_internal(CARDS, ARCHETYPES["Hog 2.6 Cycle"]), "archetype", "hog")
+PUMP = DeckEntry(["Elixir Collector", "ElixirGolem", "Knight", "Archer", "Fireball", "Zap", "Cannon", "Skeletons"],
+                 "test", "pump")
 
 try:
     backend_cmd()
@@ -27,6 +30,7 @@ except RuntimeError:
 
 class FakeBattle:
     """The parts of EngineBattle the encoder reads."""
+    FIRST_PLAY_TICK = 90
 
     def __init__(self, hand=("Knight", "Fireball", "Archer", "Cannon"), cost=(3, 4, 3, 3), elixir=5.0):
         self.tick, self.over = 100, False
@@ -59,6 +63,7 @@ class Encoding(unittest.TestCase):
         self.assertEqual(o["units"].shape, (MAX_UNITS, UNIT_F))
         self.assertEqual(o["unit_ids"].shape, (MAX_UNITS,))
         self.assertEqual(o["hand"].shape, (5,))
+        self.assertEqual(o["opp"].shape, (8,))
         self.assertEqual(o["scalars"].shape, (N_SCALARS,))
         self.assertTrue((o["hand"][:4] > 0).all())
 
@@ -76,6 +81,9 @@ class Encoding(unittest.TestCase):
         self.assertEqual(m.shape, (N_ACTIONS,))
         self.assertTrue(m[0])
         self.assertFalse(m[1])
+        self.assertTrue(m[WAIT_BASE:RESUME].all())                        # timed waits are always legal
+        self.assertFalse(m[RESUME])                                       # nothing to resume
+        self.assertTrue(enc.action_mask(b, 0, wait_left=4)[RESUME])
         knight = m[2:2 + CELLS].reshape(H, W)
         self.assertTrue(knight[5].all() and not knight[20].any())       # own half only
         self.assertFalse(m[2 + CELLS:2 + 2 * CELLS].any())               # Fireball unaffordable at 3
@@ -88,6 +96,8 @@ class Encoding(unittest.TestCase):
         a = 2 + 1 * CELLS + 7 * W + 4
         self.assertEqual(enc.decode(0, a), (1, 4500, 7500))
         self.assertEqual(enc.decode(1, a), (1, 4500, 32000 - 7500))
+        self.assertEqual(enc.decode(0, WAIT_BASE + 3), ("wait", WAITS[3]))
+        self.assertEqual(enc.decode(0, RESUME), ("resume",))
 
 
 @unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
@@ -110,6 +120,95 @@ class WithBackend(unittest.TestCase):
         self.assertIn(w, (0, 1, None))
         self.assertGreater(info["t_ms"], 60000)
         env.close()
+
+    def test_wait_action(self):
+        from rl.env import TwoPlayerEnv
+        env = TwoPlayerEnv(seed=4)
+        obs, info = env.reset(seed=4)
+        t0 = env.battle.tick
+        obs, _, _, info = env.step([WAIT_BASE + WAITS.index(20), WAIT_BASE + WAITS.index(1)])
+        self.assertFalse(info[0]["acting"])           # player 0 waits 20 ticks
+        self.assertTrue(info[1]["acting"])            # player 1 waited one
+        self.assertEqual(env.battle.tick, t0 + 1)
+        while not info[0]["acting"]:
+            obs, _, _, info = env.step([0, 0])
+        self.assertEqual(env.battle.tick, t0 + 20)
+        env.close()
+
+    def test_wait_ends_on_enemy_play(self):
+        from rl.env import TwoPlayerEnv
+        env = TwoPlayerEnv(seed=6)
+        obs, info = env.reset(seed=6)
+        b = env.battle
+        self.assertFalse(any(env.action_masks()[1][2:WAIT_BASE]))     # no plays before the battle takes them
+        while b.tick < b.FIRST_PLAY_TICK:
+            obs, _, _, info = env.step([0, 0])
+        slot = next(s for s in range(4) if env.cards.kind(b.players[1].hand[s]) != "spell" and b.slot_ready(1, s))
+        play = 2 + slot * CELLS + 8 * W + 9                      # player 1, its own half
+        seen = lambda: {u.id for u in b.units if u.team == 1 and not u.tower}
+        obs, _, _, info = env.step([WAIT_BASE + WAITS.index(20), play])
+        t_play = b.tick
+        while not seen():
+            self.assertLess(b.tick, t_play + 60)
+            if info[0]["acting"]:
+                obs, _, _, info = env.step([WAIT_BASE + WAITS.index(20), 0])
+            else:
+                obs, _, _, info = env.step([0, 0])
+        self.assertTrue(info[0]["acting"])                     # woken on the tick it appeared
+        env.close()
+
+    def test_resume_after_event(self):
+        from rl.env import TwoPlayerEnv
+        env = TwoPlayerEnv(seed=7)
+        obs, info = env.reset(seed=7)
+        b = env.battle
+        while b.tick < b.FIRST_PLAY_TICK + 5:
+            obs, _, _, info = env.step([WAIT_BASE, WAIT_BASE])
+        slot = next(s for s in range(4) if b.slot_ready(1, s))
+        obs, _, _, info = env.step([WAIT_BASE + WAITS.index(30), 2 + slot * CELLS + 8 * W + 9])
+        t_end = b.tick - 1 + 30
+        while not info[0]["acting"]:
+            obs, _, _, info = env.step([0, 0])
+        self.assertLess(b.tick, t_end)                # woken early by player 1's card
+        self.assertEqual(round(obs[0]["scalars"][26] * WAITS[-1]), t_end - b.tick)
+        self.assertTrue(env.action_masks()[0][RESUME])
+        obs, _, _, info = env.step([RESUME, 0])
+        while not info[0]["acting"]:
+            obs, _, _, info = env.step([0, 0])
+        self.assertLessEqual(b.tick, t_end)
+        env.close()
+
+    def test_opponent_view(self):
+        """Counting from the plays alone matches the opponent's real elixir and cycle."""
+        self._count(HOG)
+
+    def test_opponent_view_collector_and_elixir_golem(self):
+        """... also with Elixir Collectors and Elixir Golems on the board."""
+        views = self._count(PUMP)
+        self.assertTrue(all(v.bonus > 0 for v in views))
+
+    def _count(self, deck):
+        from rl.agents import HeuristicAgent
+        from rl.env import TwoPlayerEnv
+        env = TwoPlayerEnv(seed=8)
+        obs, info = env.reset(seed=8, decks=(deck, deck))
+        b, bots, worst = env.battle, (HeuristicAgent(seed=1), HeuristicAgent(seed=2)), 0.0
+        checked = 0
+        while not b.over and b.tick < 3600:
+            m = env.action_masks()
+            obs, _, done, info = env.step([bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else 0
+                                           for t in (0, 1)])
+            for t in (0, 1):
+                v = env.views[t]
+                worst = max(worst, abs(v.elixir - b.players[1 - t].elixir))
+                if len(b.played[1 - t]) >= 4:
+                    deck, q = b.decks[1 - t], b.players[1 - t].queue
+                    self.assertEqual(v.cards()[:4][::-1], [deck[i] for i in q[-4:]])   # back of the cycle
+                    checked += 1
+        self.assertLess(worst, 0.05)
+        self.assertGreater(checked, 0)
+        env.close()
+        return env.views
 
     def test_deterministic(self):
         from rl.agents import HeuristicAgent

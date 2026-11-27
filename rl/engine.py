@@ -12,8 +12,8 @@ Protocol (stdin, one command per line; stdout answers):
 State lines printed after each run:
   T tick ...
   P team mana M hand c0 c1 c2 c3 idx i0..i3 q q0.. cost k0..k3
-  F id air building
-  O id team name x y hp max_hp ...
+  F id air building clock load
+  O id team name x y hp max_hp state _ _ _ target
 "# over T" marks the end of the battle.
 """
 from __future__ import annotations
@@ -51,6 +51,12 @@ class Unit:
     air: bool = False
     building: bool = False
     tower: bool = False
+    state: int = 0            # 1 walking, 2 attacking, 4 deploying, others: special states
+    target: int = -1          # the id of what it is attacking or walking to, -1 none
+    clock: int = -1           # attack clock (ms into the current swing), -1 without an attack
+    load: int = -1            # attack load (ms), -1 without an attack
+    dx: float = 0.0           # movement per tick since the previous state
+    dy: float = 0.0
 
 
 @dataclass
@@ -81,6 +87,8 @@ class EngineBattle:
         # plays sent but not landed yet: the hand keeps the card and the elixir isn't spent until
         # the play goes through, so a pending slot and its cost count as used already
         self.pending: list[list[tuple]] = [[], []]     # (slot, card, cost, until tick)
+        # cards that left each hand (were played), as both players see it: (tick, card, cost)
+        self.played: list[list[tuple]] = [[], []]
         lines = [f"seed {int(seed)}", "elixir 0"]
         if level is not None:
             lines.append(f"level {int(level)}")
@@ -98,6 +106,8 @@ class EngineBattle:
 
     def _read(self):
         units, flags = [], {}
+        before, t_before = {u.id: (u.x, u.y) for u in self.units}, self.tick
+        hands = [(list(pl.hand), list(pl.cost)) for pl in self.players]
         for raw in self.proc.stdout:
             p = raw.split()
             if not p:
@@ -124,7 +134,8 @@ class EngineBattle:
                 pl.queue = [int(v) for v in p[k + 1:e]]
                 pl.cost = [int(v) for v in p[e + 1:e + 5]] if e < len(p) else [0] * 4
             elif p[0] == "F":
-                flags[int(p[1])] = (p[2] != "0", p[3] != "0")
+                f = [int(v) for v in p[1:]] + [-1, -1]
+                flags[f[0]] = (f[1] != 0, f[2] != 0, f[3], f[4])
             elif p[0] == "O":
                 oid = int(p[1])
                 if oid // 1000000 != 5:
@@ -132,10 +143,16 @@ class EngineBattle:
                 # (name may contain spaces: id team name... x y hp max_hp and 6 more fields)
                 name = " ".join(p[3:len(p) - 9])
                 x, y, hp, mhp = (int(v) for v in p[len(p) - 9:len(p) - 5])
-                air, bld = flags.get(oid, (False, False))
-                units.append(Unit(oid, int(p[2]), name, x, y, hp, mhp, air, bld))
+                air, bld, clk, ld = flags.get(oid, (False, False, -1, -1))
+                units.append(Unit(oid, int(p[2]), name, x, y, hp, mhp, air, bld, state=int(p[len(p) - 5]),
+                                  target=int(p[-1]), clock=clk, load=ld))
         else:
             self.over = True
+        for t, (hand, cost) in enumerate(hands):
+            new = self.players[t].hand
+            for s, card in enumerate(hand[:4]):
+                if card not in ("-", "") and s < len(new) and new[s] != card:
+                    self.played[t].append((self.tick, card, cost[s] if s < len(cost) else 0))
         if units:
             units.sort(key=lambda u: u.id)
             if not self.towers:
@@ -148,6 +165,10 @@ class EngineBattle:
                 else:
                     tw.hp = 0
             self.units = [u for u in units if u.hp > 0]
+            dt = max(1, self.tick - t_before)
+            for u in self.units:
+                if u.id in before:
+                    u.dx, u.dy = (u.x - before[u.id][0]) / dt, (u.y - before[u.id][1]) / dt
             for u in self.units:
                 u.tower = u.id in {tw.id for tw in self.towers}
         if self.tick >= self.max_ticks:
@@ -155,6 +176,7 @@ class EngineBattle:
 
     # ------------------------------------------------------------------ actions
     PENDING_TICKS = 25
+    FIRST_PLAY_TICK = 90       # plays sent before this tick are dropped by the battle
 
     def _prune(self, team):
         pl = self.players[team]
@@ -168,6 +190,8 @@ class EngineBattle:
     def slot_ready(self, team: int, slot: int) -> bool:
         self._prune(team)
         pl = self.players[team]
+        if self.tick < self.FIRST_PLAY_TICK:
+            return False
         if not (0 <= slot < len(pl.hand)) or pl.hand[slot] in ("-", ""):
             return False
         if any(p[0] == slot for p in self.pending[team]):

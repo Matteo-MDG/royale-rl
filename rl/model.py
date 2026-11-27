@@ -1,10 +1,10 @@
 """Policy/value network for ClashEnv observations (PyTorch).
 
   grid (10x32x18) -> small CNN
-  units (64 x [embedding + 10 features]) -> per-unit MLP -> mean+max pool
-  hand (5 card ids) -> embeddings
-  scalars (26)
-  -> trunk -> policy logits (2306, masked) and a value.
+  units (64 x [embedding + UNIT_F features]) -> per-unit MLP -> mean+max pool
+  hand (5 card ids), opp (8 card ids seen from the opponent) -> embeddings
+  scalars
+  -> trunk -> policy logits (N_ACTIONS, masked) and a value.
 
 Deliberately small so it trains on CPU; swap in something bigger once things work.
 """
@@ -16,7 +16,7 @@ import torch.nn as nn
 
 from .env import GRID_C, MAX_UNITS, N_ACTIONS, N_SCALARS, UNIT_F
 
-OBS_KEYS = ("grid", "units", "unit_ids", "hand", "scalars")
+OBS_KEYS = ("grid", "units", "unit_ids", "hand", "opp", "scalars")
 
 
 class ClashNet(nn.Module):
@@ -30,15 +30,15 @@ class ClashNet(nn.Module):
         self.unit_emb = nn.Embedding(n_unit_types + 1, 16, padding_idx=0)
         self.unit_mlp = nn.Sequential(nn.Linear(16 + UNIT_F, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU())
         self.card_emb = nn.Embedding(n_cards + 1, 16, padding_idx=0)
-        self.trunk = nn.Sequential(nn.Linear(width + 128 + 5 * 16 + N_SCALARS, 512), nn.ReLU(),
+        self.trunk = nn.Sequential(nn.Linear(width + 128 + 13 * 16 + N_SCALARS, 512), nn.ReLU(),
                                    nn.Linear(512, width), nn.ReLU())
         self.pi = nn.Linear(width, N_ACTIONS)
         self.v = nn.Linear(width, 1)
         nn.init.zeros_(self.pi.weight)          # start near-uniform over legal actions ...
         nn.init.zeros_(self.pi.bias)
-        with torch.no_grad():                   # ... except "wait", which starts at ~85%:
-            self.pi.bias[0] = 9.0               # e^9 / (e^9 + ~1400 legal moves); otherwise a fresh
-                                                # policy plays a card every 250 ms and never has elixir
+        with torch.no_grad():                   # ... except "wait for an event", which starts at
+            self.pi.bias[0] = 9.0               # ~85% (e^9 / (e^9 + ~1400 legal moves)); otherwise a
+                                                # fresh policy plays a card at every chance
 
     def forward(self, obs: dict):
         g = self.cnn(obs["grid"])
@@ -48,7 +48,7 @@ class ClashNet(nn.Module):
         n = present.sum(1).clamp(min=1)
         u_mean = (u * present).sum(1) / n
         u_max = (u * present - (1 - present) * 1e4).max(1).values.clamp(min=0)
-        h = self.card_emb(obs["hand"]).flatten(1)
+        h = self.card_emb(torch.cat([obs["hand"], obs["opp"]], 1)).flatten(1)
         x = self.trunk(torch.cat([g, u_mean, u_max, h, obs["scalars"]], -1))
         return self.pi(x), self.v(x).squeeze(-1)
 

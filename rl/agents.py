@@ -105,7 +105,8 @@ def play_match(agent0, agent1, env: TwoPlayerEnv | None = None, decks=None, seed
     done = False
     while not done:
         masks = env.action_masks()
-        a = (agent0(obs[0], masks[0], info[0]), agent1(obs[1], masks[1], info[1]))
+        a = tuple(ag(obs[t], masks[t], info[t]) if info[t]["acting"] else 0
+                  for t, ag in enumerate((agent0, agent1)))
         obs, _, done, info = env.step(a)
     w = env.battle.winner()
     return (None if w in (None, -1) else w), info[0]
