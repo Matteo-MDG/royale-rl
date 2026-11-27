@@ -2,7 +2,7 @@
 
   grid (10x32x18) -> small CNN
   units (64 x [embedding + UNIT_F features]) -> per-unit MLP -> mean+max pool
-  hand (5 card ids), opp (8 card ids seen from the opponent) -> embeddings
+  hand (5 card ids), own cycle (3), opp (8 card ids seen from the opponent) -> embeddings
   scalars
   -> trunk -> value, and a factorised policy:
        type: wait for an event / ability / each timed wait / resume / play hand slot 0..3
@@ -26,7 +26,7 @@ import torch.nn.functional as Fn
 
 from .env import CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, UNIT_F, W, WAIT_BASE
 
-OBS_KEYS = ("grid", "units", "unit_ids", "hand", "opp", "scalars")
+OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars")
 N_OTHER = 2 + (N_ACTIONS - WAIT_BASE)     # wait-for-event, ability, timed waits, resume
 N_TYPES = N_OTHER + N_SLOTS
 CELL_F = 32
@@ -43,7 +43,7 @@ class ClashNet(nn.Module):
         self.unit_emb = nn.Embedding(n_unit_types + 1, 16, padding_idx=0)
         self.unit_mlp = nn.Sequential(nn.Linear(16 + UNIT_F, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU())
         self.card_emb = nn.Embedding(n_cards + 1, 16, padding_idx=0)
-        self.trunk = nn.Sequential(nn.Linear(width + 128 + 13 * 16 + N_SCALARS, 512), nn.ReLU(),
+        self.trunk = nn.Sequential(nn.Linear(width + 128 + 16 * 16 + N_SCALARS, 512), nn.ReLU(),
                                    nn.Linear(512, width), nn.ReLU())
         self.v = nn.Linear(width, 1)
         # type head
@@ -73,7 +73,7 @@ class ClashNet(nn.Module):
         n = present.sum(1).clamp(min=1)
         u_mean = (u * present).sum(1) / n
         u_max = (u * present - (1 - present) * 1e4).max(1).values.clamp(min=0)
-        h = self.card_emb(torch.cat([obs["hand"], obs["opp"]], 1))
+        h = self.card_emb(torch.cat([obs["hand"], obs["cycle"], obs["opp"]], 1))     # 5 + 3 + 8 cards
         x = self.trunk(torch.cat([g, u_mean, u_max, h.flatten(1), obs["scalars"]], -1))
         B = x.shape[0]
 

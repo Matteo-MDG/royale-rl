@@ -28,9 +28,10 @@ fly and troops dig.
 * **Sees:** the board from its own side (units with position, HP, state, target and movement;
   its towers and the enemy's), its hand, next card and elixir, and what a player who counts
   would know about the opponent: the cards they have played and an elixir estimate, never
-  their hand. Spells flying from the king tower and units digging underground show where they
-  are and how they move, not where they are going; it is told when they are played and again
-  when they hit or surface.
+  their hand. A spell flying from the king tower shows where it is and where it will land (as
+  its effect does in the game). A Miner or Goblin Drill underground shows only its trail: not its
+  target or HP (the engine routes it by a bridge, so many targets share the same path). It is
+  told when these are played and again when they hit or surface.
 * **Decides:** to wait for something to happen (a card played, an enemy crossing, tower
   damage, a card becoming affordable...), to wait an exact time (to time a play), or to play
   one of its 4 cards on a tile. Only plays the game allows are offered: troops on its own half

@@ -66,6 +66,7 @@ class ProbeBattle(EngineBattle):
         self.tick, self.over = 0, False
         self.players = [Player(), Player()]
         self.units, self.towers, self.tower_max, self.plays, self.refused = [], [], [], [], []
+        self.sent, self.fx_target, self.dig_target = [[], []], {}, {}
         self.pending, self.played, self.holds, self.effects = [[], []], [[], []], [[], []], []
         lines = [f"seed {seed}", "elixir 1"]
         for t in (0, 1):

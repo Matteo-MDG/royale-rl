@@ -18,14 +18,19 @@
   counts), `units` (64 x 25 per-unit features: position, HP, kind, state, attack clock and load,
   target offset, movement, and flags for spells in flight, spell areas and units underground),
   `unit_ids` (a hashed id per unit name), `hand` (4 hand cards + the
-  next one), `opp` (8: the opponent cards seen so far, see below), `scalars` (28: elixir, clock,
+  next one), `cycle` (3: its own cycle after the next card, from the cards it played last; unknown
+  until it has played that many), `opp` (8: the opponent cards seen so far, see below), `scalars` (28: elixir, clock,
   crowns, tower HP, hand costs and readiness, unit counts, the opponent's counted elixir, wait
   time left).
 * **Hidden as in the game:** an enemy travelling underground (Miner, Goblin Drill) shows where it
-  is (its trail) and how it moves, not where it is going. Spells in flight from the king tower
-  (Fireball, Rocket, Goblin Barrel, The Log, ...) show the same: position and movement, so the
-  landing spot has to be read from the flight path. Spell areas (Poison, Freeze, Tornado,
-  Graveyard, ...) show where they are.
+  is (its trail) and how it moves, not its target or HP. Its path is not a straight line: the
+  engine routes it by the bridge on its side first (measured: up to ~4 tiles off the straight
+  line), so many targets share the first half of the trail. Spells in flight from the king
+  tower (Arrows, Fireball, Goblin Barrel, Rocket, Snowball) fly in a straight line at a constant
+  speed and show their position, movement and landing spot, as their effect does in the game.
+  A mirrored Miner or Goblin Drill shows where it will come up, as its effect does in the game.
+  Spell areas (Poison, Freeze, Tornado, Graveyard, ...) show where they are. The player is woken
+  when one of these is played and again when it hits or surfaces.
 * **What it knows about the opponent** is what a player who counts would know, worked out from
   the cards the opponent plays (`OpponentView`), never read from their side of the battle:
   their last four plays in order (those are at the back of their cycle; the oldest of them is
@@ -67,6 +72,8 @@
   * **Elixir**: a play's cost counts as spent from the moment it is sent (the bar drops ~21 ticks
     later, when it lands) and is held back once more for 62 ticks after it was sent, as the
     backend does; a refused play (`EngineBattle.refused`) frees its card at once.
+  * **Mirror** plays as its player's last card (one more elixir): that card's tiles, corner
+    placement and travel; it isn't offered before a card has been played.
   * **When**: not before tick 90, and not once the result is settled (a king tower down, or the
     3:00 up with unequal crowns).
 * **Rewards** (`RewardConfig`): +1 win / −1 loss / −0.5 draw (for both sides) at the end. Equal

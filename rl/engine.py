@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 LOCAL_CFG = Path(__file__).resolve().parent / "backend_local.json"
+MIRROR = "Mirror"          # plays as a copy of its player's last card (one level up, one elixir more)
 ARENA_W, ARENA_H = 18000, 32000
 TOWER_IDS = 6          # the first six character objects are the crown towers (king, princess, princess)
 
@@ -99,8 +100,9 @@ class EngineBattle:
         self.over = False
         self.players = [Player(), Player()]
         self.units: list[Unit] = []
-        # projectiles (kind 4) and area effects (kind 3): (id, kind, team, name, x, y, dx, dy), dx / dy
-        # = movement per tick since the previous state
+        # projectiles (kind 4) and area effects (kind 3): (id, kind, team, name, x, y, dx, dy, target),
+        # dx / dy = movement per tick since the previous state, target = (x, y) where a spell flying
+        # from the king tower lands (None otherwise)
         self.effects: list[tuple] = []
         self.towers: list[Unit] = []
         self.tower_max: list[int] = []
@@ -112,6 +114,12 @@ class EngineBattle:
         # plays the backend took: their cost is held back from the elixir a player can spend for
         # HOLD_TICKS after the play, on top of the bar dropping when the card lands
         self.holds: list[list[tuple]] = [[], []]       # (tick sent, cost, slot)
+        # where each play was sent: a spell flying from the king lands there (its target)
+        self.sent: list[list[tuple]] = [[], []]        # (tick, card, x, y)
+        self.fx_target: dict[int, tuple[int, int]] = {}
+        # a mirrored Miner / Goblin Drill shows where it will come up (its effect does in the game):
+        # unit id underground -> (x, y)
+        self.dig_target: dict[int, tuple[int, int]] = {}
         # cards that left each hand (were played), as both players see it: (tick, card, cost)
         self.played: list[list[tuple]] = [[], []]
         lines = (["reset"] if reset else []) + [f"seed {int(seed)}", "elixir 0"]
@@ -193,11 +201,29 @@ class EngineBattle:
             new = self.players[t].hand
             for s, card in enumerate(hand[:4]):
                 if card not in ("-", "") and s < len(new) and new[s] != card:
-                    self.played[t].append((self.tick, card, cost[s] if s < len(cost) else 0))
+                    sent_cost = next((q[2] for q in self.pending[t] if q[0] == s and q[1] == card), None)
+                    self.played[t].append((self.tick, card, sent_cost if sent_cost is not None else
+                                           (cost[s] if s < len(cost) else 0)))
         if units:
             dt_fx = max(1, self.tick - t_before)
+            # a spell that just left the king tower: its target is where that card was sent
+            for e in effects:
+                if e[1] == 4 and e[3].endswith("Spell") and e[0] not in self.fx_target:
+                    sent = [s for s in self.sent[e[2]] if e[3].startswith(s[1])]
+                    if sent:
+                        self.fx_target[e[0]] = (sent[-1][2], sent[-1][3])
+            for u in units:
+                if u.state == 6 and u.id not in self.dig_target and u.id not in before:
+                    sent = [e for e in self.sent[u.team] if len(e) > 4 and e[4] and u.name.startswith(e[1])]
+                    if sent:
+                        self.dig_target[u.id] = (sent[-1][2], sent[-1][3])
+            alive_units = {u.id for u in units}
+            self.dig_target = {i: t for i, t in self.dig_target.items() if i in alive_units}
+            alive_fx = {e[0] for e in effects}
+            self.fx_target = {i: t for i, t in self.fx_target.items() if i in alive_fx}
             self.effects = [e + ((e[4] - fx_before[e[0]][0]) / dt_fx, (e[5] - fx_before[e[0]][1]) / dt_fx)
                             if e[0] in fx_before else e + (0.0, 0.0) for e in effects]
+            self.effects = [e + (self.fx_target.get(e[0]),) for e in self.effects]
             units.sort(key=lambda u: u.id)
             if not self.towers:
                 self.towers = units[:TOWER_IDS]
@@ -231,6 +257,11 @@ class EngineBattle:
         self.pending[team] = [p for p in self.pending[team]
                               if self.tick < p[3] and p[0] < len(pl.hand) and pl.hand[p[0]] in (p[1], "-", "")]
 
+    def mirrored(self, team: int) -> str | None:
+        """The card a Mirror played by `team` now would copy: its last card played (None before any)."""
+        last = [c for _, c, _ in self.played[team] if c != MIRROR]
+        return last[-1] if last else None
+
     def free_elixir(self, team: int) -> float:
         """Elixir the backend lets this player spend now: the bar, minus plays on their way (the
         bar drops when they land), minus the plays of the last HOLD_TICKS (held back on top)."""
@@ -262,6 +293,9 @@ class EngineBattle:
             return False
         cost = pl.cost[slot] if slot < len(pl.cost) else 0
         self.pending[team].append((slot, pl.hand[slot], cost, self.tick + self.PENDING_TICKS))
+        card = pl.hand[slot]
+        real = self.mirrored(team) if card == MIRROR else card
+        self.sent[team] = [e for e in self.sent[team] if self.tick - e[0] < 60] +             [(self.tick, real, min(max(int(x), 0), ARENA_W - 1), min(max(int(y), 0), ARENA_H - 1), card == MIRROR)]
         self.holds[team].append((self.tick, cost, slot))
         x = min(max(int(x), 0), ARENA_W - 1)
         y = min(max(int(y), 0), ARENA_H - 1)

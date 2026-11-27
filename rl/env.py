@@ -20,6 +20,8 @@ Observation (dict):
                                 a spell in flight shows where it is and how it moves
   unit_ids int64   (64,)        unit identity index (hashed name, 0 = padding), for embeddings
   hand     int64   (5,)         card index of the 4 hand cards + next card
+  cycle    int64   (3,)         its own cycle after the next card: the cards it played last (most
+                                recent last), 0 where it hasn't played enough cards to know yet
   opp      int64   (8,)         opponent cards seen: [0..3] their last four plays, most recent
                                 first ([3] returns to their hand next), [4..7] the others seen
                                 (in their hand); 0 = not seen yet
@@ -57,7 +59,7 @@ from gymnasium import spaces
 
 from .cards import CardTable
 from .decks import DeckPool
-from .engine import ARENA_H, ARENA_W, EngineBattle
+from .engine import ARENA_H, ARENA_W, MIRROR, EngineBattle
 
 W, H = 18, 32
 TILE = 1000
@@ -169,7 +171,8 @@ class Encoder:
             col, row = min(W - 1, max(0, u.x // TILE)), min(H - 1, max(0, vy // TILE))
             own = u.team == team
             cat = 3 if u.tower else 2 if u.building else 1 if u.air else 0
-            grid[(0 if own else 4) + cat, row, col] += u.hp / 1000.0
+            if own or u.state != UNDERGROUND:                # an enemy underground: no HP shown
+                grid[(0 if own else 4) + cat, row, col] += u.hp / 1000.0
             grid[8 if own else 9, row, col] += 1.0
             rows.append((0 if own else 1, abs(vy - king_y), u, vy, own))
         # spells on their way (from the king tower) and spell areas on the board: where they are and
@@ -185,21 +188,33 @@ class Encoder:
         sgn = 1.0 if team == 0 else -1.0
         for i, (_, _, u, vy, own) in enumerate(rows[:MAX_UNITS]):
             if isinstance(u, tuple):                      # a spell in flight (kind 4) or an area (3)
-                kind, name, ex, edx, edy = u[1], u[3], u[4], u[6], u[7]
-                units[i] = [ex / ARENA_W, vy / ARENA_H] + [0.0] * 2 + [float(own)] + [0.0] * 4 + [1.0] + [0.0] * 10 +                            [edx / 100.0, sgn * edy / 100.0, float(kind == 4), float(kind == 3), 0.0]
+                kind, name, ex, ey, edx, edy = u[1], u[3], u[4], u[5], u[6], u[7]
+                # a spell flying from the king tower: where it lands (its effect shows that in the game)
+                land = u[8] if len(u) > 8 else None
+                tdx = (land[0] - ex) / ARENA_W if land else 0.0
+                tdy = sgn * (land[1] - ey) / ARENA_H if land else 0.0
+                units[i] = ([ex / ARENA_W, vy / ARENA_H] + [0.0] * 2 + [float(own)] + [0.0] * 4 + [1.0]
+                            + [0.0] * 6 + [float(land is not None), tdx, tdy, 0.0]
+                            + [edx / 100.0, sgn * edy / 100.0, float(kind == 4), float(kind == 3), 0.0])
                 ids[i] = self.vocab.unit(name)
                 continue
-            # an enemy travelling underground (Miner, Goblin Drill): its trail shows, its target doesn't
+            # an enemy travelling underground (Miner, Goblin Drill): its trail shows (the engine routes
+            # it by a bridge, so many targets share the same path), not its target or its HP
             under = u.state == UNDERGROUND
-            tg = None if (under and not own) else by_id.get(u.target)
+            hidden = under and not own
+            tg = None if hidden else by_id.get(u.target)
             tdx = (tg.x - u.x) / ARENA_W if tg else 0.0
             tdy = sgn * (tg.y - u.y) / ARENA_H if tg else 0.0
-            units[i] = [u.x / ARENA_W, vy / ARENA_H, u.hp / max(1, u.max_hp), u.hp / 1000.0, float(own),
-                        float(u.air), float(u.building), float(u.tower), u.max_hp / 1000.0, 1.0,
+            dig = getattr(b, "dig_target", {}).get(u.id) if hidden else None
+            if dig:                               # a mirrored digger: its effect shows where it comes up
+                tdx, tdy = (dig[0] - u.x) / ARENA_W, sgn * (dig[1] - u.y) / ARENA_H
+            hp, mhp = (0, 0) if hidden else (u.hp, u.max_hp)
+            units[i] = [u.x / ARENA_W, vy / ARENA_H, hp / max(1, mhp), hp / 1000.0, float(own),
+                        float(u.air), float(u.building), float(u.tower), mhp / 1000.0, 1.0,
                         float(u.state == 1), float(u.state == 2), float(u.state == 4),
                         float(u.state not in (0, 1, 2, 4)),
                         max(0, u.clock) / 2000.0, max(0, u.load) / 2000.0,
-                        float(tg is not None), tdx, tdy, float(bool(tg and tg.tower)),
+                        float(tg is not None or bool(dig)), tdx, tdy, float(bool(tg and tg.tower)),
                         u.dx / 100.0, sgn * u.dy / 100.0, 0.0, 0.0, float(under)]
             ids[i] = self.vocab.unit(u.name)
         pl = b.players[team]
@@ -229,6 +244,13 @@ class Encoder:
         sc[21] = (self.cards.cost(nxt) / 10.0) if nxt else 0.0
         sc[22] = sum(1 for r in rows if r[4]) / 20.0
         sc[23] = sum(1 for r in rows if not r[4]) / 20.0
+        # its own cycle, as a player who tracks it knows it: each card played goes to the back of
+        # the queue, so the last three plays are the three cards after the next one (most recent
+        # last); until three cards have been played, the earlier positions are unknown (0)
+        cycle = np.zeros(3, np.int64)
+        mine = [c for _, c, _ in b.played[team]][-3:]
+        for k, c in enumerate(mine):
+            cycle[3 - len(mine) + k] = self.vocab.card_id.get(c, 0)
         opp = np.zeros(8, np.int64)
         if view is not None:
             for i, c in enumerate(view.cards()):
@@ -237,7 +259,8 @@ class Encoder:
             sc[25] = len(view.order) / 8.0
         sc[26] = wait_left / WAITS[-1]
         sc[27] = float(b.tick >= b.FIRST_PLAY_TICK)
-        return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "opp": opp, "scalars": sc}
+        return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "cycle": cycle, "opp": opp,
+                "scalars": sc}
 
     # ------------------------------------------------------------------ actions
     def decode(self, team: int, action: int):
@@ -309,6 +332,10 @@ class Encoder:
         for s, c in enumerate(pl.hand[:4]):
             if not b.slot_ready(team, s):
                 continue
+            if c == MIRROR:                     # plays as the player's last card: its rules
+                c = b.mirrored(team)
+                if c is None:
+                    continue                    # nothing to copy yet
             p = self.placement(b, team, self.cards.placement(c))
             if self.cards.anchor(c) == "corner":
                 # played at the tile's lower-left corner (see _apply): all four tiles that meet there
@@ -326,20 +353,26 @@ def observation_space(enc: Encoder) -> spaces.Dict:
         "units": spaces.Box(-1, np.inf, (MAX_UNITS, UNIT_F), np.float32),
         "unit_ids": spaces.Box(0, len(enc.vocab.units), (MAX_UNITS,), np.int64),
         "hand": spaces.Box(0, len(enc.vocab.cards), (5,), np.int64),
+        "cycle": spaces.Box(0, len(enc.vocab.cards), (3,), np.int64),
         "opp": spaces.Box(0, len(enc.vocab.cards), (8,), np.int64),
         "scalars": spaces.Box(-np.inf, np.inf, (N_SCALARS,), np.float32),
     })
 
 
-# Elixir the battle hands out besides the regular bar, as a player learns it by watching:
-COLLECTOR = "ElixirCollector"           # +1 for its owner 318 ticks after it lands, then every 300,
-COLLECTOR_FIRST, COLLECTOR_EVERY = 318, 300   # and +1 more when it is gone (expired or destroyed)
-ELIXIR_ON_DEATH = {                     # unit -> (who gains: "owner" / "enemy", elixir)
-    COLLECTOR: ("owner", 1.0),
-    "ElixirGolem1": ("enemy", 1.0),     # Elixir Golem, then its two Golemites and four Blobs
-    "ElixirGolem2": ("enemy", 0.5),
-    "ElixirGolem4": ("enemy", 0.5),
-}
+# The elixir bar's refill, the same for both players (measured on the engine, mana per tick,
+# 10000 = 1 elixir): normal, double from tick 2401, triple from 4801, none from 6004 (the end).
+REFILL = ((2, 0), (2401, 178), (4801, 357), (6004, 537))        # (first tick of the next rate, rate before it)
+
+
+def refill(t0: int, t1: int) -> float:
+    """Elixir the bar refills in ticks (t0, t1] (before the cap of 10)."""
+    total, lo = 0, t0 + 1
+    for until, rate in REFILL:
+        hi = min(t1, until - 1)
+        if hi >= lo:
+            total += (hi - lo + 1) * rate
+            lo = hi + 1
+    return total / 10000
 
 
 def transit_objects(b: EngineBattle, team: int) -> list[tuple[int, str]]:
@@ -358,8 +391,8 @@ class OpponentView:
     """What one player can know about the other from what it sees, as a player who counts
     would: the cards played so far (in order: the last four are at the back of their cycle, the
     rest of those seen are in their hand) and an elixir count (both start equal, both gain at the
-    rate this player sees for itself, each play costs what the card costs, and the opponent's
-    Elixir Collectors and this player's Elixir Golem pieces add what they give)."""
+    rate as this player, each play costs what the card costs, and the drops it sees the opponent
+    get from Elixir Collectors and Elixir Golems add what they give)."""
 
     def __init__(self, team: int, b: EngineBattle, cards: CardTable | None = None):
         self.team, self.opp = team, 1 - team
@@ -369,52 +402,34 @@ class OpponentView:
         self.in_transit: list[list] = []
         self.arrived = 0                  # how many arrived in the last update (a wake event)
         self.elixir = b.players[team].elixir
-        self.rate = None                  # elixir per tick, from the own elixir bar
         self.order: list[str] = []        # cards seen played, most recent last
         self._n = [len(b.played[0]), len(b.played[1])]
-        self._units: dict[int, tuple[str, int]] = {}     # id -> (name, team) last seen
-        self._collectors: dict[int, int] = {}            # the opponent's: id -> tick it landed
-        self.bonus = 0.0                                 # elixir counted from those (for tests)
+        self.bonus = 0.0                  # elixir seen gained from Collectors / Elixir Golems (for tests)
 
-    def _gains(self, b: EngineBattle, t_before: int) -> tuple[float, float]:
-        """Elixir (the opponent, this player) got in (t_before, b.tick] from Collectors and
-        Elixir Golems."""
-        got = {self.opp: 0.0, self.team: 0.0}
-        alive = {u.id: (u.name, u.team) for u in b.units}
-        for i, (name, team) in alive.items():
-            if name == COLLECTOR and i not in self._collectors:
-                self._collectors[i] = (b.tick, team)
-        for i, (t0, team) in self._collectors.items():
-            if i in alive:              # productions at t0 + FIRST + k * EVERY within the interval
-                for t in range(t_before + 1, b.tick + 1):
-                    k = t - t0 - COLLECTOR_FIRST
-                    if k >= 0 and k % COLLECTOR_EVERY == 0:
-                        got[team] += 1.0
-        for i, (name, team) in self._units.items():
-            if i not in alive and name in ELIXIR_ON_DEATH:
-                who, amount = ELIXIR_ON_DEATH[name]
-                got[team if who == "owner" else 1 - team] += amount
-        self._collectors = {i: v for i, v in self._collectors.items() if i in alive}
-        self._units = alive
-        self.bonus += got[self.opp]
-        return got[self.opp], got[self.team]
-
-    def update(self, b: EngineBattle, own_before: float, dt: int):
-        gained, own_bonus = self._gains(b, b.tick - dt)
-        own = b.players[self.team].elixir
-        spent = sum(c for _, _, c in b.played[self.team][self._n[self.team]:])
-        # what the own bar gained by itself: without this player's Collector / Golem elixir, which
-        # over a run of several ticks would otherwise look like a faster rate
-        d = own - own_before + spent - own_bonus
-        if dt > 0 and own_before < 10 and own < 10 and 0 < d / dt < 0.08:
-            self.rate = d / dt
-            regen = d             # both bars fill at the same rate: they got what this one got (exact
-                                  # across the switch to double elixir, unlike rate x ticks)
-        else:
-            regen = (self.rate or 0.0) * dt
+    def update(self, b: EngineBattle, own_before: float, dt: int, opp_before: float | None = None):
+        """dt ticks passed. The count grows by the refill (the same for both bars) and by what this
+        player sees the opponent gain: an Elixir Collector's drop, Elixir Golem pieces dying (both
+        show in the game); it shrinks by each card they play. A gain is read off the opponent's bar
+        only as the jump beyond refill and plays, i.e. exactly the drops a player sees, whenever they
+        come (a stunned or frozen Collector produces late)."""
+        regen = refill(b.tick - dt, b.tick)
+        new = b.played[self.opp][self._n[self.opp]:]
+        gained = 0.0
+        if opp_before is not None:
+            now = b.players[self.opp].elixir
+            jump = now - opp_before + sum(c for _, _, c in new) - regen
+            if jump > 0.3 and opp_before < 10 and now < 9.999:
+                gained = round(jump * 2) / 2                      # drops come in 1 and 0.5
+        self.bonus += gained
         self.elixir = min(10.0, self.elixir + regen + gained)
-        for _, card, cost in b.played[self.opp][self._n[self.opp]:]:
+        for _, card, cost in new:
+            if card == MIRROR:                  # it travels like the card it copies
+                last = [c for c in self.order if c != MIRROR]
+                real = last[-1] if last else None
+            else:
+                real = card
             self._seen(card, cost)
+            card = real or card
             if self.table is not None and self.table.transit(card):
                 self.in_transit.append([card, cost, False, b.tick])
         self._n = [len(b.played[0]), len(b.played[1])]
@@ -502,7 +517,10 @@ class _Base:
         elif d is not None and d != ("ability",):
             slot, x, y = d
             hand = self.battle.players[team].hand
-            if slot < len(hand) and self.cards.anchor(hand[slot]) == "corner":
+            card = hand[slot] if slot < len(hand) else None
+            if card == MIRROR:
+                card = self.battle.mirrored(team)
+            if card is not None and self.cards.anchor(card) == "corner":
                 # the tile's lower-left corner in the player's view: lands the same way for both sides
                 x, y = x - TILE // 2, self.enc.view_y(team, self.enc.view_y(team, y) - TILE // 2)
             self.battle.play(team, slot, x, y)
@@ -584,7 +602,7 @@ class _Base:
                 watch = [i for t in (0, 1) if waiting[1 - t] for i, _ in transit_objects(b, t)]
                 b.advance_until_event(run, waiting, [self._afford_at(t) for t in (0, 1)], watch)
                 for t in (0, 1):
-                    self.views[t].update(b, before[1][t], b.tick - t1)
+                    self.views[t].update(b, before[1][t], b.tick - t1, before[1][1 - t])
                 woke = False
                 for t in (0, 1):
                     if waiting[t] and self.busy[t] > b.tick and self._woken(t, before):
@@ -600,7 +618,7 @@ class _Base:
             t1 = b.tick
             b.advance(min(step, ticks - (b.tick - t0)))
             for t in (0, 1):
-                self.views[t].update(b, before[1][t], b.tick - t1)
+                self.views[t].update(b, before[1][t], b.tick - t1, before[1][1 - t])
             if not self.wake_on_events:
                 continue
             woke = False
