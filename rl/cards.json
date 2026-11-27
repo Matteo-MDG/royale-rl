@@ -1,0 +1,740 @@
+{
+ "AngryBarbarians": {
+  "display_name": "Elite Barbarians",
+  "elixir": 6,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "Archer": {
+  "display_name": "Archers",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "ArcherQueen": {
+  "display_name": "Archer Queen",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Champion"
+ },
+ "Arrows": {
+  "display_name": "Arrows",
+  "elixir": 3,
+  "kind": "spell",
+  "rarity": "Common"
+ },
+ "Assassin": {
+  "display_name": "Bandit",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "AxeMan": {
+  "display_name": "Executioner",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "BabyDragon": {
+  "display_name": "Baby Dragon",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "Balloon": {
+  "display_name": "Balloon",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "BarbLog": {
+  "display_name": "Barbarian Barrel",
+  "elixir": 2,
+  "kind": "spell",
+  "rarity": "Epic"
+ },
+ "BarbarianHut": {
+  "display_name": "Barbarian Hut",
+  "elixir": 6,
+  "kind": "building",
+  "rarity": "Rare"
+ },
+ "Barbarians": {
+  "display_name": "Barbarians",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "Bats": {
+  "display_name": "Bats",
+  "elixir": 2,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "BattleHealer": {
+  "display_name": "Battle Healer",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "BattleRam": {
+  "display_name": "Battle Ram",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "Berserker": {
+  "display_name": "Berserker",
+  "elixir": 2,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "BlowdartGoblin": {
+  "display_name": "Dart Goblin",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "BombTower": {
+  "display_name": "Bomb Tower",
+  "elixir": 4,
+  "kind": "building",
+  "rarity": "Rare"
+ },
+ "Bomber": {
+  "display_name": "Bomber",
+  "elixir": 2,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "BossBandit": {
+  "display_name": "Boss Bandit",
+  "elixir": 6,
+  "kind": "troop",
+  "rarity": "Champion"
+ },
+ "Bowler": {
+  "display_name": "Bowler",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "Cannon": {
+  "display_name": "Cannon",
+  "elixir": 3,
+  "kind": "building",
+  "rarity": "Common"
+ },
+ "Clone": {
+  "display_name": "Clone",
+  "elixir": 3,
+  "kind": "spell",
+  "rarity": "Epic"
+ },
+ "DarkMagic": {
+  "display_name": "Void",
+  "elixir": 5,
+  "kind": "spell",
+  "rarity": "Epic"
+ },
+ "DarkPrince": {
+  "display_name": "Dark Prince",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "DarkWitch": {
+  "display_name": "Night Witch",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "DartBarrell": {
+  "display_name": "Flying Machine",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "Earthquake": {
+  "display_name": "Earthquake",
+  "elixir": 3,
+  "kind": "spell",
+  "rarity": "Rare"
+ },
+ "ElectroDragon": {
+  "display_name": "Electro Dragon",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "ElectroGiant": {
+  "display_name": "Electro Giant",
+  "elixir": 7,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "ElectroSpirit": {
+  "display_name": "Electro Spirit",
+  "elixir": 1,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "ElectroWizard": {
+  "display_name": "Electro Wizard",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "EliteArcher": {
+  "display_name": "Magic Archer",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "Elixir Collector": {
+  "display_name": "Elixir Collector",
+  "elixir": 6,
+  "kind": "building",
+  "rarity": "Rare"
+ },
+ "ElixirGolem": {
+  "display_name": "Elixir Golem",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "FireSpirits": {
+  "display_name": "Fire Spirit",
+  "elixir": 1,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "Fireball": {
+  "display_name": "Fireball",
+  "elixir": 4,
+  "kind": "spell",
+  "rarity": "Rare"
+ },
+ "Firecracker": {
+  "display_name": "Firecracker",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "FirespiritHut": {
+  "display_name": "Furnace",
+  "elixir": 4,
+  "kind": "building",
+  "rarity": "Rare"
+ },
+ "Fisherman": {
+  "display_name": "Fisherman",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "Freeze": {
+  "display_name": "Freeze",
+  "elixir": 4,
+  "kind": "spell",
+  "rarity": "Epic"
+ },
+ "Ghost": {
+  "display_name": "Royal Ghost",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "Giant": {
+  "display_name": "Giant",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "GiantBuffer": {
+  "display_name": "Rune Giant",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "GiantSkeleton": {
+  "display_name": "Giant Skeleton",
+  "elixir": 6,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "GoblinBarrel": {
+  "display_name": "Goblin Barrel",
+  "elixir": 3,
+  "kind": "spell",
+  "rarity": "Epic"
+ },
+ "GoblinCage": {
+  "display_name": "Goblin Cage",
+  "elixir": 4,
+  "kind": "building",
+  "rarity": "Rare"
+ },
+ "GoblinCurse": {
+  "display_name": "Goblin Curse",
+  "elixir": 2,
+  "kind": "spell",
+  "rarity": "Epic"
+ },
+ "GoblinDemolisher": {
+  "display_name": "Goblin Demolisher",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "GoblinDrill": {
+  "display_name": "Goblin Drill",
+  "elixir": 4,
+  "kind": "building",
+  "rarity": "Epic"
+ },
+ "GoblinGang": {
+  "display_name": "Goblin Gang",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "GoblinGiant": {
+  "display_name": "Goblin Giant",
+  "elixir": 6,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "GoblinHut": {
+  "display_name": "Goblin Hut",
+  "elixir": 4,
+  "kind": "building",
+  "rarity": "Rare"
+ },
+ "GoblinMachine": {
+  "display_name": "Goblin Machine",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "Goblins": {
+  "display_name": "Goblins",
+  "elixir": 2,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "Goblinstein": {
+  "display_name": "Goblinstein",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Champion"
+ },
+ "GoldenKnight": {
+  "display_name": "Golden Knight",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Champion"
+ },
+ "Golem": {
+  "display_name": "Golem",
+  "elixir": 8,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "Graveyard": {
+  "display_name": "Graveyard",
+  "elixir": 5,
+  "kind": "spell",
+  "rarity": "Legendary"
+ },
+ "Heal": {
+  "display_name": "Heal Spirit",
+  "elixir": 1,
+  "kind": "spell",
+  "rarity": "Rare"
+ },
+ "HogRider": {
+  "display_name": "Hog Rider",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "Hunter": {
+  "display_name": "Hunter",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "IceGolemite": {
+  "display_name": "Ice Golem",
+  "elixir": 2,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "IceSpirits": {
+  "display_name": "Ice Spirit",
+  "elixir": 1,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "IceWizard": {
+  "display_name": "Ice Wizard",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "InfernoDragon": {
+  "display_name": "Inferno Dragon",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "InfernoTower": {
+  "display_name": "Inferno Tower",
+  "elixir": 5,
+  "kind": "building",
+  "rarity": "Rare"
+ },
+ "Knight": {
+  "display_name": "Knight",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "LavaHound": {
+  "display_name": "Lava Hound",
+  "elixir": 7,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "Lightning": {
+  "display_name": "Lightning",
+  "elixir": 6,
+  "kind": "spell",
+  "rarity": "Epic"
+ },
+ "LittlePrince": {
+  "display_name": "Little Prince",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Champion"
+ },
+ "Log": {
+  "display_name": "The Log",
+  "elixir": 2,
+  "kind": "spell",
+  "rarity": "Legendary"
+ },
+ "MegaKnight": {
+  "display_name": "Mega Knight",
+  "elixir": 7,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "MegaMinion": {
+  "display_name": "Mega Minion",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "MergeMaiden": {
+  "display_name": "Spirit Empress",
+  "elixir": 6,
+  "kind": "spell",
+  "rarity": "Legendary"
+ },
+ "MightyMiner": {
+  "display_name": "Mighty Miner",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Champion"
+ },
+ "Miner": {
+  "display_name": "Miner",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "MiniPekka": {
+  "display_name": "Mini P.E.K.K.A",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "MiniSparkys": {
+  "display_name": "Zappies",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "MinionGiant": {
+  "display_name": "Minion Giant",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "MinionHorde": {
+  "display_name": "Minion Horde",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "Minions": {
+  "display_name": "Minions",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "Mirror": {
+  "display_name": "Mirror",
+  "elixir": 1,
+  "kind": "spell",
+  "rarity": "Epic"
+ },
+ "Monk": {
+  "display_name": "Monk",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Champion"
+ },
+ "Mortar": {
+  "display_name": "Mortar",
+  "elixir": 4,
+  "kind": "building",
+  "rarity": "Common"
+ },
+ "MovingCannon": {
+  "display_name": "Cannon Cart",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "Musketeer": {
+  "display_name": "Musketeer",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "Pekka": {
+  "display_name": "P.E.K.K.A",
+  "elixir": 7,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "Phoenix": {
+  "display_name": "Phoenix",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "Poison": {
+  "display_name": "Poison",
+  "elixir": 4,
+  "kind": "spell",
+  "rarity": "Epic"
+ },
+ "Prince": {
+  "display_name": "Prince",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "Princess": {
+  "display_name": "Princess",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "Rage": {
+  "display_name": "Rage",
+  "elixir": 2,
+  "kind": "spell",
+  "rarity": "Epic"
+ },
+ "RageBarbarian": {
+  "display_name": "Lumberjack",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "RamRider": {
+  "display_name": "Ram Rider",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "Rascals": {
+  "display_name": "Rascals",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "Rocket": {
+  "display_name": "Rocket",
+  "elixir": 6,
+  "kind": "spell",
+  "rarity": "Rare"
+ },
+ "Ronin": {
+  "display_name": "Ronin",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "RoyalDelivery": {
+  "display_name": "Royal Delivery",
+  "elixir": 3,
+  "kind": "spell",
+  "rarity": "Common"
+ },
+ "RoyalGiant": {
+  "display_name": "Royal Giant",
+  "elixir": 6,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "RoyalHogs": {
+  "display_name": "Royal Hogs",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "RoyalRecruits": {
+  "display_name": "Royal Recruits",
+  "elixir": 7,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "SkeletonArmy": {
+  "display_name": "Skeleton Army",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "SkeletonBalloon": {
+  "display_name": "Skeleton Barrel",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "SkeletonDragons": {
+  "display_name": "Skeleton Dragons",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "SkeletonKing": {
+  "display_name": "Skeleton King",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Champion"
+ },
+ "SkeletonWarriors": {
+  "display_name": "Guards",
+  "elixir": 3,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "Skeletons": {
+  "display_name": "Skeletons",
+  "elixir": 1,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "Snowball": {
+  "display_name": "Giant Snowball",
+  "elixir": 2,
+  "kind": "spell",
+  "rarity": "Common"
+ },
+ "SpearGoblins": {
+  "display_name": "Spear Goblins",
+  "elixir": 2,
+  "kind": "troop",
+  "rarity": "Common"
+ },
+ "SuspiciousBush": {
+  "display_name": "Suspicious Bush",
+  "elixir": 2,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "Tesla": {
+  "display_name": "Tesla",
+  "elixir": 4,
+  "kind": "building",
+  "rarity": "Common"
+ },
+ "ThreeMusketeers": {
+  "display_name": "Three Musketeers",
+  "elixir": 9,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "Tombstone": {
+  "display_name": "Tombstone",
+  "elixir": 3,
+  "kind": "building",
+  "rarity": "Rare"
+ },
+ "Tornado": {
+  "display_name": "Tornado",
+  "elixir": 3,
+  "kind": "spell",
+  "rarity": "Epic"
+ },
+ "Valkyrie": {
+  "display_name": "Valkyrie",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "Vines": {
+  "display_name": "Vines",
+  "elixir": 3,
+  "kind": "spell",
+  "rarity": "Epic"
+ },
+ "Wallbreakers": {
+  "display_name": "Wall Breakers",
+  "elixir": 2,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "Witch": {
+  "display_name": "Witch",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Epic"
+ },
+ "WitchMother": {
+  "display_name": "Mother Witch",
+  "elixir": 4,
+  "kind": "troop",
+  "rarity": "Legendary"
+ },
+ "Wizard": {
+  "display_name": "Wizard",
+  "elixir": 5,
+  "kind": "troop",
+  "rarity": "Rare"
+ },
+ "Xbow": {
+  "display_name": "X-Bow",
+  "elixir": 6,
+  "kind": "building",
+  "rarity": "Epic"
+ },
+ "Zap": {
+  "display_name": "Zap",
+  "elixir": 2,
+  "kind": "spell",
+  "rarity": "Common"
+ },
+ "ZapMachine": {
+  "display_name": "Sparky",
+  "elixir": 6,
+  "kind": "troop",
+  "rarity": "Legendary"
+ }
+}

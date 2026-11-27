@@ -1,0 +1,129 @@
+"""Baseline agents and evaluation.
+
+Agents are callables: agent(obs, mask, info) -> action index. `info["battle"]`, `info["team"]`
+and `info["encoder"]` give rule-based agents the full battle state; learned agents should only
+use `obs` and `mask`.
+"""
+from __future__ import annotations
+
+import math
+import random
+
+import numpy as np
+
+from .env import CELLS, TILE, W, TwoPlayerEnv
+
+
+def _action(slot: int, col: int, row: int) -> int:
+    return 2 + slot * CELLS + row * W + col
+
+
+class _Bot:
+    def __init__(self, seed: int | None):
+        self.rng = random.Random(seed)
+
+    def seed(self, seed: int | None):
+        self.rng = random.Random(seed)
+
+
+class RandomAgent(_Bot):
+    """Uniform over legal actions, but waits most of the time (so it doesn't spam)."""
+
+    def __init__(self, act_prob: float = 0.05, seed: int | None = None):
+        super().__init__(seed)
+        self.act_prob = act_prob
+
+    def __call__(self, obs, mask, info):
+        legal = np.flatnonzero(mask[2:])
+        if len(legal) == 0 or self.rng.random() >= self.act_prob:
+            return 0
+        return int(2 + legal[self.rng.randrange(len(legal))])
+
+
+class HeuristicAgent(_Bot):
+    """Simple rules a beginner would follow:
+      * defend: when enemies cross onto my half, drop a card next to the closest one
+                (a spell on clumps of 3+);
+      * attack: at high elixir, play a troop at a bridge, tanks first.
+    """
+
+    def __init__(self, attack_at: float = 8.5, think_ms: int = 500, seed: int | None = None):
+        super().__init__(seed)
+        self.attack_at, self.think_ms = attack_at, think_ms
+        self._next_ms = 0
+
+    def __call__(self, obs, mask, info):
+        b, team, enc = info["battle"], info["team"], info["encoder"]
+        if info["t_ms"] < self._next_ms:
+            return 0
+        self._next_ms = info["t_ms"] + self.think_ms
+        if info["t_ms"] == 0:
+            self._next_ms = self.think_ms
+        pl = b.players[team]
+        slots = [s for s in range(4) if mask[2 + s * CELLS:2 + (s + 1) * CELLS].any()]
+        if not slots:
+            return 0
+        kinds = {s: enc.cards.kind(pl.hand[s]) for s in slots}
+        enemies = [u for u in b.units if u.team != team and not u.tower]
+        view = lambda u: (u.x, enc.view_y(team, u.y))
+        threats = sorted((u for u in enemies if view(u)[1] < 16000), key=lambda u: view(u)[1])
+        # a spell on a clump of 3+ enemies
+        for s in slots:
+            if kinds[s] != "spell":
+                continue
+            for u in enemies:
+                ux, uy = view(u)
+                near = sum(1 for v in enemies if math.hypot(v.x - u.x, v.y - u.y) < 2500)
+                if near >= 3:
+                    a = _action(s, min(W - 1, ux // TILE), min(31, uy // TILE))
+                    if mask[a]:
+                        return a
+        troops = [s for s in slots if kinds[s] != "spell"]
+        if threats and troops:
+            ux, uy = view(threats[0])
+            s = min(troops, key=lambda k: pl.cost[k] if k < len(pl.cost) else 0)
+            row = max(1, min(14, uy // TILE - 2))
+            a = _action(s, min(W - 1, ux // TILE), row)
+            if mask[a]:
+                return a
+        if pl.elixir >= self.attack_at and troops:
+            s = max(troops, key=lambda k: pl.cost[k] if k < len(pl.cost) else 0)
+            col = 3 if self.rng.random() < 0.5 else 14
+            a = _action(s, col, 13)
+            if mask[a]:
+                return a
+        return 0
+
+
+def play_match(agent0, agent1, env: TwoPlayerEnv | None = None, decks=None, seed=None):
+    """One full battle. Returns (winner or None, info)."""
+    env = env or TwoPlayerEnv(seed=seed)
+    obs, info = env.reset(seed=seed, decks=decks)
+    for a in (agent0, agent1):
+        if hasattr(a, "_next_ms"):
+            a._next_ms = 0
+    done = False
+    while not done:
+        masks = env.action_masks()
+        a = (agent0(obs[0], masks[0], info[0]), agent1(obs[1], masks[1], info[1]))
+        obs, _, done, info = env.step(a)
+    w = env.battle.winner()
+    return (None if w in (None, -1) else w), info[0]
+
+
+def evaluate(agent_a, agent_b, games: int = 20, seed: int = 0, env: TwoPlayerEnv | None = None) -> dict:
+    """Win rate of agent_a vs agent_b, alternating sides."""
+    env = env or TwoPlayerEnv(seed=seed)
+    wins = losses = draws = 0
+    for g in range(games):
+        if g % 2 == 0:
+            w, _ = play_match(agent_a, agent_b, env, seed=seed + g)
+            a_won, b_won = w == 0, w == 1
+        else:
+            w, _ = play_match(agent_b, agent_a, env, seed=seed + g)
+            a_won, b_won = w == 1, w == 0
+        wins += a_won
+        losses += b_won
+        draws += not (a_won or b_won)
+    return {"games": games, "wins": wins, "losses": losses, "draws": draws,
+            "win_rate": (wins + 0.5 * draws) / games}
