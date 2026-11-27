@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import multiprocessing as mp
 import random
 import sys
@@ -54,17 +56,16 @@ def _make_net(vocab):
     return ClashNet(len(vocab.units), len(vocab.cards))
 
 
-def _worker_init(seed, heartbeat, reward_kw, n_envs, deck_spec, watch_dir=None):
+def _worker_init(wid, seed, heartbeat, reward_kw, n_envs, deck_spec, watch_dir=None):
     torch.set_num_threads(1)
     from rl.cards import CardTable
     from rl.decks import DeckStage
     data = CardTable()
-    wid = mp.current_process()._identity[0]
     vocab = Vocab(data)
     slots = [{"env": TwoPlayerEnv(data, heartbeat=heartbeat, reward=RewardConfig(**reward_kw),
                                   seed=seed + wid * 1000 + j), "obs": None} for j in range(n_envs)]
     _W.update(slots=slots, vocab=vocab, net=_make_net(vocab), version=None, snaps=OrderedDict(),
-              rng=random.Random(seed + wid), stage=DeckStage.parse(deck_spec, data))
+              rng=random.Random(seed + wid), stage=DeckStage.parse(deck_spec, data), wid=wid)
     if watch_dir and wid == 1:          # one battle of the first worker is saved for tools/viewer.py --run
         from rl.replay import BattleWriter
         slots[0]["writer"] = BattleWriter(Path(watch_dir), tag="w1_")
@@ -135,14 +136,14 @@ def _rollout(args):
         _W["version"] = version
     if not _W.get("started"):
         # workers start their backend processes one after another, not all at the same moment
-        time.sleep((mp.current_process()._identity[0] - 1) * 1.5)
+        time.sleep((_W["wid"] - 1) * 0.5)
         _W["started"] = True
     for s in slots:
         if s["obs"] is None:
             _new_episode(s, league, mix)
         s["buf"] = {k: [] for k in OBS_KEYS}
         s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms")}
-    finished = []
+    finished, crashed = [], 0
     for _ in range(max(1, n_steps // len(slots))):
         masks = [s["env"].action_masks() for s in slots]
         acting = [[s["info"][t]["acting"] for t in (0, 1)] for s in slots]
@@ -194,9 +195,20 @@ def _rollout(args):
                 s["carry"] = s.get("carry", 0.0) + r[me]
             s["ep_ret"] += r[me]
             if done:
-                w = s["env"].battle.winner()
-                finished.append({"ret": s["ep_ret"], "won": w == me, "draw": w in (None, -1),
-                                 "opp": s["opp_kind"]})
+                b = s["env"].battle
+                if b.crashed:
+                    # the backend died mid-battle: no result, nothing counted. If it keeps
+                    # happening the backend itself is broken: stop instead of spinning.
+                    _W["crashes"] = _W.get("crashes", 0) + 1
+                    crashed += 1
+                    if _W["crashes"] > 5:
+                        raise RuntimeError("the battle backend died in 6 battles in a row")
+                else:
+                    _W["crashes"] = 0
+                    w = b.winner()
+                    finished.append({"ret": s["ep_ret"], "won": w == me, "draw": w in (None, -1),
+                                     "opp": s["opp_kind"], "ticks": b.tick, "plays": len(b.played[me]),
+                                     "refused": len(b.refused)})
                 s.pop("carry", None)
                 if "writer" in s:
                     s["writer"].end_battle(s["env"])
@@ -215,7 +227,128 @@ def _rollout(args):
                      "rew": np.array(tr["rew"], np.float32), "done": np.array(tr["done"]),
                      "mask": np.stack(tr["mask"]), "last_val": float(lv),
                      "t_ms": np.array(tr["t_ms"], np.int64), "t_end": int(s["info"][s["side"]]["t_ms"])})
-    return segs, finished
+    return segs, finished, crashed
+
+
+def _worker_main(conn, wid, initargs):
+    """A worker process: set up its battles, then play one batch per task received."""
+    try:
+        _worker_init(wid, *initargs)
+        while True:
+            task = conn.recv()
+            if task is None:
+                break
+            try:
+                conn.send(("ok", _rollout(task)))
+            except Exception as e:                      # noqa: BLE001 (reported, the worker is replaced)
+                conn.send(("err", f"{type(e).__name__}: {e}"))
+                break
+    except (EOFError, OSError, KeyboardInterrupt):      # the trainer is gone
+        pass
+    finally:
+        for s in _W.get("slots", []):
+            try:
+                s["env"].close()
+            except Exception:                           # noqa: BLE001
+                pass
+
+
+class Workers:
+    """The worker processes, each on its own pipe (no shared pool: a pool waits forever for a
+    worker that died mid-batch, and can deadlock cleaning up after one). A worker that dies,
+    reports an error or stays silent for `timeout` seconds is replaced by a fresh one, which
+    plays that worker's part of the batch again."""
+
+    MAX_RESTARTS = 6            # per batch, then the run stops (it can be resumed)
+
+    def __init__(self, n, initargs, timeout, problem):
+        self.ctx = mp.get_context("spawn")
+        self.initargs, self.timeout, self.problem = initargs, timeout, problem
+        self.w = [self._start(i + 1) for i in range(n)]
+
+    def _start(self, wid):
+        parent, child = self.ctx.Pipe()
+        p = self.ctx.Process(target=_worker_main, args=(child, wid, self.initargs), daemon=True)
+        p.start()
+        child.close()
+        return {"wid": wid, "proc": p, "conn": parent, "task": None, "since": time.time()}
+
+    def _send(self, k, task):
+        w = self.w[k]
+        w["task"], w["since"] = task, time.time()
+        try:
+            w["conn"].send(task)
+        except (OSError, ValueError):
+            pass                                        # found dead in gather()
+
+    def _replace(self, k, why):
+        w = self.w[k]
+        self.problem(f"worker {w['wid']}: {why}; restarted")
+        try:
+            w["proc"].kill()
+            w["conn"].close()
+        except Exception:                               # noqa: BLE001
+            pass
+        self.w[k] = self._start(w["wid"])
+        self._send(k, w["task"])
+
+    def submit(self, task):
+        for k in range(len(self.w)):
+            self._send(k, task)
+
+    def gather(self):
+        """The results of the submitted task, one per worker, in worker order."""
+        from multiprocessing.connection import wait
+        results, restarts = {}, 0
+        seen = time.time()
+        while len(results) < len(self.w):
+            # time this loop didn't see pass (each round takes ~1 s) is the computer asleep or
+            # frozen, not the workers being slow: don't count it against them
+            gap = time.time() - seen
+            if gap > 30:
+                for w in self.w:
+                    w["since"] += gap
+            seen = time.time()
+            waiting = {w["conn"]: k for k, w in enumerate(self.w) if k not in results}
+            failed = {}
+            for c in wait(list(waiting), timeout=1.0):
+                k = waiting[c]
+                try:
+                    kind, payload = c.recv()
+                except (EOFError, OSError):
+                    kind, payload = "err", "its process ended"
+                if kind == "ok":
+                    results[k] = payload
+                else:
+                    failed[k] = payload
+            now = time.time()
+            for c, k in waiting.items():
+                if k in results or k in failed:
+                    continue
+                if not self.w[k]["proc"].is_alive():
+                    failed[k] = "its process ended"
+                elif now - self.w[k]["since"] > self.timeout:
+                    failed[k] = f"no batch for {int(self.timeout)} s"
+            for k, why in failed.items():
+                restarts += 1
+                if restarts > self.MAX_RESTARTS:
+                    self.problem(f"worker {self.w[k]['wid']}: {why}; too many restarts in one batch, stopping")
+                    raise SystemExit("stopped: the workers keep failing (see the problems above). "
+                                     "The run can be resumed with the same command.")
+                self._replace(k, why)
+        return [results[k] for k in range(len(self.w))]
+
+    def close(self):
+        for w in self.w:
+            try:
+                w["conn"].send(None)
+            except Exception:                           # noqa: BLE001
+                pass
+        deadline = time.time() + 5
+        for w in self.w:
+            w["proc"].join(max(0.0, deadline - time.time()))
+            if w["proc"].is_alive():
+                w["proc"].kill()
 
 
 # ----------------------------------------------------------------------------- PPO
@@ -253,7 +386,10 @@ def ppo_update(net, opt, segs, a, n_actions):
     adv, ret = torch.as_tensor(adv, device=dev).float(), torch.as_tensor(ret, device=dev).float()
     n = len(act)
     stats = []
-    for _ in range(a.epochs):
+    too_far = False
+    for epoch in range(a.epochs):
+        if too_far:
+            break
         perm = torch.as_tensor(np.random.permutation(n), device=dev)
         for i in range(0, n, a.minibatch):
             idx = perm[i:i + a.minibatch]
@@ -277,17 +413,37 @@ def ppo_update(net, opt, segs, a, n_actions):
                 kl = (old_logp[idx] - logp).mean()
                 clipped = ((ratio - 1).abs() > a.clip).float().mean()
             stats.append((pg.item(), vl.item(), ent.item(), kl.item(), clipped.item()))
-    n_mb = (n + a.minibatch - 1) // a.minibatch
+            if epoch > 0 and a.target_kl and stats[-1][3] > a.target_kl:
+                too_far = True              # the policy has moved far enough from the one that played
+                break
+    n_mb = min(len(stats), (n + a.minibatch - 1) // a.minibatch)
     first = np.mean(stats[:n_mb], axis=0)       # the first pass over the batch, before it has fit it
     return (*np.mean(stats, axis=0)[:3], first[3], first[4]), n
 
 
 # ----------------------------------------------------------------------------- main
+def save_atomic(obj, path: Path):
+    """Write a checkpoint so a reader (or a run killed mid-write) never sees half a file: to a
+    temporary file first, then moved over the old one."""
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(obj, tmp)
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:                 # Windows: someone (viewer, exam) has the old file open
+            time.sleep(0.25)
+    os.replace(tmp, path)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--name", default="selfplay")
     ap.add_argument("--workers", type=int, default=max(1, mp.cpu_count() - 2))
-    ap.add_argument("--steps", type=int, default=256, help="decisions per worker per iteration (all its battles)")
+    ap.add_argument("--steps", type=int, default=1024,
+                    help="decision rounds per worker per iteration, over all its battles (1024 x 14 workers gives "
+                         "~9,000 decisions and a few dozen finished battles per update: with only the result "
+                         "rewarded, a small batch holds too few results to learn from)")
     ap.add_argument("--envs-per-worker", type=int, default=2,
                     help="battles each worker plays side by side (each is one backend process)")
     ap.add_argument("--max-engines", type=int, default=36,
@@ -296,18 +452,33 @@ def main(argv=None):
     ap.add_argument("--iterations", type=int, default=1000)
     ap.add_argument("--heartbeat", type=int, default=10,
                     help="most ticks (50 ms) 'wait for something to happen' waits before deciding again")
-    ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--gamma", type=float, default=0.988,
-                    help="discount per second of battle time (0.988: rewards ~80 s away count about a third)")
+    ap.add_argument("--lr", type=float, default=1e-4,
+                    help="Adam step. At 3e-4 an update moved the policy by 3-7%% KL with 30-50%% of samples "
+                         "clipped (measured); 1-2%% is the usual range")
+    ap.add_argument("--target-kl", type=float, default=0.03,
+                    help="after the first pass over a batch, stop the update once the policy is this far (KL) "
+                         "from the one that played it (0 = never stop early)")
+    ap.add_argument("--gamma", type=float, default=0.996,
+                    help="discount per second of battle time. The only reward is the result at the end, so it has "
+                         "to reach back over a whole battle: 0.996 halves every ~3 minutes (0.988 would leave 11%% "
+                         "of a win at the first second of a 3-minute battle)")
     ap.add_argument("--lam", type=float, default=0.81, help="GAE lambda per second of battle time")
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf", type=float, default=0.5)
     ap.add_argument("--ent", type=float, default=0.01)
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--minibatch", type=int, default=1024)
-    ap.add_argument("--snapshot-every", type=int, default=25)
-    ap.add_argument("--eval-every", type=int, default=50)
+    ap.add_argument("--snapshot-every", type=int, default=50,
+                    help="iterations between saved versions (snap_*.pt, ~5 MB each; they join the league, the last "
+                         "20 are played against). 50 iterations is about 7 minutes")
+    ap.add_argument("--eval-every", type=int, default=0,
+                    help="iterations between in-run checks against the heuristic (0 = off: the log already has "
+                         "win_vs_heuristic from the league's battles, and tools/exam.py scores snapshots on fixed "
+                         "battles without holding training up)")
     ap.add_argument("--eval-games", type=int, default=20)
+    ap.add_argument("--stall-timeout", type=float, default=900,
+                    help="seconds a worker may take for its part of a batch before it is replaced (a worker whose "
+                         "process dies is replaced at once)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",
                     help="where the PPO update runs (the workers always play on the CPU)")
@@ -356,8 +527,8 @@ def main(argv=None):
         opt.load_state_dict(st["opt"])
         start = st["iteration"] + 1
         print(f"resumed from iteration {start}")
-    league = sorted(str(p) for p in run.glob("snap_*.pt"))
-    mix = {k: float(v) for k, v in (kv.split(":") for kv in a.opponents.split(","))}
+    league = sorted(str(p) for p in run.glob("snap_*.pt"))[-20:]      # as while running: the last 20
+    mix ={k: float(v) for k, v in (kv.split(":") for kv in a.opponents.split(","))}
     reward_kw = {"tower_damage": a.tower_damage}
     stage = DeckStage.parse(a.decks, CardTable())  # (also fails early on a bad --decks)
     log = (run / "log.jsonl").open("a", encoding="utf-8")
@@ -366,27 +537,46 @@ def main(argv=None):
     print(f"{a.workers} workers x {a.envs_per_worker} battles, update on {a.device}{' (TF32)' if a.tf32 else ''}"
           f"{', collecting during updates' if a.overlap else ''}", flush=True)
     cpu_state = lambda: {k: v.detach().cpu() for k, v in net.state_dict().items()}     # noqa: E731
-    eval_env = TwoPlayerEnv(seed=a.seed)
-    with mp.get_context("spawn").Pool(a.workers, initializer=_worker_init,
-                                      initargs=(a.seed, a.heartbeat, reward_kw, a.envs_per_worker, a.decks,
-                                                str(run / "live") if a.watch else None)) as pool:
-        latest = run / "latest.pt"
+    eval_env = TwoPlayerEnv(seed=a.seed) if a.eval_every else None
+    latest = run / "latest.pt"
 
-        def collect(it):
-            # workers read latest.pt when they start; it isn't rewritten until this batch is in
-            torch.save(cpu_state(), latest)
-            return pool.map_async(_rollout, [(str(latest), it, league, mix, a.steps)] * a.workers)
+    def problem(what):
+        row = {"problem": what, "time": time.strftime("%H:%M:%S")}
+        print(json.dumps(row), flush=True)
+        log.write(json.dumps(row) + "\n")
+        log.flush()
 
+    pool = Workers(a.workers, (a.seed, a.heartbeat, reward_kw, a.envs_per_worker, a.decks,
+                               str(run / "live") if a.watch else None), a.stall_timeout, problem)
+
+    def collect(it):
+        # workers read latest.pt when they start; it isn't rewritten until this batch is in
+        save_atomic(cpu_state(), latest)
+        pool.submit((str(latest), it, league, mix, a.steps))
+        return True
+
+    def batch(pending, it):
+        """The workers' batch for iteration `it` (a worker that dies, fails or goes silent is
+        restarted and plays its part again: see Workers)."""
+        if not pending:
+            collect(it)
+        return pool.gather()
+
+    try:
         pending = collect(start) if a.overlap else None
         t_prev = time.time()
         for it in range(start, start + a.iterations):
             t0 = time.time()
-            res = (pending.get() if a.overlap else collect(it).get())
-            segs = [sg for worker_segs, _ in res for sg in worker_segs]
-            eps = [e for _, worker_eps in res for e in worker_eps]
+            res = batch(pending, it)
+            segs = [sg for worker_segs, _, _ in res for sg in worker_segs]
+            eps = [e for _, worker_eps, _ in res for e in worker_eps]
+            crashed = sum(c for _, _, c in res)
             t1 = time.time()
+            pending = None
             if a.overlap and it + 1 < start + a.iterations:
                 pending = collect(it + 1)       # the next batch plays with the weights from before this update
+            if not segs:                        # (only if every worker's battles broke)
+                continue
             (pg, vl, ent, kl0, clip0), n = ppo_update(net, opt, segs, a, n_actions)
             t2 = time.time()
             row = {"it": it, "steps": n, "sps": round(n / (t2 - (t_prev if a.overlap else t0))),
@@ -394,26 +584,43 @@ def main(argv=None):
                    "pg": round(pg, 4), "vf": round(vl, 4), "entropy": round(ent, 3),
                    "kl0": round(kl0, 5), "clip0": round(clip0, 4), "episodes": len(eps)}
             t_prev = t2
+            if not all(math.isfinite(x) for x in (pg, vl, ent)):
+                raise SystemExit(f"stopped at iteration {it}: the update produced a non-number (loss {pg}, {vl}); "
+                                 f"trainer.pt still holds iteration {it - 1}")
             if eps:
                 row["ep_return"] = round(float(np.mean([e["ret"] for e in eps])), 3)
                 for kind in mix:
                     ks = [e for e in eps if e["opp"] == kind]
                     if ks:
                         row[f"win_vs_{kind}"] = round(float(np.mean([e["won"] + 0.5 * e["draw"] for e in ks])), 3)
+                # health: battle length, cards the learner played per battle, draws, and plays the
+                # backend refused (should stay 0: anything else means the action mask is off)
+                row["ep_s"] = round(float(np.mean([e["ticks"] for e in eps])) * 0.05, 1)
+                row["plays"] = round(float(np.mean([e["plays"] for e in eps])), 1)
+                row["draws"] = sum(e["draw"] for e in eps)
+                row["refused"] = sum(e["refused"] for e in eps)
+            if crashed:
+                row["crashed"] = crashed
             if (it + 1) % a.snapshot_every == 0:
                 snap = run / f"snap_{it + 1:06d}.pt"
-                torch.save(cpu_state(), snap)
+                save_atomic(cpu_state(), snap)
                 league = (league + [str(snap)])[-20:]
-            if (it + 1) % a.eval_every == 0:
+            if a.eval_every and (it + 1) % a.eval_every == 0:
                 eval_net = _make_net(vocab)
                 eval_net.load_state_dict(cpu_state())
                 res = evaluate(TorchAgent(eval_net, greedy=False), HeuristicAgent(seed=it), games=a.eval_games, seed=10_000 + it,
                                env=eval_env, stage=stage)
                 row["eval_vs_heuristic"] = res["win_rate"]
-            torch.save({"net": cpu_state(), "opt": opt.state_dict(), "iteration": it}, ckpt)
+            save_atomic({"net": cpu_state(), "opt": opt.state_dict(), "iteration": it}, ckpt)
             print(json.dumps(row), flush=True)
             log.write(json.dumps(row) + "\n")
             log.flush()
+    except KeyboardInterrupt:
+        print("stopped by the user; resume with the same command", flush=True)
+    finally:
+        pool.close()                            # the workers' backend processes end with them
+        if eval_env is not None:
+            eval_env.close()
 
 
 if __name__ == "__main__":

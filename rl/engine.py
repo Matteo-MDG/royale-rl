@@ -85,8 +85,12 @@ class EngineBattle:
         """reuse: a finished (or abandoned) battle whose backend process plays this one."""
         self.decks = (list(deck0), list(deck1))
         self.max_ticks = max_ticks
+        broken = reuse is not None and reuse.crashed
         proc = reuse.detach() if reuse is not None else None
-        if proc is not None and (proc.poll() is not None or getattr(proc, "battles", 0) >= self.BATTLES_PER_PROCESS):
+        if proc is not None and (broken or proc.poll() is not None
+                                 or getattr(proc, "battles", 0) >= self.BATTLES_PER_PROCESS):
+            if broken and proc.poll() is None:
+                proc.kill()                 # a battle that broke: don't trust its process with another
             _end(proc)
             proc = None
         if proc is None:
@@ -98,6 +102,7 @@ class EngineBattle:
         self.proc = proc
         self.tick = 0
         self.over = False
+        self.crashed = False                  # the backend died mid-battle: over, but with no result
         self.players = [Player(), Player()]
         self.units: list[Unit] = []
         # projectiles (kind 4) and area effects (kind 3): (id, kind, team, name, x, y, dx, dy, target),
@@ -134,8 +139,11 @@ class EngineBattle:
 
     # ------------------------------------------------------------------ protocol
     def _send(self, lines):
-        self.proc.stdin.write("".join(ln + "\n" for ln in lines))
-        self.proc.stdin.flush()
+        try:
+            self.proc.stdin.write("".join(ln + "\n" for ln in lines))
+            self.proc.stdin.flush()
+        except (OSError, ValueError):       # the backend process is gone
+            self.over = self.crashed = True
 
     def _read(self):
         units, flags, validate, effects = [], {}, None, []
@@ -196,7 +204,9 @@ class EngineBattle:
                 units.append(Unit(oid, int(p[2]), name, x, y, hp, mhp, air, bld, state=int(p[len(p) - 5]),
                                   target=int(p[-1]), clock=clk, load=ld))
         else:
-            self.over = True
+            # the output ended without "# ready" / "# over": the backend process died. The battle
+            # stops here without a result (crashed), it must not count as won or lost.
+            self.over = self.crashed = True
         for t, (hand, cost) in enumerate(hands):
             new = self.players[t].hand
             for s, card in enumerate(hand[:4]):

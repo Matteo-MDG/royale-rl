@@ -44,11 +44,14 @@ def main(argv=None):
         if log.exists():
             done = {json.loads(ln)["player"] for ln in log.read_text(encoding="utf-8").splitlines() if ln.strip()}
         while True:
-            for snap in sorted(run.glob("snap_*.pt")):
-                if str(snap) not in done:
-                    record(exam(str(snap), a.vs, a.decks, a.games, a.workers), str(snap))
-                    done.add(str(snap))
-            time.sleep(30)
+            # the newest unscored snapshot first, so the score shown is current even when
+            # snapshots appear faster than an exam takes; older ones are filled in afterwards
+            todo = [s for s in sorted(run.glob("snap_*.pt"), reverse=True) if str(s) not in done]
+            if todo:
+                record(exam(str(todo[0]), a.vs, a.decks, a.games, a.workers), str(todo[0]))
+                done.add(str(todo[0]))
+            else:
+                time.sleep(30)
     if not a.player:
         ap.error("give a player or --watch")
     record(exam(a.player, a.vs, a.decks, a.games, a.workers), a.player)

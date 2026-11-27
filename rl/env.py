@@ -48,6 +48,7 @@ events are seen on their tick; only the policy is skipped.
 from __future__ import annotations
 
 import json
+import math
 import random
 import zlib
 from dataclasses import dataclass
@@ -78,6 +79,7 @@ N_SCALARS = 28
 N_UNIT_IDS = 1024
 TICK_MS = 50
 REGULATION_TICKS = 180 * 1000 // TICK_MS
+OVERTIME_END_TICK = REGULATION_TICKS + 120 * 1000 // TICK_MS      # 6000: two minutes of overtime
 
 
 @dataclass
@@ -313,13 +315,16 @@ class Encoder:
 
     @staticmethod
     def decided(b: EngineBattle) -> bool:
-        """The result is settled and the battle is only winding down (it ends ~50-80 ticks later):
-        a king tower is down, or the 3:00 are up with the crowns unequal. The backend refuses
-        every play then."""
+        """No more plays are taken and the battle is only winding down (it ends 70-200 ticks
+        later): a king tower is down, the 3:00 are up with the crowns unequal, or overtime is up
+        (the tiebreak follows). Measured: the last tick a play is taken is 3600 with a crown lead
+        and 6000 at the end of overtime."""
         if any(b.towers[3 * k].hp <= 0 for k in (0, 1) if len(b.towers) > 3 * k):
             return True
+        if b.tick > OVERTIME_END_TICK:
+            return True
         c = b.crowns()
-        return b.tick >= REGULATION_TICKS and c[0] != c[1]
+        return b.tick > REGULATION_TICKS and c[0] != c[1]
 
     def action_mask(self, b: EngineBattle, team: int, wait_left: int = 0) -> np.ndarray:
         mask = np.zeros(N_ACTIONS, bool)
@@ -418,8 +423,9 @@ class OpponentView:
         if opp_before is not None:
             now = b.players[self.opp].elixir
             jump = now - opp_before + sum(c for _, _, c in new) - regen
-            if jump > 0.3 and opp_before < 10 and now < 9.999:
-                gained = round(jump * 2) / 2                      # drops come in 1 and 0.5
+            if jump > 0.3 and opp_before < 10:
+                # drops come in 1 and 0.5; one that fills the bar shows only the part that fitted
+                gained = math.ceil(jump * 2 - 1e-6) / 2 if now >= 9.999 else round(jump * 2) / 2
         self.bonus += gained
         self.elixir = min(10.0, self.elixir + regen + gained)
         for _, card, cost in new:
@@ -647,7 +653,7 @@ class _Base:
             r += rc.crown * ((c1[t] - c0[t]) - (c1[o] - c0[o]))
             if full[t]:
                 r -= rc.elixir_waste * ticks * TICK_MS / 1000
-            if b.over:
+            if b.over and not b.crashed:        # a battle whose backend died has no result
                 w = b.winner()
                 r += rc.draw if w in (None, -1) else rc.win if w == t else rc.loss
             out.append(float(r))
@@ -660,7 +666,7 @@ class _Base:
         info = {"t_ms": b.tick * TICK_MS, "winner": None if w in (None, -1) else w, "crowns": b.crowns(),
                 "deck": self.decks[team].label or self.decks[team].source,
                 "opp_deck": self.decks[1 - team].label or self.decks[1 - team].source, "team": team,
-                "acting": self._acting(team)}
+                "acting": self._acting(team), "crashed": b.crashed}
         if with_battle:
             info["battle"] = b
             info["encoder"] = self.enc

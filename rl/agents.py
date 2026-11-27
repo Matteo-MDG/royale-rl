@@ -18,6 +18,20 @@ def _action(slot: int, col: int, row: int) -> int:
     return 2 + slot * CELLS + row * W + col
 
 
+def _nearest(mask, slot: int, col: int, row: int) -> int | None:
+    """The action that plays `slot` on the allowed tile nearest (col, row), or None if it has none
+    (the wanted tile itself may be a tower's, the river's...)."""
+    a = _action(slot, col, row)
+    if mask[a]:
+        return a
+    cells = np.flatnonzero(mask[2 + slot * CELLS:2 + (slot + 1) * CELLS])
+    if len(cells) == 0:
+        return None
+    r, c = np.divmod(cells, W)
+    best = int(cells[np.argmin((r - row) ** 2 + (c - col) ** 2)])
+    return 2 + slot * CELLS + best
+
+
 class _Bot:
     def __init__(self, seed: int | None):
         self.rng = random.Random(seed)
@@ -83,14 +97,14 @@ class HeuristicAgent(_Bot):
             ux, uy = view(threats[0])
             s = min(troops, key=lambda k: pl.cost[k] if k < len(pl.cost) else 0)
             row = max(1, min(14, uy // TILE - 2))
-            a = _action(s, min(W - 1, ux // TILE), row)
-            if mask[a]:
+            a = _nearest(mask, s, min(W - 1, ux // TILE), row)
+            if a is not None:
                 return a
         if pl.elixir >= self.attack_at and troops:
             s = max(troops, key=lambda k: pl.cost[k] if k < len(pl.cost) else 0)
             col = 3 if self.rng.random() < 0.5 else 14
-            a = _action(s, col, 13)
-            if mask[a]:
+            a = _nearest(mask, s, col, 13)
+            if a is not None:
                 return a
         return 0
 

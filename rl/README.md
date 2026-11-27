@@ -74,8 +74,9 @@
     backend does; a refused play (`EngineBattle.refused`) frees its card at once.
   * **Mirror** plays as its player's last card (one more elixir): that card's tiles, corner
     placement and travel; it isn't offered before a card has been played.
-  * **When**: not before tick 90, and not once the result is settled (a king tower down, or the
-    3:00 up with unequal crowns).
+  * **When**: not before tick 90, and not once the backend stops taking plays: a king tower
+    down, after tick 3600 with unequal crowns, or after tick 6000 (the end of overtime; the
+    tiebreak follows).
 * **Rewards** (`RewardConfig`): +1 win / −1 loss / −0.5 draw (for both sides) at the end. Equal
   crowns are decided by the lowest tower's HP, so a draw is a stalemate where both lowest towers
   are level, usually untouched; the penalty pushes both players away from it. That is all by
@@ -88,13 +89,26 @@
 workers and iterations (`--help`). Each environment keeps one backend process.
 
 * **Discount:** `--gamma` and `--lam` are per second of battle time (decisions are unevenly
-  spaced: a wait of 2 s is discounted like eight 0.25 s steps).
+  spaced: a wait of 2 s is discounted like eight 0.25 s steps). `--gamma` 0.996 halves every
+  ~3 minutes, so the result at the end reaches back over the whole battle.
+* **Batch and step:** 14 workers x 2 battles, `--steps 1024` rounds each: ~9,000 decisions and a
+  dozen or two finished battles per update, about 9 s. `--lr 1e-4`; an update stops early once
+  the policy is `--target-kl` (0.03) away from the one that played the batch.
+* **The log** (`runs/<name>/log.jsonl`, one line per update) has, besides the losses:
+  `win_vs_heuristic` / `win_vs_self` / `win_vs_snapshot` from the league's battles, `ep_s`
+  (battle length), `plays` (cards the learner played per battle), `refused` (plays the backend
+  refused: should stay 0, anything else means the action mask is off), `crashed` (battles whose
+  backend died: dropped, not counted) and `problem` lines when a worker was replaced.
+* **Stopping and failures:** Ctrl+C (or a kill, or a power cut) loses at most one update:
+  `trainer.pt` is written whole after every update and the same command resumes. A backend that
+  dies ends that battle without a result and is replaced; a worker that dies, fails or stays
+  silent for `--stall-timeout` seconds is replaced and plays its part again.
 * **Curriculum:** `--decks` picks the stage: `mirror:Hog 2.6 Cycle` (default), then
   `archetypes:A|B|C|D`, `archetypes`, `pool`. `--opponents` sets the league mix (default
   `heuristic:0.5,self:0.3,snapshot:0.2`), `--tower-damage` an optional shaping weight (default 0: wins only).
 * **Exam:** `python -I tools/exam.py runs/<name>/latest.pt` (200 fixed games vs the heuristic),
-  or `--watch runs/<name>` to score each new snapshot as it appears (appends to
-  `runs/<name>/exam.jsonl`).
+  or `--watch runs/<name>` to score snapshots as they appear, newest first (appends to
+  `runs/<name>/exam.jsonl`). A snapshot is saved every `--snapshot-every` (50) updates.
 * **Speed:** with the backend's `wake` command a wait is one round trip instead of one per tick
   (`fast_wake`, on by default; decisions identical to the tick-by-tick path).
 

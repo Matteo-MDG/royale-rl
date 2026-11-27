@@ -62,8 +62,13 @@ def _game(g: int) -> dict:
     op = _agent(_X["opponent"], seed + 7, "opponent")
     decks = _X["stage"].sample(random.Random(seed))
     side = g % 2
-    w, _ = play_match(*((me, op) if side == 0 else (op, me)), env=_X["env"], decks=decks, seed=seed)
     env = _X["env"]
+    for attempt in range(3):                    # a battle whose backend died is played again
+        w, _ = play_match(*((me, op) if side == 0 else (op, me)), env=env, decks=decks, seed=seed)
+        if not env.battle.crashed:
+            break
+    else:
+        raise RuntimeError(f"exam game {g}: the battle backend died 3 times")
     labels = [d.label or d.source for d in env.decks]
     return {"game": g, "side": side, "won": w == side, "lost": w == 1 - side, "draw": w is None,
             "deck": labels[side], "opp_deck": labels[1 - side], "crowns": env.battle.crowns() if env.battle else None}

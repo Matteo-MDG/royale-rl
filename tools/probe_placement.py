@@ -63,7 +63,7 @@ class ProbeBattle(EngineBattle):
         self.max_ticks = 20000
         self.proc = subprocess.Popen(backend_cmd(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, text=True, bufsize=1)
-        self.tick, self.over = 0, False
+        self.tick, self.over, self.crashed = 0, False, False
         self.players = [Player(), Player()]
         self.units, self.towers, self.tower_max, self.plays, self.refused = [], [], [], [], []
         self.sent, self.fx_target, self.dig_target = [[], []], {}, {}

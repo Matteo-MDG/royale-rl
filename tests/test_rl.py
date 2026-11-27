@@ -33,7 +33,7 @@ class FakeBattle:
     FIRST_PLAY_TICK = 90
 
     def __init__(self, hand=("Knight", "Fireball", "Archer", "Cannon"), cost=(3, 4, 3, 3), elixir=5.0):
-        self.tick, self.over = 100, False
+        self.tick, self.over, self.crashed = 100, False, False
         self.decks = (list(HOG.cards), list(HOG.cards))
         self.players = [Player(elixir, list(hand), list(cost), [0, 1, 2, 3], [4, 5, 6, 7]) for _ in (0, 1)]
         self.towers = [Unit(5000000 + i, i // 3, "Tower", x, y, 3000, 3000, tower=True)
