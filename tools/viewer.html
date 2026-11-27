@@ -77,7 +77,7 @@
         <button id="nextb" title="next battle">Next ▶</button>
         <button id="newest" title="the newest recorded battle">Newest</button>
       </div>
-      <label><input type="checkbox" id="follow"> Jump to newest after each battle</label>
+      <label><input type="checkbox" id="follow" checked> Jump to newest after each battle</label>
       <label>Playback
         <select id="speed">
           <option>0.25</option><option>0.5</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option><option>32</option><option value="pace">training pace</option>
@@ -321,7 +321,8 @@ setInterval(refreshList, 1000);
 const gameAfter = id => games.find(g => g.id > id) || null;
 
 function load(g) {
-  Object.assign(P, {game: g.id, info: g, frames: [], done: false, total: g.frames, head: 0, want: 0, endAt: 0});
+  Object.assign(P, {game: g.id, info: g, frames: [], done: false, total: g.frames, head: 0, want: 0, endAt: 0,
+                   pw: undefined, grew: performance.now()});
   $("battle").value = String(g.id);
   lastShown = -1;
 }
@@ -339,7 +340,10 @@ async function pull() {
     const r = await fetch(`/frames?game=${gid}&from=${P.frames.length}&count=${count}`).then(r => r.json());
     if (gid === P.game) {
       if (r.missing) P.game = null;
-      else { for (const f of r.frames) P.frames.push(f); P.total = r.total; P.done = r.done && P.frames.length >= r.total; }
+      else {
+        if (r.frames.length) P.grew = performance.now();
+        for (const f of r.frames) P.frames.push(f); P.total = r.total; P.done = r.done && P.frames.length >= r.total;
+      }
     }
   } catch (e) { $("status").textContent = "disconnected"; }
   P.fetching = false;
@@ -370,15 +374,22 @@ function frame(now) {
     } else if (!P.paused) {
       if (P.speed === "pace" && P.frames[0].wall !== undefined) {
         // as fast as training played it: follow the wall-clock time stamped on each frame
-        let i = Math.floor(P.head), w = (P.frames[i].wall || 0) + dt / 1000;
+        // P.pw: the playback clock in the battle's own seconds (restarted from the play head after
+        // a seek or a new battle)
+        if (P.pw === undefined || P.pwHead !== Math.floor(P.head)) P.pw = P.frames[Math.floor(P.head)].wall || 0;
+        P.pw += dt / 1000;
+        let i = Math.floor(P.head), w = P.pw;
         while (i + 1 < n && P.frames[i + 1].wall <= w) i++;
+        P.pwHead = i;
         const a = P.frames[i], b2 = P.frames[i + 1];
         P.head = b2 ? i + Math.max(0, Math.min(0.999, (w - a.wall) / Math.max(1e-6, b2.wall - a.wall))) : i;
       } else {
         P.head = Math.min(n - 1, P.head + dt / TICK_MS * (P.speed === "pace" ? 4 : P.speed));
       }
     }
-    if (P.done && P.head >= n - 1) {
+    // a battle that stopped growing (its run was stopped) is left once a newer one exists
+    const stale = !P.done && P.head >= n - 1 && now - (P.grew || now) > 20000 && gameAfter(P.game);
+    if ((P.done || stale) && P.head >= n - 1) {
       if (!P.endAt) P.endAt = now;
       else if (now - P.endAt > HOLD_MS) {
         // on to the next battle in order (or the newest), once it has something recorded

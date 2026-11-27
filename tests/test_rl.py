@@ -85,7 +85,11 @@ class Encoding(unittest.TestCase):
         self.assertFalse(m[RESUME])                                       # nothing to resume
         self.assertTrue(enc.action_mask(b, 0, wait_left=4)[RESUME])
         knight = m[2:2 + CELLS].reshape(H, W)
-        self.assertTrue(knight[5].all() and not knight[20].any())       # own half only
+        self.assertTrue(knight[9].all() and not knight[20].any())       # own half only
+        self.assertEqual(np.flatnonzero(knight[0]).tolist(), list(range(6, 12)))   # the 6 tiles behind the king
+        self.assertFalse(knight[1:5, 7:11].any())                         # the king tower's tiles
+        self.assertFalse(knight[5:8, 2:5].any() or knight[5:8, 13:16].any())   # princess towers standing
+        self.assertTrue(knight[15, 2:4].all() and not knight[15, 5:13].any())  # bridge ends, not the river
         self.assertFalse(m[2 + CELLS:2 + 2 * CELLS].any())               # Fireball unaffordable at 3
         b.players[0].elixir = 10.0
         fire = enc.action_mask(b, 0)[2 + CELLS:2 + 2 * CELLS]

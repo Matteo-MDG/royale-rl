@@ -21,7 +21,8 @@
   "display_name": "Arrows",
   "elixir": 3,
   "kind": "spell",
-  "rarity": "Common"
+  "rarity": "Common",
+  "transit": true
  },
  "Assassin": {
   "display_name": "Bandit",
@@ -213,7 +214,8 @@
   "display_name": "Fireball",
   "elixir": 4,
   "kind": "spell",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "transit": true
  },
  "Firecracker": {
   "display_name": "Firecracker",
@@ -267,7 +269,8 @@
   "display_name": "Goblin Barrel",
   "elixir": 3,
   "kind": "spell",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "transit": true
  },
  "GoblinCage": {
   "display_name": "Goblin Cage",
@@ -292,7 +295,9 @@
   "elixir": 4,
   "kind": "building",
   "rarity": "Epic",
-  "placement": "anywhere"
+  "placement": "anywhere",
+  "anchor": "corner",
+  "transit": true
  },
  "GoblinGang": {
   "display_name": "Goblin Gang",
@@ -455,7 +460,8 @@
   "elixir": 3,
   "kind": "troop",
   "rarity": "Legendary",
-  "placement": "anywhere"
+  "placement": "anywhere",
+  "transit": true
  },
  "MiniPekka": {
   "display_name": "Mini P.E.K.K.A",
@@ -575,7 +581,8 @@
   "display_name": "Rocket",
   "elixir": 6,
   "kind": "spell",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "transit": true
  },
  "Ronin": {
   "display_name": "Ronin",
@@ -647,7 +654,8 @@
   "display_name": "Giant Snowball",
   "elixir": 2,
   "kind": "spell",
-  "rarity": "Common"
+  "rarity": "Common",
+  "transit": true
  },
  "SpearGoblins": {
   "display_name": "Spear Goblins",
@@ -665,7 +673,8 @@
   "display_name": "Tesla",
   "elixir": 4,
   "kind": "building",
-  "rarity": "Common"
+  "rarity": "Common",
+  "anchor": "corner"
  },
  "ThreeMusketeers": {
   "display_name": "Three Musketeers",

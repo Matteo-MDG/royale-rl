@@ -1,6 +1,7 @@
 """Measure where cards can be played, on the battle backend, and write rl/placement.json.
 
     python -I tools/probe_placement.py                 (about 5 minutes with 6 processes)
+    python -I tools/probe_placement.py --edges         (then: partly placeable tiles, ~1 minute)
 
 For each map, one card is tried on every tile of the 32x18 board (in the player's own view,
 row 0 = its back row) with unlimited elixir. A tile is
@@ -65,7 +66,7 @@ class ProbeBattle(EngineBattle):
         self.tick, self.over = 0, False
         self.players = [Player(), Player()]
         self.units, self.towers, self.tower_max, self.plays, self.refused = [], [], [], [], []
-        self.pending, self.played = [[], []], [[], []]
+        self.pending, self.played, self.holds, self.effects = [[], []], [[], []], [[], []], []
         lines = [f"seed {seed}", "elixir 1"]
         for t in (0, 1):
             lines.append(f"deck{t} " + ",".join(c.replace(" ", "+") for c in self.decks[t]))
@@ -110,21 +111,24 @@ class Prober:
             b.advance(3)
         return False
 
-    def attempt(self, r, c):
+    def attempt(self, r, c, fx=0.5, fy=0.5):
         for _ in range(6):                  # other codes than 0 / 19 were temporary (plays in flight)
-            res = self.attempt1(r, c)
+            res = self.attempt1(r, c, fx, fy)
             if res is None or res["v"] in (0, 19):
                 return res
             self.b.advance(10)
         return res
 
-    def attempt1(self, r, c):
+    def attempt1(self, r, c, fx=0.5, fy=0.5):
+        """Play at (fx, fy) inside tile (r, c) of the player's view (0.5, 0.5 = its centre)."""
         b, t = self.b, self.team
         if not self.bring(self.card):
             return None
         b.proc.stdout.codes.clear()
         idx0, ids0 = list(b.players[t].idx), {u.id for u in b.units}
-        x, y = c * TILE + TILE // 2, arena_y(t, r)
+        x = int(c * TILE + fx * TILE)
+        vy = int(r * TILE + fy * TILE)
+        y = vy if t == 0 else ARENA_H - vy
         self.play(self.card, x, y)
         b.advance(1)
         if b.over:
@@ -206,6 +210,84 @@ def run(job):
     return name, team, grid, round(time.time() - t0, 1)
 
 
+# points inside a tile tried when its centre is refused (fractions of a tile, the player's view)
+INSETS = [(0.2, 0.5), (0.8, 0.5), (0.5, 0.2), (0.5, 0.8), (0.2, 0.2), (0.8, 0.2), (0.2, 0.8), (0.8, 0.8)]
+
+
+def run_edges(job):
+    """Refused tiles next to placeable ones: is part of the tile placeable? -> {"r,c": [fx, fy]}"""
+    team, tiles = job
+    out, p, seed = {}, None, 1
+    todo = list(tiles)
+    while todo and seed < 40:
+        if p is None or p.b.over or any(tw.hp <= 0 for tw in p.enemy_towers()):
+            if p is not None:
+                p.b.close()
+            p = Prober(team, "Knight", ["Knight"] * 8, seed)
+            seed += 1
+        r, c = todo[0]
+        found, broke = None, False
+        for fx, fy in INSETS:
+            try:
+                res = p.attempt(r, c, fx, fy)
+            except OSError:
+                p.b.over = True
+                broke = True
+                break
+            if res is None:
+                broke = True
+                break
+            if res["v"] == 0 and res.get("pos") is not None:
+                px, py = res["pos"]
+                vy = py if team == 0 else ARENA_H - py
+                if int(px // TILE) == c and int(vy // TILE) == r:       # it landed inside this tile
+                    found = [fx, fy]
+                    break
+        if broke:
+            continue
+        if found:
+            out[f"{r},{c}"] = found
+        todo.pop(0)
+    if p is not None:
+        p.b.close()
+    return team, out
+
+
+def edge_tiles(rows: list[str]) -> list:
+    """Refused tiles of a troop map (row 0 = back row) with a placeable 4-neighbour."""
+    out = []
+    for r in range(H):
+        for c in range(W):
+            if rows[r][c] != ".":
+                continue
+            near = [(r + dr, c + dc) for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)) if 0 <= r + dr < H and 0 <= c + dc < W]
+            if any(rows[a][b] == "#" for a, b in near):
+                out.append((r, c))
+    return out
+
+
+def main_edges():
+    """Add "edges" (partly placeable tiles) to an existing rl/placement.json."""
+    doc = json.loads(OUT.read_text(encoding="utf-8"))
+    jobs = []
+    for team in (0, 1):
+        rows = doc[f"team{team}"]["troop"][::-1]
+        tiles = edge_tiles(rows)
+        for k in range(3):                          # three processes per team
+            jobs.append((team, tiles[k::3]))
+    found = {"team0": {}, "team1": {}}
+    with Pool(6) as pool:
+        for team, out in pool.imap_unordered(run_edges, jobs):
+            found[f"team{team}"].update(out)
+    for t in ("team0", "team1"):
+        doc[t]["edges"] = dict(sorted(found[t].items(), key=lambda kv: tuple(map(int, kv[0].split(",")))))
+        print(t, "partly placeable tiles:", doc[t]["edges"])
+    doc["about_edges"] = ("edges: tiles whose centre is refused but a point inside them is taken for a troop that lands "
+                          "in the tile: \"row,col\" -> [fx, fy], that point as fractions of the tile (player's view)")
+    OUT.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+    print("wrote", OUT)
+
+
 def main():
     jobs = [(name, team, card, pocket) for team in (0, 1)
             for name, card, pocket in (("troop", "Knight", False), ("building", "Xbow", False), ("pocket", "Knight", True))]
@@ -222,4 +304,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main_edges() if "--edges" in sys.argv else main()

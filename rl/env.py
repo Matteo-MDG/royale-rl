@@ -14,7 +14,10 @@ Observation (dict):
                                 then own / enemy unit counts
   units    float32 (64, F)      per-unit features: position, HP, kind flags, state (walking /
                                 attacking / deploying / other), attack clock and load, target
-                                (offset and whether it is a tower), movement per tick
+                                (offset and whether it is a tower), movement per tick, and flags
+                                for spells in flight, spell areas and units underground. An enemy
+                                underground (Miner, Goblin Drill) shows its trail, not its target;
+                                a spell in flight shows where it is and how it moves
   unit_ids int64   (64,)        unit identity index (hashed name, 0 = padding), for embeddings
   hand     int64   (5,)         card index of the 4 hand cards + next card
   opp      int64   (8,)         opponent cards seen: [0..3] their last four plays, most recent
@@ -66,8 +69,9 @@ WAIT_BASE = 2 + N_SLOTS * CELLS
 RESUME = WAIT_BASE + len(WAITS)        # carry on with a timed wait an event cut short
 N_ACTIONS = RESUME + 1
 MAX_UNITS = 64
+UNDERGROUND = 6                        # unit state while travelling underground (Miner, Goblin Drill)
 GRID_C = 10
-UNIT_F = 22
+UNIT_F = 25
 N_SCALARS = 28
 N_UNIT_IDS = 1024
 TICK_MS = 50
@@ -79,7 +83,8 @@ class RewardConfig:
     win: float = 1.0
     loss: float = -1.0
     draw: float = -0.5            # both sides: a draw needs equal lowest towers, i.e. a stalemate
-    tower_damage: float = 1.0     # x fraction of the enemy's total tower HP removed (minus own lost)
+    tower_damage: float = 0.0     # x fraction of the enemy's total tower HP removed (minus own lost); off:
+                                  # only the result counts, trading tower HP for a win is fine
     crown: float = 0.0            # bonus per crown taken (minus crowns lost)
     elixir_waste: float = 0.0     # penalty per second spent at full elixir
 
@@ -88,13 +93,26 @@ PLACEMENT_FILE = Path(__file__).resolve().parent / "placement.json"
 _PLACEMENT: dict = {}
 
 
+# the game's tiles in a player's own view (row 0 = its back row)
+BACK_ROW = np.zeros(W, bool)
+BACK_ROW[6:12] = True                    # the 6 tiles behind the king
+KING_TILES = (slice(1, 5), slice(7, 11))     # the king tower, 4x4
+PRINCESS_ROWS = slice(5, 8)                  # the princess towers, 3x3 (columns 2-4 and 13-15)
+
+
 def _placement_maps(team: int) -> dict:
     """The measured placement maps of a team as (H, W) bool arrays in its own view: troop /
     building / pocket ('#' tiles: the unit lands there) and taken (not refused)."""
     if team not in _PLACEMENT:
         doc = json.loads(PLACEMENT_FILE.read_text(encoding="utf-8"))[f"team{team}"]
         troop = np.array([list(row) for row in doc["troop"][::-1]])        # stored back row last
+        # the game's own tiles on top of what the backend takes (it is more lenient: it snaps a
+        # play to a tile centre and accepts one more spot in the back row, and plays on the
+        # tower tiles, pushing the troop out): the 6 back-row tiles behind the king, nothing on
+        # the king tower's 4x4 tiles (the princess towers' 3x3: see placement())
         own = troop == "#"
+        own[0] &= BACK_ROW
+        own[KING_TILES] = False
         # buildings: the same own-half tiles, but not the back row or the bridges (the backend
         # moves them off those; the measured building map is noisy from buildings left standing)
         building = own.copy()
@@ -132,6 +150,14 @@ class Encoder:
     def view_y(team, y):
         return y if team == 0 else ARENA_H - y
 
+    @property
+    def _spell_names(self) -> tuple:
+        """Names that start a spell's projectile (FireballSpell, BarbLogProjectileRolling, ...)."""
+        if not hasattr(self, "_spells"):
+            self._spells = tuple(sorted((k for k in self.cards.playable_cards() if self.cards.kind(k) == "spell"),
+                                        key=len, reverse=True))
+        return self._spells
+
     def observe(self, b: EngineBattle, team: int, view=None, wait_left: int = 0) -> dict:
         grid = np.zeros((GRID_C, H, W), np.float32)
         units = np.zeros((MAX_UNITS, UNIT_F), np.float32)
@@ -146,11 +172,26 @@ class Encoder:
             grid[(0 if own else 4) + cat, row, col] += u.hp / 1000.0
             grid[8 if own else 9, row, col] += 1.0
             rows.append((0 if own else 1, abs(vy - king_y), u, vy, own))
+        # spells on their way (from the king tower) and spell areas on the board: where they are and
+        # how they move, never where they are going (a player reads that from the flight path)
+        for e in getattr(b, "effects", []):
+            eid, kind, eteam, name, ex, ey = e[:6]
+            if kind == 4 and not name.startswith(self._spell_names):
+                continue                                  # a unit's or tower's shot
+            evy = self.view_y(team, ey)
+            rows.append((0 if eteam == team else 1, abs(evy - king_y), e, evy, eteam == team))
         rows.sort(key=lambda r: (r[0], r[1]))
         by_id = {u.id: u for u in b.units}
         sgn = 1.0 if team == 0 else -1.0
         for i, (_, _, u, vy, own) in enumerate(rows[:MAX_UNITS]):
-            tg = by_id.get(u.target)
+            if isinstance(u, tuple):                      # a spell in flight (kind 4) or an area (3)
+                kind, name, ex, edx, edy = u[1], u[3], u[4], u[6], u[7]
+                units[i] = [ex / ARENA_W, vy / ARENA_H] + [0.0] * 2 + [float(own)] + [0.0] * 4 + [1.0] + [0.0] * 10 +                            [edx / 100.0, sgn * edy / 100.0, float(kind == 4), float(kind == 3), 0.0]
+                ids[i] = self.vocab.unit(name)
+                continue
+            # an enemy travelling underground (Miner, Goblin Drill): its trail shows, its target doesn't
+            under = u.state == UNDERGROUND
+            tg = None if (under and not own) else by_id.get(u.target)
             tdx = (tg.x - u.x) / ARENA_W if tg else 0.0
             tdy = sgn * (tg.y - u.y) / ARENA_H if tg else 0.0
             units[i] = [u.x / ARENA_W, vy / ARENA_H, u.hp / max(1, u.max_hp), u.hp / 1000.0, float(own),
@@ -159,7 +200,7 @@ class Encoder:
                         float(u.state not in (0, 1, 2, 4)),
                         max(0, u.clock) / 2000.0, max(0, u.load) / 2000.0,
                         float(tg is not None), tdx, tdy, float(bool(tg and tg.tower)),
-                        u.dx / 100.0, sgn * u.dy / 100.0]
+                        u.dx / 100.0, sgn * u.dy / 100.0, 0.0, 0.0, float(under)]
             ids[i] = self.vocab.unit(u.name)
         pl = b.players[team]
         hand = np.zeros(5, np.int64)
@@ -233,6 +274,10 @@ class Encoder:
         if kind == "anywhere":
             return maps["taken"].copy()
         m = (maps["building"] if kind == "building" else maps["troop"]).copy()
+        mine = b.towers[3 * team:3 * team + 3]
+        for tw in mine[1:]:                     # a princess tower's tiles, while it stands
+            if tw.hp > 0:
+                m[PRINCESS_ROWS, slice(2, 5) if tw.x < ARENA_W // 2 else slice(13, 16)] = False
         enemy = b.towers[3 * (1 - team):3 * (1 - team) + 3]
         for tw in enemy[1:]:
             if tw.hp <= 0:
@@ -264,7 +309,13 @@ class Encoder:
         for s, c in enumerate(pl.hand[:4]):
             if not b.slot_ready(team, s):
                 continue
-            p = self.placement(b, team, self.cards.placement(c)).reshape(-1)
+            p = self.placement(b, team, self.cards.placement(c))
+            if self.cards.anchor(c) == "corner":
+                # played at the tile's lower-left corner (see _apply): all four tiles that meet there
+                q = np.zeros_like(p)
+                q[1:, 1:] = p[1:, 1:] & p[:-1, 1:] & p[1:, :-1] & p[:-1, :-1]
+                p = q
+            p = p.reshape(-1)
             mask[2 + s * CELLS:2 + (s + 1) * CELLS] = p
         return mask
 
@@ -291,6 +342,18 @@ ELIXIR_ON_DEATH = {                     # unit -> (who gains: "owner" / "enemy",
 }
 
 
+def transit_objects(b: EngineBattle, team: int) -> list[tuple[int, str]]:
+    """(id, name) of `team`'s things on their way: spell projectiles flying from its king tower
+    and its units underground."""
+    out = [(e[0], e[3]) for e in getattr(b, "effects", []) if e[2] == team and e[1] == 4 and e[3].endswith("Spell")]
+    out += [(u.id, u.name) for u in b.units if u.team == team and u.state == UNDERGROUND]
+    return out
+
+
+def transit_names(b: EngineBattle, team: int) -> set:
+    return {n for _, n in transit_objects(b, team)}
+
+
 class OpponentView:
     """What one player can know about the other from what it sees, as a player who counts
     would: the cards played so far (in order: the last four are at the back of their cycle, the
@@ -298,8 +361,13 @@ class OpponentView:
     rate this player sees for itself, each play costs what the card costs, and the opponent's
     Elixir Collectors and this player's Elixir Golem pieces add what they give)."""
 
-    def __init__(self, team: int, b: EngineBattle):
+    def __init__(self, team: int, b: EngineBattle, cards: CardTable | None = None):
         self.team, self.opp = team, 1 - team
+        self.table = cards
+        # the opponent's cards still on their way (a spell flying from their king, a unit
+        # underground): seen when played, and noticed again when they arrive. [card, cost, seen, tick played]
+        self.in_transit: list[list] = []
+        self.arrived = 0                  # how many arrived in the last update (a wake event)
         self.elixir = b.players[team].elixir
         self.rate = None                  # elixir per tick, from the own elixir bar
         self.order: list[str] = []        # cards seen played, most recent last
@@ -346,11 +414,26 @@ class OpponentView:
             regen = (self.rate or 0.0) * dt
         self.elixir = min(10.0, self.elixir + regen + gained)
         for _, card, cost in b.played[self.opp][self._n[self.opp]:]:
-            self.elixir = max(self.elixir, cost) - cost       # they had at least that much
-            if card in self.order:
-                self.order.remove(card)
-            self.order.append(card)
+            self._seen(card, cost)
+            if self.table is not None and self.table.transit(card):
+                self.in_transit.append([card, cost, False, b.tick])
         self._n = [len(b.played[0]), len(b.played[1])]
+        # a card on its way has arrived when nothing of it is still flying / underground
+        moving = transit_names(b, self.opp)
+        self.arrived = 0
+        for entry in list(self.in_transit):
+            card, cost, seen, t0 = entry
+            if any(n.startswith(card) for n in moving):
+                entry[2] = True
+            elif seen or b.tick - t0 > 150:
+                self.in_transit.remove(entry)
+                self.arrived += 1
+
+    def _seen(self, card: str, cost: int):
+        self.elixir = max(self.elixir, cost) - cost           # they had at least that much
+        if card in self.order:
+            self.order.remove(card)
+        self.order.append(card)
 
     def cards(self) -> list:
         """8 entries: [0..3] the last four plays, most recent first (they are in the opponent's
@@ -382,8 +465,7 @@ class _Base:
         self.action_space = spaces.Discrete(N_ACTIONS)
 
     def _new_battle(self, decks=None):
-        if self.battle is not None:
-            self.battle.close()
+        old, self.battle = self.battle, None     # its backend process plays the next battle
         if decks is None:
             decks = (self.pool.sample(self.rng), self.pool.sample(self.rng))
         self.decks = decks
@@ -391,12 +473,12 @@ class _Base:
         # shuffle is part of setting the match up, as in the game
         order = [self.rng.sample(list(d.cards), len(d.cards)) for d in decks]
         self.battle = EngineBattle(order[0], order[1], seed=self.rng.randrange(1, 2 ** 31), level=self.level,
-                                   max_ticks=self.max_ticks)
+                                   max_ticks=self.max_ticks, reuse=old)
         self._last = self._score()
         self.busy = [self.battle.tick, self.battle.tick]     # each player's next decision tick
         self.timed = [False, False]                           # in a timed wait (vs waiting for an event)
         self.wait_left = [0, 0]                               # ticks left of a timed wait an event cut short
-        self.views = [OpponentView(t, self.battle) for t in (0, 1)]
+        self.views = [OpponentView(t, self.battle, self.cards) for t in (0, 1)]
 
     def _obs(self, team):
         return self.enc.observe(self.battle, team, self.views[team], self.wait_left[team])
@@ -418,7 +500,12 @@ class _Base:
         elif d is not None and d[0] == "wait":
             wait, timed = d[1], True
         elif d is not None and d != ("ability",):
-            self.battle.play(team, *d)
+            slot, x, y = d
+            hand = self.battle.players[team].hand
+            if slot < len(hand) and self.cards.anchor(hand[slot]) == "corner":
+                # the tile's lower-left corner in the player's view: lands the same way for both sides
+                x, y = x - TILE // 2, self.enc.view_y(team, self.enc.view_y(team, y) - TILE // 2)
+            self.battle.play(team, slot, x, y)
             wait = 1                           # free to follow up (or wait) on the next tick
         self.busy[team] = self.battle.tick + max(1, wait)
         self.timed[team], self.wait_left[team] = timed, 0
@@ -436,8 +523,12 @@ class _Base:
         b = self.battle
         units, elixir, played, free = before
         pl = b.players[team]
-        if len(b.played[0]) > played[0] or len(b.played[1]) > played[1]:
-            return True                                           # a card was played (either side)
+        if len(b.played[team]) > played[team]:
+            return True                                           # a card of mine landed
+        if len(b.played[1 - team]) > played[1 - team]:
+            return True                                           # the opponent played a card
+        if self.views[team].arrived:
+            return True                                           # one of theirs on its way arrived (hit)
         if b.tick == b.FIRST_PLAY_TICK:
             return True                                           # plays are taken from now on
         if pl.elixir >= 10 > elixir[team]:
@@ -454,6 +545,8 @@ class _Base:
             if u.team == team:
                 if old is not None and u.tower and u.hp < old[1]:
                     return True                                   # my tower took damage
+            elif u.state == UNDERGROUND:
+                continue                                          # noticed when it comes up
             elif old is None:
                 return True                                       # a new enemy unit
             elif (u.y < mid <= old[2]) if team == 0 else (u.y >= mid > old[2]):
@@ -488,7 +581,8 @@ class _Base:
                 expiries += [e for t in (0, 1) if waiting[t] for e in b.hold_expiries(t)]
                 if expiries:
                     run = min(run, min(expiries) - b.tick)
-                b.advance_until_event(run, waiting, [self._afford_at(t) for t in (0, 1)])
+                watch = [i for t in (0, 1) if waiting[1 - t] for i, _ in transit_objects(b, t)]
+                b.advance_until_event(run, waiting, [self._afford_at(t) for t in (0, 1)], watch)
                 for t in (0, 1):
                     self.views[t].update(b, before[1][t], b.tick - t1)
                 woke = False

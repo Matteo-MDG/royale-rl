@@ -15,11 +15,17 @@
 
 * **Observation (dict), from the acting player's side** (the board is mirrored for team 1):
   `grid` (10 x 32 x 18 tiles: own/enemy HP of ground, air, building and tower units, plus unit
-  counts), `units` (64 x 22 per-unit features: position, HP, kind, state, attack clock and load,
-  target offset, movement), `unit_ids` (a hashed id per unit name), `hand` (4 hand cards + the
+  counts), `units` (64 x 25 per-unit features: position, HP, kind, state, attack clock and load,
+  target offset, movement, and flags for spells in flight, spell areas and units underground),
+  `unit_ids` (a hashed id per unit name), `hand` (4 hand cards + the
   next one), `opp` (8: the opponent cards seen so far, see below), `scalars` (28: elixir, clock,
   crowns, tower HP, hand costs and readiness, unit counts, the opponent's counted elixir, wait
   time left).
+* **Hidden as in the game:** an enemy travelling underground (Miner, Goblin Drill) shows where it
+  is (its trail) and how it moves, not where it is going. Spells in flight from the king tower
+  (Fireball, Rocket, Goblin Barrel, The Log, ...) show the same: position and movement, so the
+  landing spot has to be read from the flight path. Spell areas (Poison, Freeze, Tornado,
+  Graveyard, ...) show where they are.
 * **What it knows about the opponent** is what a player who counts would know, worked out from
   the cards the opponent plays (`OpponentView`), never read from their side of the battle:
   their last four plays in order (those are at the back of their cycle; the oldest of them is
@@ -51,7 +57,11 @@
     river-bank corners, the back row behind the king, and the bridge ends; with an enemy princess
     tower down, that side's pocket (the bridge, then five rows past the river). Buildings: the
     own-half tiles without the back row and bridges. Spells anywhere. Miner and Goblin Drill
-    anywhere the backend doesn't refuse. Tiles where the backend would only move the card
+    anywhere the backend doesn't refuse. Tesla and Goblin Drill land on a tile corner (played at
+    a tile's centre they end up on a different corner for the two sides), so they are played at
+    the tile's lower-left corner in the player's view, the same for both sides, and need all four
+    tiles there. Plays snap to tile centres (anything from 11.5 to 12.49 lands at 11.5), so the
+    back row has exactly the 7 spots behind the king. Tiles where the backend would only move the card
     elsewhere (a troop asked for on the enemy side lands on the own front row) are left out.
     The top player's map is its own: the king's tiles are one row further up in its view.
   * **Elixir**: a play's cost counts as spent from the moment it is sent (the bar drops ~21 ticks
@@ -61,8 +71,9 @@
     3:00 up with unequal crowns).
 * **Rewards** (`RewardConfig`): +1 win / −1 loss / −0.5 draw (for both sides) at the end. Equal
   crowns are decided by the lowest tower's HP, so a draw is a stalemate where both lowest towers
-  are level, usually untouched; the penalty pushes both players away from it. Plus tower damage (enemy tower HP
-  fraction removed minus own lost), optional crown and full-elixir terms.
+  are level, usually untouched; the penalty pushes both players away from it. That is all by
+  default: losing tower HP to win is fine. Optional shaping terms (off): tower damage (enemy tower
+  HP fraction removed minus own lost), crowns, time spent at full elixir.
 
 ## Training
 
@@ -73,7 +84,7 @@ workers and iterations (`--help`). Each environment keeps one backend process.
   spaced: a wait of 2 s is discounted like eight 0.25 s steps).
 * **Curriculum:** `--decks` picks the stage: `mirror:Hog 2.6 Cycle` (default), then
   `archetypes:A|B|C|D`, `archetypes`, `pool`. `--opponents` sets the league mix (default
-  `heuristic:0.5,self:0.3,snapshot:0.2`), `--tower-damage` the shaping weight.
+  `heuristic:0.5,self:0.3,snapshot:0.2`), `--tower-damage` an optional shaping weight (default 0: wins only).
 * **Exam:** `python -I tools/exam.py runs/<name>/latest.pt` (200 fixed games vs the heuristic),
   or `--watch runs/<name>` to score each new snapshot as it appears (appends to
   `runs/<name>/exam.jsonl`).

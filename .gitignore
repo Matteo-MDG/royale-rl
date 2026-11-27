@@ -47,3 +47,6 @@ venv/
 .idea/
 Thumbs.db
 desktop.ini
+
+# --- Local archive (the old simulator and anything retired; never published) ---
+archive/

@@ -9,7 +9,7 @@ backend program, as configured for rl/engine.py) and every tick is recorded. The
 the recording back smoothly at the speed you pick (default --speed 4), with a timeline to
 scrub and a list of battles to switch between; at the end of a battle it goes on to the next
 one (or, with "Jump to newest" ticked, to the newest recorded). The server keeps the last 30
-battles and stops simulating while it is more than two battles ahead of the page.
+battles and pauses while it is more than two battles ahead of the page.
 
 These are the viewer's own battles, not the training run's: to watch the current policy, pass
 --p0 runs/<name>/latest.pt (it is reloaded at the start of every battle, so it follows a run).
@@ -46,23 +46,15 @@ NAMES = display_names(CardTable())
 def off_board() -> list:
     """The arena's edges nothing can be placed on, as [arena row, left edge, right edge] in tiles
     (row 0 = the bottom player's back row): that row is playable only from x = left to x = right.
-    From the measured maps (rl/placement.json): the back row beside the king and the river-bank
-    corners. The backend's zones are symmetric about the middle (x = 9) but their edges can sit
-    exactly on tile centres, where a play on the left edge counts as inside and one on the right
-    edge as outside (back row: columns 5-11 taken, i.e. x from 5.5 to 12.5); the edges drawn are
-    the symmetric ones that fit what was measured."""
-    doc = json.loads((ROOT / "rl" / "placement.json").read_text(encoding="utf-8"))
+    From the placement rules the AI plays by (rl.env): the back row's 6 tiles behind the king and
+    the river-bank corners."""
+    from rl.env import _placement_maps
     out = []
     for team in (0, 1):
-        rows = doc[f"team{team}"]["troop"][::-1]          # row 0 = that player's back row
+        troop = _placement_maps(team)["troop"]
         for r in (0, 14):
-            taken = [c for c, ch in enumerate(rows[r]) if ch != "."]
-            a, b = min(taken), max(taken)
-            # a play at a tile centre x = c + 0.5 is taken when left <= x < right:
-            # left in (a - 0.5, a + 0.5], right in (b + 0.5, b + 1.5]; symmetric: right = 18 - left
-            lo, hi = max(a - 0.5, 16.5 - b), min(a + 0.5, 17.5 - b)
-            left = hi if lo >= hi else (lo + hi) / 2
-            out.append([r if team == 0 else 31 - r, left, 18 - left])
+            cols = [c for c in range(18) if troop[r][c]]
+            out.append([r if team == 0 else 31 - r, min(cols), max(cols) + 1])
     return out
 
 
@@ -190,21 +182,23 @@ def follow_run(rec: Recorder, folder: Path):
             if gid in rec.games and rec.games[gid]["done"]:
                 continue
             try:
-                with f.open("r", encoding="utf-8") as fh:
+                # bytes, not text: the offset must count line endings as written (\r\n on Windows)
+                with f.open("rb") as fh:
                     fh.seek(read[name])
                     chunk = fh.read()
             except OSError:
                 continue
-            if not chunk:
-                continue
-            last_nl = chunk.rfind("\n")        # only whole lines (the trainer may be mid-write)
+            last_nl = chunk.rfind(b"\n")       # only whole lines (the trainer may be mid-write)
             if last_nl < 0:
                 continue
-            read[name] += len(chunk[:last_nl + 1].encode("utf-8"))
-            for ln in chunk[:last_nl].splitlines():
+            read[name] += last_nl + 1
+            for ln in chunk[:last_nl].decode("utf-8", "replace").splitlines():
                 if not ln.strip():
                     continue
-                d = json.loads(ln)
+                try:
+                    d = json.loads(ln)
+                except ValueError:
+                    continue
                 if "info" in d:
                     rec.start(gid, d["info"])
                 elif "end" in d:

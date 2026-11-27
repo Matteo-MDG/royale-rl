@@ -75,17 +75,33 @@ class Player:
 class EngineBattle:
     """One battle in one backend process. decks are 8 card names each, in cycle order."""
 
+    # a backend process plays this many battles (one after another, "reset" between them) before
+    # it is replaced: starting one takes seconds, longer than playing a battle
+    BATTLES_PER_PROCESS = 50
+
     def __init__(self, deck0: list[str], deck1: list[str], seed: int = 1, level: int | None = None,
-                 cmd: list[str] | None = None, max_ticks: int = 12000):
+                 cmd: list[str] | None = None, max_ticks: int = 12000, reuse: "EngineBattle | None" = None):
+        """reuse: a finished (or abandoned) battle whose backend process plays this one."""
         self.decks = (list(deck0), list(deck1))
         self.max_ticks = max_ticks
-        self.proc = subprocess.Popen(cmd or backend_cmd(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        proc = reuse.detach() if reuse is not None else None
+        if proc is not None and (proc.poll() is not None or getattr(proc, "battles", 0) >= self.BATTLES_PER_PROCESS):
+            _end(proc)
+            proc = None
+        if proc is None:
+            proc = subprocess.Popen(cmd or backend_cmd(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+            proc.battles = 0
+        reset = proc.battles > 0
+        proc.battles += 1
+        self.proc = proc
         self.tick = 0
         self.over = False
         self.players = [Player(), Player()]
         self.units: list[Unit] = []
-        self.effects: list[tuple] = []        # (id, 4 projectile / 3 area effect, team, name, x, y)
+        # projectiles (kind 4) and area effects (kind 3): (id, kind, team, name, x, y, dx, dy), dx / dy
+        # = movement per tick since the previous state
+        self.effects: list[tuple] = []
         self.towers: list[Unit] = []
         self.tower_max: list[int] = []
         self.plays: list[tuple] = []          # (tick, team, card, slot or -1) as the backend reported
@@ -98,7 +114,7 @@ class EngineBattle:
         self.holds: list[list[tuple]] = [[], []]       # (tick sent, cost, slot)
         # cards that left each hand (were played), as both players see it: (tick, card, cost)
         self.played: list[list[tuple]] = [[], []]
-        lines = [f"seed {int(seed)}", "elixir 0"]
+        lines = (["reset"] if reset else []) + [f"seed {int(seed)}", "elixir 0"]
         if level is not None:
             lines.append(f"level {int(level)}")
         for t in (0, 1):
@@ -116,6 +132,7 @@ class EngineBattle:
     def _read(self):
         units, flags, validate, effects = [], {}, None, []
         before, t_before = {u.id: (u.x, u.y) for u in self.units}, self.tick
+        fx_before = {e[0]: (e[4], e[5]) for e in self.effects}
         hands = [(list(pl.hand), list(pl.cost)) for pl in self.players]
         for raw in self.proc.stdout:
             p = raw.split()
@@ -178,7 +195,9 @@ class EngineBattle:
                 if card not in ("-", "") and s < len(new) and new[s] != card:
                     self.played[t].append((self.tick, card, cost[s] if s < len(cost) else 0))
         if units:
-            self.effects = effects
+            dt_fx = max(1, self.tick - t_before)
+            self.effects = [e + ((e[4] - fx_before[e[0]][0]) / dt_fx, (e[5] - fx_before[e[0]][1]) / dt_fx)
+                            if e[0] in fx_before else e + (0.0, 0.0) for e in effects]
             units.sort(key=lambda u: u.id)
             if not self.towers:
                 self.towers = units[:TOWER_IDS]
@@ -255,7 +274,8 @@ class EngineBattle:
         self._send([f"run {self.tick + max(1, int(ticks)) - 1}"])
         self._read()
 
-    def advance_until_event(self, ticks: int, waiting: tuple[bool, bool], afford: tuple[float, float]):
+    def advance_until_event(self, ticks: int, waiting: tuple[bool, bool], afford: tuple[float, float],
+                            watch: list[int] = ()):
         """Run up to `ticks`, stopping after the first tick with an event for a waiting player
         (the backend checks every tick: see rl/env.py _woken for the list). afford[t]: the
         elixir at which one of t's cards becomes affordable (0 = none)."""
@@ -263,7 +283,8 @@ class EngineBattle:
             return
         w = [int(bool(x)) for x in waiting]
         e = [int(round(x * 10000)) if x > 0 else 0 for x in afford]
-        self._send([f"wake {w[0]} {w[1]} {e[0]} {e[1]}", f"run {self.tick + max(1, int(ticks)) - 1}"])
+        ids = "".join(f" {int(i)}" for i in list(watch)[:256])      # also stop when one of these arrives
+        self._send([f"wake {w[0]} {w[1]} {e[0]} {e[1]}{ids}", f"run {self.tick + max(1, int(ticks)) - 1}"])
         self._read()
 
     # ------------------------------------------------------------------ results
@@ -298,17 +319,30 @@ class EngineBattle:
             return 0 if lows[0] > lows[1] else 1
         return -1
 
+    def detach(self):
+        """Hand over this battle's backend process (for the next battle); this battle is done."""
+        proc, self.proc = self.proc, None
+        return proc
+
     def close(self):
-        if self.proc.poll() is None:
-            try:
-                self._send(["end"])
-                self.proc.stdin.close()
-                self.proc.wait(timeout=10)
-            except Exception:
-                self.proc.kill()
+        if self.proc is not None:
+            _end(self.proc)
+            self.proc = None
 
     def __del__(self):
         try:
             self.close()
         except Exception:
             pass
+
+
+def _end(proc):
+    """Stop a backend process."""
+    if proc.poll() is None:
+        try:
+            proc.stdin.write("end\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()

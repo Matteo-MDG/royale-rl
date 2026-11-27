@@ -133,6 +133,10 @@ def _rollout(args):
     if _W["version"] != version:
         net.load_state_dict(torch.load(latest, map_location="cpu", weights_only=True))
         _W["version"] = version
+    if not _W.get("started"):
+        # workers start their backend processes one after another, not all at the same moment
+        time.sleep((mp.current_process()._identity[0] - 1) * 1.5)
+        _W["started"] = True
     for s in slots:
         if s["obs"] is None:
             _new_episode(s, league, mix)
@@ -284,7 +288,11 @@ def main(argv=None):
     ap.add_argument("--name", default="selfplay")
     ap.add_argument("--workers", type=int, default=max(1, mp.cpu_count() - 2))
     ap.add_argument("--steps", type=int, default=256, help="decisions per worker per iteration (all its battles)")
-    ap.add_argument("--envs-per-worker", type=int, default=16, help="battles each worker plays side by side")
+    ap.add_argument("--envs-per-worker", type=int, default=2,
+                    help="battles each worker plays side by side (each is one backend process)")
+    ap.add_argument("--max-engines", type=int, default=36,
+                    help="refuse to start more backend processes than this (workers x envs-per-worker). Each takes "
+                         "~140-165 MB in WSL (7.7 GB by default); 224 at once exhausted it and hung WSL (2026-11-26)")
     ap.add_argument("--iterations", type=int, default=1000)
     ap.add_argument("--heartbeat", type=int, default=10,
                     help="most ticks (50 ms) 'wait for something to happen' waits before deciding again")
@@ -315,12 +323,16 @@ def main(argv=None):
     ap.add_argument("--opponents", default="heuristic:0.5,self:0.3,snapshot:0.2",
                     help="league mix, kind:weight (self, snapshot, heuristic, random); move weight from heuristic to "
                          "self/snapshot as the policy overtakes the heuristic")
-    ap.add_argument("--tower-damage", type=float, default=1.0,
-                    help="reward per share of enemy tower HP removed (minus own lost); ~0.2 once it beats the heuristic")
+    ap.add_argument("--tower-damage", type=float, default=0.0,
+                    help="reward per share of enemy tower HP removed (minus own lost); 0 = only the result counts "
+                         "(win +1, loss -1, draw -0.5), so trading tower HP for a win is never penalised")
     ap.add_argument("--watch", action=argparse.BooleanOptionalAction, default=True,
                     help="save one worker's battles to runs/<name>/live/ for: python -I tools/viewer.py --run runs/<name>")
     ap.add_argument("--smoke", action="store_true", help="2 workers, 2 tiny iterations")
     a = ap.parse_args(argv)
+    if a.workers * a.envs_per_worker > a.max_engines and not a.smoke:
+        ap.error(f"{a.workers} workers x {a.envs_per_worker} battles = {a.workers * a.envs_per_worker} backend processes, "
+                 f"more than --max-engines {a.max_engines}")
     if a.smoke:
         a.workers, a.steps, a.iterations, a.minibatch, a.eval_every, a.eval_games, a.snapshot_every = 2, 64, 2, 64, 2, 2, 1
         a.envs_per_worker = min(a.envs_per_worker, 4)
