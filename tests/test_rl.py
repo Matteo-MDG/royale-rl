@@ -43,6 +43,11 @@ class FakeBattle:
         self.played = [[], []]
         self.units = list(self.towers) + [Unit(5000010, 0, "Knight", 9000, 8000, 600, 600),
                                           Unit(5000011, 1, "Minion", 4000, 20000, 100, 100, air=True)]
+        # drop zones as the backend reports them: the own half for troops, anywhere for a spell
+        own = np.zeros((H, W), bool)
+        own[:15] = True
+        self.zones = [[np.ones((H, W), bool) if CARDS.placement(c) == "spell" else own.copy() for c in hand]
+                      for _ in (0, 1)]
 
     def crowns(self):
         return [0, 0]
@@ -78,24 +83,23 @@ class Encoding(unittest.TestCase):
         self.assertEqual(g0[3, 16:].sum(), 0)
 
     def test_mask(self):
+        # the tiles come from the backend's drop check (EngineBattle.zones; see WithBackend.test_drop_zones)
         b, enc = FakeBattle(elixir=3.0), Encoder(CARDS)
         m = enc.action_mask(b, 0)
         self.assertEqual(m.shape, (N_ACTIONS,))
         self.assertTrue(m[:ABILITY].all() and ABILITY == len(WAITS))     # the waits: always
         self.assertFalse(m[ABILITY])
         knight = tile_mask(m, 0).reshape(H, W)
-        self.assertTrue(knight[9].all() and not knight[20].any())       # own half only
-        self.assertEqual(np.flatnonzero(knight[0]).tolist(), list(range(6, 12)))   # the 6 tiles behind the king
-        self.assertFalse(knight[1:5, 7:11].any())                         # the king tower's tiles
-        self.assertFalse(knight[5:8, 2:5].any() or knight[5:8, 13:16].any())   # princess towers standing
-        self.assertTrue(knight[15, 2:4].all() and not knight[15, 5:13].any())  # bridge ends, not the river
+        self.assertTrue((knight == b.zones[0][0]).all())                  # exactly the zone
         # a tile that is allowed is allowed with every delay, one that isn't with none
         plays = m[PLAY_BASE:].reshape(4, CELLS, N_DELAYS)
         self.assertTrue((plays == plays[:, :, :1]).all())
         self.assertTrue(m[play_action(0, 9, 9, N_DELAYS - 1)] and not m[play_action(0, 9, 20, 3)])
         self.assertFalse(tile_mask(m, 1).any())                           # Fireball unaffordable at 3
         b.players[0].elixir = 10.0
-        self.assertTrue(tile_mask(enc.action_mask(b, 0), 1).all())        # a spell goes anywhere
+        self.assertTrue(tile_mask(enc.action_mask(b, 0), 1).all())        # its zone: anywhere
+        b.zones[0][2] = None                                              # no zone reported: not offered
+        self.assertFalse(tile_mask(enc.action_mask(b, 0), 2).any())
 
     def test_decode_round_trip(self):
         enc = Encoder(CARDS)
@@ -289,6 +293,73 @@ class WithBackend(unittest.TestCase):
             self.assertGreater(sum(len(p) for p in b.played), 20)
             self.assertEqual(b.refused, [])
             env.close()
+
+    def test_drop_zones(self):
+        """The game's own drop check (what the mask offers) against what a player sees."""
+        from rl.engine import EngineBattle
+        enc = Encoder(CARDS)
+        b = None
+        try:
+            z = {}
+            for card in ("HogRider", "Cannon", "Tesla", "Log"):   # a deck of one card: it is in hand
+                b = EngineBattle([card] * 8, [card] * 8, seed=3, zones=enc.corner_cards(), reuse=b)
+                b.advance(100)
+                z[card] = (b.zones[0][0], b.zones[1][0])
+            for team in (0, 1):                                   # each in its own view: the same
+                hog, cannon, tesla, log = (z[c][team] for c in ("HogRider", "Cannon", "Tesla", "Log"))
+                self.assertEqual(np.flatnonzero(hog[14]).tolist(), list(range(1, 17)))   # up to the front row
+                self.assertFalse(hog[15:].any())                                         # no bridge, no river
+                self.assertEqual(np.flatnonzero(hog[0]).tolist(), list(range(6, 12)))    # behind the king
+                self.assertFalse(hog[1:5, 7:11].any() or hog[5:8, 2:5].any() or hog[5:8, 13:16].any())  # towers
+                # a 3x3 building's whole footprint must fit
+                self.assertTrue(cannon[3, 1:6].all() and cannon[9, 1:17].all() and cannon[13, 2:16].all())
+                self.assertFalse(cannon[1].any() or cannon[4].any() or cannon[14].any() or cannon[:, 0].any())
+                self.assertTrue(tesla[14, 2:17].all() and tesla[4, 1:7].all() and not tesla[15:].any())
+                self.assertTrue(log[:15].all() and not log[15:].any())                   # the Log: own half
+            # nothing goes on a building already on the board
+            for seed in range(3, 40):
+                b = EngineBattle(["Cannon"] * 4 + ["HogRider"] * 4, ["Knight"] * 8, seed=seed,
+                                 zones=enc.corner_cards(), reuse=b)
+                b.advance(100)
+                if {"Cannon", "HogRider"} <= set(b.players[0].hand):
+                    break
+            b._send(["elixir 1"])
+            b.advance(1)
+            self.assertTrue(b.play(0, b.players[0].hand.index("Cannon"), 9500, 10500))
+            b.advance(40)
+            hog = b.zones[0][b.players[0].hand.index("HogRider")]
+            self.assertFalse(hog[9:12, 8:11].any())
+            self.assertTrue(hog[12, 8:11].all() and hog[8, 8:11].all())
+        finally:
+            if b is not None:
+                b.close()
+
+    def test_drop_zones_pocket(self):
+        """An enemy princess tower down opens that side: a bridge tile and four rows."""
+        from rl.engine import EngineBattle
+        enc = Encoder(CARDS)
+        deck = ["Rocket"] * 5 + ["HogRider", "Cannon", "Tesla"]        # only Rockets are played
+        b = EngineBattle(deck, deck, seed=3, zones=enc.corner_cards())
+        try:
+            b._send(["elixir 1"])
+            b.advance(100)
+            tw = b.towers[4]                                       # the enemy's left princess tower
+            for _ in range(600):
+                if tw.hp <= 0 or b.over:
+                    break
+                s = b.players[0].hand.index("Rocket") if "Rocket" in b.players[0].hand else -1
+                if s >= 0 and b.slot_ready(0, s):
+                    b.play(0, s, tw.x, tw.y)
+                b.advance(3)
+            self.assertEqual(tw.hp, 0)
+            self.assertTrue(all(t.hp > 0 for t in b.towers if t is not tw))
+            z = {c: b.zones[0][s] for s, c in enumerate(b.players[0].hand)}
+            hog, cannon = z["HogRider"], z["Cannon"]
+            self.assertTrue(hog[15:17, 3].all() and hog[18:21, :9].all() and hog[17, 1:9].all())
+            self.assertFalse(hog[21:].any() or hog[15:, 9:].any())    # four rows, that side only
+            self.assertTrue(cannon[18:20, 2:8].all() and not cannon[20:].any() and not cannon[15:, 9:].any())
+        finally:
+            b.close()
 
     def test_deterministic(self):
         from rl.agents import HeuristicAgent

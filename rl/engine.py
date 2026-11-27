@@ -11,12 +11,18 @@ Protocol (stdin, one command per line; stdout answers):
                                          a waiting player (Wt = 1); Et: mana at which one of t's
                                          cards becomes affordable (see rl/env.py _woken)
   at T play TEAM CARD X Y                play CARD from TEAM's hand at (X, Y) on tick T
+  zones 1 NAME,NAME...                   after each run, also print where each hand card may be
+                                         dropped (the game's own check; NAMEs: cards dropped on a
+                                         tile corner)
   end                                    quit
 State lines printed after each run:
   T tick ...
   P team mana M hand c0 c1 c2 c3 idx i0..i3 q q0.. cost k0..k3
   F id air building clock load
   O id team name x y hp max_hp state _ _ _ target
+  Z team slot HEX                        (with zones) bit r*18+c: a drop on the tile at row r,
+                                         column c of the player's own view stays where it was aimed
+                                         ('-': no card)
 Each play prints "# cmd validate V ..." (0: taken; otherwise refused, e.g. a tile nothing can go
 on) and then "# play TEAM CARD -> slot S". "# over T" marks the end of the battle.
 """
@@ -33,6 +39,23 @@ LOCAL_CFG = Path(__file__).resolve().parent / "backend_local.json"
 MIRROR = "Mirror"          # plays as a copy of its player's last card (one level up, one elixir more)
 ARENA_W, ARENA_H = 18000, 32000
 TOWER_IDS = 6          # the first six character objects are the crown towers (king, princess, princess)
+
+
+_ZONE_CACHE: dict = {}
+
+
+def _zone_grid(hexbits: str):
+    """A "Z" line's tiles: bit r*18+c, little-endian within each byte -> (32, 18) bool array."""
+    g = _ZONE_CACHE.get(hexbits)
+    if g is None:
+        import numpy as np
+        g = np.unpackbits(np.frombuffer(bytes.fromhex(hexbits), np.uint8), bitorder="little")[:32 * 18]
+        g = g.reshape(32, 18).astype(bool)
+        g.setflags(write=False)
+        if len(_ZONE_CACHE) > 4096:
+            _ZONE_CACHE.clear()
+        _ZONE_CACHE[hexbits] = g
+    return g
 
 
 def backend_cmd() -> list[str]:
@@ -71,6 +94,9 @@ class Player:
     cost: list[int] = field(default_factory=list)
     idx: list[int] = field(default_factory=list)
     queue: list[int] = field(default_factory=list)
+    # whole elixir the game lets this player spend now (the play command's check: the bar, less
+    # plays on their way and what recent plays hold back); None from a backend that doesn't say
+    spend: int | None = None
 
 
 class EngineBattle:
@@ -81,8 +107,12 @@ class EngineBattle:
     BATTLES_PER_PROCESS = 50
 
     def __init__(self, deck0: list[str], deck1: list[str], seed: int = 1, level: int | None = None,
-                 cmd: list[str] | None = None, max_ticks: int = 12000, reuse: "EngineBattle | None" = None):
-        """reuse: a finished (or abandoned) battle whose backend process plays this one."""
+                 cmd: list[str] | None = None, max_ticks: int = 12000, reuse: "EngineBattle | None" = None,
+                 zones: tuple[str, ...] | None = None):
+        """reuse: a finished (or abandoned) battle whose backend process plays this one.
+        zones: ask the backend where each hand card may be played (the game's own drop check),
+        after every step: self.zones[team][slot]. The names are the cards dropped on a tile's
+        corner (2x2 buildings) rather than its centre."""
         self.decks = (list(deck0), list(deck1))
         self.max_ticks = max_ticks
         broken = reuse is not None and reuse.crashed
@@ -115,10 +145,12 @@ class EngineBattle:
         self.refused: list[tuple] = []        # (tick, team, card, code): plays the backend refused at once
         # plays sent but not landed yet: the hand keeps the card and the elixir isn't spent until
         # the play goes through, so a pending slot and its cost count as used already
-        self.pending: list[list[tuple]] = [[], []]     # (slot, card, cost, until tick)
+        # (slot, card, cost, until tick[, "reserved" for a scheduled play not sent yet])
+        self.pending: list[list[tuple]] = [[], []]
         # plays the backend took: their cost is held back from the elixir a player can spend for
         # HOLD_TICKS after the play, on top of the bar dropping when the card lands
         self.holds: list[list[tuple]] = [[], []]       # (tick sent, cost, slot)
+        self.unread: list[list[int]] = [[], []]        # costs of plays sent since the last state read
         # where each play was sent: a spell flying from the king lands there (its target)
         self.sent: list[list[tuple]] = [[], []]        # (tick, card, x, y)
         self.fx_target: dict[int, tuple[int, int]] = {}
@@ -127,7 +159,12 @@ class EngineBattle:
         self.dig_target: dict[int, tuple[int, int]] = {}
         # cards that left each hand (were played), as both players see it: (tick, card, cost)
         self.played: list[list[tuple]] = [[], []]
+        # where each hand card may be dropped, by the game's own check (with zones=...): per team
+        # and slot a (32, 18) bool array in the player's own view (row 0 = its back row), or None
+        self.zones: list[list] | None = [[None] * 4, [None] * 4] if zones is not None else None
         lines = (["reset"] if reset else []) + [f"seed {int(seed)}", "elixir 0"]
+        if zones is not None:
+            lines.append("zones 1 " + (",".join(c.replace(" ", "+") for c in zones) or "-"))
         if level is not None:
             lines.append(f"level {int(level)}")
         for t in (0, 1):
@@ -146,6 +183,7 @@ class EngineBattle:
             self.over = self.crashed = True
 
     def _read(self):
+        self.unread = [[], []]                  # the run being read took the plays sent before it
         units, flags, validate, effects = [], {}, None, []
         before, t_before = {u.id: (u.x, u.y) for u in self.units}, self.tick
         fx_before = {e[0]: (e[4], e[5]) for e in self.effects}
@@ -186,6 +224,11 @@ class EngineBattle:
                 e = p.index("cost") if "cost" in p else len(p)
                 pl.queue = [int(v) for v in p[k + 1:e]]
                 pl.cost = [int(v) for v in p[e + 1:e + 5]] if e < len(p) else [0] * 4
+                pl.spend = int(p[p.index("spend") + 1]) if "spend" in p else None
+            elif p[0] == "Z":
+                if getattr(self, "zones", None) is not None:
+                    t, s = int(p[1]), int(p[2])
+                    self.zones[t][s] = None if p[3] == "-" else _zone_grid(p[3])
             elif p[0] == "F":
                 f = [int(v) for v in p[1:]] + [-1, -1]
                 flags[f[0]] = (f[1] != 0, f[2] != 0, f[3], f[4])
@@ -273,15 +316,26 @@ class EngineBattle:
         return last[-1] if last else None
 
     def free_elixir(self, team: int) -> float:
-        """Elixir the backend lets this player spend now: the bar, minus plays on their way (the
-        bar drops when they land), minus the plays of the last HOLD_TICKS (held back on top)."""
+        """Elixir the backend lets this player spend now. From the game itself when the backend
+        reports it (Player.spend: the play command's own check), less plays sent since; otherwise
+        the measured model: the bar, minus plays on their way (the bar drops when they land), minus
+        the plays of the last HOLD_TICKS (held back on top)."""
         self._prune(team)
         self.holds[team] = [h for h in self.holds[team] if self.tick - h[0] < self.HOLD_TICKS]
+        spend = self.players[team].spend
+        if spend is not None:
+            # plays not sent yet (a scheduled play holding its elixir: pending entries marked
+            # "reserved") are only known here
+            reserved = sum(p[2] for p in self.pending[team] if len(p) > 4)
+            return spend - sum(self.unread[team]) - reserved
         return (self.players[team].elixir - sum(p[2] for p in self.pending[team])
                 - sum(h[1] for h in self.holds[team]))
 
     def hold_expiries(self, team: int) -> list[int]:
-        """Ticks at which held-back elixir of `team` becomes spendable again."""
+        """Ticks at which held-back elixir of `team` becomes spendable again (with the game's own
+        figure the backend wakes a waiting player itself when a card becomes affordable)."""
+        if self.players[team].spend is not None:
+            return []
         return [h[0] + self.HOLD_TICKS for h in self.holds[team] if h[0] + self.HOLD_TICKS > self.tick]
 
     def slot_ready(self, team: int, slot: int) -> bool:
@@ -307,6 +361,7 @@ class EngineBattle:
         real = self.mirrored(team) if card == MIRROR else card
         self.sent[team] = [e for e in self.sent[team] if self.tick - e[0] < 60] +             [(self.tick, real, min(max(int(x), 0), ARENA_W - 1), min(max(int(y), 0), ARENA_H - 1), card == MIRROR)]
         self.holds[team].append((self.tick, cost, slot))
+        self.unread[team].append(cost)
         x = min(max(int(x), 0), ARENA_W - 1)
         y = min(max(int(y), 0), ARENA_H - 1)
         self._send([f"at {self.tick} play {team} {pl.hand[slot].replace(' ', '+')} {x} {y}"])

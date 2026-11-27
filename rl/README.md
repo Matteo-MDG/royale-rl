@@ -65,24 +65,24 @@
   plays are taken (tick 90; earlier plays are dropped, so the mask doesn't offer them).
   `wake_on_events=False` turns that off. Each player has its own next decision tick; a step runs
   to the earliest one and `info["acting"]` says who decides.
-  `action_masks()` marks the legal ones, as the backend checks them (measured, and tested:
-  masked plays are never refused):
-  * **Where** (`placement.json`): troops on the own half except under the king tower and the two
-    river-bank corners, the back row behind the king, and the bridge ends; with an enemy princess
-    tower down, that side's pocket (the bridge, then five rows past the river). Buildings: the
-    own-half tiles without the back row and bridges. Spells anywhere. Miner and Goblin Drill
-    anywhere the backend doesn't refuse. Tesla and Goblin Drill land on a tile corner (played at
-    a tile's centre they end up on a different corner for the two sides), so they are played at
-    the tile's lower-left corner in the player's view, the same for both sides, and need all four
-    tiles there. Plays snap to tile centres (anything from 11.5 to 12.49 lands at 11.5), so the
-    back row has exactly the 7 spots behind the king. Tiles where the backend would only move the card
-    elsewhere (a troop asked for on the enemy side lands on the own front row) are left out.
-    The top player's map is its own: the king's tiles are one row further up in its view.
-  * **Elixir**: a play's cost counts as spent from the moment it is sent (the bar drops ~21 ticks
-    later, when it lands) and is held back once more for 62 ticks after it was sent, as the
-    backend does; a refused play (`EngineBattle.refused`) frees its card at once.
-  * **Mirror** plays as its player's last card (one more elixir): that card's tiles, corner
-    placement and travel; it isn't offered before a card has been played.
+  `action_masks()` marks the legal ones by the game's own checks, which the backend runs
+  (tested: masked plays are never refused):
+  * **Where** (`EngineBattle.zones`, the backend's "zones" command): for every card in hand and
+    every tile, the game's drop check (the one the client uses to put a dragged card's ghost on
+    the spot the play will use, or mark it invalid) and the server's position check. A
+    tile is offered when the drop stays where it was aimed. That is every card's rules as the game
+    has them: troops on the own half up to the front row, the 6 back-row tiles behind the king,
+    nothing on a tower's or a building's tiles, a 3x3 building only where its whole footprint fits,
+    with an enemy princess tower down that side's bridge tile and four rows past the river, the
+    Log on its own half, Miner and Goblin Drill anywhere off the water and the towers, other
+    spells anywhere. Tesla and Goblin Drill (2x2) are dropped on a tile's lower-left corner in the
+    player's view. `tests/test_rl.py` (test_drop_zones*) pins these down.
+  * **Elixir**: the game's own figure (`Player.spend`, what the play command checks a card's cost
+    against: the bar, less plays on their way and what the last plays hold back for ~3 s), less
+    plays sent since and plays scheduled for later; the backend wakes a waiting player when one of
+    its cards becomes affordable by it. A refused play (`EngineBattle.refused`) frees its card at once.
+  * **Mirror** plays as its player's last card (one more elixir): the game's check covers its
+    tiles; it isn't offered before a card has been played.
   * **When**: not before tick 90, and not once the backend stops taking plays: a king tower
     down, after tick 3600 with unequal crowns, or after tick 6000 (the end of overtime; the
     tiebreak follows).

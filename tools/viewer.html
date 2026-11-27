@@ -166,7 +166,10 @@ function board() {
 let NAMES = {};
 let CARDS = new Set();          // the card names themselves (NAMES also has single units of a card)
 let RADIUS = {};                // effect / projectile name -> radius in tiles (the game's data)
-fetch("/names").then(r => r.json()).then(n => { NAMES = n.names; CARDS = new Set(n.cards); RADIUS = n.radius || {}; lastShown = -1; }).catch(() => {});
+let SIZE = {radius: {}, tiles: {}};   // unit name -> collision radius / building footprint in tiles (the game's data)
+fetch("/names").then(r => r.json()).then(n => {
+  NAMES = n.names; CARDS = new Set(n.cards); RADIUS = n.radius || {}; SIZE = n.size || SIZE; lastShown = -1;
+}).catch(() => {});
 function nameOf(n) {
   if (!n) return n;
   if (NAMES[n]) return NAMES[n];
@@ -218,11 +221,14 @@ function draw(F, N, frac, Pv) {
       half = (Math.abs(x - 9000) < 600 ? 2 : 1.5) * S;
       ctx.fillStyle = col; ctx.fillRect(X - half, Y - half, 2 * half, 2 * half);
       ctx.strokeStyle = ink; ctx.lineWidth = 1.5; ctx.strokeRect(X - half, Y - half, 2 * half, 2 * half);
-    } else if (bld) {
-      half = 0.9 * S;
+    } else if (bld && SIZE.tiles[name]) {
+      half = SIZE.tiles[name] / 2 * S;                        // its real footprint (Tesla 2x2, Cannon 3x3...)
       ctx.fillStyle = col; ctx.fillRect(X - half, Y - half, 2 * half, 2 * half);
+      ctx.strokeStyle = ink; ctx.lineWidth = 1; ctx.strokeRect(X - half, Y - half, 2 * half, 2 * half);
     } else {
-      half = (air ? 0.42 : 0.38) * S;
+      // its real collision radius (a Knight 0.5 tiles, a Golem 0.75); a bit smaller than touching
+      // so a crowd stays readable, and never a speck
+      half = Math.max(3, (SIZE.radius[name] || (bld ? 0.45 : air ? 0.5 : 0.45)) * 0.9 * S);
       if (air) { ctx.fillStyle = "rgba(0,0,0,.22)"; ctx.beginPath(); ctx.ellipse(X + 3, Y + 6, half, half * 0.5, 0, 0, 7); ctx.fill(); }
       ctx.fillStyle = col; ctx.beginPath(); ctx.arc(X, Y, half, 0, 7); ctx.fill();
       ctx.strokeStyle = air ? "#fff" : ink; ctx.lineWidth = air ? 2 : 1; ctx.stroke();

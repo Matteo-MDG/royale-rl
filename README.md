@@ -34,10 +34,12 @@ fly and troops dig.
   told when these are played and again when they hit or surface.
 * **Decides:** to wait 1, 2, 3, 5, 10, 20 or 40 ticks (cut short when something happens: a
   card played, an enemy crossing, tower damage, a card becoming affordable...), or to play one
-  of its 4 cards on a tile, now or in 1, 2, 3 or 5 ticks (so a play can be timed to the tick). Only plays the game allows are offered: troops on its own half
-  (not on its towers), the bridge ends and the 6 tiles behind the king, plus the pocket once an
-  enemy princess tower falls; buildings on its own half; spells anywhere; Miner and Goblin Drill
-  wherever the game takes them; and only with the elixir left after plays still on their way.
+  of its 4 cards on a tile, now or in 1, 2, 3 or 5 ticks (so a play can be timed to the tick). Only plays the game allows are offered, by the game's own
+  checks run in the battle backend: a tile is offered when the game's drop check (the one the
+  client uses to place a card's ghost) leaves the drop where it was aimed, which covers every
+  card's rules (own half up to the front row, towers, buildings already down, a building's whole
+  footprint, the pocket once a princess tower falls, the Log on its own half, Miner anywhere), and
+  a card only when the game's own elixir check says it can be paid for.
 
 ## Layout
 

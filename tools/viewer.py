@@ -43,6 +43,8 @@ PAGE = Path(__file__).resolve().parent / "viewer.html"
 NAMES = display_names(CardTable())
 CARD_KEYS = CardTable().playable_cards()
 RADIUS = json.loads((Path(__file__).resolve().parent / "effect_radius.json").read_text(encoding="utf-8"))["radius"]
+SIZE = json.loads((Path(__file__).resolve().parent / "unit_size.json").read_text(encoding="utf-8"))
+SIZE.pop("about", None)
 
 
 def off_board() -> list:
@@ -233,7 +235,7 @@ def make_handler(rec: Recorder, a):
             elif u.path == "/layout":
                 self._send(json.dumps({"off": OFF_BOARD}).encode(), "application/json")
             elif u.path == "/names":
-                self._send(json.dumps({"names": NAMES, "cards": CARD_KEYS, "radius": RADIUS}).encode(), "application/json")
+                self._send(json.dumps({"names": NAMES, "cards": CARD_KEYS, "radius": RADIUS, "size": SIZE}).encode(), "application/json")
             elif u.path == "/index":
                 self._send(json.dumps(rec.index()).encode(), "application/json")
             elif u.path == "/frames":

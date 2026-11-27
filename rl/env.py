@@ -135,26 +135,32 @@ PRINCESS_ROWS = slice(5, 8)                  # the princess towers, 3x3 (columns
 
 def _placement_maps(team: int) -> dict:
     """The measured placement maps of a team as (H, W) bool arrays in its own view: troop /
-    building / pocket ('#' tiles: the unit lands there) and taken (not refused)."""
+    building / pocket ('#' tiles: the unit lands there) and taken (not refused). Only the viewer
+    still reads these (to draw the board's edges); the action mask uses the game's own drop check
+    (Encoder.action_mask, EngineBattle.zones)."""
     if team not in _PLACEMENT:
         doc = json.loads(PLACEMENT_FILE.read_text(encoding="utf-8"))[f"team{team}"]
         troop = np.array([list(row) for row in doc["troop"][::-1]])        # stored back row last
         # the game's own tiles on top of what the backend takes (it is more lenient: it snaps a
         # play to a tile centre and accepts one more spot in the back row, and plays on the
         # tower tiles, pushing the troop out): the 6 back-row tiles behind the king, nothing on
-        # the king tower's 4x4 tiles (the princess towers' 3x3: see placement())
+        # the king tower's 4x4 tiles (the princess towers' 3x3: see placement()), and nothing past
+        # the front row: the backend also takes the first bridge tile, the game doesn't show it
         own = troop == "#"
         own[0] &= BACK_ROW
         own[KING_TILES] = False
+        bridge = own[15].copy()
+        own[15:] = False
         # buildings: the same own-half tiles, but not the back row or the bridges (the backend
         # moves them off those; the measured building map is noisy from buildings left standing)
         building = own.copy()
         building[0] = False
         building[15:] = False
-        # a fallen enemy princess tower opens its side: the bridge's second row and the five rows
-        # past the river, not the river-bank corners (the measured pocket map, cleaned the same way)
+        # a fallen enemy princess tower opens its side: the bridge and the five rows past the
+        # river, not the river-bank corners (the measured pocket map, cleaned the same way)
         pocket = np.zeros((H, W), bool)
-        pocket[16] = own[15]
+        pocket[15] = bridge
+        pocket[16] = bridge
         pocket[17:22] = True
         pocket[17] &= troop[17] != "."
         _PLACEMENT[team] = {"troop": own, "building": building, "pocket": pocket, "taken": troop != "."}
@@ -310,39 +316,6 @@ class Encoder:
         row, col = divmod(cell, W)
         return slot, col * TILE + TILE // 2, self.view_y(team, row * TILE + TILE // 2), DELAYS[d]
 
-    def placement(self, b: EngineBattle, team: int, kind: str) -> np.ndarray:
-        """(H, W) tiles a card may go on, in the player's view, from the maps measured on the
-        backend (rl/placement.json, tools/probe_placement.py): only tiles where the unit lands
-        where it was asked (the backend moves other plays, e.g. a troop on the enemy side to the
-        own front row, so those tiles would only repeat another action).
-          spell     anywhere
-          troop     own half (not under the king, not the river corners), the back row behind
-                    the king, the bridge ends; with an enemy princess tower down, that side's
-                    pocket (the bridge, then five rows into the enemy half)
-          building  the same own-half tiles where it fits, no bridge or back row; the pocket's
-                    rows past the river
-          anywhere  troops / buildings that can go on the enemy side (Miner, Goblin Drill):
-                    every tile the backend doesn't refuse"""
-        if kind == "spell":
-            return np.ones((H, W), bool)
-        maps = _placement_maps(team)
-        if kind == "anywhere":
-            return maps["taken"].copy()
-        m = (maps["building"] if kind == "building" else maps["troop"]).copy()
-        mine = b.towers[3 * team:3 * team + 3]
-        for tw in mine[1:]:                     # a princess tower's tiles, while it stands
-            if tw.hp > 0:
-                m[PRINCESS_ROWS, slice(2, 5) if tw.x < ARENA_W // 2 else slice(13, 16)] = False
-        enemy = b.towers[3 * (1 - team):3 * (1 - team) + 3]
-        for tw in enemy[1:]:
-            if tw.hp <= 0:
-                cols = slice(0, W // 2) if tw.x < ARENA_W // 2 else slice(W // 2, W)
-                pocket = maps["pocket"].copy()
-                if kind == "building":
-                    pocket[:17] = False             # not on the river or the bridges
-                m[:, cols] |= pocket[:, cols]
-        return m
-
     @staticmethod
     def decided(b: EngineBattle) -> bool:
         """No more plays are taken and the battle is only winding down (it ends 70-200 ticks
@@ -356,28 +329,33 @@ class Encoder:
         c = b.crowns()
         return b.tick > REGULATION_TICKS and c[0] != c[1]
 
+    def corner_cards(self) -> tuple[str, ...]:
+        """Cards dropped on a tile's lower-left corner (2x2 buildings: see _apply)."""
+        return tuple(c for c in self.cards.playable_cards() if self.cards.anchor(c) == "corner")
+
     def action_mask(self, b: EngineBattle, team: int) -> np.ndarray:
-        """A card that can be played now on a tile can be played there with any delay."""
+        """Where each card may go is the game's own drop check, run by the backend for the hand
+        it holds (EngineBattle.zones: the client's drag check, which moves a card's ghost to the
+        spot the play would use, and the server's position check): a tile is offered
+        when a drop there stays where it was aimed. That covers every card's rules: the own half up
+        to the front row, the towers' tiles, buildings already on the board, a building's whole
+        footprint, the pocket once a princess tower falls, cards that go anywhere. A card that can
+        be played now on a tile can be played there with any delay."""
         mask = np.zeros(N_ACTIONS, bool)
         mask[:ABILITY] = True                   # the waits
         if b.over or self.decided(b):
             return mask
+        zones = b.zones
         plays = mask[PLAY_BASE:].reshape(N_SLOTS, CELLS, N_DELAYS)      # a view into mask
         pl = b.players[team]
         for s, c in enumerate(pl.hand[:4]):
             if not b.slot_ready(team, s):
                 continue
-            if c == MIRROR:                     # plays as the player's last card: its rules
-                c = b.mirrored(team)
-                if c is None:
-                    continue                    # nothing to copy yet
-            p = self.placement(b, team, self.cards.placement(c))
-            if self.cards.anchor(c) == "corner":
-                # played at the tile's lower-left corner (see _apply): all four tiles that meet there
-                q = np.zeros_like(p)
-                q[1:, 1:] = p[1:, 1:] & p[:-1, 1:] & p[1:, :-1] & p[:-1, :-1]
-                p = q
-            plays[s] = p.reshape(-1)[:, None]
+            if c == MIRROR and b.mirrored(team) is None:
+                continue                        # nothing to copy yet
+            p = zones[team][s]
+            if p is not None:
+                plays[s] = p.reshape(-1)[:, None]
         return mask
 
 
@@ -523,7 +501,10 @@ class _Base:
         # shuffle is part of setting the match up, as in the game
         order = [self.rng.sample(list(d.cards), len(d.cards)) for d in decks]
         self.battle = EngineBattle(order[0], order[1], seed=self.rng.randrange(1, 2 ** 31), level=self.level,
-                                   max_ticks=self.max_ticks, reuse=old)
+                                   max_ticks=self.max_ticks, reuse=old, zones=self.enc.corner_cards())
+        if not self.battle.crashed and all(z is None for t in (0, 1) for z in self.battle.zones[t]):
+            self.battle.close()
+            raise RuntimeError("the battle backend reports no drop zones: rebuild it (tools/parity/host/build.sh)")
         self._last = self._score()
         self.busy = [self.battle.tick, self.battle.tick]     # each player's next decision tick
         # plays scheduled for later, per player: (tick to go out, slot, card, cost, x, y, action now)
@@ -558,7 +539,7 @@ class _Base:
                 cost = pl.cost[slot] if slot < len(pl.cost) else 0
                 now = int(action) - (int(action) - PLAY_BASE) % N_DELAYS   # the same play with delay 0
                 self.scheduled[team].append((b.tick + delay, slot, pl.hand[slot], cost, x, y, now))
-                b.pending[team].append((slot, pl.hand[slot], cost, b.tick + delay + 1))
+                b.pending[team].append((slot, pl.hand[slot], cost, b.tick + delay + 1, "reserved"))
             wait = 1                           # free to follow up (or wait) on the next tick
         self.busy[team] = b.tick + max(1, wait)
 
@@ -592,7 +573,7 @@ class _Base:
                     if b.tick - tick >= LATE_TICKS:
                         self.dropped[team] += 1
                     else:                           # not affordable yet: hold the slot, try next tick
-                        b.pending[team].append((slot, card, cost, b.tick + 2))
+                        b.pending[team].append((slot, card, cost, b.tick + 2, "reserved"))
                         keep.append(e)
                         overdue = True
                 elif self._mask(team)[now] and self._play_now(team, slot, x, y):
