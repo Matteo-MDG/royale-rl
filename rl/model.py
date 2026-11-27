@@ -4,7 +4,16 @@
   units (64 x [embedding + UNIT_F features]) -> per-unit MLP -> mean+max pool
   hand (5 card ids), opp (8 card ids seen from the opponent) -> embeddings
   scalars
-  -> trunk -> policy logits (N_ACTIONS, masked) and a value.
+  -> trunk -> value, and a factorised policy:
+       type: wait for an event / ability / each timed wait / resume / play hand slot 0..3
+       tile: for each hand slot, a map over the 32x18 board (per-cell features from the first
+             conv layer plus the trunk, scored against a query made from that slot's card)
+
+The two heads are composed into the flat action space of the env (N_ACTIONS logits):
+  logit(play slot s on tile c) = type[s] + log_softmax over the legal tiles of s (tile[s])[c]
+so a softmax over the legal flat actions is exactly P(type) * P(tile | slot). Sampling,
+log-probabilities, entropy and masking then work on the flat logits as before; the mask has
+to be passed to forward() so the tile distribution is normalised over the legal tiles.
 
 Deliberately small so it trains on CPU; swap in something bigger once things work.
 """
@@ -13,17 +22,21 @@ from __future__ import annotations
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as Fn
 
-from .env import GRID_C, MAX_UNITS, N_ACTIONS, N_SCALARS, UNIT_F
+from .env import CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, UNIT_F, W, WAIT_BASE
 
 OBS_KEYS = ("grid", "units", "unit_ids", "hand", "opp", "scalars")
+N_OTHER = 2 + (N_ACTIONS - WAIT_BASE)     # wait-for-event, ability, timed waits, resume
+N_TYPES = N_OTHER + N_SLOTS
+CELL_F = 32
 
 
 class ClashNet(nn.Module):
     def __init__(self, n_unit_types: int, n_cards: int, width: int = 256):
         super().__init__()
+        self.conv1 = nn.Sequential(nn.Conv2d(GRID_C, 32, 3, padding=1), nn.ReLU())
         self.cnn = nn.Sequential(
-            nn.Conv2d(GRID_C, 32, 3, padding=1), nn.ReLU(),
             nn.Conv2d(32, 64, 3, stride=2, padding=1), nn.ReLU(),
             nn.Conv2d(64, 64, 3, stride=2, padding=1), nn.ReLU(),
             nn.Flatten(), nn.Linear(64 * 8 * 5, width), nn.ReLU())
@@ -32,25 +45,50 @@ class ClashNet(nn.Module):
         self.card_emb = nn.Embedding(n_cards + 1, 16, padding_idx=0)
         self.trunk = nn.Sequential(nn.Linear(width + 128 + 13 * 16 + N_SCALARS, 512), nn.ReLU(),
                                    nn.Linear(512, width), nn.ReLU())
-        self.pi = nn.Linear(width, N_ACTIONS)
         self.v = nn.Linear(width, 1)
-        nn.init.zeros_(self.pi.weight)          # start near-uniform over legal actions ...
-        nn.init.zeros_(self.pi.bias)
-        with torch.no_grad():                   # ... except "wait for an event", which starts at
-            self.pi.bias[0] = 9.0               # ~85% (e^9 / (e^9 + ~1400 legal moves)); otherwise a
-                                                # fresh policy plays a card at every chance
+        # type head
+        self.pi_type = nn.Linear(width, N_TYPES)
+        nn.init.zeros_(self.pi_type.weight)
+        with torch.no_grad():
+            # a fresh policy mostly waits for something to happen (~85%), plays a card about one
+            # decision in ten and rarely picks a timed wait; otherwise it spends elixir as it comes
+            self.pi_type.bias.zero_()
+            self.pi_type.bias[0] = 3.5
+            self.pi_type.bias[2:N_OTHER] = -2.0
+        # tile head
+        self.cell_ctx = nn.Linear(width, 32)
+        self.cell = nn.Sequential(nn.Conv2d(32 + 32, 64, 1), nn.ReLU(), nn.Conv2d(64, CELL_F, 1))
+        self.query = nn.Linear(width + 16, CELL_F)
+        nn.init.zeros_(self.query.weight)       # tiles start uniform over the legal ones
+        nn.init.zeros_(self.query.bias)
+        self.pi = self.pi_type                  # (kept for code that reads the head)
 
-    def forward(self, obs: dict):
-        g = self.cnn(obs["grid"])
+    def forward(self, obs: dict, mask: torch.Tensor | None = None):
+        """-> (flat logits [B, N_ACTIONS], value [B]). mask: [B, N_ACTIONS] bool legal actions."""
+        f1 = self.conv1(obs["grid"])
+        g = self.cnn(f1)
         e = torch.cat([self.unit_emb(obs["unit_ids"]), obs["units"]], -1)
         u = self.unit_mlp(e)
         present = (obs["unit_ids"] > 0).unsqueeze(-1).float()
         n = present.sum(1).clamp(min=1)
         u_mean = (u * present).sum(1) / n
         u_max = (u * present - (1 - present) * 1e4).max(1).values.clamp(min=0)
-        h = self.card_emb(torch.cat([obs["hand"], obs["opp"]], 1)).flatten(1)
-        x = self.trunk(torch.cat([g, u_mean, u_max, h, obs["scalars"]], -1))
-        return self.pi(x), self.v(x).squeeze(-1)
+        h = self.card_emb(torch.cat([obs["hand"], obs["opp"]], 1))
+        x = self.trunk(torch.cat([g, u_mean, u_max, h.flatten(1), obs["scalars"]], -1))
+        B = x.shape[0]
+
+        t = self.pi_type(x)                                                   # [B, N_TYPES]
+        ctx = self.cell_ctx(x)[:, :, None, None].expand(-1, -1, H, W)
+        cells = self.cell(torch.cat([f1, ctx], 1)).flatten(2)                 # [B, CELL_F, CELLS]
+        q = self.query(torch.cat([x[:, None].expand(-1, N_SLOTS, -1), h[:, :N_SLOTS]], -1))   # [B, 4, CELL_F]
+        tile = torch.einsum("bsf,bfc->bsc", q, cells) / CELL_F ** 0.5         # [B, 4, CELLS]
+        if mask is not None:
+            tm = mask[:, 2:2 + N_SLOTS * CELLS].reshape(B, N_SLOTS, CELLS).to(tile.device)
+            tile = tile.masked_fill(~tm, -1e9)
+        tile = Fn.log_softmax(tile, -1)
+        play = (t[:, N_OTHER:, None] + tile).reshape(B, N_SLOTS * CELLS)
+        logits = torch.cat([t[:, :2], play, t[:, 2:N_OTHER]], 1)
+        return logits, self.v(x).squeeze(-1)
 
 
 def masked_dist(logits: torch.Tensor, mask: torch.Tensor):
@@ -78,8 +116,8 @@ class TorchAgent:
 
     @torch.no_grad()
     def __call__(self, obs, mask, info):
-        logits, _ = self.net(to_torch(obs))
         m = torch.as_tensor(mask).unsqueeze(0)
+        logits, _ = self.net(to_torch(obs), m)
         if self.greedy:
             return int(logits.masked_fill(~m, -1e9).argmax())
         return int(masked_dist(logits, m).sample())

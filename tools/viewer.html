@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Battle Viewer</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --panel: #ffffff; --ink: #1d2330; --muted: #6b7385; --line: #d9dde5;
+    --grass: #9fcf7a; --grass2: #96c770; --river: #6fb6e0; --bridge: #b98b5a;
+    --blue: #2f6fe0; --blue-soft: #bcd3fb; --red: #d8453b; --red-soft: #f6c4bf;
+    --elixir: #b13fd6; --ok: #2e9e5b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #12151b; --panel: #1b2029; --ink: #e6e9ef; --muted: #8e97a8; --line: #2c3340;
+      --grass: #4d7a3c; --grass2: #477236; --river: #2f6f96; --bridge: #7a5a3a;
+      --blue: #5b8ff0; --blue-soft: #2a3d63; --red: #ec6a5f; --red-soft: #5a2c29;
+      --elixir: #c868ea; --ok: #4cc47e;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .wrap { display: flex; gap: 16px; padding: 16px; justify-content: center; align-items: flex-start; flex-wrap: wrap; }
+  .col { display: flex; flex-direction: column; gap: 10px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .player { width: min(100%, 560px); }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .who { font-weight: 600; }
+  .who.t0 { color: var(--blue); } .who.t1 { color: var(--red); }
+  .muted { color: var(--muted); }
+  .bar { position: relative; height: 14px; background: var(--line); border-radius: 7px; overflow: hidden; flex: 1; min-width: 120px; }
+  .bar > i { position: absolute; inset: 0 auto 0 0; background: var(--elixir); }
+  .bar > b { position: absolute; inset: 0; text-align: center; font-size: 11px; line-height: 14px; color: #fff; font-weight: 600; }
+  .hand { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .card { border: 1px solid var(--line); border-radius: 6px; padding: 3px 7px; font-size: 12px; opacity: .55; }
+  .card.ready { opacity: 1; border-color: var(--ok); }
+  .card .c { color: var(--elixir); font-weight: 700; margin-right: 4px; }
+  .card.next { border-style: dashed; }
+  canvas { display: block; max-width: 100%; }
+  .hud { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .clock { font-variant-numeric: tabular-nums; font-size: 20px; font-weight: 700; }
+  .crowns { font-size: 18px; font-weight: 700; }
+  .crowns .t0 { color: var(--blue); } .crowns .t1 { color: var(--red); }
+  .side { width: 260px; max-width: 100%; }
+  button, select { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  .log { font-size: 12px; max-height: 360px; overflow: auto; }
+  .log div { padding: 2px 0; border-bottom: 1px solid var(--line); }
+  .log .t0 { color: var(--blue); } .log .t1 { color: var(--red); }
+  .banner { font-weight: 700; text-align: center; }
+  label { display: flex; align-items: center; gap: 6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="col" id="main">
+    <div class="panel player" id="p1"></div>
+    <div class="panel hud">
+      <span class="crowns"><span class="t0" id="c0">0</span> – <span class="t1" id="c1">0</span></span>
+      <span class="banner" id="status">connecting…</span>
+      <span class="clock" id="clock">3:00</span>
+    </div>
+    <canvas id="cv"></canvas>
+    <input type="range" id="timeline" min="0" max="0" value="0" step="1" aria-label="Timeline">
+    <div class="panel player" id="p0"></div>
+  </div>
+  <div class="col side">
+    <div class="panel col">
+      <div class="row">
+        <button id="pause">Pause</button>
+        <button id="step" title="one tick forward (pauses)">Step</button>
+      </div>
+      <label>Battle <select id="battle" style="flex:1;min-width:0"></select></label>
+      <div class="row">
+        <button id="prevb" title="previous battle">◀ Prev</button>
+        <button id="nextb" title="next battle">Next ▶</button>
+        <button id="newest" title="the newest recorded battle">Newest</button>
+      </div>
+      <label><input type="checkbox" id="follow"> Jump to newest after each battle</label>
+      <label>Playback
+        <select id="speed">
+          <option>0.25</option><option>0.5</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option><option>32</option><option value="pace">training pace</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="names" checked> Unit names</label>
+      <label><input type="checkbox" id="targets" checked> Target lines</label>
+      <label><input type="checkbox" id="fx" checked> Projectiles and spell areas</label>
+      <div class="muted" id="tick"></div>
+      <div class="muted" id="buffer"></div>
+    </div>
+    <div class="panel">
+      <div class="who" style="margin-bottom:4px">Cards played</div>
+      <div class="log" id="log"></div>
+    </div>
+  </div>
+</div>
+<script>
+const W = 18, H = 32, TILE = 1000, TICK_MS = 50, HOLD_MS = 2500;
+// measured on the backend: a battle with a crown lead ends at tick 3681 (end of the 3:00),
+// one still level goes on until tick 6101 (the end of overtime)
+const REG_END = 3681, OT_END = 6101;
+const mmss = ticks => { const r = Math.max(0, Math.ceil(ticks * TICK_MS / 1000)); return `${Math.floor(r / 60)}:${String(r % 60).padStart(2, "0")}`; };
+const $ = id => document.getElementById(id);
+const cv = $("cv"), ctx = cv.getContext("2d");
+let S = 20;
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+let colors = {};
+const readColors = () => { colors = {bg: css("--bg"), blue: css("--blue"), red: css("--red"), ink: css("--ink"), g1: css("--grass"), g2: css("--grass2"), river: css("--river"), bridge: css("--bridge")}; };
+
+// playback state: the recorded frames of one battle, a play head (in frames, fractional)
+const P = {game: null, info: null, frames: [], done: false, total: 0, head: 0, want: 0, speed: __SPEED__, paused: false,
+           endAt: 0, fetching: false};
+
+function size() {
+  const avail = Math.max(300, window.innerHeight - 360);
+  S = Math.max(10, Math.min(24, Math.floor(Math.min(avail / H, (Math.min(window.innerWidth, 560) - 34) / W))));
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = W * S * dpr; cv.height = H * S * dpr;
+  cv.style.width = W * S + "px"; cv.style.height = H * S + "px";
+  $("timeline").style.width = W * S + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  readColors();
+}
+window.addEventListener("resize", size);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", readColors);
+
+// team 0 at the bottom: board y grows upwards
+const px = x => x / TILE * S, py = y => (H - y / TILE) * S;
+
+// tiles at the arena's edge nothing can go on (back-row corners, river-bank corners): drawn as
+// outside the arena, from /layout (arena rows, 0 = the bottom player's back row)
+let EDGES = [];                 // [arena row, left, right]: that row is playable only between left and right
+fetch("/layout").then(r => r.json()).then(d => { EDGES = d.off; }).catch(() => {});
+function board() {
+  ctx.fillStyle = colors.bg;
+  ctx.fillRect(0, 0, W * S, H * S);
+  for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
+    ctx.fillStyle = (r + c) % 2 ? colors.g1 : colors.g2;
+    ctx.fillRect(c * S, r * S, S, S);
+  }
+  ctx.fillStyle = colors.bg;                                 // outside the arena (canvas row = H-1-arena row)
+  for (const [row, left, right] of EDGES) {
+    const y = (H - 1 - row) * S;
+    ctx.fillRect(0, y, left * S, S);
+    ctx.fillRect(right * S, y, (W - right) * S, S);
+  }
+  ctx.fillStyle = colors.river;
+  ctx.fillRect(0, py(17000), W * S, 2 * S);
+  ctx.fillStyle = colors.bridge;
+  for (const c of [2, 13]) ctx.fillRect(c * S, py(17000) - 2, 3 * S, 2 * S + 4);
+}
+
+
+// the names players know (card list), else the internal name split into words
+let NAMES = {};
+fetch("/names").then(r => r.json()).then(n => { NAMES = n; lastShown = -1; }).catch(() => {});
+function nameOf(n) {
+  if (!n) return n;
+  if (NAMES[n]) return NAMES[n];
+  const base = n.replace(/(Projectile|Spell|Bullet|Deploy|Spawn)$/, "");
+  if (base !== n && NAMES[base]) return NAMES[base];
+  return base.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2");
+}
+
+function draw(F, N, frac, Pv) {
+  board();
+  if (!F) return;
+  // positions eased between this tick and the next
+  const nextPos = new Map();
+  if (N && frac > 0) for (const u of N.units) nextPos.set(u[0], u);
+  const pos = u => {
+    const n = nextPos.get(u[0]);
+    return n ? [u[3] + (n[3] - u[3]) * frac, u[4] + (n[4] - u[4]) * frac] : [u[3], u[4]];
+  };
+  const byId = new Map(F.units.map(u => [u[0], u]));
+  const {blue, red, ink} = colors;
+  if ($("targets").checked) {
+    ctx.lineWidth = 1; ctx.globalAlpha = 0.55;
+    for (const u of F.units) {
+      if (u[10] !== 2 || u[9]) continue;
+      const t = byId.get(u[11]);
+      if (!t) continue;
+      const [x, y] = pos(u), [tx, ty] = pos(t);
+      ctx.strokeStyle = u[1] ? red : blue;
+      ctx.beginPath(); ctx.moveTo(px(x), py(y)); ctx.lineTo(px(tx), py(ty)); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+  const showNames = $("names").checked && S >= 14;
+  const order = [...F.units].sort((a, b) => (a[7] - b[7]) || (b[4] - a[4]));     // ground first, then air
+  for (const u of order) {
+    const [id, team, name, , , hp, mhp, air, bld, tower, state] = u;
+    const [x, y] = pos(u);
+    const col = team ? red : blue, X = px(x), Y = py(y);
+    ctx.globalAlpha = state === 4 ? 0.45 : 1;
+    let half;
+    if (tower) {
+      half = (Math.abs(x - 9000) < 600 ? 2 : 1.5) * S;
+      ctx.fillStyle = col; ctx.fillRect(X - half, Y - half, 2 * half, 2 * half);
+      ctx.strokeStyle = ink; ctx.lineWidth = 1.5; ctx.strokeRect(X - half, Y - half, 2 * half, 2 * half);
+    } else if (bld) {
+      half = 0.9 * S;
+      ctx.fillStyle = col; ctx.fillRect(X - half, Y - half, 2 * half, 2 * half);
+    } else {
+      half = (air ? 0.42 : 0.38) * S;
+      if (air) { ctx.fillStyle = "rgba(0,0,0,.22)"; ctx.beginPath(); ctx.ellipse(X + 3, Y + 6, half, half * 0.5, 0, 0, 7); ctx.fill(); }
+      ctx.fillStyle = col; ctx.beginPath(); ctx.arc(X, Y, half, 0, 7); ctx.fill();
+      ctx.strokeStyle = air ? "#fff" : ink; ctx.lineWidth = air ? 2 : 1; ctx.stroke();
+    }
+    if (mhp > 0) {
+      const w = Math.max(2 * half, S * 0.9), f = Math.max(0, Math.min(1, hp / mhp));
+      ctx.fillStyle = "rgba(0,0,0,.45)"; ctx.fillRect(X - w / 2, Y - half - 6, w, 4);
+      ctx.fillStyle = f > 0.5 ? "#3fcf6a" : f > 0.25 ? "#f0c330" : "#ef4b3f";
+      ctx.fillRect(X - w / 2, Y - half - 6, w * f, 4);
+    }
+    if (tower) {
+      ctx.fillStyle = "#fff"; ctx.font = `600 ${Math.max(9, S * 0.5)}px system-ui`; ctx.textAlign = "center";
+      ctx.fillText(hp, X, Y + 4);
+    } else if (showNames) {
+      ctx.fillStyle = "#fff"; ctx.strokeStyle = "rgba(0,0,0,.7)"; ctx.lineWidth = 3;
+      ctx.font = `${Math.max(9, S * 0.45)}px system-ui`; ctx.textAlign = "center";
+      const nm = nameOf(name), label = nm.length > 14 ? nm.slice(0, 13) + "…" : nm;
+      ctx.strokeText(label, X, Y + half + 11); ctx.fillText(label, X, Y + half + 11);
+    }
+    ctx.globalAlpha = 1;
+  }
+  if ($("fx").checked && F.fx) drawFx(F, N, frac, Pv);
+}
+
+// projectiles: a bright dot with a short trail along its path; spell areas: a soft ring
+function drawFx(F, N, frac, Pv) {
+  const nxt = new Map((N && N.fx || []).map(e => [e[0], e]));
+  const prv = new Map((Pv && Pv.fx || []).map(e => [e[0], e]));
+  const {blue, red} = colors;
+  for (const e of F.fx) {
+    const [id, kind, team, name] = e;
+    const n = nxt.get(id);
+    const x = n ? e[4] + (n[4] - e[4]) * frac : e[4], y = n ? e[5] + (n[5] - e[5]) * frac : e[5];
+    const X = px(x), Y = py(y), col = team ? red : blue;
+    if (kind === 3) {                                        // an area: explosion, freeze, poison...
+      ctx.globalAlpha = 0.22; ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(X, Y, 1.3 * S, 0, 7); ctx.fill();
+      ctx.globalAlpha = 0.8; ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+      if ($("names").checked && S >= 14) {
+        ctx.fillStyle = "#fff"; ctx.strokeStyle = "rgba(0,0,0,.7)"; ctx.lineWidth = 3; ctx.textAlign = "center";
+        ctx.font = `italic ${Math.max(9, S * 0.42)}px system-ui`;
+        const lb = nameOf(name); ctx.strokeText(lb, X, Y - 1.3 * S - 3); ctx.fillText(lb, X, Y - 1.3 * S - 3);
+      }
+      continue;
+    }
+    const big = /Fireball|Rocket|Log|Barrel|Snowball|Poison|Arrows|Spell/.test(name);
+    const p = prv.get(id);
+    if (p) {                                                 // trail from where it was 3 ticks ago
+      const g = ctx.createLinearGradient(px(p[4]), py(p[5]), X, Y);
+      g.addColorStop(0, "rgba(255,255,255,0)"); g.addColorStop(1, big ? "rgba(255,170,60,.9)" : "rgba(255,240,150,.9)");
+      ctx.strokeStyle = g; ctx.lineWidth = big ? Math.max(6, 0.5 * S) : Math.max(3, 0.22 * S); ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(px(p[4]), py(p[5])); ctx.lineTo(X, Y); ctx.stroke(); ctx.lineCap = "butt";
+    }
+    const r = big ? Math.max(7, 0.5 * S) : Math.max(4, 0.24 * S);
+    ctx.fillStyle = big ? "#ff8a2a" : "#fff3a0";
+    ctx.shadowColor = big ? "#ff6a00" : "#ffe066"; ctx.shadowBlur = big ? 18 : 10;
+    ctx.beginPath(); ctx.arc(X, Y, r, 0, 7); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.stroke();
+  }
+}
+
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+
+// clock, crowns and status: every animation frame (only touching the page when the text changes)
+const setText = (id, s) => { const el = $(id); if (el.textContent !== s) el.textContent = s; };
+function hud(F) {
+  setText("clock", F.tick <= REG_END ? mmss(Math.min(3600, REG_END - F.tick)) : "OT " + mmss(Math.min(2400, OT_END - F.tick)));
+  setText("c0", String(F.crowns[0])); setText("c1", String(F.crowns[1]));
+  let st = "";
+  if (F.over) st = F.winner === null ? "Draw" : (F.winner ? "Top wins" : "Bottom wins");
+  else if (P.paused) st = "paused";
+  else if (!P.done && P.head >= P.frames.length - 1) st = "buffering…";
+  setText("status", `Battle ${P.game + 1}${st ? " · " + st : ""}`);
+  setText("tick", `tick ${F.tick} · ${F.units.length} units`);
+  setText("buffer", `recorded ${P.frames.length} ticks${P.done ? " (finished)" : ""}`);
+}
+
+function panels(F) {
+  for (const t of [0, 1]) {
+    const p = F.players[t], info = P.info || {names: ["?", "?"], decks: ["", ""]};
+    const e = Math.max(0, Math.min(10, p.elixir));
+    const cards = p.hand.map((c, i) => `<span class="card ${p.ready[i] ? "ready" : ""}"><span class="c">${p.cost[i] ?? ""}</span>${esc(nameOf(c))}</span>`).join("");
+    const next = p.next ? `<span class="card next muted">next: ${esc(nameOf(p.next))}</span>` : "";
+    $("p" + t).innerHTML = `<div class="row"><span class="who t${t}">${t ? "Top" : "Bottom"}: ${esc(info.names[t])}</span>
+      <span class="muted">${esc(info.decks[t])} · towers ${(p.towers * 100).toFixed(0)}%</span></div>
+      <div class="row" style="margin-top:6px"><div class="bar"><i id="eb${t}" style="width:${e * 10}%"></i><b id="et${t}">${(Math.floor(e * 100) / 100).toFixed(2)}</b></div></div>
+      <div class="hand">${cards}${next}</div>`;
+  }
+  $("log").innerHTML = [...F.plays].reverse().map(([tk, t, card, cost]) =>
+    `<div class="t${t}">${(tk * TICK_MS / 1000).toFixed(1)}s · ${t ? "Top" : "Bottom"} · ${esc(nameOf(card))} (${cost})</div>`).join("");
+}
+
+// ---- the list of recorded battles
+let games = [];
+const resultText = g => {
+  if (!g.done) return "recording…";
+  const r = g.result || {};
+  return (r.winner === null || r.winner === undefined ? "draw" : r.winner ? "Top wins" : "Bottom wins") +
+         (r.crowns ? ` ${r.crowns[0]}–${r.crowns[1]}` : "");
+};
+async function refreshList() {
+  try { games = (await fetch("/index").then(r => r.json())).games.filter(g => g.frames > 0); } catch (e) { return; }
+  const sel = $("battle"), want = games.map(g => g.id + ":" + g.done).join(",");
+  if (sel.dataset.key !== want) {
+    sel.dataset.key = want;
+    sel.innerHTML = games.map(g => `<option value="${g.id}">${g.id + 1} · ${esc(g.decks[0])} vs ${esc(g.decks[1])} · ${resultText(g)}</option>`).join("");
+  }
+  if (P.game !== null) sel.value = String(P.game);
+  if (P.game !== null && !games.some(g => g.id === P.game)) P.game = null;     // dropped from the list
+  if (P.game === null && games.length) load(games[games.length - 1]);
+}
+setInterval(refreshList, 1000);
+const gameAfter = id => games.find(g => g.id > id) || null;
+
+function load(g) {
+  Object.assign(P, {game: g.id, info: g, frames: [], done: false, total: g.frames, head: 0, want: 0, endAt: 0});
+  $("battle").value = String(g.id);
+  lastShown = -1;
+}
+
+// ---- recorded ticks, in small pieces as far ahead as playback (or a seek) needs: a big JSON
+// parse stalls the drawing
+async function pull() {
+  if (P.fetching || P.game === null || P.done) return;
+  const need = Math.max(P.head, P.want) + 1200;
+  if (P.frames.length >= need) return;
+  P.fetching = true;
+  const gid = P.game;
+  try {
+    const count = Math.min(2000, Math.max(200, Math.ceil(P.want) - P.frames.length + 200));
+    const r = await fetch(`/frames?game=${gid}&from=${P.frames.length}&count=${count}`).then(r => r.json());
+    if (gid === P.game) {
+      if (r.missing) P.game = null;
+      else { for (const f of r.frames) P.frames.push(f); P.total = r.total; P.done = r.done && P.frames.length >= r.total; }
+    }
+  } catch (e) { $("status").textContent = "disconnected"; }
+  P.fetching = false;
+}
+setInterval(pull, 50);
+
+let last = performance.now(), lastPanel = 0, lastShown = -1;
+
+// elixir bars every animation frame, eased between ticks (a play's drop is shown as it happens)
+function elixirBars(F, N, frac) {
+  for (const t of [0, 1]) {
+    const bar = $("eb" + t), txt = $("et" + t);
+    if (!bar) continue;
+    let e = F.players[t].elixir;
+    if (N) { const n = N.players[t].elixir; if (n >= e) e += (n - e) * frac; }
+    e = Math.max(0, Math.min(10, e));
+    bar.style.width = e * 10 + "%";
+    txt.textContent = e >= 10 ? "10.00" : (Math.floor(e * 100) / 100).toFixed(2);
+  }
+}
+function frame(now) {
+  requestAnimationFrame(frame);          // first, so one bad frame can't stop the loop
+  const dt = Math.min(250, now - last); last = now;
+  const n = P.frames.length;
+  if (n) {
+    if (P.want > P.head) {                    // a seek past what is loaded: go there once it is in
+      if (P.want <= n - 1) { P.head = P.want; P.want = 0; }
+    } else if (!P.paused) {
+      if (P.speed === "pace" && P.frames[0].wall !== undefined) {
+        // as fast as training played it: follow the wall-clock time stamped on each frame
+        let i = Math.floor(P.head), w = (P.frames[i].wall || 0) + dt / 1000;
+        while (i + 1 < n && P.frames[i + 1].wall <= w) i++;
+        const a = P.frames[i], b2 = P.frames[i + 1];
+        P.head = b2 ? i + Math.max(0, Math.min(0.999, (w - a.wall) / Math.max(1e-6, b2.wall - a.wall))) : i;
+      } else {
+        P.head = Math.min(n - 1, P.head + dt / TICK_MS * (P.speed === "pace" ? 4 : P.speed));
+      }
+    }
+    if (P.done && P.head >= n - 1) {
+      if (!P.endAt) P.endAt = now;
+      else if (now - P.endAt > HOLD_MS) {
+        // on to the next battle in order (or the newest), once it has something recorded
+        const g = $("follow").checked ? games[games.length - 1] : gameAfter(P.game);
+        if (g && g.id !== P.game) load(g); else P.endAt = now - HOLD_MS + 500;
+      }
+    }
+    if (!P.frames.length) { board(); return; }     // the next battle was just loaded
+    P.head = Math.min(P.head, P.frames.length - 1);
+    const i = Math.floor(P.head), F = P.frames[i];
+    draw(F, P.frames[i + 1], P.head - i, P.frames[Math.max(0, i - 3)]);
+    if (i !== lastShown && now - lastPanel > 100) { panels(F); lastPanel = now; lastShown = i; }
+    elixirBars(F, P.frames[i + 1], P.head - i);
+    hud(F);
+    // the timeline spans the whole battle as recorded so far (not just what this page has loaded)
+    const tl = $("timeline"), len = Math.max(n, P.total || 0) - 1;
+    if (+tl.max !== len) tl.max = len;
+    if (!dragging) tl.value = P.want > P.head ? P.want : i;
+  } else board();
+}
+
+const setPaused = v => { P.paused = v; $("pause").textContent = v ? "Resume" : "Pause"; lastShown = -1; };
+$("pause").onclick = () => setPaused(!P.paused);
+$("step").onclick = () => { setPaused(true); P.head = Math.min(P.frames.length - 1, Math.floor(P.head) + 1); };
+$("newest").onclick = () => { if (games.length) load(games[games.length - 1]); };
+$("nextb").onclick = () => { const g = gameAfter(P.game); if (g) load(g); };
+$("prevb").onclick = () => { const g = [...games].reverse().find(g => g.id < P.game); if (g) load(g); };
+$("battle").onchange = e => { const g = games.find(g => g.id === +e.target.value); if (g) load(g); };
+let dragging = false;
+const tl = $("timeline");
+tl.addEventListener("pointerdown", () => { dragging = true; });
+window.addEventListener("pointerup", () => { dragging = false; });
+tl.oninput = e => {
+  const v = +e.target.value;
+  if (v <= P.frames.length - 1) { P.head = v; P.want = 0; } else P.want = v;     // not loaded yet: fetch, then go
+  P.endAt = 0; lastShown = -1;
+};
+refreshList();
+const sel = $("speed");
+if (![...sel.options].some(o => o.value === String(P.speed))) sel.add(new Option(String(P.speed)));
+sel.value = String(P.speed);
+sel.onchange = e => { P.speed = e.target.value === "pace" ? "pace" : +e.target.value; };
+for (const id of ["names", "targets", "fx"]) $(id).onchange = () => { lastShown = -1; };
+size();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

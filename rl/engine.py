@@ -7,6 +7,9 @@ The program is named by local configuration only (nothing about it lives in this
 Protocol (stdin, one command per line; stdout answers):
   seed N | elixir 0 | level N | deck0 A,B,... | deck1 A,B,...    battle setup ('+' for a space)
   run T                                  advance until tick T, then print the state and "# ready T+1"
+  wake W0 W1 E0 E1                       the next run stops after the first tick with an event for
+                                         a waiting player (Wt = 1); Et: mana at which one of t's
+                                         cards becomes affordable (see rl/env.py _woken)
   at T play TEAM CARD X Y                play CARD from TEAM's hand at (X, Y) on tick T
   end                                    quit
 State lines printed after each run:
@@ -14,7 +17,8 @@ State lines printed after each run:
   P team mana M hand c0 c1 c2 c3 idx i0..i3 q q0.. cost k0..k3
   F id air building clock load
   O id team name x y hp max_hp state _ _ _ target
-"# over T" marks the end of the battle.
+Each play prints "# cmd validate V ..." (0: taken; otherwise refused, e.g. a tile nothing can go
+on) and then "# play TEAM CARD -> slot S". "# over T" marks the end of the battle.
 """
 from __future__ import annotations
 
@@ -81,12 +85,17 @@ class EngineBattle:
         self.over = False
         self.players = [Player(), Player()]
         self.units: list[Unit] = []
+        self.effects: list[tuple] = []        # (id, 4 projectile / 3 area effect, team, name, x, y)
         self.towers: list[Unit] = []
         self.tower_max: list[int] = []
         self.plays: list[tuple] = []          # (tick, team, card, slot or -1) as the backend reported
+        self.refused: list[tuple] = []        # (tick, team, card, code): plays the backend refused at once
         # plays sent but not landed yet: the hand keeps the card and the elixir isn't spent until
         # the play goes through, so a pending slot and its cost count as used already
         self.pending: list[list[tuple]] = [[], []]     # (slot, card, cost, until tick)
+        # plays the backend took: their cost is held back from the elixir a player can spend for
+        # HOLD_TICKS after the play, on top of the bar dropping when the card lands
+        self.holds: list[list[tuple]] = [[], []]       # (tick sent, cost, slot)
         # cards that left each hand (were played), as both players see it: (tick, card, cost)
         self.played: list[list[tuple]] = [[], []]
         lines = [f"seed {int(seed)}", "elixir 0"]
@@ -105,7 +114,7 @@ class EngineBattle:
         self.proc.stdin.flush()
 
     def _read(self):
-        units, flags = [], {}
+        units, flags, validate, effects = [], {}, None, []
         before, t_before = {u.id: (u.x, u.y) for u in self.units}, self.tick
         hands = [(list(pl.hand), list(pl.cost)) for pl in self.players]
         for raw in self.proc.stdout:
@@ -113,6 +122,9 @@ class EngineBattle:
             if not p:
                 continue
             if p[0] == "#":
+                if len(p) >= 4 and p[1] == "cmd" and p[2] == "validate":
+                    validate = int(p[3])          # the backend's check of the play that follows
+                    continue
                 if len(p) >= 3 and p[1] == "ready":
                     self.tick = int(p[2])
                     break
@@ -120,7 +132,15 @@ class EngineBattle:
                     self.over = True
                     break
                 if len(p) >= 6 and p[1] == "play":
-                    self.plays.append((self.tick, int(p[2]), p[3], int(p[-1])))
+                    team, slot = int(p[2]), int(p[-1])
+                    self.plays.append((self.tick, team, p[3], slot))
+                    if validate not in (None, 0):
+                        # refused on the spot (e.g. a tile nothing can be placed on): the card
+                        # stays in hand and its elixir is free again now, not when it expires
+                        self.refused.append((self.tick, team, p[3].replace("+", " "), validate))
+                        self.pending[team] = [q for q in self.pending[team] if q[0] != slot]
+                        self.holds[team] = [h for h in self.holds[team] if not (h[2] == slot and h[0] >= self.tick - 1)]
+                    validate = None
                 continue
             if p[0] == "P":
                 pl = self.players[int(p[1])]
@@ -138,8 +158,12 @@ class EngineBattle:
                 flags[f[0]] = (f[1] != 0, f[2] != 0, f[3], f[4])
             elif p[0] == "O":
                 oid = int(p[1])
-                if oid // 1000000 != 5:
-                    continue          # characters and buildings only
+                kind = oid // 1000000
+                if kind != 5:         # projectiles (4) and area effects (3): for the viewer only
+                    if kind in (3, 4):
+                        effects.append((oid, kind, int(p[2]), " ".join(p[3:len(p) - 9]),
+                                        int(p[len(p) - 9]), int(p[len(p) - 8])))
+                    continue
                 # (name may contain spaces: id team name... x y hp max_hp and 6 more fields)
                 name = " ".join(p[3:len(p) - 9])
                 x, y, hp, mhp = (int(v) for v in p[len(p) - 9:len(p) - 5])
@@ -154,6 +178,7 @@ class EngineBattle:
                 if card not in ("-", "") and s < len(new) and new[s] != card:
                     self.played[t].append((self.tick, card, cost[s] if s < len(cost) else 0))
         if units:
+            self.effects = effects
             units.sort(key=lambda u: u.id)
             if not self.towers:
                 self.towers = units[:TOWER_IDS]
@@ -176,16 +201,28 @@ class EngineBattle:
 
     # ------------------------------------------------------------------ actions
     PENDING_TICKS = 25
+    HOLD_TICKS = 62            # measured: a play's cost stays held back for ~61 ticks (3 s) after it is sent
     FIRST_PLAY_TICK = 90       # plays sent before this tick are dropped by the battle
 
     def _prune(self, team):
         pl = self.players[team]
+        # a play stays pending (its elixir spent) until it lands: the hand then shows the next
+        # card in its slot. Right after the play the slot shows '-' while the elixir bar hasn't
+        # dropped yet, and the backend refuses plays that the in-flight one leaves unaffordable.
         self.pending[team] = [p for p in self.pending[team]
-                              if self.tick < p[3] and p[0] < len(pl.hand) and pl.hand[p[0]] == p[1]]
+                              if self.tick < p[3] and p[0] < len(pl.hand) and pl.hand[p[0]] in (p[1], "-", "")]
 
     def free_elixir(self, team: int) -> float:
+        """Elixir the backend lets this player spend now: the bar, minus plays on their way (the
+        bar drops when they land), minus the plays of the last HOLD_TICKS (held back on top)."""
         self._prune(team)
-        return self.players[team].elixir - sum(p[2] for p in self.pending[team])
+        self.holds[team] = [h for h in self.holds[team] if self.tick - h[0] < self.HOLD_TICKS]
+        return (self.players[team].elixir - sum(p[2] for p in self.pending[team])
+                - sum(h[1] for h in self.holds[team]))
+
+    def hold_expiries(self, team: int) -> list[int]:
+        """Ticks at which held-back elixir of `team` becomes spendable again."""
+        return [h[0] + self.HOLD_TICKS for h in self.holds[team] if h[0] + self.HOLD_TICKS > self.tick]
 
     def slot_ready(self, team: int, slot: int) -> bool:
         self._prune(team)
@@ -204,8 +241,9 @@ class EngineBattle:
         pl = self.players[team]
         if self.over or not self.slot_ready(team, slot):
             return False
-        self.pending[team].append((slot, pl.hand[slot], pl.cost[slot] if slot < len(pl.cost) else 0,
-                                   self.tick + self.PENDING_TICKS))
+        cost = pl.cost[slot] if slot < len(pl.cost) else 0
+        self.pending[team].append((slot, pl.hand[slot], cost, self.tick + self.PENDING_TICKS))
+        self.holds[team].append((self.tick, cost, slot))
         x = min(max(int(x), 0), ARENA_W - 1)
         y = min(max(int(y), 0), ARENA_H - 1)
         self._send([f"at {self.tick} play {team} {pl.hand[slot].replace(' ', '+')} {x} {y}"])
@@ -215,6 +253,17 @@ class EngineBattle:
         if self.over:
             return
         self._send([f"run {self.tick + max(1, int(ticks)) - 1}"])
+        self._read()
+
+    def advance_until_event(self, ticks: int, waiting: tuple[bool, bool], afford: tuple[float, float]):
+        """Run up to `ticks`, stopping after the first tick with an event for a waiting player
+        (the backend checks every tick: see rl/env.py _woken for the list). afford[t]: the
+        elixir at which one of t's cards becomes affordable (0 = none)."""
+        if self.over:
+            return
+        w = [int(bool(x)) for x in waiting]
+        e = [int(round(x * 10000)) if x > 0 else 0 for x in afford]
+        self._send([f"wake {w[0]} {w[1]} {e[0]} {e[1]}", f"run {self.tick + max(1, int(ticks)) - 1}"])
         self._read()
 
     # ------------------------------------------------------------------ results

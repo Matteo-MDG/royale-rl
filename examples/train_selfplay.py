@@ -36,7 +36,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from rl.agents import HeuristicAgent, RandomAgent, evaluate  # noqa: E402
-from rl.env import RewardConfig, TwoPlayerEnv, Vocab  # noqa: E402
+from rl.cards import CardTable  # noqa: E402
+from rl.decks import DeckStage  # noqa: E402
+from rl.env import N_ACTIONS, RewardConfig, TwoPlayerEnv, Vocab  # noqa: E402
 from rl.model import OBS_KEYS, ClashNet, TorchAgent, masked_dist, to_torch  # noqa: E402
 
 # ----------------------------------------------------------------------------- workers
@@ -52,16 +54,20 @@ def _make_net(vocab):
     return ClashNet(len(vocab.units), len(vocab.cards))
 
 
-def _worker_init(seed, heartbeat, reward_kw, n_envs):
+def _worker_init(seed, heartbeat, reward_kw, n_envs, deck_spec, watch_dir=None):
     torch.set_num_threads(1)
     from rl.cards import CardTable
+    from rl.decks import DeckStage
     data = CardTable()
     wid = mp.current_process()._identity[0]
     vocab = Vocab(data)
     slots = [{"env": TwoPlayerEnv(data, heartbeat=heartbeat, reward=RewardConfig(**reward_kw),
                                   seed=seed + wid * 1000 + j), "obs": None} for j in range(n_envs)]
     _W.update(slots=slots, vocab=vocab, net=_make_net(vocab), version=None, snaps=OrderedDict(),
-              rng=random.Random(seed + wid))
+              rng=random.Random(seed + wid), stage=DeckStage.parse(deck_spec, data))
+    if watch_dir and wid == 1:          # one battle of the first worker is saved for tools/viewer.py --run
+        from rl.replay import BattleWriter
+        slots[0]["writer"] = BattleWriter(Path(watch_dir), tag="w1_")
 
 
 def _snapshot_net(path):
@@ -101,16 +107,22 @@ def _pick_opponent(league, mix):
 
 
 def _new_episode(s, league, mix):
-    s["obs"], s["info"] = s["env"].reset(seed=_W["rng"].randrange(2 ** 31))
+    s["obs"], s["info"] = s["env"].reset(seed=_W["rng"].randrange(2 ** 31), decks=_W["stage"].sample(_W["rng"]))
     s["side"] = _W["rng"].randrange(2)
     s["opp_kind"], s["opp"] = _pick_opponent(league, mix)
     s["ep_ret"] = 0.0
+    if "writer" in s:
+        env = s["env"]
+        names = ["policy" if t == s["side"] else s["opp_kind"] for t in (0, 1)]
+        s["writer"].start(env, {"names": names, "decks": [env.decks[t].label or env.decks[t].source for t in (0, 1)],
+                                "version": _W["version"]})
 
 
 @torch.no_grad()
 def _policy(net, obs_list, mask_list):
-    logits, v = net(to_torch(obs_list))
-    d = masked_dist(logits, torch.as_tensor(np.stack(mask_list)))
+    m = torch.as_tensor(np.stack(mask_list))
+    logits, v = net(to_torch(obs_list), m)
+    d = masked_dist(logits, m)
     a = d.sample()
     return a.tolist(), d.log_prob(a).tolist(), v.reshape(-1).tolist()
 
@@ -125,7 +137,7 @@ def _rollout(args):
         if s["obs"] is None:
             _new_episode(s, league, mix)
         s["buf"] = {k: [] for k in OBS_KEYS}
-        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask")}
+        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms")}
     finished = []
     for _ in range(max(1, n_steps // len(slots))):
         masks = [s["env"].action_masks() for s in slots]
@@ -158,6 +170,8 @@ def _rollout(args):
             if s["opp_kind"] in ("heuristic", "random") and acting[i][op]:
                 moves[i][op] = s["opp"](s["obs"][op], masks[i][op], s["info"][op])
             nobs, r, done, ninfo = s["env"].step(tuple(moves[i]))
+            if "writer" in s:
+                s["writer"].frame(s["env"])
             tr = s["traj"]
             if i in mine:
                 a, lp, v = mine[i]
@@ -165,6 +179,7 @@ def _rollout(args):
                     x = s["obs"][me][k]
                     s["buf"][k].append(x.astype(np.float16) if x.dtype == np.float32 else x)
                 tr["act"].append(a); tr["logp"].append(lp); tr["val"].append(v)
+                tr["t_ms"].append(s["info"][me]["t_ms"])        # battle time of this decision
                 tr["rew"].append(r[me] + s.pop("carry", 0.0)); tr["done"].append(done)
                 tr["mask"].append(np.packbits(masks[i][me]))
             elif tr["rew"]:
@@ -179,6 +194,8 @@ def _rollout(args):
                 finished.append({"ret": s["ep_ret"], "won": w == me, "draw": w in (None, -1),
                                  "opp": s["opp_kind"]})
                 s.pop("carry", None)
+                if "writer" in s:
+                    s["writer"].end_battle(s["env"])
                 _new_episode(s, league, mix)
             else:
                 s["obs"], s["info"] = nobs, ninfo
@@ -192,20 +209,26 @@ def _rollout(args):
         segs.append({"obs": {k: np.stack(v) for k, v in s.pop("buf").items()}, "act": np.array(tr["act"]),
                      "logp": np.array(tr["logp"]), "val": np.array(tr["val"], np.float32),
                      "rew": np.array(tr["rew"], np.float32), "done": np.array(tr["done"]),
-                     "mask": np.stack(tr["mask"]), "last_val": float(lv)})
+                     "mask": np.stack(tr["mask"]), "last_val": float(lv),
+                     "t_ms": np.array(tr["t_ms"], np.int64), "t_end": int(s["info"][s["side"]]["t_ms"])})
     return segs, finished
 
 
 # ----------------------------------------------------------------------------- PPO
-def gae(rew, val, done, last_val, gamma, lam):
+def gae(rew, val, done, last_val, t_ms, t_end, gamma, lam):
+    """GAE over decisions that are unevenly spaced in time: gamma and lam are per second of
+    battle time, so a decision 2 s before the next is discounted as much as eight 0.25 s ones."""
     adv = np.zeros_like(rew)
     nxt, run = last_val, 0.0
+    t_next = t_end
     for t in range(len(rew) - 1, -1, -1):
         nonterm = 0.0 if done[t] else 1.0
-        delta = rew[t] + gamma * nxt * nonterm - val[t]
-        run = delta + gamma * lam * nonterm * run
+        dt = max(0, t_next - t_ms[t]) / 1000
+        g, l = gamma ** dt, lam ** dt
+        delta = rew[t] + g * nxt * nonterm - val[t]
+        run = delta + g * l * nonterm * run
         adv[t] = run
-        nxt = val[t]
+        nxt, t_next = val[t], t_ms[t]
     return adv, adv + val
 
 
@@ -219,7 +242,8 @@ def ppo_update(net, opt, segs, a, n_actions):
     old_logp = torch.as_tensor(np.concatenate([s["logp"] for s in segs]), device=dev).float()
     mask = torch.as_tensor(np.unpackbits(np.concatenate([s["mask"] for s in segs]), axis=1)[:, :n_actions].astype(bool),
                            device=dev)
-    advs, rets = zip(*(gae(s["rew"], s["val"], s["done"], s["last_val"], a.gamma, a.lam) for s in segs))
+    advs, rets = zip(*(gae(s["rew"], s["val"], s["done"], s["last_val"], s["t_ms"], s["t_end"], a.gamma, a.lam)
+                       for s in segs))
     adv, ret = np.concatenate(advs), np.concatenate(rets)
     adv = (adv - adv.mean()) / (adv.std() + 1e-8)
     adv, ret = torch.as_tensor(adv, device=dev).float(), torch.as_tensor(ret, device=dev).float()
@@ -231,7 +255,7 @@ def ppo_update(net, opt, segs, a, n_actions):
             idx = perm[i:i + a.minibatch]
             ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
             ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
-            logits, v = net(ob)
+            logits, v = net(ob, mask[idx])
             d = masked_dist(logits, mask[idx])
             logp = d.log_prob(act[idx])
             ratio = torch.exp(logp - old_logp[idx])
@@ -265,8 +289,9 @@ def main(argv=None):
     ap.add_argument("--heartbeat", type=int, default=10,
                     help="most ticks (50 ms) 'wait for something to happen' waits before deciding again")
     ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--gamma", type=float, default=0.997)
-    ap.add_argument("--lam", type=float, default=0.95)
+    ap.add_argument("--gamma", type=float, default=0.988,
+                    help="discount per second of battle time (0.988: rewards ~80 s away count about a third)")
+    ap.add_argument("--lam", type=float, default=0.81, help="GAE lambda per second of battle time")
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf", type=float, default=0.5)
     ap.add_argument("--ent", type=float, default=0.01)
@@ -284,6 +309,16 @@ def main(argv=None):
     ap.add_argument("--overlap", action=argparse.BooleanOptionalAction, default=None,
                     help="collect the next batch while the update runs (default: on when the update is on the GPU). "
                          "Each batch is then played by the policy from one update earlier; PPO's ratio clipping covers that")
+    ap.add_argument("--decks", default="mirror:Hog 2.6 Cycle",
+                    help="curriculum deck stage (rl.decks.DeckStage): 'mirror:Hog 2.6 Cycle' (stage 1), "
+                         "'archetypes:A|B|C|D' then 'archetypes' (stage 2), 'pool' (stage 3)")
+    ap.add_argument("--opponents", default="heuristic:0.5,self:0.3,snapshot:0.2",
+                    help="league mix, kind:weight (self, snapshot, heuristic, random); move weight from heuristic to "
+                         "self/snapshot as the policy overtakes the heuristic")
+    ap.add_argument("--tower-damage", type=float, default=1.0,
+                    help="reward per share of enemy tower HP removed (minus own lost); ~0.2 once it beats the heuristic")
+    ap.add_argument("--watch", action=argparse.BooleanOptionalAction, default=True,
+                    help="save one worker's battles to runs/<name>/live/ for: python -I tools/viewer.py --run runs/<name>")
     ap.add_argument("--smoke", action="store_true", help="2 workers, 2 tiny iterations")
     a = ap.parse_args(argv)
     if a.smoke:
@@ -310,17 +345,19 @@ def main(argv=None):
         start = st["iteration"] + 1
         print(f"resumed from iteration {start}")
     league = sorted(str(p) for p in run.glob("snap_*.pt"))
-    mix = {"self": 0.5, "snapshot": 0.3, "heuristic": 0.15, "random": 0.05}
-    reward_kw = {"tower_damage": 1.0}
+    mix = {k: float(v) for k, v in (kv.split(":") for kv in a.opponents.split(","))}
+    reward_kw = {"tower_damage": a.tower_damage}
+    stage = DeckStage.parse(a.decks, CardTable())  # (also fails early on a bad --decks)
     log = (run / "log.jsonl").open("a", encoding="utf-8")
-    n_actions = net.pi.out_features
+    n_actions = N_ACTIONS
 
     print(f"{a.workers} workers x {a.envs_per_worker} battles, update on {a.device}{' (TF32)' if a.tf32 else ''}"
           f"{', collecting during updates' if a.overlap else ''}", flush=True)
     cpu_state = lambda: {k: v.detach().cpu() for k, v in net.state_dict().items()}     # noqa: E731
     eval_env = TwoPlayerEnv(seed=a.seed)
     with mp.get_context("spawn").Pool(a.workers, initializer=_worker_init,
-                                      initargs=(a.seed, a.heartbeat, reward_kw, a.envs_per_worker)) as pool:
+                                      initargs=(a.seed, a.heartbeat, reward_kw, a.envs_per_worker, a.decks,
+                                                str(run / "live") if a.watch else None)) as pool:
         latest = run / "latest.pt"
 
         def collect(it):
@@ -359,7 +396,7 @@ def main(argv=None):
                 eval_net = _make_net(vocab)
                 eval_net.load_state_dict(cpu_state())
                 res = evaluate(TorchAgent(eval_net, greedy=False), HeuristicAgent(seed=it), games=a.eval_games, seed=10_000 + it,
-                               env=eval_env)
+                               env=eval_env, stage=stage)
                 row["eval_vs_heuristic"] = res["win_rate"]
             torch.save({"net": cpu_state(), "opt": opt.state_dict(), "iteration": it}, ckpt)
             print(json.dumps(row), flush=True)

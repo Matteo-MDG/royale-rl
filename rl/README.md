@@ -6,7 +6,10 @@
 | [env.py](env.py) | `ClashEnv` (Gymnasium, single agent vs an opponent callable) and `TwoPlayerEnv` (both sides act). Observations, action masks and rewards are computed here in Python from the backend's state. |
 | [agents.py](agents.py) | `RandomAgent` and the rule-based `HeuristicAgent`, `play_match`, `evaluate` (win rate, alternating sides). |
 | [decks.py](decks.py), [cards.py](cards.py), [cards.json](cards.json) | the playable cards, deck validation, and the deck pool (archetypes, decks fetched by `tools/fetch_decks.py`, random decks). |
-| [model.py](model.py) | `ClashNet` policy/value network and `TorchAgent`. |
+| [model.py](model.py) | `ClashNet` policy/value network (factorised policy: action type, then a tile map per hand card) and `TorchAgent`. |
+| [exam.py](exam.py) | the fixed exam: the same 200 battles every time, scored with a 95% interval (`tools/exam.py`). |
+| [replay.py](replay.py) | battle frames for the viewer, and saving a training run's battles (`--watch`). |
+| [placement.json](placement.json) | where cards can go, measured on the backend by `tools/probe_placement.py`. |
 
 ## Observations and actions
 
@@ -42,13 +45,51 @@
   plays are taken (tick 90; earlier plays are dropped, so the mask doesn't offer them).
   `wake_on_events=False` turns that off. Each player has its own next decision tick; a step runs
   to the earliest one and `info["acting"]` says who decides.
-  `action_masks()` marks the legal ones: affordable, not already on its way, on the own half
-  (or a pocket once an enemy princess tower is down) for troops and buildings, anywhere for
-  spells. The backend still has the last word on a play.
-* **Rewards** (`RewardConfig`): win / loss / draw at the end, plus tower damage (enemy tower HP
+  `action_masks()` marks the legal ones, as the backend checks them (measured, and tested:
+  masked plays are never refused):
+  * **Where** (`placement.json`): troops on the own half except under the king tower and the two
+    river-bank corners, the back row behind the king, and the bridge ends; with an enemy princess
+    tower down, that side's pocket (the bridge, then five rows past the river). Buildings: the
+    own-half tiles without the back row and bridges. Spells anywhere. Miner and Goblin Drill
+    anywhere the backend doesn't refuse. Tiles where the backend would only move the card
+    elsewhere (a troop asked for on the enemy side lands on the own front row) are left out.
+    The top player's map is its own: the king's tiles are one row further up in its view.
+  * **Elixir**: a play's cost counts as spent from the moment it is sent (the bar drops ~21 ticks
+    later, when it lands) and is held back once more for 62 ticks after it was sent, as the
+    backend does; a refused play (`EngineBattle.refused`) frees its card at once.
+  * **When**: not before tick 90, and not once the result is settled (a king tower down, or the
+    3:00 up with unequal crowns).
+* **Rewards** (`RewardConfig`): +1 win / −1 loss / −0.5 draw (for both sides) at the end. Equal
+  crowns are decided by the lowest tower's HP, so a draw is a stalemate where both lowest towers
+  are level, usually untouched; the penalty pushes both players away from it. Plus tower damage (enemy tower HP
   fraction removed minus own lost), optional crown and full-elixir terms.
 
 ## Training
 
 `python -I examples/train_selfplay.py --smoke` checks the whole loop; a real run uses more
 workers and iterations (`--help`). Each environment keeps one backend process.
+
+* **Discount:** `--gamma` and `--lam` are per second of battle time (decisions are unevenly
+  spaced: a wait of 2 s is discounted like eight 0.25 s steps).
+* **Curriculum:** `--decks` picks the stage: `mirror:Hog 2.6 Cycle` (default), then
+  `archetypes:A|B|C|D`, `archetypes`, `pool`. `--opponents` sets the league mix (default
+  `heuristic:0.5,self:0.3,snapshot:0.2`), `--tower-damage` the shaping weight.
+* **Exam:** `python -I tools/exam.py runs/<name>/latest.pt` (200 fixed games vs the heuristic),
+  or `--watch runs/<name>` to score each new snapshot as it appears (appends to
+  `runs/<name>/exam.jsonl`).
+* **Speed:** with the backend's `wake` command a wait is one round trip instead of one per tick
+  (`fast_wake`, on by default; decisions identical to the tick-by-tick path).
+
+## Watching battles
+
+`python -I tools/viewer.py` plays battles on the backend and shows them at
+http://localhost:8765: board, units with HP and targets, projectiles and spell areas, elixir,
+hands and the cards played, under the names players know. Battles are recorded tick by tick as
+fast as the backend goes and played back smoothly at the speed you pick (0.25x to 32x), with a
+timeline, pause / step, and a list of the last 30 battles. `--p0` / `--p1` take `heuristic`,
+`random` or a saved policy (`runs/<name>/latest.pt`, reloaded every battle); `--deck0` /
+`--deck1` pick archetypes.
+
+`python -I tools/viewer.py --run runs/<name>` shows the battles a training run is playing (one
+worker saves its battles to `runs/<name>/live/` unless `--no-watch`), by default at "training
+pace": as fast as training played them.

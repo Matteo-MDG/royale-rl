@@ -14,7 +14,8 @@ class CardTable:
     def __init__(self, path: Path = CARDS_FILE):
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         self.cards = {n: {"in_use": True, "kind": c["kind"], "display_name": c["display_name"],
-                          "Rarity": c.get("rarity"), "ManaCost": c.get("elixir")} for n, c in raw.items()}
+                          "Rarity": c.get("rarity"), "ManaCost": c.get("elixir"),
+                          "placement": c.get("placement", c["kind"])} for n, c in raw.items()}
 
     def card(self, name: str) -> dict:
         return self.cards[name]
@@ -25,6 +26,13 @@ class CardTable:
     def kind(self, name: str) -> str:
         c = self.cards.get(name)
         return c["kind"] if c else "troop"
+
+    def placement(self, name: str) -> str:
+        """Where the card may be played: "troop" / "building" (own side, bridges for troops,
+        pockets), "spell" (anywhere), "anywhere" (a troop or building that can go on the enemy
+        side, like Miner)."""
+        c = self.cards.get(name)
+        return c["placement"] if c else "troop"
 
     def cost(self, name: str) -> int:
         c = self.cards.get(name)

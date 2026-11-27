@@ -112,16 +112,20 @@ def play_match(agent0, agent1, env: TwoPlayerEnv | None = None, decks=None, seed
     return (None if w in (None, -1) else w), info[0]
 
 
-def evaluate(agent_a, agent_b, games: int = 20, seed: int = 0, env: TwoPlayerEnv | None = None) -> dict:
-    """Win rate of agent_a vs agent_b, alternating sides."""
+def _decks(stage, seed):
+    return stage.sample(random.Random(seed)) if stage is not None else None
+
+
+def evaluate(agent_a, agent_b, games: int = 20, seed: int = 0, env: TwoPlayerEnv | None = None, stage=None) -> dict:
+    """Win rate of agent_a vs agent_b, alternating sides. stage: an rl.decks.DeckStage (default: the env's pool)."""
     env = env or TwoPlayerEnv(seed=seed)
     wins = losses = draws = 0
     for g in range(games):
         if g % 2 == 0:
-            w, _ = play_match(agent_a, agent_b, env, seed=seed + g)
+            w, _ = play_match(agent_a, agent_b, env, decks=_decks(stage, seed + g), seed=seed + g)
             a_won, b_won = w == 0, w == 1
         else:
-            w, _ = play_match(agent_b, agent_a, env, seed=seed + g)
+            w, _ = play_match(agent_b, agent_a, env, decks=_decks(stage, seed + g), seed=seed + g)
             a_won, b_won = w == 1, w == 0
         wins += a_won
         losses += b_won

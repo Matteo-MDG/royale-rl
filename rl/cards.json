@@ -291,7 +291,8 @@
   "display_name": "Goblin Drill",
   "elixir": 4,
   "kind": "building",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "placement": "anywhere"
  },
  "GoblinGang": {
   "display_name": "Goblin Gang",
@@ -350,7 +351,7 @@
  "Heal": {
   "display_name": "Heal Spirit",
   "elixir": 1,
-  "kind": "spell",
+  "kind": "troop",
   "rarity": "Rare"
  },
  "HogRider": {
@@ -440,7 +441,7 @@
  "MergeMaiden": {
   "display_name": "Spirit Empress",
   "elixir": 6,
-  "kind": "spell",
+  "kind": "troop",
   "rarity": "Legendary"
  },
  "MightyMiner": {
@@ -453,7 +454,8 @@
   "display_name": "Miner",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "placement": "anywhere"
  },
  "MiniPekka": {
   "display_name": "Mini P.E.K.K.A",

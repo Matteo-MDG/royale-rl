@@ -150,3 +150,39 @@ class DeckPool:
 
     def summary(self) -> dict:
         return {s: len(v) for s, v in self.entries.items()} | {"mix": self.mix}
+
+
+@dataclass
+class DeckStage:
+    """Which decks a curriculum stage plays: DeckStage.parse(spec, data).sample(rng) -> (deck0, deck1)
+    as DeckEntry pairs, or None to let the env draw from its DeckPool.
+
+      "pool"                       the full DeckPool mix (archetypes, fetched decks, random)
+      "mirror:Hog 2.6 Cycle"       both sides play the same deck ("|" separates several: one is
+                                   drawn per battle, the same for both sides)
+      "archetypes:A|B|C"           each side draws its own deck from these archetypes
+      "archetypes"                 each side draws from all ARCHETYPES
+    """
+    spec: str
+    decks: list[DeckEntry] = field(default_factory=list)
+    mirror: bool = False
+
+    @classmethod
+    def parse(cls, spec: str, data) -> "DeckStage":
+        kind, _, rest = spec.partition(":")
+        if kind == "pool":
+            return cls(spec)
+        if kind not in ("mirror", "archetypes"):
+            raise DeckError(f"unknown deck stage {spec!r} (pool | mirror:NAMES | archetypes[:NAMES])")
+        labels = [s.strip() for s in rest.split("|") if s.strip()] or list(ARCHETYPES)
+        missing = [lb for lb in labels if lb not in ARCHETYPES]
+        if missing:
+            raise DeckError(f"unknown archetypes {missing}; known: {sorted(ARCHETYPES)}")
+        decks = [DeckEntry(validate(data, to_internal(data, ARCHETYPES[lb])), "archetype", lb) for lb in labels]
+        return cls(spec, decks, mirror=kind == "mirror")
+
+    def sample(self, rng: random.Random):
+        if not self.decks:
+            return None
+        d0 = rng.choice(self.decks)
+        return (d0, d0 if self.mirror else rng.choice(self.decks))

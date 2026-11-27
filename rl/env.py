@@ -42,9 +42,11 @@ events are seen on their tick; only the policy is skipped.
 """
 from __future__ import annotations
 
+import json
 import random
 import zlib
 from dataclasses import dataclass
+from pathlib import Path
 
 import gymnasium as gym
 import numpy as np
@@ -76,10 +78,36 @@ REGULATION_TICKS = 180 * 1000 // TICK_MS
 class RewardConfig:
     win: float = 1.0
     loss: float = -1.0
-    draw: float = 0.0
+    draw: float = -0.5            # both sides: a draw needs equal lowest towers, i.e. a stalemate
     tower_damage: float = 1.0     # x fraction of the enemy's total tower HP removed (minus own lost)
     crown: float = 0.0            # bonus per crown taken (minus crowns lost)
     elixir_waste: float = 0.0     # penalty per second spent at full elixir
+
+
+PLACEMENT_FILE = Path(__file__).resolve().parent / "placement.json"
+_PLACEMENT: dict = {}
+
+
+def _placement_maps(team: int) -> dict:
+    """The measured placement maps of a team as (H, W) bool arrays in its own view: troop /
+    building / pocket ('#' tiles: the unit lands there) and taken (not refused)."""
+    if team not in _PLACEMENT:
+        doc = json.loads(PLACEMENT_FILE.read_text(encoding="utf-8"))[f"team{team}"]
+        troop = np.array([list(row) for row in doc["troop"][::-1]])        # stored back row last
+        own = troop == "#"
+        # buildings: the same own-half tiles, but not the back row or the bridges (the backend
+        # moves them off those; the measured building map is noisy from buildings left standing)
+        building = own.copy()
+        building[0] = False
+        building[15:] = False
+        # a fallen enemy princess tower opens its side: the bridge's second row and the five rows
+        # past the river, not the river-bank corners (the measured pocket map, cleaned the same way)
+        pocket = np.zeros((H, W), bool)
+        pocket[16] = own[15]
+        pocket[17:22] = True
+        pocket[17] &= troop[17] != "."
+        _PLACEMENT[team] = {"troop": own, "building": building, "pocket": pocket, "taken": troop != "."}
+    return _PLACEMENT[team]
 
 
 class Vocab:
@@ -187,32 +215,56 @@ class Encoder:
         return slot, col * TILE + TILE // 2, self.view_y(team, row * TILE + TILE // 2)
 
     def placement(self, b: EngineBattle, team: int, kind: str) -> np.ndarray:
-        """(H, W) tiles a card of this kind may go on, in the player's view: spells anywhere;
-        troops and buildings on the own half, and in the enemy's half up to four rows past the
-        river on a side whose enemy princess tower has fallen."""
+        """(H, W) tiles a card may go on, in the player's view, from the maps measured on the
+        backend (rl/placement.json, tools/probe_placement.py): only tiles where the unit lands
+        where it was asked (the backend moves other plays, e.g. a troop on the enemy side to the
+        own front row, so those tiles would only repeat another action).
+          spell     anywhere
+          troop     own half (not under the king, not the river corners), the back row behind
+                    the king, the bridge ends; with an enemy princess tower down, that side's
+                    pocket (the bridge, then five rows into the enemy half)
+          building  the same own-half tiles where it fits, no bridge or back row; the pocket's
+                    rows past the river
+          anywhere  troops / buildings that can go on the enemy side (Miner, Goblin Drill):
+                    every tile the backend doesn't refuse"""
         if kind == "spell":
             return np.ones((H, W), bool)
-        m = np.zeros((H, W), bool)
-        m[1:15, :] = True
+        maps = _placement_maps(team)
+        if kind == "anywhere":
+            return maps["taken"].copy()
+        m = (maps["building"] if kind == "building" else maps["troop"]).copy()
         enemy = b.towers[3 * (1 - team):3 * (1 - team) + 3]
         for tw in enemy[1:]:
             if tw.hp <= 0:
                 cols = slice(0, W // 2) if tw.x < ARENA_W // 2 else slice(W // 2, W)
-                m[15:21, cols] = True
+                pocket = maps["pocket"].copy()
+                if kind == "building":
+                    pocket[:17] = False             # not on the river or the bridges
+                m[:, cols] |= pocket[:, cols]
         return m
+
+    @staticmethod
+    def decided(b: EngineBattle) -> bool:
+        """The result is settled and the battle is only winding down (it ends ~50-80 ticks later):
+        a king tower is down, or the 3:00 are up with the crowns unequal. The backend refuses
+        every play then."""
+        if any(b.towers[3 * k].hp <= 0 for k in (0, 1) if len(b.towers) > 3 * k):
+            return True
+        c = b.crowns()
+        return b.tick >= REGULATION_TICKS and c[0] != c[1]
 
     def action_mask(self, b: EngineBattle, team: int, wait_left: int = 0) -> np.ndarray:
         mask = np.zeros(N_ACTIONS, bool)
         mask[0] = True
         mask[WAIT_BASE:RESUME] = True
         mask[RESUME] = wait_left > 0
-        if b.over:
+        if b.over or self.decided(b):
             return mask
         pl = b.players[team]
         for s, c in enumerate(pl.hand[:4]):
             if not b.slot_ready(team, s):
                 continue
-            p = self.placement(b, team, self.cards.kind(c)).reshape(-1)
+            p = self.placement(b, team, self.cards.placement(c)).reshape(-1)
             mask[2 + s * CELLS:2 + (s + 1) * CELLS] = p
         return mask
 
@@ -256,37 +308,43 @@ class OpponentView:
         self._collectors: dict[int, int] = {}            # the opponent's: id -> tick it landed
         self.bonus = 0.0                                 # elixir counted from those (for tests)
 
-    def _gains(self, b: EngineBattle, t_before: int) -> float:
-        """Elixir the opponent got in (t_before, b.tick] from Collectors and Elixir Golems."""
-        got = 0.0
+    def _gains(self, b: EngineBattle, t_before: int) -> tuple[float, float]:
+        """Elixir (the opponent, this player) got in (t_before, b.tick] from Collectors and
+        Elixir Golems."""
+        got = {self.opp: 0.0, self.team: 0.0}
         alive = {u.id: (u.name, u.team) for u in b.units}
         for i, (name, team) in alive.items():
-            if name == COLLECTOR and team == self.opp and i not in self._collectors:
-                self._collectors[i] = b.tick
-        for i, t0 in self._collectors.items():
+            if name == COLLECTOR and i not in self._collectors:
+                self._collectors[i] = (b.tick, team)
+        for i, (t0, team) in self._collectors.items():
             if i in alive:              # productions at t0 + FIRST + k * EVERY within the interval
                 for t in range(t_before + 1, b.tick + 1):
                     k = t - t0 - COLLECTOR_FIRST
                     if k >= 0 and k % COLLECTOR_EVERY == 0:
-                        got += 1.0
+                        got[team] += 1.0
         for i, (name, team) in self._units.items():
             if i not in alive and name in ELIXIR_ON_DEATH:
                 who, amount = ELIXIR_ON_DEATH[name]
-                if (who == "owner" and team == self.opp) or (who == "enemy" and team == self.team):
-                    got += amount
-        self._collectors = {i: t for i, t in self._collectors.items() if i in alive}
+                got[team if who == "owner" else 1 - team] += amount
+        self._collectors = {i: v for i, v in self._collectors.items() if i in alive}
         self._units = alive
-        self.bonus += got
-        return got
+        self.bonus += got[self.opp]
+        return got[self.opp], got[self.team]
 
     def update(self, b: EngineBattle, own_before: float, dt: int):
-        gained = self._gains(b, b.tick - dt)
+        gained, own_bonus = self._gains(b, b.tick - dt)
         own = b.players[self.team].elixir
         spent = sum(c for _, _, c in b.played[self.team][self._n[self.team]:])
-        d = own - own_before + spent
+        # what the own bar gained by itself: without this player's Collector / Golem elixir, which
+        # over a run of several ticks would otherwise look like a faster rate
+        d = own - own_before + spent - own_bonus
         if dt > 0 and own_before < 10 and own < 10 and 0 < d / dt < 0.08:
             self.rate = d / dt
-        self.elixir = min(10.0, self.elixir + (self.rate or 0.0) * dt + gained)
+            regen = d             # both bars fill at the same rate: they got what this one got (exact
+                                  # across the switch to double elixir, unlike rate x ticks)
+        else:
+            regen = (self.rate or 0.0) * dt
+        self.elixir = min(10.0, self.elixir + regen + gained)
         for _, card, cost in b.played[self.opp][self._n[self.opp]:]:
             self.elixir = max(self.elixir, cost) - cost       # they had at least that much
             if card in self.order:
@@ -305,12 +363,17 @@ class OpponentView:
 class _Base:
     def __init__(self, cards: CardTable | None = None, deck_pool: DeckPool | None = None, *,
                  heartbeat: int = HEARTBEAT, level: int | None = None, reward: RewardConfig | None = None,
-                 seed: int | None = None, max_ticks: int = 12000, wake_on_events: bool = True):
+                 seed: int | None = None, max_ticks: int = 12000, wake_on_events: bool = True,
+                 fast_wake: bool = True):
         self.cards = cards or CardTable()
         self.pool = deck_pool or DeckPool.default(self.cards)
         self.enc = Encoder(self.cards)
         self.heartbeat, self.level, self.max_ticks = heartbeat, level, max_ticks
         self.wake_on_events = wake_on_events
+        # fast_wake: the backend checks the wake events itself (the "wake" command), so a wait
+        # is one round trip; off, the battle is run one tick per round trip and checked here
+        # (the viewer uses that to record every tick)
+        self.fast_wake = fast_wake
         self.rcfg = reward or RewardConfig()
         self.rng = random.Random(seed)
         self.battle: EngineBattle | None = None
@@ -397,10 +460,46 @@ class _Base:
                 return True                                       # it crossed onto my half
         return any(v[0] == team and i not in now for i, v in units.items())   # one of mine died
 
+    def _afford_at(self, team) -> float:
+        """The elixir bar level at which the next card of `team`'s hand becomes affordable
+        (pending plays count as spent), 0 when there is none or plays aren't taken yet."""
+        b = self.battle
+        if b.tick < b.FIRST_PLAY_TICK:
+            return 0.0
+        free = b.free_elixir(team)
+        above = [c for c in b.players[team].cost[:4] if c > free]
+        return min(above) + (b.players[team].elixir - free) if above else 0.0
+
     def _advance(self, ticks) -> int:
         """Run up to `ticks`; with wake_on_events one at a time, ending a player's wait at the
         first event. Returns the ticks run."""
         b, t0 = self.battle, self.battle.tick
+        if self.wake_on_events and self.fast_wake:
+            # the backend runs tick by tick and stops on the first event for a waiting player:
+            # one round trip instead of one per tick (more only when a run stops with nobody woken)
+            while b.tick - t0 < ticks and not b.over:
+                before = self._snapshot()
+                t1 = b.tick
+                waiting = [self.busy[t] > b.tick for t in (0, 1)]
+                run = ticks - (b.tick - t0)
+                # a play that never lands stops counting as spent when it expires; the backend
+                # can't see that, so the run also stops there and the check below sees it
+                expiries = [p[3] for t in (0, 1) if waiting[t] for p in b.pending[t] if p[3] > b.tick]
+                expiries += [e for t in (0, 1) if waiting[t] for e in b.hold_expiries(t)]
+                if expiries:
+                    run = min(run, min(expiries) - b.tick)
+                b.advance_until_event(run, waiting, [self._afford_at(t) for t in (0, 1)])
+                for t in (0, 1):
+                    self.views[t].update(b, before[1][t], b.tick - t1)
+                woke = False
+                for t in (0, 1):
+                    if waiting[t] and self.busy[t] > b.tick and self._woken(t, before):
+                        if self.timed[t]:
+                            self.wait_left[t] = self.busy[t] - b.tick
+                        self.busy[t], woke = b.tick, True
+                if woke:
+                    break
+            return max(1, b.tick - t0)
         step = 1 if self.wake_on_events else ticks
         while b.tick - t0 < ticks and not b.over:
             before = self._snapshot()
