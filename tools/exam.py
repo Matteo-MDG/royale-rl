@@ -40,7 +40,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.watch:
         run = Path(a.watch)
-        done = scored(run)
+        done = scored(run, a.vs)
         while True:
             # the newest unscored snapshot first, so the score shown is current even when
             # snapshots appear faster than an exam takes; older ones are filled in afterwards

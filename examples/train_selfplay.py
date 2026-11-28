@@ -28,6 +28,8 @@ import math
 import os
 import multiprocessing as mp
 import random
+import re
+import shutil
 import sys
 import threading
 import time
@@ -44,7 +46,7 @@ sys.path.insert(0, str(ROOT))
 from rl.agents import HeuristicAgent, RandomAgent  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.decks import DeckStage  # noqa: E402
-from rl.env import N_ACTIONS, OBS_KEYS, WAIT, RewardConfig, TwoPlayerEnv, Vocab  # noqa: E402
+from rl.env import N_ACTIONS, OBS_KEYS, OPP_KINDS, WAIT, RewardConfig, TwoPlayerEnv, Vocab  # noqa: E402
 from rl.infer import PolicyClient  # noqa: E402
 
 torch = None                # PyTorch, imported by main()
@@ -54,6 +56,8 @@ torch = None                # PyTorch, imported by main()
 # main process (rl/infer.py) for the moves of every player deciding: the learner's and the "self"
 # opponents' from the current policy in one request, each league snapshot's in another.
 _W = {}
+_ONE_HOT = {k: np.eye(len(OPP_KINDS), dtype=np.float32)[i] for i, k in enumerate(OPP_KINDS)}
+_ONE_HOT[None] = np.zeros(len(OPP_KINDS), np.float32)
 
 
 def _make_net(vocab):
@@ -82,8 +86,10 @@ def _pick_opponent(league, mix):
         return "snapshot", rng.choice(league)
     if kind == "heuristic":
         return "heuristic", HeuristicAgent(seed=rng.randrange(2 ** 31))
-    if kind == "random":
-        return "random", RandomAgent(seed=rng.randrange(2 ** 31))
+    if kind.startswith("random"):
+        # "random@0.2": plays a random card on 20% of its decisions (plain "random": 5%)
+        p = float(kind.split("@")[1]) if "@" in kind else 0.05
+        return "random", RandomAgent(act_prob=p, seed=rng.randrange(2 ** 31))
     return "self", None
 
 
@@ -133,6 +139,9 @@ def _rollout(args):
         mask = s["env"].action_masks()
         acting = [s["info"][t]["acting"] for t in (0, 1)]
         me, op = s["side"], 1 - s["side"]
+        # which kind of opponent each side faces, for the win prediction only (see rl/env.py OBS_KEYS)
+        s["obs"][me]["opp_kind"] = _ONE_HOT[s["opp_kind"]]
+        s["obs"][op]["opp_kind"] = _ONE_HOT["self"] if s["opp_kind"] == "self" else _ONE_HOT[None]
         play = [t for t in (me, op) if acting[t] and (t == me or s["opp_kind"] == "self")]
         snap = [op] if s["opp_kind"] == "snapshot" and acting[op] else []
         parts = [("play", [s["obs"][t] for t in play], [mask[t] for t in play])]
@@ -416,8 +425,15 @@ def ppo_update(net, opt, segs, a, n_actions):
             ad = adv[idx]
             pg = -torch.min(ratio * ad, ratio.clamp(1 - a.clip, 1 + a.clip) * ad).mean()
             vl = 0.5 * (v - ret[idx]).pow(2).mean()
-            ent = d.entropy().mean()
-            loss = pg + a.vf * vl - a.ent * ent
+            ent = d.entropy().mean()                # over all actions (logged)
+            ent_choice = choice_entropy(d.probs).mean()
+            # The bonus for varied play counts only the choice (wait / ability / which card), not
+            # the tile: over the flat action space a card has hundreds of tiles against 7 waits,
+            # so the bonus rewarded playing cards as often as possible on scattered tiles, and with
+            # almost no wins to learn from it took over (run2: 90 cheap cards a battle). And only
+            # below a floor (see entropy_term)
+            ent_loss, floor_on = entropy_term(ent_choice, a)
+            loss = pg + a.vf * vl + a.ent * ent_loss
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
@@ -426,13 +442,37 @@ def ppo_update(net, opt, segs, a, n_actions):
                 # how far the playing policy is from the one being trained, and how much the clip bites
                 kl = (old_logp[idx] - logp).mean()
                 clipped = ((ratio - 1).abs() > a.clip).float().mean()
-            stats.append((pg.item(), vl.item(), ent.item(), kl.item(), clipped.item()))
+            stats.append((pg.item(), vl.item(), ent.item(), kl.item(), clipped.item(), ent_choice.item(), floor_on))
             if epoch > 0 and a.target_kl and stats[-1][3] > a.target_kl:
                 too_far = True              # the policy has moved far enough from the one that played
                 break
     n_mb = min(len(stats), (n + a.minibatch - 1) // a.minibatch)
     first = np.mean(stats[:n_mb], axis=0)       # the first pass over the batch, before it has fit it
-    return (*np.mean(stats, axis=0)[:3], first[3], first[4]), n
+    mean = np.mean(stats, axis=0)
+    return (mean[0], mean[1], mean[2], first[3], first[4], mean[5], mean[6]), n
+
+
+def entropy_term(ent_choice, a):
+    """The exploration bonus as a loss term (multiplied by a.ent), and whether it pushed (0 or 1).
+
+    With a floor (a.ent_floor, the default) it only pushes while the minibatch's average choice
+    entropy is below the floor: it keeps the AI from narrowing into one habit (always wait, or
+    always the same card) and does nothing above it, where wins alone shape the play. A constant
+    bonus (a.ent_floor None) pulled toward an even spread over 7 waits and 4 cards, i.e. a card on
+    ~4 decisions in 11: run2 (0.01, all actions) and run3 (0.005, choice only) both drifted into
+    playing more and more cards whenever wins were scarce."""
+    if a.ent_floor is None:
+        return -ent_choice, 1.0
+    gap = a.ent_floor - ent_choice
+    return torch.relu(gap), float(gap.item() > 0)
+
+
+def choice_entropy(probs):
+    """Entropy of the choice alone: each wait, the ability, or one of the 4 hand cards (a card's
+    share is the sum over its tiles). probs: [B, N_ACTIONS] from the masked distribution."""
+    from rl.env import CELLS, N_SLOTS, PLAY_BASE
+    p = torch.cat([probs[:, :PLAY_BASE], probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS).sum(-1)], 1)
+    return -(p * torch.log(p.clamp_min(1e-12))).sum(-1)
 
 
 # ----------------------------------------------------------------------------- main
@@ -448,6 +488,42 @@ def save_atomic(obj, path: Path):
         except PermissionError:                 # Windows: someone (viewer, exam) has the old file open
             time.sleep(0.25)
     os.replace(tmp, path)
+
+
+STAGE_SNAP = re.compile(r"\((snap_\d+\.pt): ([\d.]+)%")
+
+
+def keep_milestones(run: Path) -> list:
+    """Copy every snapshot that passed a stage to runs/snapshots/<run>_stage<N>_passed_<snap>.pt,
+    with a line in runs/snapshots/index.jsonl. Kept for good, out of the way: the league and the
+    exam only look at a run's own folder. Read from the run's log (its 'passed' notes), so a pass
+    is kept even if the run stopped before it got to copy it; already kept ones are skipped.
+    Returns the files it wrote."""
+    log = run / "log.jsonl"
+    if not log.exists():
+        return []
+    out_dir = run.parent / "snapshots"
+    made = []
+    for ln in log.read_text(encoding="utf-8").splitlines():
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue
+        m = STAGE_SNAP.search(str(row.get("note", "")))
+        if "passed" not in row or not m or not (run / m.group(1)).exists():
+            continue
+        snap = m.group(1)
+        dest = out_dir / f"{run.name}_stage{row['passed']}_passed_{snap.replace('_', '')}"
+        if dest.exists():
+            continue
+        out_dir.mkdir(exist_ok=True)
+        shutil.copy2(run / snap, dest)
+        with (out_dir / "index.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"file": dest.name, "run": run.name, "passed": row["passed"], "snapshot": snap,
+                                "score": float(m.group(2)) / 100, "at_update": row.get("at_update"),
+                                "passed_at": row.get("time"), "kept": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
+        made.append(dest)
+    return made
 
 
 def main(argv=None):
@@ -480,7 +556,15 @@ def main(argv=None):
     ap.add_argument("--lam", type=float, default=0.81, help="GAE lambda per second of battle time")
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf", type=float, default=0.5)
-    ap.add_argument("--ent", type=float, default=0.01)
+    ap.add_argument("--ent", type=float, default=0.01,
+                    help="strength of the bonus for varied choices (wait / which card, not the tile), which only "
+                         "pushes below --ent-floor (see entropy_term). 0 = off")
+    ap.add_argument("--ent-floor", default="0.4", type=lambda s: None if s.lower() in ("none", "off") else float(s),
+                    help="the bonus only pushes while choice entropy is below this: 0.4 is a bit under a fresh "
+                         "network's (~0.42-0.47, it mostly waits), so it only acts once the AI is more one-track "
+                         "than when it started. 'none' = a constant bonus, as in run2 (0.01, all actions) and "
+                         "run3 (0.005, the choice), which both drifted into playing more and more cards (run3: "
+                         "84%% -> 49%% against the random bot in ~120 updates)")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--minibatch", type=int, default=1024)
     ap.add_argument("--snapshot-every", type=int, default=50,
@@ -506,9 +590,15 @@ def main(argv=None):
     ap.add_argument("--decks", default="mirror:Hog 2.6 Cycle",
                     help="curriculum deck stage (rl.decks.DeckStage): 'mirror:Hog 2.6 Cycle' (stage 1), "
                          "'archetypes:A|B|C|D' then 'archetypes' (stage 2), 'pool' (stage 3)")
-    ap.add_argument("--opponents", default="heuristic:0.5,self:0.3,snapshot:0.2",
-                    help="league mix, kind:weight (self, snapshot, heuristic, random); move weight from heuristic to "
-                         "self/snapshot as the policy overtakes the heuristic")
+    ap.add_argument("--stages", default="0.5=random@0.2:0.95,1=heuristic:0.95",
+                    help="the curriculum, name=opponent:pass score, in order. In each stage the league's 'stage' share "
+                         "plays that opponent and the exam tests every snapshot against it; once a snapshot saved in "
+                         "the stage scores at least the pass score, training moves on to the next stage (saved in "
+                         "trainer.pt). Stage 0.5: a random bot playing a random card on 20%% of its decisions, so there "
+                         "are wins to learn from (measured: a new AI wins ~60%% against it, 95%% against the 5%% one "
+                         "'random', 0%% against the heuristic); stage 1: the heuristic")
+    ap.add_argument("--opponents", default="stage:0.5,self:0.3,snapshot:0.2",
+                    help="league mix, kind:weight (stage = the current stage's opponent; self, snapshot, heuristic, random)")
     ap.add_argument("--tower-damage", type=float, default=0.0,
                     help="reward per share of enemy tower HP removed (minus own lost); 0 = only the result counts "
                          "(win +1, loss -1, draw -0.5), so trading tower HP for a win is never penalised")
@@ -516,8 +606,8 @@ def main(argv=None):
                     help="save one worker's battles to runs/<name>/live/ for: python -I tools/viewer.py --run runs/<name>")
     ap.add_argument("--exam-workers", type=int, default=2,
                     help="battles at a time for the exam: every saved snapshot plays the fixed 200 battles against "
-                         "the heuristic (rl/exam.py, results in runs/<name>/exam.jsonl), newest first, on this "
-                         "run's GPU network server (0 = off; tools/exam.py --watch does the same separately)")
+                         "the current stage's opponent (rl/exam.py, results in runs/<name>/exam.jsonl), newest first, "
+                         "on this run's GPU network server (0 = off, and the stages then never move on)")
     ap.add_argument("--exam-games", type=int, default=200)
     ap.add_argument("--smoke", action="store_true", help="2 workers, 2 tiny iterations")
     a = ap.parse_args(argv)
@@ -542,15 +632,37 @@ def main(argv=None):
     net = _make_net(vocab).to(a.device)
     opt = torch.optim.Adam(net.parameters(), lr=a.lr)
     start = 0
+    # the curriculum: [(name, opponent, pass score)]; cur: the stage now and the first update in it
+    stages = []
+    for item in a.stages.split(","):
+        name, rest = item.split("=")
+        opp, score = rest.split(":")
+        stages.append((name.strip(), opp.strip(), float(score)))
+    cur = {"stage": 0, "since": 0}
     ckpt = run / "trainer.pt"
     if ckpt.exists() and not a.smoke:
         st = torch.load(ckpt, map_location="cpu", weights_only=False)
         net.load_state_dict(st["net"])
         opt.load_state_dict(st["opt"])
         start = st["iteration"] + 1
+        cur = {"stage": min(st.get("stage", 0), len(stages) - 1), "since": st.get("stage_since", 0)}
         print(f"resumed from iteration {start}")
+        for f in keep_milestones(run):              # stage passes not kept yet (e.g. from before this existed)
+            print(f"  kept {f}", flush=True)
     league = sorted(str(p) for p in run.glob("snap_*.pt"))[-20:]      # as while running: the last 20
-    mix ={k: float(v) for k, v in (kv.split(":") for kv in a.opponents.split(","))}
+
+    def mix_for(k):
+        """The league mix in stage k: 'stage' stands for that stage's opponent."""
+        m = {}
+        for kv in a.opponents.split(","):
+            kind, w = kv.split(":")
+            kind = stages[k][1] if kind.strip() == "stage" else kind.strip()
+            m[kind] = m.get(kind, 0.0) + float(w)
+        return m
+
+    mix = mix_for(cur["stage"])
+    print(f"stage {stages[cur['stage']][0]}: against the {stages[cur['stage']][1]} bot until a snapshot's exam "
+          f"reaches {stages[cur['stage']][2]:.0%}", flush=True)
     reward_kw = {"tower_damage": a.tower_damage}
     stage = DeckStage.parse(a.decks, CardTable())  # (also fails early on a bad --decks)
     # battles finished in this run so far, restarts included (for the viewer's battle numbers)
@@ -566,6 +678,8 @@ def main(argv=None):
 
     print(f"{a.workers} workers x {a.envs_per_worker} battles, update on {a.device}{' (TF32)' if a.tf32 else ''}"
           f"{', collecting during updates' if a.overlap else ''}", flush=True)
+    print("exploration bonus: " + ("off" if not a.ent else f"{a.ent} on the choice, always" if a.ent_floor is None
+                                   else f"{a.ent}, only while choice entropy is below {a.ent_floor}"), flush=True)
     cpu_state = lambda: {k: v.detach().cpu() for k, v in net.state_dict().items()}     # noqa: E731
     eval_env = TwoPlayerEnv(seed=a.seed) if a.eval_every else None
     latest = run / "latest.pt"
@@ -575,6 +689,38 @@ def main(argv=None):
         print(json.dumps(row), flush=True)
         log.write(json.dumps(row) + "\n")
         log.flush()
+
+    def note(what, **extra):
+        row = {"note": what, "time": time.strftime("%H:%M:%S"), **extra}
+        print(json.dumps(row), flush=True)
+        log.write(json.dumps(row) + "\n")
+        log.flush()
+
+    def check_stage(it):
+        """Move on to the next stage once an exam of a snapshot from this stage passes."""
+        nonlocal mix
+        while exam_results:
+            res = exam_results.pop(0)
+            name, opp, need = stages[cur["stage"]]
+            m = re.search(r"snap_0*(\d+)", str(res["player"]))
+            if res["opponent"] != opp or not m or int(m.group(1)) - 1 < cur["since"] or res["score"] < need:
+                continue
+            if cur["stage"] + 1 < len(stages):
+                cur["stage"] += 1
+                cur["since"] = it + 1
+                mix = mix_for(cur["stage"])
+                nxt = stages[cur["stage"]]
+                note(f"stage {name} passed ({Path(res['player']).name}: {res['score']:.1%} against the {opp} bot); "
+                     f"stage {nxt[0]} begins: against the {nxt[1]} bot until an exam reaches {nxt[2]:.0%}",
+                     stage=nxt[0], passed=name, at_update=it)
+            elif not cur.get("done"):
+                cur["done"] = True
+                note(f"stage {name} passed ({Path(res['player']).name}: {res['score']:.1%} against the {opp} bot): "
+                     f"the last stage. Training goes on until stopped", passed=name, at_update=it)
+            else:
+                continue
+            for f in keep_milestones(run):          # a copy of the AI that passed, kept for good
+                print(f"  kept {f}", flush=True)
 
     from rl.infer import PolicyServer, raise_priority, worker_environment
     worker_environment()                # before the workers start: they inherit it
@@ -586,18 +732,22 @@ def main(argv=None):
     server.start()
     exam_stop = threading.Event()
     exam_thread = None
+    exam_results: list = []             # exam results not looked at yet by the stage check
     if a.exam_workers > 0:
         from rl.exam import watch_run
 
         def report(res):
-            print(json.dumps({"exam": Path(res["player"]).name, "won": res["wins"], "of": res["games"],
-                              "score": res["score"], "ci95": res["ci95"]}), flush=True)
+            print(json.dumps({"exam": Path(res["player"]).name, "vs": res["opponent"], "won": res["wins"],
+                              "of": res["games"], "score": res["score"], "ci95": res["ci95"]}), flush=True)
+            exam_results.append(res)
 
         def exam_loop():
-            # the run's snapshots, scored as they appear; a failure is logged and tried again later
+            # the run's snapshots, scored as they appear against the current stage's opponent (only
+            # snapshots saved in this stage); a failure is logged and tried again later
             while not exam_stop.is_set():
                 try:
-                    watch_run(run, exam_pipes, exam_stop, a.decks, a.exam_games, a.exam_workers, report=report)
+                    watch_run(run, exam_pipes, exam_stop, a.decks, a.exam_games, a.exam_workers, report=report,
+                              opponent=lambda: stages[cur["stage"]][1], since=lambda: cur["since"])
                 except Exception as e:          # noqa: BLE001
                     # Ctrl+C reaches the exam's battle programs too: when training is stopping, a
                     # battle that died with it isn't a problem
@@ -640,19 +790,21 @@ def main(argv=None):
                 pending = collect(it + 1)       # the next batch plays with the weights from before this update
             if not segs:                        # (only if every worker's battles broke)
                 continue
-            (pg, vl, ent, kl0, clip0), n = ppo_update(net, opt, segs, a, n_actions)
+            (pg, vl, ent, kl0, clip0, ent_choice, floor_on), n = ppo_update(net, opt, segs, a, n_actions)
             t2 = time.time()
             row = {"it": it, "steps": n, "sps": round(n / (t2 - (t_prev if a.overlap else t0))),
                    "wait_s": round(t1 - t0, 2), "update_s": round(t2 - t1, 2),
                    "pg": round(pg, 4), "vf": round(vl, 4), "entropy": round(ent, 3),
-                   "kl0": round(kl0, 5), "clip0": round(clip0, 4), "episodes": len(eps)}
+                   "ent_choice": round(ent_choice, 3), "floor_on": round(floor_on, 3),
+                   "kl0": round(kl0, 5), "clip0": round(clip0, 4), "episodes": len(eps),
+                   "stage": stages[cur["stage"]][0]}
             t_prev = t2
             if not all(math.isfinite(x) for x in (pg, vl, ent)):
                 raise SystemExit(f"stopped at iteration {it}: the update produced a non-number (loss {pg}, {vl}); "
                                  f"trainer.pt still holds iteration {it - 1}")
             if eps:
                 row["ep_return"] = round(float(np.mean([e["ret"] for e in eps])), 3)
-                for kind in mix:
+                for kind in {k.split("@")[0] for k in mix}:      # (random@0.2 is logged as random)
                     ks = [e for e in eps if e["opp"] == kind]
                     if ks:
                         row[f"win_vs_{kind}"] = round(float(np.mean([e["won"] + 0.5 * e["draw"] for e in ks])), 3)
@@ -676,7 +828,9 @@ def main(argv=None):
                 res = evaluate(TorchAgent(eval_net, greedy=False), HeuristicAgent(seed=it), games=a.eval_games, seed=10_000 + it,
                                env=eval_env, stage=stage)
                 row["eval_vs_heuristic"] = res["win_rate"]
-            save_atomic({"net": cpu_state(), "opt": opt.state_dict(), "iteration": it}, ckpt)
+            check_stage(it)
+            save_atomic({"net": cpu_state(), "opt": opt.state_dict(), "iteration": it,
+                         "stage": cur["stage"], "stage_since": cur["since"]}, ckpt)
             print(json.dumps(row), flush=True)
             log.write(json.dumps(row) + "\n")
             log.flush()

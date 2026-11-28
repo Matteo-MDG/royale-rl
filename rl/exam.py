@@ -27,8 +27,8 @@ def load_agent(spec: str, cards, seed: int, client=None):
     from .agents import HeuristicAgent, RandomAgent
     if spec == "heuristic":
         return HeuristicAgent(seed=seed)
-    if spec == "random":
-        return RandomAgent(seed=seed)
+    if spec.startswith("random"):                   # "random", or "random@0.3": plays on 30% of its decisions
+        return RandomAgent(act_prob=float(spec.split("@")[1]) if "@" in spec else 0.05, seed=seed)
     from .infer import RemoteAgent
     return RemoteAgent(client, spec, greedy=False)
 
@@ -110,15 +110,22 @@ class ExamStopped(Exception):
     """The exam was called off (the training run it belongs to is stopping)."""
 
 
-def scored(run_dir) -> set:
+def scored(run_dir, opponent: str | None = None) -> set:
     """The file names of the snapshots already in a run's exam.jsonl (by name: the paths recorded
-    may be relative or absolute)."""
+    may be relative or absolute), against `opponent` (any when None)."""
     import json
     from pathlib import Path
     log = Path(run_dir) / "exam.jsonl"
     if not log.exists():
         return set()
-    return {Path(json.loads(ln)["player"]).name for ln in log.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    out = set()
+    for ln in log.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        e = json.loads(ln)
+        if opponent is None or e.get("opponent", "heuristic") == opponent:
+            out.add(Path(e["player"]).name)
+    return out
 
 
 def record(res: dict, run_dir):
@@ -131,23 +138,34 @@ def record(res: dict, run_dir):
 
 
 def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: int = 200, workers: int = 2,
-              opponent: str = "heuristic", report=print):
+              opponent="heuristic", report=print, since=None):
     """Score every snapshot of a run as it appears, newest first (so the score shown is current;
-    older ones are filled in afterwards), on a running policy server. Until `stop` is set."""
+    older ones are filled in afterwards), on a running policy server. Until `stop` is set.
+    opponent: a player spec, or a function giving it (it is read before each exam: the curriculum
+    moves on). since: a function giving the first update whose snapshots count (older ones are
+    skipped: the snapshots of an earlier stage)."""
+    import re
     from pathlib import Path
     run = Path(run_dir)
-    done = scored(run)
     while not stop.is_set():
-        todo = [s for s in sorted(run.glob("snap_*.pt"), reverse=True) if s.name not in done]
+        opp = opponent() if callable(opponent) else opponent
+        first = since() if since else 0
+        done = scored(run, opp)
+
+        def update_of(p):
+            m = re.search(r"snap_0*(\d+)", p.name)
+            return int(m.group(1)) - 1 if m else -1         # snap_N is saved after update N-1
+
+        todo = [s for s in sorted(run.glob("snap_*.pt"), reverse=True)
+                if s.name not in done and update_of(s) >= first]
         if not todo:
             stop.wait(30)
             continue
         try:
-            res = exam(str(todo[0]), opponent, decks, games, workers, pipes=pipes, stop=stop)
+            res = exam(str(todo[0]), opp, decks, games, workers, pipes=pipes, stop=stop)
         except ExamStopped:
             return
         record(res, run)
-        done.add(todo[0].name)
         report(res)
 
 
@@ -176,7 +194,7 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None) -
     server = None
     if pipes is not None:
         pipes.extend(iconns)                    # the running server picks them up on its next round
-    elif any(s not in ("heuristic", "random") for s in (player, opponent)):
+    elif any(s != "heuristic" and not s.startswith("random") for s in (player, opponent)):
         import torch
         from .cards import CardTable
         from .env import Vocab

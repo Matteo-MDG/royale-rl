@@ -78,7 +78,11 @@ GRID_C = 10
 UNIT_F = 25
 N_SCALARS = 27
 N_UNIT_IDS = 1024
-OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars")    # the observation's parts
+# the observation's parts. "opp_kind" (which kind of opponent this battle is against, one-hot over
+# OPP_KINDS) is for training's win prediction only: the policy never reads it, a player wouldn't
+# know it. The env leaves it 0; the trainer fills it in for the learner's side
+OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars", "opp_kind")
+OPP_KINDS = ("heuristic", "random", "self", "snapshot")
 
 
 def play_action(slot: int, col: int, row: int) -> int:
@@ -289,7 +293,7 @@ class Encoder:
             sc[25] = len(view.order) / 8.0
         sc[26] = float(b.tick >= b.FIRST_PLAY_TICK)
         return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "cycle": cycle, "opp": opp,
-                "scalars": sc}
+                "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32)}
 
     # ------------------------------------------------------------------ actions
     def decode(self, team: int, action: int):
@@ -354,6 +358,7 @@ def observation_space(enc: Encoder) -> spaces.Dict:
         "cycle": spaces.Box(0, len(enc.vocab.cards), (3,), np.int64),
         "opp": spaces.Box(0, len(enc.vocab.cards), (8,), np.int64),
         "scalars": spaces.Box(-np.inf, np.inf, (N_SCALARS,), np.float32),
+        "opp_kind": spaces.Box(0, 1, (len(OPP_KINDS),), np.float32),
     })
 
 

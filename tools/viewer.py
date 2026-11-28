@@ -228,6 +228,7 @@ class RunStats:
         self.offset = 0
         self.rows: list[dict] = []
         self.problems: list[dict] = []
+        self.notes: list[dict] = []
         self.totals = {"updates": 0, "battles": 0, "decisions": 0, "seconds": 0.0, "refused": 0, "crashed": 0}
         self.at: dict = {}          # update -> (training seconds, battles) by its end
 
@@ -252,6 +253,8 @@ class RunStats:
                 if "problem" in d:
                     # (with how many updates the run had logged by then, for "N updates ago")
                     self.problems = (self.problems + [d | {"after_update": self.totals["updates"]}])[-5:]
+                elif "note" in d:           # a stage passed, and the like
+                    self.notes = (self.notes + [d | {"after_update": self.totals["updates"]}])[-5:]
                 continue
             t = self.totals
             t["updates"] += 1
@@ -288,7 +291,8 @@ class RunStats:
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
             return {"run": self.folder.name, "rows": self.rows, "totals": self.totals, "exam": exam,
-                    "problems": self.problems, "started": started, "updated": updated, "now": time.time()}
+                    "problems": self.problems, "notes": self.notes, "started": started, "updated": updated,
+                    "now": time.time()}
 
 
 def make_handler(rec: Recorder, a):

@@ -215,10 +215,11 @@ class PolicyServer(threading.Thread):
         """-> batch size -> a recorded graph of `net` (forward pass and sampling)."""
         torch = self.torch
         graphs = {}
-        from .env import GRID_C, H, MAX_UNITS, N_ACTIONS, N_SCALARS, UNIT_F, W
+        from .env import GRID_C, H, MAX_UNITS, N_ACTIONS, N_SCALARS, OPP_KINDS, UNIT_F, W
         shapes = {"grid": ((GRID_C, H, W), torch.float32), "units": ((MAX_UNITS, UNIT_F), torch.float32),
                   "unit_ids": ((MAX_UNITS,), torch.int64), "hand": ((5,), torch.int64), "cycle": ((3,), torch.int64),
-                  "opp": ((8,), torch.int64), "scalars": ((N_SCALARS,), torch.float32)}
+                  "opp": ((8,), torch.int64), "scalars": ((N_SCALARS,), torch.float32),
+                  "opp_kind": ((len(OPP_KINDS),), torch.float32)}
         for P in self.BUCKETS:
             st = {k: torch.zeros((P, *s), dtype=d, device=self.device) for k, (s, d) in shapes.items()}
             st_m = torch.zeros((P, N_ACTIONS), dtype=torch.bool, device=self.device)

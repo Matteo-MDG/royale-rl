@@ -120,6 +120,41 @@ class Encoding(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_entropy_floor(self):
+        """The exploration bonus pushes the choice entropy up only below --ent-floor; with no
+        floor it always does (the constant bonus of run2 / run3)."""
+        import types
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch                  # (the script loads torch in main)
+        for floor, ent, push in ((0.4, 0.3, True), (0.4, 0.9, False), (None, 0.9, True)):
+            x = torch.tensor(ent, requires_grad=True)
+            loss, on = train_selfplay.entropy_term(x, types.SimpleNamespace(ent_floor=floor))
+            loss.backward()
+            self.assertEqual(on, 1.0 if push else 0.0)
+            self.assertEqual(x.grad.item(), -1.0 if push else 0.0)   # lower loss = higher entropy
+
+    def test_keep_milestones(self):
+        """A stage pass in a run's log copies that snapshot to runs/snapshots once, with an index line."""
+        import json
+        import tempfile
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d) / "runX"
+            run.mkdir()
+            (run / "snap_000250.pt").write_bytes(b"net")
+            (run / "log.jsonl").write_text(json.dumps({"it": 1}) + "\n" + json.dumps(
+                {"note": "stage 0.5 passed (snap_000250.pt: 97.0% against the random@0.2 bot); stage 1 begins",
+                 "time": "22:01:35", "stage": "1", "passed": "0.5", "at_update": 352}) + "\n")
+            made = train_selfplay.keep_milestones(run)
+            self.assertEqual([p.name for p in made], ["runX_stage0.5_passed_snap000250.pt"])
+            self.assertEqual(made[0].read_bytes(), b"net")
+            self.assertEqual(train_selfplay.keep_milestones(run), [])          # already kept
+            row = json.loads((Path(d) / "snapshots" / "index.jsonl").read_text())
+            self.assertEqual((row["passed"], row["score"], row["at_update"]), ("0.5", 0.97, 352))
+
     def test_decode_round_trip(self):
         enc = Encoder(CARDS)
         a = play_action(1, 4, 7)

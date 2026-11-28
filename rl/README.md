@@ -98,6 +98,34 @@ workers and iterations (`--help`). Each environment keeps one backend process.
   Each worker asks for one battle's moves while it runs its other battle. Measured with 14
   workers: ~1,600-1,900 decisions/s (1,150-1,300 with each worker running the network on the
   CPU) and ~6 GB set aside instead of ~25 GB. The exam (`rl/exam.py`) works the same way.
+* **Stages** (`--stages`, default `0.5=random@0.2:0.95,1=heuristic:0.95`): half of the battles
+  (`--opponents stage:0.5,self:0.3,snapshot:0.2`) are against the current stage's opponent, and
+  the exam tests every snapshot against it; once a snapshot saved in the stage scores 95% the run
+  moves on by itself (saved in trainer.pt, logged as a `note` line). Stage 0.5 is a random bot
+  that plays a random card on 1 decision in 5 (a new AI wins ~60% against it; against the plain
+  5% random bot it wins 95% from the start, against the heuristic 0%), so the AI gets wins to
+  learn from before it meets the heuristic in stage 1. (run2, against the heuristic from the
+  start, won ~1% and learned nothing from its results.) The snapshot that passes a stage is
+  copied to `runs/snapshots/<run>_stage<N>_passed_<snap>.pt` with a line in
+  `runs/snapshots/index.jsonl` (score, update), kept for good: the league and the exam only look
+  at a run's own folder. Passes the run didn't get to copy (it stopped first) are copied at the
+  next start. (`run2_failed_final_update1269.pt` there is run2 as it stopped.)
+* **Exploration bonus, as a floor** (`--ent 0.01 --ent-floor 0.4`): it counts only the choice
+  (wait / ability / which card), not the tile, and only pushes while the choice entropy is below
+  the floor (logged as `floor_on`, the share of minibatches it pushed in). It keeps the AI from
+  narrowing into one habit (always wait, always the same card); above the floor wins alone shape
+  the play. 0.4 is a bit under a fresh network's (~0.42-0.47: it starts out mostly waiting).
+  A constant bonus (`--ent-floor none`) drifted both times: over all 2,312 actions (run2, 0.01) a
+  card has hundreds of tiles against 7 waits, so it rewarded playing cards as often as possible on
+  scattered tiles (~90 cheap cards a battle, no Hog Rider); on the choice only (run3, 0.005) it
+  still pulled toward playing a card on ~4 decisions in 11, and with only a few battles' results
+  per update to push back the AI went from 84% to 49% against the random bot in ~120 updates (cards
+  per battle 43 -> 58), before its losses pulled it back to ~83%. The policy explores anyway: it
+  samples its moves, it doesn't always take its top one. Settings aren't saved with a run: a resume
+  uses what its command line says (or the defaults).
+* **The win prediction knows the opponent's kind** (obs `opp_kind`, set by the trainer for the
+  learner's side): only the value head reads it, never the policy, which still sees only what a
+  player sees.
 * **The exam runs inside training** (`--exam-workers 2`, 0 = off): every saved snapshot plays the
   fixed 200 battles against the heuristic, newest first, on the training run's own GPU network
   server (one copy of PyTorch and the network on the GPU, not two). Results go to

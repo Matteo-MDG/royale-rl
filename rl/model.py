@@ -24,7 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as Fn
 
-from .env import CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, OBS_KEYS, PLAY_BASE, UNIT_F, WAIT, W  # noqa: F401
+from .env import CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, OBS_KEYS, OPP_KINDS, PLAY_BASE, UNIT_F, WAIT, W  # noqa: F401
 
 N_OTHER = PLAY_BASE                       # the waits, the ability
 N_TYPES = N_OTHER + N_SLOTS
@@ -44,7 +44,10 @@ class ClashNet(nn.Module):
         self.card_emb = nn.Embedding(n_cards + 1, 16, padding_idx=0)
         self.trunk = nn.Sequential(nn.Linear(width + 128 + 16 * 16 + N_SCALARS, 512), nn.ReLU(),
                                    nn.Linear(512, width), nn.ReLU())
-        self.v = nn.Linear(width, 1)
+        # the win prediction also gets which kind of opponent this is (obs "opp_kind"): against the
+        # heuristic a loss is likely, against itself it's a coin flip, and without knowing which
+        # its guess is an average of both. Only this head reads it; the policy never does
+        self.v = nn.Linear(width + len(OPP_KINDS), 1)
         # type head
         self.pi_type = nn.Linear(width, N_TYPES)
         nn.init.zeros_(self.pi_type.weight)
@@ -88,7 +91,10 @@ class ClashNet(nn.Module):
         tile = Fn.log_softmax(tile, -1)
         play = t[:, N_OTHER:, None] + tile                                    # [B, 4, CELLS]
         logits = torch.cat([t[:, :N_OTHER], play.reshape(B, N_SLOTS * CELLS)], 1)
-        return logits, self.v(x).squeeze(-1)
+        kind = obs.get("opp_kind")
+        if kind is None:
+            kind = x.new_zeros(B, len(OPP_KINDS))
+        return logits, self.v(torch.cat([x, kind.float()], -1)).squeeze(-1)
 
 
 def masked_dist(logits: torch.Tensor, mask: torch.Tensor):
