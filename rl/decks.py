@@ -162,27 +162,42 @@ class DeckStage:
                                    drawn per battle, the same for both sides)
       "archetypes:A|B|C"           each side draws its own deck from these archetypes
       "archetypes"                 each side draws from all ARCHETYPES
+      "vs:A|B/C|D"                 the learning side draws from A|B, its opponent from C|D
+                                   (sample(rng, side): `side` is the learning side's team)
     """
     spec: str
     decks: list[DeckEntry] = field(default_factory=list)
     mirror: bool = False
+    theirs: list[DeckEntry] = field(default_factory=list)      # "vs": the opponent's decks
 
     @classmethod
     def parse(cls, spec: str, data) -> "DeckStage":
         kind, _, rest = spec.partition(":")
         if kind == "pool":
             return cls(spec)
-        if kind not in ("mirror", "archetypes"):
-            raise DeckError(f"unknown deck stage {spec!r} (pool | mirror:NAMES | archetypes[:NAMES])")
-        labels = [s.strip() for s in rest.split("|") if s.strip()] or list(ARCHETYPES)
-        missing = [lb for lb in labels if lb not in ARCHETYPES]
-        if missing:
-            raise DeckError(f"unknown archetypes {missing}; known: {sorted(ARCHETYPES)}")
-        decks = [DeckEntry(validate(data, to_internal(data, ARCHETYPES[lb])), "archetype", lb) for lb in labels]
-        return cls(spec, decks, mirror=kind == "mirror")
+        if kind not in ("mirror", "archetypes", "vs"):
+            raise DeckError(f"unknown deck stage {spec!r} (pool | mirror:NAMES | archetypes[:NAMES] | vs:NAMES/NAMES)")
 
-    def sample(self, rng: random.Random):
+        def entries(part):
+            labels = [s.strip() for s in part.split("|") if s.strip()] or list(ARCHETYPES)
+            missing = [lb for lb in labels if lb not in ARCHETYPES]
+            if missing:
+                raise DeckError(f"unknown archetypes {missing}; known: {sorted(ARCHETYPES)}")
+            return [DeckEntry(validate(data, to_internal(data, ARCHETYPES[lb])), "archetype", lb) for lb in labels]
+
+        if kind == "vs":
+            mine, slash, theirs = rest.partition("/")
+            if not slash:
+                raise DeckError(f"deck stage {spec!r}: vs:MINE/THEIRS")
+            return cls(spec, entries(mine), theirs=entries(theirs))
+        return cls(spec, entries(rest), mirror=kind == "mirror")
+
+    def sample(self, rng: random.Random, side: int = 0):
+        """(deck0, deck1); `side`: the learning side's team (only "vs" tells the sides apart)."""
         if not self.decks:
             return None
         d0 = rng.choice(self.decks)
+        if self.theirs:
+            d1 = rng.choice(self.theirs)
+            return (d0, d1) if side == 0 else (d1, d0)
         return (d0, d0 if self.mirror else rng.choice(self.decks))

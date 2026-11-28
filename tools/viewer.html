@@ -715,16 +715,20 @@ requestAnimationFrame(frame);
 // colour of nothing but the trend line's direction note
 const METRICS = [
   ["Progress", [
+    {key: "exam15", optional: true, exam: "heuristic", decks: "mirror:Hog 2.6 Cycle|", starts: "1.5", until: "1.5", label: "Exam vs heuristic, 4 mirrors", fmt: v => pct(v), desc:
+      "Stage 1.5's score: each saved AI plays the same 200 battles against the rule-based bot, both sides with the " +
+      "same deck, one of 4 archetypes per battle (Hog 2.6 Cycle, Classic Log Bait, Golem Beatdown, X-Bow 3.0). " +
+      "With equal decks the score measures play, not which deck is stronger. Passes at 90%."},
     {key: "exam2", exam: "heuristic", decks: "archetypes", starts: "2", label: "Exam vs heuristic, 4 decks", fmt: v => pct(v), desc:
       "Stage 2's score: each saved AI plays the same 200 battles against the rule-based bot, each side with one " +
       "of 4 archetypes (Hog 2.6 Cycle, Classic Log Bait, Golem Beatdown, X-Bow 3.0), so it has to play and " +
       "answer decks it hasn't seen. The pass mark is 90%, not 95%: with different decks some matchups favour " +
       "the bot's deck."},
-    {key: "exam_random", until: "0.5", exam: "random", decks: "mirror", label: "Exam vs random bot", fmt: v => pct(v), desc:
+    {key: "exam_random", until: "0.5", exam: "random", decks: "mirror:Hog 2.6 Cycle", exact: true, label: "Exam vs random bot", fmt: v => pct(v), desc:
       "Stage 0.5's score: each saved AI plays the same 200 battles against the random bot (on 1 decision " +
       "in 5 it plays a random card on a random tile, otherwise it waits; a new AI wins about 60% against " +
       "it), choosing its moves as it does in training, so scores compare fairly. At 95% training moves on to stage 1."},
-    {key: "exam", until: "1", exam: "heuristic", decks: "mirror", starts: "1", label: "Exam vs heuristic, Hog mirror", fmt: v => pct(v), desc:
+    {key: "exam", until: "1", exam: "heuristic", decks: "mirror:Hog 2.6 Cycle", exact: true, starts: "1", label: "Exam vs heuristic, Hog mirror", fmt: v => pct(v), desc:
       "Stage 1's score: each saved AI plays the same 200 battles against the rule-based bot, both with Hog 2.6 " +
       "Cycle, choosing its moves as it does in training, so scores compare fairly. At 95% training moves on to stage 2."},
     {key: "win_vs_random", until: "0.5", label: "Wins vs random bot", avg: 20, fmt: v => pct(v), desc:
@@ -745,7 +749,7 @@ const METRICS = [
   ["Learning", [
     {key: "ent_choice", label: "Choice entropy", avg: 10, fmt: v => v.toFixed(2), desc:
       "How spread out its choices are between waiting and each card (not counting where a card goes): " +
-      "0 = always the same, ~2.4 = all 11 options equally. The dashed line is the floor (its exact value shows when you hover the graph): training only " +
+      "0 = always the same, ~2.6 = all 14 options equally (7 waits, 3 save-ups, 4 cards). The dashed line is the floor (its exact value shows when you hover the graph): training only " +
       "pushes this up while it is below the floor, so the AI can't narrow into one habit; above it, wins alone " +
       "decide. (A push that never stopped made run2, and run3 until its restart with the floor, play more and more " +
       "cards.) Above the floor it still tries things: it picks its moves by chance from its own odds. Falling " +
@@ -753,6 +757,12 @@ const METRICS = [
     {key: "entropy", label: "Entropy (all moves)", avg: 10, fmt: v => v.toFixed(2), desc:
       "The same over every possible move, tiles included (0 = always the same move, up to ~7.7). Not " +
       "rewarded any more: rewarding this one made run2 spam cheap cards on scattered tiles."},
+    {key: "cards_low", optional: true, label: "Cards under the floor", avg: 10, fmt: v => v.toFixed(1), desc:
+      "How many of its cards it plays less often than the card floor allows: when a card is in hand and " +
+      "playable, the AI must keep at least a 1% chance per decision of playing it. A card it went off early " +
+      "(its first random Fireballs wasted elixir, so it stopped trying them) gets pushed back up to that, so it " +
+      "can still find out what the card is good for; above it, wins alone decide. Falling toward 0 means every " +
+      "card is back in use at least now and then."},
     {key: "vf", label: "Value loss", avg: 10, fmt: v => v.toFixed(4), desc:
       "How wrong its guesses of who will win were. It learns from these guesses, so lower " +
       "(better predictions) helps the rest of the learning."},
@@ -772,6 +782,11 @@ const METRICS = [
       "Game time per battle. Regulation is 3:00; level battles go to overtime, up to 5:00."},
     {key: "plays", label: "Cards per battle", avg: 20, fmt: v => v.toFixed(0), desc:
       "Cards the learning AI plays in a battle."},
+    {key: "saves", optional: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:
+      "How often a battle it chose to save up (wait until 6, 8 or 10 elixir is free to spend) instead of a " +
+      "normal wait. While saving it isn't asked again just because a card became affordable, so building up " +
+      "to a Golem or a big push is one decision instead of dozens; anything it may want to answer (an enemy " +
+      "card, an enemy crossing, damage to its towers, full elixir) still wakes it."},
     {key: "draws", label: "Draws", avg: 20, fmt: v => v.toFixed(1), desc:
       "Draws per update (both towers level at the end). Penalised (−0.5), so these should stay rare."},
     {key: "refused", label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
@@ -791,28 +806,36 @@ const METRICS = [
 ];
 const pct = v => (100 * v).toFixed(1) + "%";
 // what each curriculum stage is (examples/train_selfplay.py --stages)
-const STAGE_EXAM = {"0.5": "exam_random", "1": "exam", "2": "exam2"};   // each stage's exam graph (--stages)
+const STAGE_EXAM = {"0.5": "exam_random", "1": "exam", "1.5": "exam15", "2": "exam2"};   // each stage's exam graph (--stages)
 const STAGE_LINE = "#e0a526";                   // the line on every graph where a stage began
 // the points of a graph where a stage began: [{i: its first point, stage}]. A point is an update's
 // row (.it) or an exam (its snapshot snap_N is saved after update N-1)
-function stageMarks(xs, starts) {
+const SETTING_LINE = "#a78bfa";                 // the line where a training setting changed (card floor...)
+function stageMarks(xs, starts, events) {
+  // the points of a graph where a stage began (amber) or a setting changed (violet):
+  // [{i: its first point after, label, color}]
   const itOf = x => x.it !== undefined ? x.it : +((String(x.player).match(/snap_0*(\d+)/) || [])[1] || 0) - 1;
   const out = [];
-  for (const s of starts || []) {
-    const i = xs.findIndex(x => itOf(x) >= s.it);
-    if (i > 0 && itOf(xs[i - 1]) < s.it) out.push({i, stage: s.stage});
-  }
+  const add = (it, label, color) => {
+    const i = xs.findIndex(x => itOf(x) >= it);
+    if (i > 0 && itOf(xs[i - 1]) < it) out.push({i, label, color});
+  };
+  for (const s of starts || []) add(s.it, `Stage ${s.stage} began here`, STAGE_LINE);
+  for (const e of events || []) add(e.it, `${e.what} here`, SETTING_LINE);
   return out;
 }
 const STAGE_TEXT = {
   "0.5": "learning to beat the random bot (a random card on 1 decision in 5); moves on to stage 1 once a snapshot's exam reaches 95%",
   "1": "learning to beat the rule-based bot (Hog 2.6 mirror); moves on to stage 2 once a snapshot's exam reaches 95%",
+  "1.5": "mirror battles of 4 archetypes against the rule-based bot (each battle draws one of Hog 2.6 Cycle, " +
+         "Classic Log Bait, Golem Beatdown, X-Bow 3.0, and both sides play it); moves on to stage 2 once a " +
+         "snapshot's exam reaches 90%",
   "2": "the rule-based bot with 4 archetypes (Hog 2.6 Cycle, Classic Log Bait, Golem Beatdown, X-Bow 3.0), each " +
        "side drawing its own; done once a snapshot's exam reaches 90%",
 };
 // an exam result (or the exam in progress) belongs to graph m when its opponent and decks match
 const examOf = (m, opponent, decks) => (opponent || "heuristic").split("@")[0] === m.exam &&
-                                       (decks || "mirror:Hog 2.6 Cycle").startsWith(m.decks || "");
+  (m.exact ? (decks || "mirror:Hog 2.6 Cycle") === m.decks : (decks || "mirror:Hog 2.6 Cycle").startsWith(m.decks || ""));
 const metricByKey = k => METRICS.flatMap(([, ms]) => ms).find(m => m.key === k);
 const sgn = (v, d) => (v > 0 ? "+" : "") + v.toFixed(d);
 
@@ -861,7 +884,7 @@ function spark(cnv, data) {
   // where a new stage began: an amber line between its first point and the one before
   for (const mk of d.marks || []) {
     const x = (X(mk.i - 1) + X(mk.i)) / 2;
-    g.strokeStyle = STAGE_LINE; g.lineWidth = 1; g.setLineDash([2, 2]);
+    g.strokeStyle = mk.color; g.lineWidth = 1; g.setLineDash([2, 2]);
     g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke(); g.setLineDash([]);
   }
   g.strokeStyle = css("--blue"); g.lineWidth = 1.5; g.beginPath();
@@ -884,9 +907,9 @@ function sparkHover(cnv, e) {
   const where = placeOf(d.xs[k]);
   // on the amber line (within 3 px of it: a graph has up to 300 points in 96 px): which stage began there
   const n = d.ys.length, mx = e.clientX - r.left, lx = i => 1 + (r.width - 2) * (i - 0.5) / (n - 1);
-  const mk = (d.marks || []).find(m => Math.abs(mx - lx(m.i)) <= 3);
+  const near = (d.marks || []).filter(m => Math.abs(mx - lx(m.i)) <= 3);
   tip.innerHTML = `<div class="where">${esc(d.what + (where || "earlier"))}</div><div class="v">${esc(d.fmt(d.ys[k]))}</div>` +
-                  (mk ? `<div class="where" style="color:${STAGE_LINE};opacity:1">Stage ${esc(mk.stage)} began here</div>` : "") +
+                  near.map(m => `<div class="where" style="color:${m.color};opacity:1">${esc(m.label)}</div>`).join("") +
                   (d.line ? `<div class="where">${esc(d.line)}</div>` : "");
   tip.classList.remove("text");
   tip.hidden = false;
@@ -1049,13 +1072,14 @@ async function pollStats() {
       const el = $("mv_" + m.key);
       // a graph that belongs to stages the run has finished isn't shown (stage 0.5's random bot,
       // stage 1's Hog mirror exam once the run is past them)
-      el.closest(".metric").hidden = !!(m.until && stage && +stage > +m.until);
+      el.closest(".metric").hidden = !!(m.until && stage && +stage > +m.until) ||
+        !!(m.optional && (v === null || v === undefined) && STAGE_EXAM[stage] !== m.key);   // (a setting the run has off: nothing logged)
       el.textContent = v === null || v === undefined ? "–" : typeof v === "string" ? v : m.fmt(v);
       el.classList.toggle("eta", typeof v === "string");
       el.classList.toggle("bad", !!(m.bad && v !== null && m.bad(v)));
       $("md_" + m.key)._desc = m.desc + note;
       const xs = ser.xs.slice(-300);
-      spark($("ms_" + m.key), {ys: ser.ys.slice(-300), xs, goal, fmt: m.fmt, what, wait, marks: stageMarks(xs, d.stage_starts),
+      spark($("ms_" + m.key), {ys: ser.ys.slice(-300), xs, goal, fmt: m.fmt, what, wait, marks: stageMarks(xs, d.stage_starts, d.events),
                                line: goal !== undefined && lineName ? `${lineName} (dashed line): ${m.fmt(goal)}` : ""});
     }
     // the stage it is in, and the last stage change

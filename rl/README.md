@@ -39,15 +39,21 @@
   300 after that and once more when it's gone; each piece of the player's own Elixir Golem that
   dies gives them 1 or 0.5, see `ELIXIR_ON_DEATH`). Cards they haven't played yet, including the
   starting hand, are unknown.
-* **Actions (2,312, discrete):**
+* **Actions (2,315, discrete):**
 
   | Action | What |
   |---|---|
   | `0..6` | wait 1, 2, 3, 5, 10, 20 or 40 ticks (`WAITS`), then decide again; something happening ends it sooner |
   | `7` | ability (not used yet, always masked) |
-  | `8 + slot*576 + row*18 + col` | play a hand slot on a tile now; decides again on the next tick |
+  | `8..10` | save up until 6, 8 or 10 elixir is free to spend (`SAVES`; offered while less is free): not woken by a card becoming affordable, anything else still wakes it, and full elixir |
+  | `11 + slot*576 + row*18 + col` | play a hand slot on a tile now; decides again on the next tick |
 
-  `wait_action(ticks)` and `play_action(slot, col, row)` build the indices (`WAIT` is the usual
+  Saving up (added at run3 update ~1600) makes "build up to a Golem" one decision: with only waits,
+  every card becoming affordable asked the player again, and an AI that had learned to spend at ~3
+  elixir never reached an 8-elixir card. Networks saved before it load with the three new outputs
+  added (`ClashNet.load_state_dict`: no weights, the bias of the least-chosen wait). The backend's
+  "wake" takes a negative level for a player saving up (tools/parity/host/scen.c).
+  `wait_action(ticks)`, `save_action(elixir)` and `play_action(slot, col, row)` build the indices (`WAIT` is the usual
   10-tick wait, what the rule-based bots use), and `tile_mask(mask, slot)` reads the tiles a slot
   may go on. Every tick can be reached: a play on a later tick is a wait (or a few) and then a
   play, and if something happens during the wait the player decides again.
@@ -99,8 +105,17 @@ workers and iterations (`--help`). Each environment keeps one backend process.
   workers: ~1,600-1,900 decisions/s (1,150-1,300 with each worker running the network on the
   CPU) and ~6 GB set aside instead of ~25 GB. The exam (`rl/exam.py`) works the same way.
 * **Stages** (`--stages`, default `0.5=random@0.2:0.95,1=heuristic:0.95,2=heuristic:0.9;archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0`,
-  each `name=opponent:pass score[;decks]`): half of the battles
-  (`--opponents stage:0.5,self:0.3,snapshot:0.2`) are against the current stage's opponent, with
+  each `name=opponent:pass score[;decks]`; `vs:MINE/THEIRS` gives the learning side its own decks).
+  `--stages with-1.5` (run3 uses it) adds stage 1.5 before stage 2: mirror battles of the 4
+  archetypes (each battle draws one and both sides play it), so 90% measures play rather than
+  which deck is stronger. Added when run3's stage 2 sat at 40-50%. A first version kept the AI on
+  Hog 2.6 against the bot's 4 decks, but that was nearly unwinnable: the bot's own Hog 2.6 beat its
+  Golem Beatdown 0/12 and its Log Bait and X-Bow 2/12 each (the AI got ~35% there, 0-5% vs
+  Golem). Stage 2's mixed matchups have the same lopsided decks, so its 90% may need to become a
+  mark relative to bot-vs-bot. The stage is saved by name in trainer.pt. 70% of the battles
+  (`--opponents stage:0.7,self:0.2,snapshot:0.1`; 50/30/20 until run3 update ~1740, when with 4
+  decks each got ~2 bot battles an update and most old snapshots were from the Hog-only stages)
+  are against the current stage's opponent, with
   that stage's decks (`--decks` when it names none), and the exam tests every snapshot against it
   with those decks; once a snapshot saved in the stage scores its pass mark the run moves on by
   itself (saved in trainer.pt, logged as a `note` line; the workers and the exam switch decks with
@@ -130,6 +145,19 @@ workers and iterations (`--help`). Each environment keeps one backend process.
   per battle 43 -> 58), before its losses pulled it back to ~83%. The policy explores anyway: it
   samples its moves, it doesn't always take its top one. Settings aren't saved with a run: a resume
   uses what its command line says (or the defaults).
+* **Card floor** (stored, off: `--card-floor 0.01 --card-coef 0.01` turns it on): when a card is in
+  hand and playable, the AI keeps at least a 1% chance per decision of playing it (per card,
+  averaged over a minibatch, pushed in log terms); above that wins alone decide. Against cards it
+  went off early and so never learns to use (run3: Fireball 0.1, Cannon 0.4 a battle in stage 1;
+  Golem 0.5, Lightning 0.3 in stage 2): its first random tries wasted elixir, so it stopped trying.
+  Logged as `cards_low` (cards below the floor). The entropy floor can't catch this: the overall
+  spread stays healthy while one card is dropped.
+* **Save floor** (`--save-floor 0.02 --save-coef 0.01`, on by default): on decisions where a card
+  in hand can't be played yet and a save-up is offered, the AI keeps at least a 2% chance of saving
+  up (averaged over a minibatch, pushed in log terms); above that wins alone decide. The card floor
+  never counted a Golem (only playable cards count, and an AI spending at ~3 elixir never has 8),
+  and the save-ups died out on their own (14 -> 4 a battle in ~110 updates: saving wasn't yet
+  followed by a good play). Logged as `save_on` (share of minibatches it pushed in).
 * **The win prediction knows the opponent's kind** (obs `opp_kind`, set by the trainer for the
   learner's side): only the value head reads it, never the policy, which still sees only what a
   player sees.
@@ -143,7 +171,10 @@ workers and iterations (`--help`). Each environment keeps one backend process.
 
 * **Discount:** `--gamma` and `--lam` are per second of battle time (decisions are unevenly
   spaced: a wait of 2 s is discounted like eight 0.25 s steps). `--gamma` 0.996 halves every
-  ~3 minutes, so the result at the end reaches back over the whole battle.
+  ~3 minutes, so the result at the end reaches back over the whole battle. `--lam` 0.95 (~20 s:
+  how far back real outcomes reach before the win prediction stands in for them); it was 0.81
+  (~5 s) until run3 update ~1740, too short to link saving up (~15 s) or a Golem's walk (~20-30 s)
+  to what they bring: run3 learned only short-term play (spend at ~3 elixir, react).
 * **Batch and step:** 14 workers x 2 battles, `--steps 1024` rounds each: ~9,000 decisions and a
   dozen or two finished battles per update, about 5 s. `--lr 1e-4`; an update stops early once
   the policy is `--target-kl` (0.03) away from the one that played the batch.

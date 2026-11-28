@@ -389,11 +389,12 @@ class EngineBattle:
                             watch: list[int] = ()):
         """Run up to `ticks`, stopping after the first tick with an event for a waiting player
         (the backend checks every tick: see rl/env.py _woken for the list). afford[t]: the
-        elixir at which one of t's cards becomes affordable (0 = none)."""
+        elixir at which one of t's cards becomes affordable (0 = none); negative: t is saving up
+        to that much spendable elixir (whole elixir), and a card becoming affordable doesn't wake it."""
         if self.over:
             return
         w = [int(bool(x)) for x in waiting]
-        e = [int(round(x * 10000)) if x > 0 else 0 for x in afford]
+        e = [int(round(x * 10000)) if x > 0 else int(round(x)) for x in afford]
         ids = "".join(f" {int(i)}" for i in list(watch)[:256])      # also stop when one of these arrives
         self._send([f"wake {w[0]} {w[1]} {e[0]} {e[1]}{ids}", f"run {self.tick + max(1, int(ticks)) - 1}"])
         self._read()

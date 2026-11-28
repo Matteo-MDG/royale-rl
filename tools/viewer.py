@@ -238,6 +238,10 @@ class RunStats:
         self.by_key: dict = {}
         self.stage_starts: list[dict] = []      # [{"it", "stage"}]: the first update of each stage
         self._stage = None
+        # [{"it", "what"}]: the first update after a training setting changed (from what each
+        # update logs: the card floor is on when cards_low is logged; the entropy floor's value)
+        self.events: list[dict] = []
+        self._set = {}
 
     def _read_log(self):
         path = self.folder / "log.jsonl"
@@ -277,6 +281,41 @@ class RunStats:
                 if self._stage is not None:         # (not the stage the run began in)
                     self.stage_starts.append({"it": d["it"], "stage": d["stage"]})
                 self._stage = d["stage"]
+            # the card floor: its value when logged; before that was logged it only ever ran at 1%
+            # (cards_low logged), else "off"
+            card = d.get("card_floor") if "card_floor" in d else (0.01 if "cards_low" in d else "off")
+            now = {"card floor": card, "entropy floor": d.get("ent_floor", self._set.get("entropy floor")),
+                   # save-up actions: their count is logged with every update that finished battles
+                   "save-ups": ("on" if "saves" in d else "off") if "plays" in d else self._set.get("save-ups"),
+                   # (before these were logged they only ever had these values)
+                   "save floor": d.get("save_floor", "off"),
+                   "credit horizon": d.get("lam", 0.81),
+                   "battle mix": d.get("opponents", "stage:0.5,self:0.3,snapshot:0.2")}
+            for k, v in now.items():
+                was = self._set.get(k)
+                if k in self._set and v != was and was is not None and v is not None:   # (not: first logged)
+                    if k == "card floor":
+                        pc = lambda x: f"{x:.1%}" if isinstance(x, float) else x   # noqa: E731
+                        if was == "off":
+                            self.events.append({"it": d["it"], "what": "Card floor turned on"
+                                                + (f" ({pc(v)})" if isinstance(v, float) else "")})
+                        elif v == "off":
+                            self.events.append({"it": d["it"], "what": "Card floor turned off"})
+                        else:
+                            self.events.append({"it": d["it"], "what": f"Card floor {pc(was)} → {pc(v)}"})
+                    elif k == "save floor":
+                        self.events.append({"it": d["it"], "what": "Save floor turned off" if v == "off" else
+                                            f"Save floor turned on ({v:.0%})" if was == "off" else f"Save floor {was:.0%} → {v:.0%}"})
+                    elif k == "credit horizon":
+                        self.events.append({"it": d["it"], "what": f"Credit horizon (lam) {was} → {v}"})
+                    elif k == "battle mix":
+                        mix = ", ".join(f"{kind} {float(w):.0%}" for kind, w in (x.split(":") for x in str(v).split(",")))
+                        self.events.append({"it": d["it"], "what": f"Battle mix: {mix}"})
+                    elif k == "save-ups":
+                        self.events.append({"it": d["it"], "what": "Save-up actions " + ("added" if v == "on" else "removed")})
+                    else:
+                        self.events.append({"it": d["it"], "what": f"Entropy floor {was} → {v}"})
+                self._set[k] = v
             self.rows.append(d)
             for k, v in d.items():
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -319,7 +358,7 @@ class RunStats:
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
             return {"run": self.folder.name, "rows": self.rows, "older": self._older(), "totals": self.totals, "exam": exam,
-                    "stage_starts": self.stage_starts,
+                    "stage_starts": self.stage_starts, "events": self.events,
                     "exam_now": self._exam_now(), "problems": self.problems, "notes": self.notes,
                     "started": started, "updated": updated, "now": time.time()}
 

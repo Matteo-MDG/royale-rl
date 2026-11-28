@@ -60,8 +60,8 @@ def _game(g: int) -> dict:
     seed = BASE_SEED + g
     me = _agent(_X["player"], seed, "player")
     op = _agent(_X["opponent"], seed + 7, "opponent")
-    decks = _X["stage"].sample(random.Random(seed))
     side = g % 2
+    decks = _X["stage"].sample(random.Random(seed), side)     # (the examined player's deck at `side`)
     env = _X["env"]
     for attempt in range(3):                    # a battle whose backend died is played again
         w, _ = play_match(*((me, op) if side == 0 else (op, me)), env=env, decks=decks, seed=seed)

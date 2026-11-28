@@ -135,6 +135,88 @@ class Encoding(unittest.TestCase):
             self.assertEqual(on, 1.0 if push else 0.0)
             self.assertEqual(x.grad.item(), -1.0 if push else 0.0)   # lower loss = higher entropy
 
+    def test_save_actions(self):
+        """Saving up decodes to ("save", N) and is offered only while less than N is free."""
+        from rl.env import PLAY_BASE, SAVE_BASE, SAVES, save_action
+        enc = Encoder(CARDS)
+        self.assertEqual(SAVE_BASE + len(SAVES), PLAY_BASE)
+        for n in SAVES:
+            self.assertEqual(enc.decode(0, save_action(n)), ("save", n))
+        m = enc.action_mask(FakeBattle(elixir=7.0), 0)
+        self.assertEqual([bool(m[save_action(n)]) for n in SAVES], [n > 7 for n in SAVES])
+        self.assertFalse(enc.action_mask(FakeBattle(elixir=10.0), 0)[SAVE_BASE:PLAY_BASE].any())
+
+    def test_upgrade_old_network(self):
+        """A network saved before the save-up actions loads: its other rows stay as they were and
+        the new rows start with no weights and the least-chosen wait's bias."""
+        import torch
+        from rl.env import SAVE_BASE, SAVES, Vocab
+        from rl.model import ClashNet
+        vocab = Vocab(CARDS)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        sd = {k: v.clone() for k, v in net.state_dict().items()}
+        old = dict(sd)
+        for k in ("pi_type.weight", "pi_type.bias", "pi.weight", "pi.bias"):
+            if k in old:
+                old[k] = torch.cat([sd[k][:SAVE_BASE], sd[k][SAVE_BASE + len(SAVES):]], 0)
+        new = ClashNet(len(vocab.units), len(vocab.cards))
+        new.load_state_dict(old)
+        w, b = new.pi_type.weight.detach(), new.pi_type.bias.detach()
+        self.assertTrue(torch.equal(w[:SAVE_BASE], sd["pi_type.weight"][:SAVE_BASE]))
+        self.assertTrue(torch.equal(w[SAVE_BASE + len(SAVES):], sd["pi_type.weight"][SAVE_BASE + len(SAVES):]))
+        self.assertEqual(w[SAVE_BASE:SAVE_BASE + len(SAVES)].abs().sum().item(), 0.0)
+        self.assertTrue(torch.allclose(b[SAVE_BASE:SAVE_BASE + len(SAVES)], old["pi_type.bias"][:SAVE_BASE - 1].min()))
+
+    def test_card_floor(self):
+        """A card the policy (almost) never plays when it could is pushed up; cards above the floor
+        and cards that aren't playable are left alone."""
+        import types
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        B = 50
+        logits = torch.zeros(B, N_ACTIONS)
+        mask = torch.zeros(B, N_ACTIONS, dtype=torch.bool)
+        mask[:, :PLAY_BASE - 1] = True
+        mask[:, PLAY_BASE:PLAY_BASE + 3 * CELLS] = True          # slots 0-2 playable, slot 3 not
+        logits[:, PLAY_BASE:PLAY_BASE + CELLS] -= 12             # slot 0's card nearly never played
+        logits.requires_grad_(True)
+        probs = torch.softmax(logits.masked_fill(~mask, -1e9), -1)
+        hand = torch.tensor([[5, 6, 7, 8, 9]] * B)
+        loss, low = train_selfplay.card_term(probs, hand, mask, types.SimpleNamespace(card_floor=0.01, card_coef=0.01))
+        loss.backward()
+        self.assertEqual(low, 1.0)
+        self.assertLess(logits.grad[:, PLAY_BASE:PLAY_BASE + CELLS].sum().item(), 0)    # pushed up
+        off, _ = train_selfplay.card_term(probs, hand, mask, types.SimpleNamespace(card_floor=0.0, card_coef=0.01))
+        self.assertEqual(off.item(), 0.0)
+
+    def test_save_floor(self):
+        """Saving up is pushed up when it is rare on decisions with a card it can't play yet, and
+        left alone when every card is playable."""
+        import types
+        import torch
+        from rl.env import SAVE_BASE
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        B = 50
+        opts = types.SimpleNamespace(save_floor=0.02, save_coef=0.01)
+        for stuck, push in ((True, True), (False, False)):
+            mask = torch.zeros(B, N_ACTIONS, dtype=torch.bool)
+            mask[:, :SAVE_BASE - 1] = True
+            mask[:, SAVE_BASE:PLAY_BASE] = True
+            mask[:, PLAY_BASE:PLAY_BASE + (3 if stuck else 4) * CELLS] = True     # slot 3: can't pay for it
+            logits = torch.zeros(B, N_ACTIONS)
+            logits[:, SAVE_BASE:PLAY_BASE] -= 12                               # saving up: almost never
+            logits.requires_grad_(True)
+            probs = torch.softmax(logits.masked_fill(~mask, -1e9), -1)
+            loss, on = train_selfplay.save_term(probs, mask, opts)
+            self.assertEqual(on, 1.0 if push else 0.0)
+            if push:
+                loss.backward()
+                self.assertLess(logits.grad[:, SAVE_BASE:PLAY_BASE].sum().item(), 0)    # pushed up
+
     def test_keep_milestones(self):
         """A stage pass in a run's log copies that snapshot to runs/snapshots once, with an index line."""
         import json
@@ -232,6 +314,38 @@ class WithBackend(unittest.TestCase):
         self.assertLess(b.tick, t_play + 40)                   # before player 0's 40-tick wait was up
         self.assertTrue(info[0]["acting"])                     # woken on the tick it appeared
         env.close()
+
+    def test_save_up(self):
+        """A player saving up to 8 isn't woken when a card becomes affordable on the way, only at
+        8 free to spend (nothing else happens: the other side only waits)."""
+        import random
+        from rl.decks import DeckStage
+        from rl.env import TwoPlayerEnv, save_action
+        stage = DeckStage.parse("mirror:Hog 2.6 Cycle", CARDS)
+        for seed in range(30):
+            env = TwoPlayerEnv(seed=seed)
+            obs, info = env.reset(seed=seed, decks=stage.sample(random.Random(seed)))
+            b = env.battle
+            while b.tick < b.FIRST_PLAY_TICK + 5 or not info[1]["acting"]:
+                obs, _, _, info = env.step([WAIT, WAIT])
+            spell = [s for s in range(4) if b.players[1].hand[s] == "Fireball" and b.slot_ready(1, s)]
+            if not spell:
+                env.close()
+                continue
+            # drain elixir with a Fireball on the enemy's princess tower (no unit of its own to die)
+            obs, _, _, info = env.step([WAIT, play_action(spell[0], 3, 25)])
+            while not info[1]["acting"] or b.free_elixir(1) >= 8 or len(b.played[1]) == 0:
+                obs, _, _, info = env.step([wait_action(40), WAIT if info[1]["acting"] else 0])
+            free0 = b.free_elixir(1)
+            between = [c for c in b.players[1].cost[:4] if free0 < c < 8]
+            obs, _, _, info = env.step([wait_action(40), save_action(8)])
+            while not info[1]["acting"]:
+                obs, _, _, info = env.step([wait_action(40), 0])
+            self.assertGreaterEqual(b.free_elixir(1), 8)            # woken at 8, not before
+            env.close()
+            if between:                                             # a card became affordable on the way
+                return
+        self.skipTest("no seed with a Fireball in hand and a card costing between the drained elixir and 8")
 
     def test_wait_then_play(self):
         """A play on a later tick is a wait and then a play: it goes out on exactly that tick, and

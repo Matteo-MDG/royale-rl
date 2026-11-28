@@ -46,7 +46,8 @@ sys.path.insert(0, str(ROOT))
 from rl.agents import HeuristicAgent, RandomAgent  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.decks import DeckStage  # noqa: E402
-from rl.env import N_ACTIONS, OBS_KEYS, OPP_KINDS, WAIT, RewardConfig, TwoPlayerEnv, Vocab  # noqa: E402
+from rl.env import (N_ACTIONS, OBS_KEYS, OPP_KINDS, PLAY_BASE, SAVE_BASE, WAIT, RewardConfig,  # noqa: E402
+                    TwoPlayerEnv, Vocab)
 from rl.infer import PolicyClient  # noqa: E402
 
 torch = None                # PyTorch, imported by main()
@@ -94,8 +95,10 @@ def _pick_opponent(league, mix):
 
 
 def _new_episode(s, league, mix):
-    s["obs"], s["info"] = s["env"].reset(seed=_W["rng"].randrange(2 ** 31), decks=_W["stage"].sample(_W["rng"]))
+    s.pop("saves", None)
     s["side"] = _W["rng"].randrange(2)
+    s["obs"], s["info"] = s["env"].reset(seed=_W["rng"].randrange(2 ** 31),
+                                         decks=_W["stage"].sample(_W["rng"], s["side"]))
     s["opp_kind"], s["opp"] = _pick_opponent(league, mix)
     s["ep_ret"] = 0.0
     if "writer" in s:
@@ -178,6 +181,8 @@ def _rollout(args):
                 moves[t] = a
                 if t == me:
                     mine = (a, lp, v)
+                    if SAVE_BASE <= a < PLAY_BASE:
+                        s["saves"] = s.get("saves", 0) + 1          # (how often it saves up: logged)
             if snap:
                 moves[op] = rest[0][0][0]
             if s["opp_kind"] in ("heuristic", "random") and acting[op]:
@@ -218,6 +223,7 @@ def _rollout(args):
                     w = b.winner()
                     finished.append({"ret": s["ep_ret"], "won": w == me, "draw": w in (None, -1),
                                      "opp": s["opp_kind"], "ticks": b.tick, "plays": len(b.played[me]),
+                                     "saves": s.pop("saves", 0),
                                      "refused": len(b.refused)})
                 s.pop("carry", None)
                 if "writer" in s:
@@ -438,7 +444,9 @@ def ppo_update(net, opt, segs, a, n_actions):
             # almost no wins to learn from it took over (run2: 90 cheap cards a battle). And only
             # below a floor (see entropy_term)
             ent_loss, floor_on = entropy_term(ent_choice, a)
-            loss = pg + a.vf * vl + a.ent * ent_loss
+            card_loss, cards_low = card_term(d.probs, ob["hand"], mask[idx], a)
+            save_loss, save_on = save_term(d.probs, mask[idx], a)
+            loss = pg + a.vf * vl + a.ent * ent_loss + a.card_coef * card_loss + a.save_coef * save_loss
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
@@ -447,14 +455,65 @@ def ppo_update(net, opt, segs, a, n_actions):
                 # how far the playing policy is from the one being trained, and how much the clip bites
                 kl = (old_logp[idx] - logp).mean()
                 clipped = ((ratio - 1).abs() > a.clip).float().mean()
-            stats.append((pg.item(), vl.item(), ent.item(), kl.item(), clipped.item(), ent_choice.item(), floor_on))
+            stats.append((pg.item(), vl.item(), ent.item(), kl.item(), clipped.item(), ent_choice.item(), floor_on,
+                          cards_low, save_on))
             if epoch > 0 and a.target_kl and stats[-1][3] > a.target_kl:
                 too_far = True              # the policy has moved far enough from the one that played
                 break
     n_mb = min(len(stats), (n + a.minibatch - 1) // a.minibatch)
     first = np.mean(stats[:n_mb], axis=0)       # the first pass over the batch, before it has fit it
     mean = np.mean(stats, axis=0)
-    return (mean[0], mean[1], mean[2], first[3], first[4], mean[5], mean[6]), n
+    return (mean[0], mean[1], mean[2], first[3], first[4], mean[5], mean[6], mean[7], mean[8]), n
+
+
+def save_term(probs, mask, a):
+    """The save floor as a loss term (multiplied by a.save_coef), and whether it pushed (0 or 1).
+
+    On decisions where a card in hand can't be played now (not enough elixir, mostly) and a
+    save-up is offered: the AI's chance of saving up, averaged over the minibatch. Below
+    a.save_floor it is pushed up (in log terms, like the card floor); above it wins alone decide.
+    The card floor can't do this: it only counts a card while it is playable, and an AI that
+    spends at ~3 elixir never has 8 for a Golem, so the Golem was never counted (run3: 0 Golems
+    in stage 1.5). And left alone the save-ups died out (14 -> 4 a battle in ~110 updates):
+    early saves weren't followed by a good play, so it never found out what saving is for."""
+    if not a.save_coef or not a.save_floor:
+        return probs.new_zeros(()), 0.0
+    from rl.env import CELLS, N_SLOTS, PLAY_BASE, SAVE_BASE
+    stuck = (~mask[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS).any(-1)).any(-1)       # a card it can't play now
+    can_save = mask[:, SAVE_BASE:PLAY_BASE].any(-1)
+    on = stuck & can_save
+    if int(on.sum().item()) < 20:                                                   # too few to judge
+        return probs.new_zeros(()), 0.0
+    share = probs[on][:, SAVE_BASE:PLAY_BASE].sum(-1).mean()
+    gap = torch.relu(math.log(a.save_floor) - torch.log(share.clamp_min(1e-8)))
+    return gap, float(gap.item() > 0)
+
+
+def card_term(probs, hand, mask, a):
+    """The card floor as a loss term (multiplied by a.card_coef), and how many cards were below it.
+
+    For each card in the minibatch: its average chance of being played on the decisions where it
+    was in hand and playable (ready, affordable, with a legal tile). A card below a.card_floor gets
+    pushed up, in log terms (a card at 0.05% is as far below 1% as 1% is below 20%), until it is
+    back at the floor; above it nothing happens and wins alone decide how often it is played. It
+    keeps a card the AI went off early (its first random Fireballs wasted elixir, so it stopped
+    trying them) in play now and then, so it can still find out what the card is good for. Cards
+    seen on fewer than 20 decisions in the minibatch aren't judged."""
+    if not a.card_coef or not a.card_floor:
+        return probs.new_zeros(()), 0.0
+    from rl.env import CELLS, N_SLOTS, PLAY_BASE
+    share = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS).sum(-1)               # [B, 4] chance per slot
+    legal = mask[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS).any(-1)                # [B, 4] playable now
+    ids = torch.where(legal, hand[:, :N_SLOTS].long(), torch.zeros_like(hand[:, :N_SLOTS].long())).flatten()
+    n = int(ids.max().item()) + 1
+    tot = share.new_zeros(n).index_add(0, ids, (share * legal).flatten())
+    cnt = share.new_zeros(n).index_add(0, ids, legal.float().flatten())
+    judged = cnt[1:] >= 20                                                          # (id 0: no card / not playable)
+    if not judged.any():
+        return probs.new_zeros(()), 0.0
+    mean = tot[1:][judged] / cnt[1:][judged]
+    gap = torch.relu(math.log(a.card_floor) - torch.log(mean.clamp_min(1e-8)))
+    return gap.sum(), float((gap > 0).sum().item())
 
 
 def entropy_term(ent_choice, a):
@@ -558,7 +617,11 @@ def main(argv=None):
                     help="discount per second of battle time. The only reward is the result at the end, so it has "
                          "to reach back over a whole battle: 0.996 halves every ~3 minutes (0.988 would leave 11%% "
                          "of a win at the first second of a 3-minute battle)")
-    ap.add_argument("--lam", type=float, default=0.81, help="GAE lambda per second of battle time")
+    ap.add_argument("--lam", type=float, default=0.95,
+                    help="GAE lambda per second of battle time: how far back a battle's real outcome reaches "
+                         "before the win prediction stands in for it (0.95: ~20 s). Was 0.81 (~5 s) until run3 "
+                         "update ~1740: too short to link saving up (~15 s) and a Golem's walk (~20-30 s) to "
+                         "what they bring, so it only learned short-term play (spend at ~3 elixir, react)")
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf", type=float, default=0.5)
     ap.add_argument("--ent", type=float, default=0.01,
@@ -570,6 +633,16 @@ def main(argv=None):
                          "than when it started. 'none' = a constant bonus, as in run2 (0.01, all actions) and "
                          "run3 (0.005, the choice), which both drifted into playing more and more cards (run3: "
                          "84%% -> 49%% against the random bot in ~120 updates)")
+    ap.add_argument("--card-floor", type=float, default=0.0,
+                    help="the smallest chance, on a decision where a card is in hand and playable, of playing it "
+                         "(averaged per card over a minibatch); a card below is pushed back up (see card_term), "
+                         "above it wins alone decide. Against cards the AI went off early and stopped trying "
+                         "(run3: Fireball 0.1, Cannon 0.4, Golem 0.5 a battle). Off by default (0); 0.01 = 1%%")
+    ap.add_argument("--card-coef", type=float, default=0.01, help="strength of the card floor's push")
+    ap.add_argument("--save-floor", type=float, default=0.02,
+                    help="the smallest chance of saving up on a decision where a card in hand can't be played "
+                         "yet (see save_term); below it pushed back up, above it wins alone decide. 0 = off")
+    ap.add_argument("--save-coef", type=float, default=0.01, help="strength of the save floor's push")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--minibatch", type=int, default=1024)
     ap.add_argument("--snapshot-every", type=int, default=50,
@@ -598,15 +671,21 @@ def main(argv=None):
     ap.add_argument("--stages", default="0.5=random@0.2:0.95,1=heuristic:0.95,"
                                         "2=heuristic:0.9;archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0",
                     help="the curriculum, name=opponent:pass score[;decks], in order (decks: a --decks spec for that "
-                         "stage's battles and exam; default --decks). Stage 2: each side draws one of 4 archetypes, "
+                         "stage's battles and exam; default --decks), or 'with-1.5': the default plus stage 1.5 "
+                         "before stage 2: mirror battles of the 4 archetypes (each battle draws one, both sides "
+                         "play it), so 90%% measures play, not which deck is stronger. (First tried: the AI on Hog "
+                         "2.6 against the bot's 4 decks, but the bot's own Hog 2.6 beat its Golem 0/12, Log Bait "
+                         "and X-Bow 2/12 each, so 90%% there was out of reach.) Stage 2: each side draws one of the 4 archetypes, "
                          "passing at 90%% since some matchups favour the bot's deck. In each stage the league's 'stage' share "
                          "plays that opponent and the exam tests every snapshot against it; once a snapshot saved in "
                          "the stage scores at least the pass score, training moves on to the next stage (saved in "
                          "trainer.pt). Stage 0.5: a random bot playing a random card on 20%% of its decisions, so there "
                          "are wins to learn from (measured: a new AI wins ~60%% against it, 95%% against the 5%% one "
                          "'random', 0%% against the heuristic); stage 1: the heuristic")
-    ap.add_argument("--opponents", default="stage:0.5,self:0.3,snapshot:0.2",
-                    help="league mix, kind:weight (stage = the current stage's opponent; self, snapshot, heuristic, random)")
+    ap.add_argument("--opponents", default="stage:0.7,self:0.2,snapshot:0.1",
+                    help="league mix, kind:weight (stage = the current stage's opponent; self, snapshot, heuristic, random). "
+                         "Was stage:0.5,self:0.3,snapshot:0.2 until run3 update ~1740: with 4 decks each got ~2 bot "
+                         "battles an update, and most old snapshots were from the Hog-only stages")
     ap.add_argument("--tower-damage", type=float, default=0.0,
                     help="reward per share of enemy tower HP removed (minus own lost); 0 = only the result counts "
                          "(win +1, loss -1, draw -0.5), so trading tower HP for a win is never penalised")
@@ -642,6 +721,10 @@ def main(argv=None):
     start = 0
     # the curriculum: [(name, opponent, pass score, decks)]; cur: the stage now and the first update in it
     stages = []
+    if a.stages == "with-1.5":
+        a.stages = ("0.5=random@0.2:0.95,1=heuristic:0.95,"
+                    "1.5=heuristic:0.9;mirror:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0,"
+                    "2=heuristic:0.9;archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0")
     for item in a.stages.split(","):
         name, rest = item.split("=", 1)
         rest, _, decks = rest.partition(";")
@@ -654,10 +737,33 @@ def main(argv=None):
     ckpt = run / "trainer.pt"
     if ckpt.exists() and not a.smoke:
         st = torch.load(ckpt, map_location="cpu", weights_only=False)
-        net.load_state_dict(st["net"])
+        net.load_state_dict(st["net"])          # (adds the save-up rows to a network from before them)
         opt.load_state_dict(st["opt"])
+        # the optimizer's running averages for those rows: none yet (zeros), like a new parameter's
+        from rl.env import SAVE_BASE, SAVES
+        for p in net.parameters():
+            for k, v in list(opt.state.get(p, {}).items()):
+                if torch.is_tensor(v) and v.dim() >= 1 and v.shape != p.shape and v.shape[0] + len(SAVES) == p.shape[0]:
+                    pad = v.new_zeros((len(SAVES),) + tuple(v.shape[1:]))
+                    opt.state[p][k] = torch.cat([v[:SAVE_BASE], pad, v[SAVE_BASE:]], 0)
         start = st["iteration"] + 1
         cur = {"stage": min(st.get("stage", 0), len(stages) - 1), "since": st.get("stage_since", 0)}
+        names = [s[0] for s in stages]
+        if st.get("stage_name") in names:           # by name: a stage added before it doesn't shift it
+            cur["stage"] = names.index(st["stage_name"])
+        elif st.get("stage_name") is not None or "stage" in st:
+            # saved by position only (or under a name no longer in the list): the stage at that
+            # position, from now on, if it isn't the one the log was last in
+            last = None
+            for ln in (run / "log.jsonl").read_text(encoding="utf-8").splitlines() if (run / "log.jsonl").exists() else []:
+                if '"it"' in ln:
+                    try:
+                        last = json.loads(ln).get("stage", last)
+                    except ValueError:
+                        pass
+            if last is not None and last != names[cur["stage"]]:
+                moved_on = ("switch", last)
+                cur["since"] = start
         print(f"resumed from iteration {start}")
         for f in keep_milestones(run):              # stage passes not kept yet (e.g. from before this existed)
             print(f"  kept {f}", flush=True)
@@ -703,6 +809,8 @@ def main(argv=None):
           f"{', collecting during updates' if a.overlap else ''}", flush=True)
     print("exploration bonus: " + ("off" if not a.ent else f"{a.ent} on the choice, always" if a.ent_floor is None
                                    else f"{a.ent}, only while choice entropy is below {a.ent_floor}"), flush=True)
+    print(f"credit horizon (lam) {a.lam}; battles {a.opponents}; card floor {a.card_floor or 'off'}; "
+          f"save floor {a.save_floor or 'off'}", flush=True)
     cpu_state = lambda: {k: v.detach().cpu() for k, v in net.state_dict().items()}     # noqa: E731
     eval_env = TwoPlayerEnv(seed=a.seed) if a.eval_every else None
     latest = run / "latest.pt"
@@ -721,8 +829,10 @@ def main(argv=None):
 
     if moved_on is not None:
         nxt = stages[cur["stage"]]
-        note(f"stage {moved_on} was passed before this stage was added; stage {nxt[0]} begins: against the "
-             f"{nxt[1]} bot until an exam reaches {nxt[2]:.0%}, decks {nxt[3]}", stage=nxt[0], at_update=start)
+        why = (f"the stage list changed (the run was in stage {moved_on[1]})" if isinstance(moved_on, tuple)
+               else f"stage {moved_on} was passed before this stage was added")
+        note(f"{why}; stage {nxt[0]} begins: against the {nxt[1]} bot until an exam reaches {nxt[2]:.0%}, "
+             f"decks {nxt[3]}", stage=nxt[0], at_update=start)
 
     def check_stage(it):
         """Move on to the next stage once an exam of a snapshot from this stage passes."""
@@ -820,12 +930,15 @@ def main(argv=None):
                 pending = collect(it + 1)       # the next batch plays with the weights from before this update
             if not segs:                        # (only if every worker's battles broke)
                 continue
-            (pg, vl, ent, kl0, clip0, ent_choice, floor_on), n = ppo_update(net, opt, segs, a, n_actions)
+            (pg, vl, ent, kl0, clip0, ent_choice, floor_on, cards_low, save_on), n = ppo_update(net, opt, segs, a, n_actions)
             t2 = time.time()
             row = {"it": it, "steps": n, "sps": round(n / (t2 - (t_prev if a.overlap else t0))),
                    "wait_s": round(t1 - t0, 2), "update_s": round(t2 - t1, 2),
                    "pg": round(pg, 4), "vf": round(vl, 4), "entropy": round(ent, 3),
                    "ent_choice": round(ent_choice, 3), "floor_on": round(floor_on, 3),
+                   **({"save_floor": a.save_floor, "save_on": round(save_on, 3)} if a.save_floor and a.save_coef else {}),
+                   "lam": a.lam, "opponents": a.opponents,
+                   **({"cards_low": round(cards_low, 2), "card_floor": a.card_floor} if a.card_floor and a.card_coef else {}),
                    "kl0": round(kl0, 5), "clip0": round(clip0, 4), "episodes": len(eps),
                    "stage": stages[cur["stage"]][0],
                    # the settings the viewer draws: the entropy floor (None: no floor) and the
@@ -845,6 +958,7 @@ def main(argv=None):
                 # backend refused (should stay 0: anything else means the action mask is off)
                 row["ep_s"] = round(float(np.mean([e["ticks"] for e in eps])) * 0.05, 1)
                 row["plays"] = round(float(np.mean([e["plays"] for e in eps])), 1)
+                row["saves"] = round(float(np.mean([e.get("saves", 0) for e in eps])), 1)
                 row["draws"] = sum(e["draw"] for e in eps)
                 row["refused"] = sum(e["refused"] for e in eps)
             if crashed:
@@ -863,7 +977,7 @@ def main(argv=None):
                 row["eval_vs_heuristic"] = res["win_rate"]
             check_stage(it)
             save_atomic({"net": cpu_state(), "opt": opt.state_dict(), "iteration": it,
-                         "stage": cur["stage"], "stage_since": cur["since"]}, ckpt)
+                         "stage": cur["stage"], "stage_name": stages[cur["stage"]][0], "stage_since": cur["since"]}, ckpt)
             print(json.dumps(row), flush=True)
             log.write(json.dumps(row) + "\n")
             log.flush()

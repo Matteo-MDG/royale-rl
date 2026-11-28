@@ -31,6 +31,9 @@ Observation (dict):
 Action (Discrete):
   i < len(WAITS)          wait WAITS[i] ticks, then decide again (sooner if something happens)
   ABILITY                 ability (not used yet, always masked)
+  SAVE_BASE + j           save up: wait until the elixir free to spend reaches SAVES[j], not woken
+                          by a card becoming affordable (anything else still wakes it, and full
+                          elixir does)
   PLAY_BASE + slot*576 + row*18 + col
                           play hand[slot] at tile (col, row) now; decide again next tick
 A play on a later tick is a wait followed by a play.
@@ -43,7 +46,8 @@ info["acting"] says whether that player decides now (other players' actions are 
 Every wait ends early (wake_on_events, default on) when something happens that the player
 may want to answer: a card played by either side, a new enemy unit, an enemy crossing onto
 its half, damage to one of its towers, one of its units dying, a card in its hand becoming
-affordable, full elixir, or the first tick plays are taken.
+affordable (while saving up: reaching the elixir it saves for instead), full elixir, or the first
+tick plays are taken.
 """
 from __future__ import annotations
 
@@ -70,7 +74,13 @@ N_SLOTS = 4
 # reached by waiting again, so a play on any tick is a wait (or a few) and a play
 WAITS = (1, 2, 3, 5, 10, 20, 40)
 ABILITY = len(WAITS)
-PLAY_BASE = ABILITY + 1
+# save up to this much elixir free to spend: one decision instead of saying "not yet" every time a
+# card becomes affordable (which is how a player who spends at ~3 elixir never gets to an 8-elixir
+# Golem). It still wakes for anything to answer, and at full elixir
+SAVES = (6, 8, 10)
+SAVE_BASE = ABILITY + 1
+SAVE_LONG = 400                        # (ticks: a save ends by its elixir or an event well before this)
+PLAY_BASE = SAVE_BASE + len(SAVES)
 N_ACTIONS = PLAY_BASE + N_SLOTS * CELLS
 MAX_UNITS = 64
 UNDERGROUND = 6                        # unit state while travelling underground (Miner, Goblin Drill)
@@ -98,6 +108,11 @@ def tile_mask(mask: np.ndarray, slot: int) -> np.ndarray:
 def wait_action(ticks: int) -> int:
     """The wait of `ticks` (one of WAITS)."""
     return WAITS.index(ticks)
+
+
+def save_action(elixir: int) -> int:
+    """Save up until `elixir` (one of SAVES) is free to spend."""
+    return SAVE_BASE + SAVES.index(elixir)
 
 
 WAIT = wait_action(10)                 # the usual wait: half a second, or until something happens
@@ -297,12 +312,14 @@ class Encoder:
 
     # ------------------------------------------------------------------ actions
     def decode(self, team: int, action: int):
-        """-> ("wait", ticks) | ("ability",) | (slot, x, y): play hand[slot] at (x, y) in arena
-        coordinates now."""
+        """-> ("wait", ticks) | ("ability",) | ("save", elixir) | (slot, x, y): play hand[slot]
+        at (x, y) in arena coordinates now."""
         if action < ABILITY:
             return ("wait", WAITS[max(0, action)])
         if action == ABILITY:
             return ("ability",)
+        if action < PLAY_BASE:
+            return ("save", SAVES[action - SAVE_BASE])
         slot, cell = divmod(action - PLAY_BASE, CELLS)
         row, col = divmod(cell, W)
         return slot, col * TILE + TILE // 2, self.view_y(team, row * TILE + TILE // 2)
@@ -335,6 +352,9 @@ class Encoder:
         mask[:ABILITY] = True                   # the waits
         if b.over or self.decided(b):
             return mask
+        free = b.free_elixir(team)
+        for j, e in enumerate(SAVES):           # saving up to more than is free now
+            mask[SAVE_BASE + j] = free < e
         zones = b.zones
         plays = mask[PLAY_BASE:].reshape(N_SLOTS, CELLS)                # a view into mask
         pl = b.players[team]
@@ -498,6 +518,7 @@ class _Base:
             raise RuntimeError("the battle backend reports no drop zones: rebuild it (tools/parity/host/build.sh)")
         self._last = self._score()
         self.busy = [self.battle.tick, self.battle.tick]     # each player's next decision tick
+        self.save_to = [None, None]            # elixir a player is saving up to (a save action), else None
         self.views = [OpponentView(t, self.battle, self.cards) for t in (0, 1)]
 
     def _obs(self, team):
@@ -515,8 +536,12 @@ class _Base:
         b = self.battle
         d = self.enc.decode(team, int(action))
         wait = WAITS[WAIT]                     # (the ability, not used yet: as the usual wait)
+        self.save_to[team] = None
         if d[0] == "wait":
             wait = d[1]                        # decide again in that many ticks (or at an event)
+        elif d[0] == "save":
+            # until that much is free to spend (the wake below), or an event
+            self.save_to[team], wait = d[1], SAVE_LONG
         elif d != ("ability",):
             slot, x, y = d
             self._play_now(team, slot, x, y)
@@ -558,7 +583,11 @@ class _Base:
             return True                                           # full elixir
         if b.tick >= b.FIRST_PLAY_TICK:
             f = b.free_elixir(team)
-            if any(free[team] < c <= f for c in pl.cost[:4]):
+            save = self.save_to[team]
+            if save is not None:
+                if free[team] < save <= f:
+                    return True                                   # saved up as far as it meant to
+            elif any(free[team] < c <= f for c in pl.cost[:4]):
                 return True                                       # a card became affordable
         mid = ARENA_H // 2
         now = set()
@@ -578,11 +607,16 @@ class _Base:
 
     def _afford_at(self, team) -> float:
         """The elixir bar level at which the next card of `team`'s hand becomes affordable
-        (pending plays count as spent), 0 when there is none or plays aren't taken yet."""
+        (pending plays count as spent), 0 when there is none or plays aren't taken yet; while
+        saving up, minus the elixir it saves up to (see EngineBattle.advance_until_event)."""
         b = self.battle
         if b.tick < b.FIRST_PLAY_TICK:
             return 0.0
         free = b.free_elixir(team)
+        if self.save_to[team] is not None:
+            # saving up: the backend wakes it when that much is free to spend (given as a negative
+            # level, whole elixir), not when a card becomes affordable
+            return -float(self.save_to[team]) if self.save_to[team] > free else 0.0
         above = [c for c in b.players[team].cost[:4] if c > free]
         return min(above) + (b.players[team].elixir - free) if above else 0.0
 

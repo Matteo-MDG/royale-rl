@@ -5,7 +5,7 @@
   hand (5 card ids), own cycle (3), opp (8 card ids seen from the opponent) -> embeddings
   scalars
   -> trunk -> value, and a factorised policy:
-       type:  each wait / ability / play hand slot 0..3
+       type:  each wait / ability / save-up / play hand slot 0..3
        tile:  for each hand slot, a map over the 32x18 board (per-cell features from the first
               conv layer plus the trunk, scored against a query made from that slot's card)
 
@@ -24,9 +24,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as Fn
 
-from .env import CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, OBS_KEYS, OPP_KINDS, PLAY_BASE, UNIT_F, WAIT, W  # noqa: F401
+from .env import (CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, OBS_KEYS, OPP_KINDS, PLAY_BASE,  # noqa: F401
+                  SAVE_BASE, SAVES, UNIT_F, WAIT, W)
 
-N_OTHER = PLAY_BASE                       # the waits, the ability
+N_OTHER = PLAY_BASE                       # the waits, the ability, the save-ups
 N_TYPES = N_OTHER + N_SLOTS
 CELL_F = 32
 
@@ -57,6 +58,7 @@ class ClashNet(nn.Module):
             self.pi_type.bias.zero_()
             self.pi_type.bias[:N_OTHER] = -2.0
             self.pi_type.bias[WAIT] = 3.5
+            self.pi_type.bias[SAVE_BASE:SAVE_BASE + len(SAVES)] = -3.0     # saving up: tried now and then
         # tile head
         self.cell_ctx = nn.Linear(width, 32)
         self.cell = nn.Sequential(nn.Conv2d(32 + 32, 64, 1), nn.ReLU(), nn.Conv2d(64, CELL_F, 1))
@@ -64,6 +66,13 @@ class ClashNet(nn.Module):
         nn.init.zeros_(self.query.weight)       # tiles start uniform over the legal ones
         nn.init.zeros_(self.query.bias)
         self.pi = self.pi_type                  # (kept for code that reads the head)
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        """Also loads a network saved before the save-up actions existed (run3 until update ~1600,
+        its snapshots): their type head has no rows for them, so rows are added there, with no
+        weights and the bias of the least-chosen wait (tried now and then, as the other rarely
+        used waits are), and everything the network had learned stays as it was."""
+        return super().load_state_dict(upgrade_state_dict(state_dict), strict, assign)
 
     def forward(self, obs: dict, mask: torch.Tensor | None = None):
         """-> (flat logits [B, N_ACTIONS], value [B]). mask: [B, N_ACTIONS] bool legal actions."""
@@ -95,6 +104,24 @@ class ClashNet(nn.Module):
         if kind is None:
             kind = x.new_zeros(B, len(OPP_KINDS))
         return logits, self.v(torch.cat([x, kind.float()], -1)).squeeze(-1)
+
+
+def upgrade_state_dict(sd: dict) -> dict:
+    """A state dict from before the save-up actions (see ClashNet.load_state_dict) -> one with
+    them; others unchanged."""
+    n_old = N_TYPES - len(SAVES)
+    out = dict(sd)
+    for k in ("pi_type.weight", "pi.weight", "pi_type.bias", "pi.bias"):
+        if k not in sd or sd[k].shape[0] != n_old:
+            continue
+        old = sd[k]
+        if k.endswith("weight"):
+            new = old.new_zeros((len(SAVES),) + tuple(old.shape[1:]))
+        else:
+            waits = old[:SAVE_BASE - 1]                                      # (not the ability)
+            new = old.new_full((len(SAVES),), float(waits.min()))
+        out[k] = torch.cat([old[:SAVE_BASE], new, old[SAVE_BASE:]], 0)
+    return out
 
 
 def masked_dist(logits: torch.Tensor, mask: torch.Tensor):
