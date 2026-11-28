@@ -43,8 +43,12 @@ def frame_of(env, plays: list) -> dict:
         pl = b.players[t]
         deck = b.decks[t]
         nxt = deck[pl.queue[0]] if pl.queue and 0 <= pl.queue[0] < len(deck) else None
-        players.append({"elixir": pl.elixir, "hand": pl.hand[:4], "cost": pl.cost[:4], "next": nxt,
-                        "ready": [b.slot_ready(t, s) for s in range(4)], "towers": round(b.tower_fraction(t), 4)})
+        ready = [b.slot_ready(t, s) for s in range(4)]       # (also drops pending plays that landed)
+        # the bar as a player sees it: the battle takes a card's cost when it lands, ~1 s after it
+        # is played, but the game's bar drops at once (the cost is set aside)
+        on_way = sum(p[2] for p in getattr(b, "pending", [[], []])[t])
+        players.append({"elixir": pl.elixir, "bar": max(0.0, pl.elixir - on_way), "hand": pl.hand[:4],
+                        "cost": pl.cost[:4], "next": nxt, "ready": ready, "towers": round(b.tower_fraction(t), 4)})
     w = b.winner() if b.over else None
     fx = [list(e) for e in getattr(b, "effects", [])]
     return {"tick": b.tick, "units": units, "fx": fx, "players": players, "crowns": b.crowns(), "plays": plays,

@@ -63,8 +63,14 @@
   label { display: flex; align-items: center; gap: 6px; }
   /* training panel (--run) */
   .train { width: 340px; max-width: 100%; }
-  .train h3 { margin: 10px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
-  .train h3:first-of-type { margin-top: 4px; }
+  .train h3 { margin: 16px 0 2px; padding: 4px 8px; font-size: 13px; font-weight: 800; text-transform: uppercase;
+              letter-spacing: .08em; color: var(--ink); background: var(--blue-soft); border-left: 4px solid var(--blue);
+              border-radius: 4px; }
+  .train h3:first-of-type { margin-top: 8px; }
+  .train .problem { margin-top: 8px; padding: 6px 8px; border: 1px solid #d9a21b; border-left-width: 4px; border-radius: 4px;
+                    font-size: 12px; line-height: 1.4; }
+  .train .problem b { display: block; margin-bottom: 2px; }
+  .train .problem .msg { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; word-break: break-word; }
   .metric { display: grid; grid-template-columns: minmax(0, 1fr) auto 96px; gap: 2px 8px; align-items: center;
             padding: 5px 0; border-bottom: 1px solid var(--line); }
   .metric .name { font-weight: 600; font-size: 13px; }
@@ -73,6 +79,11 @@
   .metric canvas { width: 96px; height: 24px; }
   .metric .what { grid-column: 1 / -1; font-size: 11.5px; color: var(--muted); line-height: 1.35; }
   .train .head { font-size: 12px; color: var(--muted); }
+  .metric canvas { cursor: crosshair; }
+  #tip { position: fixed; z-index: 10; pointer-events: none; padding: 4px 8px; border-radius: 6px; font-size: 12px;
+         background: var(--ink); color: var(--panel); white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,.3); }
+  #tip .where { font-size: 11px; opacity: .75; }
+  #tip .v { font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -117,19 +128,22 @@
       <div class="log" id="log"></div>
     </div>
   </div>
+  <div id="tip" hidden></div>
   <div class="col train" id="trainCol" hidden>
     <div class="panel">
       <div class="who">Training <span id="trainName"></span></div>
       <div class="head" id="trainHead">loading…</div>
+      <div class="problem" id="trainProblem" hidden></div>
       <div id="train"></div>
     </div>
   </div>
 </div>
 <script>
 const W = 18, H = 32, TILE = 1000, TICK_MS = 50, HOLD_MS = 2500;
-// measured on the backend: a battle with a crown lead ends at tick 3681 (end of the 3:00),
-// one still level goes on until tick 6101 (the end of overtime)
-const REG_END = 3681, OT_END = 6101;
+// the game clock runs from tick 0: the 3:00 end at tick 3600 and overtime's 2:00 at tick 6000
+// (measured on the backend: double elixir, which starts with 1:00 left, starts at tick 2400). A
+// battle the clock has decided winds down for ~80 more ticks before the backend reports its end.
+const REG_END = 3600, OT_END = 6000;
 const mmss = ticks => { const r = Math.max(0, Math.ceil(ticks * TICK_MS / 1000)); return `${Math.floor(r / 60)}:${String(r % 60).padStart(2, "0")}`; };
 const $ = id => document.getElementById(id);
 const cv = $("cv"), ctx = cv.getContext("2d");
@@ -475,10 +489,22 @@ function drawFx(F, N, frac, Pv, fi = 0) {
 
 const esc = s => String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
 
+// a battle's name: its place in the training run when it comes from one (the battles finished
+// before it started; 28 play at once, so it is approximate) and the update it started in, else
+// its number in this viewer
+function battleLabel(info, id) {
+  if (info && info.battle_no)
+    return `Battle ~${info.battle_no.toLocaleString()}` + (info.update !== undefined ? ` (update ${info.update})` : "");
+  return `Battle ${id + 1}`;
+}
+
 // clock, crowns and status: every animation frame (only touching the page when the text changes)
 const setText = (id, s) => { const el = $(id); if (el.textContent !== s) el.textContent = s; };
 function hud(F) {
-  setText("clock", F.tick <= REG_END ? mmss(Math.min(3600, REG_END - F.tick)) : "OT " + mmss(Math.min(2400, OT_END - F.tick)));
+  // past 3:00 with a crown lead there is no overtime: the clock stays at 0:00 while it winds down
+  const level = !F.crowns || F.crowns[0] === F.crowns[1];
+  setText("clock", F.tick <= REG_END ? mmss(REG_END - F.tick)
+                   : level ? "OT " + mmss(Math.max(0, OT_END - F.tick)) : "0:00");
   // the elixir rate (the game's timeline: 2x from 2:00 in, 3x from 4:00 in)
   const rate = F.rate || (F.tick < 2400 ? 1 : F.tick < 4800 ? 2 : 3);
   setText("rate", rate > 1 ? `${rate}× elixir` : "");
@@ -487,7 +513,7 @@ function hud(F) {
   if (F.over) st = F.winner === null ? "Draw" : (F.winner ? "Top wins" : "Bottom wins");
   else if (P.paused) st = "paused";
   else if (!P.done && P.head >= P.frames.length - 1) st = "buffering…";
-  setText("status", `Battle ${P.game + 1}${st ? " · " + st : ""}`);
+  setText("status", `${battleLabel(P.info, P.game)}${st ? " · " + st : ""}`);
   setText("tick", `tick ${F.tick} · ${F.units.length} units`);
   setText("buffer", `recorded ${P.frames.length} ticks${P.done ? " (finished)" : ""}`);
 }
@@ -495,7 +521,7 @@ function hud(F) {
 function panels(F) {
   for (const t of [0, 1]) {
     const p = F.players[t], info = P.info || {names: ["?", "?"], decks: ["", ""]};
-    const e = Math.max(0, Math.min(10, p.elixir));
+    const e = Math.max(0, Math.min(10, p.bar !== undefined ? p.bar : p.elixir));
     const cards = p.hand.map((c, i) => `<span class="card ${p.ready[i] ? "ready" : ""}" title="${esc(nameOf(c))}"><span class="c">${p.cost[i] ?? ""}</span>${esc(nameOf(c))}</span>`).join("");
     const next = p.next ? `<span class="card next muted" title="next: ${esc(nameOf(p.next))}">${esc(nameOf(p.next))}</span>` : "";
     $("p" + t).innerHTML = `<div class="row"><span class="who t${t}">${t ? "Top" : "Bottom"}: ${esc(info.names[t])}</span>
@@ -520,7 +546,7 @@ async function refreshList() {
   const sel = $("battle"), want = games.map(g => g.id + ":" + g.done).join(",");
   if (sel.dataset.key !== want) {
     sel.dataset.key = want;
-    sel.innerHTML = games.map(g => `<option value="${g.id}">${g.id + 1} · ${esc(g.decks[0])} vs ${esc(g.decks[1])} · ${resultText(g)}</option>`).join("");
+    sel.innerHTML = games.map(g => `<option value="${g.id}">${esc(battleLabel(g, g.id))} · ${esc(g.decks[0])} vs ${esc(g.decks[1])} · ${resultText(g)}</option>`).join("");
   }
   if (P.game !== null) sel.value = String(P.game);
   if (P.game !== null && !games.some(g => g.id === P.game)) P.game = null;     // dropped from the list
@@ -531,7 +557,7 @@ const gameAfter = id => games.find(g => g.id > id) || null;
 
 function load(g) {
   Object.assign(P, {game: g.id, info: g, frames: [], done: false, total: g.frames, head: 0, want: 0, endAt: 0,
-                   pw: undefined, grew: performance.now()});
+                   pw: undefined, pt: undefined, ptHead: -1, grew: performance.now()});
   $("battle").value = String(g.id);
   lastShown = -1;
 }
@@ -566,8 +592,11 @@ function elixirBars(F, N, frac) {
   for (const t of [0, 1]) {
     const bar = $("eb" + t), txt = $("et" + t);
     if (!bar) continue;
-    let e = F.players[t].elixir;
-    if (N) { const n = N.players[t].elixir; if (n >= e) e += (n - e) * frac; }
+    // "bar": the elixir less cards on their way (as the game's bar shows it); older recordings
+    // only have the battle's own elixir, which drops ~1 s after a play
+    const val = p => p.bar !== undefined ? p.bar : p.elixir;
+    let e = val(F.players[t]);
+    if (N) { const n = val(N.players[t]); if (n >= e) e += (n - e) * frac; }
     e = Math.max(0, Math.min(10, e));
     bar.style.width = e * 10 + "%";
     txt.textContent = e >= 10 ? "10.00" : (Math.floor(e * 100) / 100).toFixed(2);
@@ -593,7 +622,19 @@ function frame(now) {
         const a = P.frames[i], b2 = P.frames[i + 1];
         P.head = b2 ? i + Math.max(0, Math.min(0.999, (w - a.wall) / Math.max(1e-6, b2.wall - a.wall))) : i;
       } else {
-        P.head = Math.min(n - 1, P.head + dt / TICK_MS * (P.speed === "pace" ? 4 : P.speed));
+        // a playback clock in battle ticks (P.pt), so 1x is real time however far apart the frames
+        // are (a training run records one only when a player decides: 1 to 40 ticks apart)
+        const spd = P.speed === "pace" ? 4 : P.speed;
+        let i = Math.floor(P.head);
+        if (P.pt === undefined || P.ptHead !== i) {
+          const f = P.frames[i], g = P.frames[i + 1];
+          P.pt = f.tick + (g ? (P.head - i) * (g.tick - f.tick) : 0);
+        }
+        P.pt += dt / TICK_MS * spd;
+        while (i + 1 < n && P.frames[i + 1].tick <= P.pt) i++;
+        P.ptHead = i;
+        const a = P.frames[i], b2 = P.frames[i + 1];
+        P.head = b2 ? i + Math.max(0, Math.min(0.999, (P.pt - a.tick) / Math.max(1e-6, b2.tick - a.tick))) : i;
       }
     }
     // a battle that stopped growing (its run was stopped) is left once a newer one exists
@@ -680,7 +721,9 @@ const METRICS = [
       "Share of decisions where the update hit the PPO limit on how much one step may change. " +
       "Up to ~20% is normal; much more means the updates are too big."},
     {key: "pg", label: "Policy loss", avg: 10, fmt: v => sgn(v, 4), desc:
-      "The direction of each update, not a score: it hovers around 0 even while it learns."},
+      "What each update steers by: moves that turned out better than the AI expected are made more " +
+      "likely, worse ones less. Measured against its own expectation, so it always hovers around 0. " +
+      "Not a score: it doesn't go down as the AI gets better. Only a huge or non-number value would mean trouble."},
   ]],
   ["Battles", [
     {key: "ep_s", label: "Battle length", avg: 20, fmt: v => mmss(v * 20), desc:
@@ -704,7 +747,7 @@ const METRICS = [
       "Seconds the learner takes to learn from one batch (the battles keep running meanwhile)."},
   ]],
 ];
-const pct = v => (100 * v).toFixed(0) + "%";
+const pct = v => (100 * v).toFixed(1) + "%";
 const sgn = (v, d) => (v > 0 ? "+" : "") + v.toFixed(d);
 
 function avgOf(rows, key, n) {
@@ -712,19 +755,31 @@ function avgOf(rows, key, n) {
   return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
 }
 function seriesOf(rows, key, n) {             // a running average over n updates, for the trend line
-  const out = [], buf = [];
+  const ys = [], xs = [], buf = [];
   for (const r of rows) {
     if (typeof r[key] !== "number") continue;
     buf.push(r[key]); if (buf.length > n) buf.shift();
-    out.push(buf.reduce((a, b) => a + b, 0) / buf.length);
+    ys.push(buf.reduce((a, b) => a + b, 0) / buf.length);
+    xs.push(r);                                 // (its place in the run: at_s, at_battles)
   }
-  return out;
+  return {ys, xs};
 }
-function spark(cnv, ys, goal) {
+// where a point is in the run, for the hover: training time (pauses don't count) and battles so far
+function placeOf(x) {
+  if (!x || x.at_s === undefined) return "";
+  const s = x.at_s, h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  return `${h ? h + " h " : ""}${m} min · ${x.at_battles.toLocaleString()} battles`;
+}
+// a trend line. data: {ys, xs (the update of each point), goal, fmt, what}; cnv._hover: the
+// point under the mouse (marked, and its value shown in the tooltip)
+function spark(cnv, data) {
+  if (data) cnv._data = data;
+  const d = cnv._data;
   const dpr = window.devicePixelRatio || 1, w = 96, h = 24;
   cnv.width = w * dpr; cnv.height = h * dpr;
   const g = cnv.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, w, h);
-  if (ys.length < 2) return;
+  if (!d || d.ys.length < 2) return;
+  const ys = d.ys, goal = d.goal;
   let lo = Math.min(...ys), hi = Math.max(...ys);
   if (goal !== undefined) { lo = Math.min(lo, goal); hi = Math.max(hi, goal); }
   if (hi - lo < 1e-9) { hi += 0.5; lo -= 0.5; }
@@ -734,6 +789,31 @@ function spark(cnv, ys, goal) {
   }
   g.strokeStyle = css("--blue"); g.lineWidth = 1.5; g.beginPath();
   ys.forEach((v, i) => (i ? g.lineTo(X(i), Y(v)) : g.moveTo(X(i), Y(v)))); g.stroke();
+  const k = cnv._hover;
+  if (k !== undefined && k < ys.length) {
+    g.strokeStyle = css("--muted"); g.lineWidth = 1; g.beginPath(); g.moveTo(X(k), 0); g.lineTo(X(k), h); g.stroke();
+    g.fillStyle = css("--red"); g.beginPath(); g.arc(X(k), Y(ys[k]), 2.5, 0, 7); g.fill();
+  }
+}
+// hovering a trend line: the point under the mouse, its update and value
+function sparkHover(cnv, e) {
+  const d = cnv._data, tip = $("tip");
+  if (!d || d.ys.length < 2) return;
+  const r = cnv.getBoundingClientRect();
+  const k = Math.max(0, Math.min(d.ys.length - 1, Math.round((e.clientX - r.left - 1) / (r.width - 2) * (d.ys.length - 1))));
+  cnv._hover = k;
+  spark(cnv);
+  // two rows: where in training (time, battles), then the value
+  const where = placeOf(d.xs[k]);
+  tip.innerHTML = `<div class="where">${esc(d.what + (where || "earlier"))}</div><div class="v">${esc(d.fmt(d.ys[k]))}</div>`;
+  tip.hidden = false;
+  tip.style.left = Math.min(window.innerWidth - tip.offsetWidth - 8, e.clientX + 12) + "px";
+  tip.style.top = (e.clientY - tip.offsetHeight - 8) + "px";
+}
+function sparkLeave(cnv) {
+  cnv._hover = undefined;
+  spark(cnv);
+  $("tip").hidden = true;
 }
 
 let trainBuilt = false;
@@ -745,6 +825,10 @@ function buildTrain() {
       `<canvas id="ms_${m.key}"></canvas><span class="what" id="md_${m.key}">${esc(m.desc)}</span></div>`;
   }
   $("train").innerHTML = html;
+  for (const c of document.querySelectorAll(".metric canvas")) {
+    c.addEventListener("mousemove", e => sparkHover(c, e));
+    c.addEventListener("mouseleave", () => sparkLeave(c));
+  }
   trainBuilt = true;
 }
 
@@ -763,31 +847,58 @@ async function pollStats() {
     $("trainHead").textContent = `update ${last ? last.it : 0} · ${t.battles.toLocaleString()} battles · ` +
       `${t.decisions.toLocaleString()} decisions · running ${dur(d.now - (d.started || d.now))}` +
       (ago !== null ? ` · last update ${dur(ago)} ago` : "");
+    // how much training time one update takes now (for "about N min" in the descriptions)
+    const recent = rows.slice(-20).filter(r => r.steps && r.sps);
+    const perUpdate = recent.length ? recent.reduce((a, r) => a + r.steps / r.sps, 0) / recent.length : 0;
+    const mins = n => perUpdate ? ` (about ${Math.max(1, Math.round(n * perUpdate / 60))} min of training)` : "";
     for (const [, ms] of METRICS) for (const m of ms) {
-      let v, ys, goal, note = "";
+      let v, ser, goal, note = "", what = "";
       if (m.key === "exam") {
-        const ex = d.exam.filter(e => typeof e.score === "number");
-        const e = ex[ex.length - 1];
-        v = e ? e.score : null; ys = ex.map(e => e.score); goal = 0.95;
+        // by snapshot (the exam scores the newest first, so the file isn't in order)
+        const snapOf = e => +((String(e.player).match(/snap_0*(\d+)/) || [])[1] || 0);
+        const ex = d.exam.filter(e => typeof e.score === "number").sort((a, b) => snapOf(a) - snapOf(b));
+        const e = d.exam.filter(e => typeof e.score === "number").slice(-1)[0];      // the newest scored
+        v = e ? e.score : null; goal = 0.95;
+        ser = {ys: ex.map(e => e.score), xs: ex};
+        what = "Snapshot saved after ";
+        note = " Each point is one exam of 200 battles, not averaged.";
         if (e) {
-          const snap = (String(e.player).match(/snap_0*(\d+)/) || [])[1];
-          note = ` Latest: update ${snap ?? "?"}, ${e.wins}/${e.games} won` +
-            (e.ci95 ? ` (likely between ${pct(e.ci95[0])} and ${pct(e.ci95[1])})` : "") + ".";
-        } else note = " (No exam yet: the first one runs on the snapshot saved at update 50.)";
+          note += ` Latest: ${placeOf(e) ? "the snapshot saved after " + placeOf(e) : "update " + snapOf(e)}, ` +
+            `${e.wins}/${e.games} won` + (e.ci95 ? ` (likely between ${pct(e.ci95[0])} and ${pct(e.ci95[1])})` : "") + ".";
+        } else note += " (No exam yet: the first one runs on the snapshot saved at update 50.)";
       } else if (m.sum) {
-        v = t[m.key] || 0; ys = seriesOf(rows, m.key, 1).map((_, i, a) => a.slice(0, i + 1).reduce((x, y) => x + y, 0));
+        v = t[m.key] || 0;
+        const s = seriesOf(rows, m.key, 1);
+        let acc = 0;
+        ser = {ys: s.ys.map(y => (acc += y)), xs: s.xs};
+        note = " A running total for the whole run, not an average.";
       } else {
-        v = avgOf(rows, m.key, m.avg || 1); ys = seriesOf(rows, m.key, m.avg || 1);
-        if (m.avg > 1) note = ` (Average of the last ${m.avg} updates.)`;
+        v = avgOf(rows, m.key, m.avg || 1); ser = seriesOf(rows, m.key, m.avg || 1);
+        if (m.avg > 1) {
+          // why it is averaged, and over how much training
+          note = m.avg >= 20
+            ? ` Shown as the average of the last ${m.avg} updates${mins(m.avg)}, and so is each point of the ` +
+              `line: one update has only a dozen or so battles, so its own value jumps around.`
+            : ` Shown as the average of the last ${m.avg} updates${mins(m.avg)}, and so is each point of the ` +
+              `line: it is measured over all of an update's ~9,000 moves, so it needs less smoothing.`;
+        }
       }
       const el = $("mv_" + m.key);
       el.textContent = v === null || v === undefined ? "–" : m.fmt(v);
       el.classList.toggle("bad", !!(m.bad && v !== null && m.bad(v)));
       $("md_" + m.key).textContent = m.desc + note;
-      spark($("ms_" + m.key), ys.slice(-300), goal);
+      spark($("ms_" + m.key), {ys: ser.ys.slice(-300), xs: ser.xs.slice(-300), goal, fmt: m.fmt, what});
     }
-    const pr = d.problems[d.problems.length - 1];
-    if (pr) $("trainHead").textContent += ` · last problem: ${pr.problem}`;
+    // the last problem the run logged (a worker or the exam had to be restarted), on its own:
+    // when, how long ago in updates, and whether training carried on
+    const pr = d.problems[d.problems.length - 1], box = $("trainProblem");
+    box.hidden = !pr;
+    if (pr) {
+      const ago = pr.after_update !== undefined ? t.updates - pr.after_update : null;
+      const after = ago === null ? "" : ago > 0 ? ` · ${ago.toLocaleString()} updates ago, training carried on`
+                                                 : " · just now";
+      box.innerHTML = `<b>Last problem · ${esc(pr.time || "")}${esc(after)}</b><span class="msg">${esc(pr.problem)}</span>`;
+    }
   } catch (e) { /* the server is busy or gone: try again next time */ }
 }
 pollStats();

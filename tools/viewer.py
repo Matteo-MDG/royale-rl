@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import sys
 import threading
 import time
@@ -228,6 +229,7 @@ class RunStats:
         self.rows: list[dict] = []
         self.problems: list[dict] = []
         self.totals = {"updates": 0, "battles": 0, "decisions": 0, "seconds": 0.0, "refused": 0, "crashed": 0}
+        self.at: dict = {}          # update -> (training seconds, battles) by its end
 
     def _read_log(self):
         path = self.folder / "log.jsonl"
@@ -248,7 +250,8 @@ class RunStats:
                 continue
             if "it" not in d:
                 if "problem" in d:
-                    self.problems = (self.problems + [d])[-5:]
+                    # (with how many updates the run had logged by then, for "N updates ago")
+                    self.problems = (self.problems + [d | {"after_update": self.totals["updates"]}])[-5:]
                 continue
             t = self.totals
             t["updates"] += 1
@@ -257,6 +260,9 @@ class RunStats:
             t["seconds"] += (d.get("steps", 0) or 0) / max(1, d.get("sps", 1) or 1)
             t["refused"] += d.get("refused", 0) or 0
             t["crashed"] += d.get("crashed", 0) or 0
+            # where in the run this update ends: training time (pauses don't count) and battles
+            d["at_s"], d["at_battles"] = round(t["seconds"]), t["battles"]
+            self.at[d["it"]] = (d["at_s"], d["at_battles"])
             self.rows.append(d)
         self.rows = self.rows[-self.KEEP:]
 
@@ -270,8 +276,12 @@ class RunStats:
                         e = json.loads(ln)
                     except ValueError:
                         continue
-                    exam.append({k: e.get(k) for k in ("player", "opponent", "games", "wins", "losses", "draws",
-                                                       "score", "ci95")})
+                    row = {k: e.get(k) for k in ("player", "opponent", "games", "wins", "losses", "draws",
+                                                 "score", "ci95")}
+                    m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
+                    if m and int(m.group(1)) - 1 in self.at:      # snap_N is saved after update N-1
+                        row["at_s"], row["at_battles"] = self.at[int(m.group(1)) - 1]
+                    exam.append(row)
             except OSError:
                 pass
             log = self.folder / "log.jsonl"

@@ -95,8 +95,11 @@ def _new_episode(s, league, mix):
     if "writer" in s:
         env = s["env"]
         names = ["policy" if t == s["side"] else s["opp_kind"] for t in (0, 1)]
+        # its place in the run: battles finished before its batch began (28 play at once, so it
+        # is about the next one), and the update it started in
         s["writer"].start(env, {"names": names, "decks": [env.decks[t].label or env.decks[t].source for t in (0, 1)],
-                                "version": _W["version"]})
+                                "version": _W["version"], "battle_no": _W.get("battles", 0) + 1,
+                                "update": _W["version"]})
 
 
 def _policy(key, obs_list, mask_list):
@@ -106,9 +109,9 @@ def _policy(key, obs_list, mask_list):
 
 
 def _rollout(args):
-    version, league, mix, n_steps = args
+    version, league, mix, n_steps, battles = args
     slots = _W["slots"]
-    _W["version"] = version
+    _W["version"], _W["battles"] = version, battles
     if not _W.get("started"):
         # workers start their backend processes one after another, not all at the same moment
         time.sleep((_W["wid"] - 1) * 0.5)
@@ -550,6 +553,14 @@ def main(argv=None):
     mix ={k: float(v) for k, v in (kv.split(":") for kv in a.opponents.split(","))}
     reward_kw = {"tower_damage": a.tower_damage}
     stage = DeckStage.parse(a.decks, CardTable())  # (also fails early on a bad --decks)
+    # battles finished in this run so far, restarts included (for the viewer's battle numbers)
+    battles_done = [0]
+    if (run / "log.jsonl").exists() and not a.smoke:
+        for ln in (run / "log.jsonl").read_text(encoding="utf-8").splitlines():
+            try:
+                battles_done[0] += json.loads(ln).get("episodes", 0) or 0
+            except ValueError:
+                pass
     log = (run / "log.jsonl").open("a", encoding="utf-8")
     n_actions = N_ACTIONS
 
@@ -588,6 +599,10 @@ def main(argv=None):
                 try:
                     watch_run(run, exam_pipes, exam_stop, a.decks, a.exam_games, a.exam_workers, report=report)
                 except Exception as e:          # noqa: BLE001
+                    # Ctrl+C reaches the exam's battle programs too: when training is stopping, a
+                    # battle that died with it isn't a problem
+                    if exam_stop.wait(5):
+                        break
                     problem(f"exam: {type(e).__name__}: {e}; trying again in a minute")
                     exam_stop.wait(60)
 
@@ -599,7 +614,7 @@ def main(argv=None):
         # same, for the viewer and the exam
         server.set_net("play", net.state_dict())
         save_atomic(cpu_state(), latest)
-        pool.submit((it, league, mix, a.steps))
+        pool.submit((it, league, mix, a.steps, battles_done[0]))
         return True
 
     def batch(pending, it):
@@ -618,6 +633,7 @@ def main(argv=None):
             segs = [sg for worker_segs, _, _ in res for sg in worker_segs]
             eps = [e for _, worker_eps, _ in res for e in worker_eps]
             crashed = sum(c for _, _, c in res)
+            battles_done[0] += len(eps)
             t1 = time.time()
             pending = None
             if a.overlap and it + 1 < start + a.iterations:

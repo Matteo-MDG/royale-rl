@@ -85,6 +85,10 @@ def wilson(k: float, n: int, z: float = 1.96) -> tuple[float, float]:
 
 def _worker(conn, infer_conn, player, opponent, decks, games):
     """An exam worker: play its share of the games, sending each result as it is done."""
+    import signal
+    # Ctrl+C reaches every process in the window: the exam (or the training run it belongs to)
+    # stops its workers itself, so one dying on its own isn't taken for a failed exam
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         _init(player, opponent, decks, infer_conn)
         for g in games:
