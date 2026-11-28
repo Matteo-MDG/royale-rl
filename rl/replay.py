@@ -12,13 +12,32 @@ import time
 from pathlib import Path
 
 KEEP_FILES = 30
+# the game's battle timeline (battle_timelines "Default"): 1x elixir for the first 120 s, 2x for the
+# next 120 s (the last minute of the 3:00 and the first of overtime), 3x for the last minute.
+# Checked on the backend: 0.356 elixir/s before tick 2400, 0.714 after
+RATE_TICKS = ((2400, 1), (4800, 2), (10 ** 9, 3))
+
+
+def elixir_rate(tick: int) -> int:
+    return next(r for t, r in RATE_TICKS if tick < t)
+
+
+def _status(u):
+    """A unit's tags, shield and buffs for the viewer (0 when it has none)."""
+    if not (u.flags or u.shield_max or u.buffs):
+        return 0
+    return [u.flags, u.shield, u.shield_max, [[n, ms] for n, ms in u.buffs]]
 
 
 def frame_of(env, plays: list) -> dict:
+    """units: [id, team, name, x, y, hp, max_hp, air, building, tower, state, target, status]
+    (status: _status), sent: the plays sent in the last 40 ticks as [tick, team, card, x, y]."""
     b = env.battle
     tower_ids = {tw.id for tw in b.towers}
     units = [[u.id, u.team, u.name, u.x, u.y, u.hp, u.max_hp, int(u.air), int(u.building),
-              int(u.id in tower_ids), u.state, u.target] for u in b.units]
+              int(u.id in tower_ids), u.state, u.target, _status(u)] for u in b.units]
+    sent = [[s[0], t, s[1], s[2], s[3]] for t in (0, 1) for s in getattr(b, "sent", [[], []])[t]
+            if b.tick - s[0] <= 40]
     players = []
     for t in (0, 1):
         pl = b.players[t]
@@ -29,6 +48,7 @@ def frame_of(env, plays: list) -> dict:
     w = b.winner() if b.over else None
     fx = [list(e) for e in getattr(b, "effects", [])]
     return {"tick": b.tick, "units": units, "fx": fx, "players": players, "crowns": b.crowns(), "plays": plays,
+            "sent": sent, "rate": elixir_rate(b.tick),
             "over": b.over, "winner": None if w in (None, -1) else w, "draw": w == -1}
 
 

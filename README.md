@@ -34,7 +34,7 @@ fly and troops dig.
   told when these are played and again when they hit or surface.
 * **Decides:** to wait 1, 2, 3, 5, 10, 20 or 40 ticks (cut short when something happens: a
   card played, an enemy crossing, tower damage, a card becoming affordable...), or to play one
-  of its 4 cards on a tile, now or in 1, 2, 3 or 5 ticks (so a play can be timed to the tick). Only plays the game allows are offered, by the game's own
+  of its 4 cards on a tile now (a play on a later tick is a wait and then a play). Only plays the game allows are offered, by the game's own
   checks run in the battle backend: a tile is offered when the game's drop check (the one the
   client uses to place a card's ghost) leaves the drop where it was aimed, which covers every
   card's rules (own half up to the front row, towers, buildings already down, a building's whole

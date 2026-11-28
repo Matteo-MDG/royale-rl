@@ -20,6 +20,9 @@ State lines printed after each run:
   P team mana M hand c0 c1 c2 c3 idx i0..i3 q q0.. cost k0..k3
   F id air building clock load
   O id team name x y hp max_hp state _ _ _ target
+  S id flags shield shield_max | buff:ms (with zones) a unit's game tags (c charging, i inactive,
+                                         a activating, s shield, m no move, k no attack), shield
+                                         HP and buffs with their time left
   Z team slot HEX                        (with zones) bit r*18+c: a drop on the tile at row r,
                                          column c of the player's own view stays where it was aimed
                                          ('-': no card)
@@ -85,6 +88,12 @@ class Unit:
     load: int = -1            # attack load (ms), -1 without an attack
     dx: float = 0.0           # movement per tick since the previous state
     dy: float = 0.0
+    # (with zones on) the game's tags: c charging, i inactive (a king asleep), a activating,
+    # s has a shield, m no move, k no attack; the shield's HP; buffs as (name, ms left)
+    flags: str = ""
+    shield: int = 0
+    shield_max: int = 0
+    buffs: tuple = ()
 
 
 @dataclass
@@ -145,8 +154,7 @@ class EngineBattle:
         self.refused: list[tuple] = []        # (tick, team, card, code): plays the backend refused at once
         # plays sent but not landed yet: the hand keeps the card and the elixir isn't spent until
         # the play goes through, so a pending slot and its cost count as used already
-        # (slot, card, cost, until tick[, "reserved" for a scheduled play not sent yet])
-        self.pending: list[list[tuple]] = [[], []]
+        self.pending: list[list[tuple]] = [[], []]     # (slot, card, cost, until tick)
         # plays the backend took: their cost is held back from the elixir a player can spend for
         # HOLD_TICKS after the play, on top of the bar dropping when the card lands
         self.holds: list[list[tuple]] = [[], []]       # (tick sent, cost, slot)
@@ -184,7 +192,7 @@ class EngineBattle:
 
     def _read(self):
         self.unread = [[], []]                  # the run being read took the plays sent before it
-        units, flags, validate, effects = [], {}, None, []
+        units, flags, validate, effects, status = [], {}, None, [], {}
         before, t_before = {u.id: (u.x, u.y) for u in self.units}, self.tick
         fx_before = {e[0]: (e[4], e[5]) for e in self.effects}
         hands = [(list(pl.hand), list(pl.cost)) for pl in self.players]
@@ -225,6 +233,11 @@ class EngineBattle:
                 pl.queue = [int(v) for v in p[k + 1:e]]
                 pl.cost = [int(v) for v in p[e + 1:e + 5]] if e < len(p) else [0] * 4
                 pl.spend = int(p[p.index("spend") + 1]) if "spend" in p else None
+            elif p[0] == "S":
+                # S id flags shield shield_max | buff:ms ...
+                k = p.index("|") if "|" in p else len(p)
+                buffs = tuple((w.rsplit(":", 1)[0], int(w.rsplit(":", 1)[1])) for w in p[k + 1:] if ":" in w)
+                status[int(p[1])] = (p[2].strip("-"), int(p[3]), int(p[4]), buffs)
             elif p[0] == "Z":
                 if getattr(self, "zones", None) is not None:
                     t, s = int(p[1]), int(p[2])
@@ -244,8 +257,10 @@ class EngineBattle:
                 name = " ".join(p[3:len(p) - 9])
                 x, y, hp, mhp = (int(v) for v in p[len(p) - 9:len(p) - 5])
                 air, bld, clk, ld = flags.get(oid, (False, False, -1, -1))
+                st = status.get(oid, ("", 0, 0, ()))
                 units.append(Unit(oid, int(p[2]), name, x, y, hp, mhp, air, bld, state=int(p[len(p) - 5]),
-                                  target=int(p[-1]), clock=clk, load=ld))
+                                  target=int(p[-1]), clock=clk, load=ld, flags=st[0], shield=st[1],
+                                  shield_max=st[2], buffs=st[3]))
         else:
             # the output ended without "# ready" / "# over": the backend process died. The battle
             # stops here without a result (crashed), it must not count as won or lost.
@@ -324,10 +339,7 @@ class EngineBattle:
         self.holds[team] = [h for h in self.holds[team] if self.tick - h[0] < self.HOLD_TICKS]
         spend = self.players[team].spend
         if spend is not None:
-            # plays not sent yet (a scheduled play holding its elixir: pending entries marked
-            # "reserved") are only known here
-            reserved = sum(p[2] for p in self.pending[team] if len(p) > 4)
-            return spend - sum(self.unread[team]) - reserved
+            return spend - sum(self.unread[team])
         return (self.players[team].elixir - sum(p[2] for p in self.pending[team])
                 - sum(h[1] for h in self.holds[team]))
 

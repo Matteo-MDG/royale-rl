@@ -25,23 +25,18 @@ Observation (dict):
   opp      int64   (8,)         opponent cards seen: [0..3] their last four plays, most recent
                                 first ([3] returns to their hand next), [4..7] the others seen
                                 (in their hand); 0 = not seen yet
-  scalars  float32 (S,)         elixir, clock, crowns, tower HP, hand costs/affordability, the
-                                opponent's counted elixir, and per hand slot the ticks until a
-                                play it scheduled goes out
+  scalars  float32 (S,)         elixir, clock, crowns, tower HP, hand costs/affordability and the
+                                opponent's counted elixir
 
 Action (Discrete):
   i < len(WAITS)          wait WAITS[i] ticks, then decide again (sooner if something happens)
   ABILITY                 ability (not used yet, always masked)
-  PLAY_BASE + (slot*576 + row*18 + col) * N_DELAYS + d
-                          play hand[slot] at tile (col, row) in DELAYS[d] ticks (d = 0: now);
-                          decide again next tick
+  PLAY_BASE + slot*576 + row*18 + col
+                          play hand[slot] at tile (col, row) now; decide again next tick
+A play on a later tick is a wait followed by a play.
 wait_action() and play_action() build the indices (WAIT = the usual 10-tick wait), tile_mask()
 reads the tiles a slot may go on.
 action_masks() -> bool array marking legal actions (use with masked policies).
-
-A play scheduled for later reserves its hand slot and its elixir at once and goes out on its
-tick (or the first tick after it on which it can be paid for; it is dropped if its tile is no
-longer allowed by then). Meanwhile the player keeps deciding.
 
 Each player has its own next decision tick: a step advances to the earliest one, and
 info["acting"] says whether that player decides now (other players' actions are ignored).
@@ -72,30 +67,27 @@ TILE = 1000
 CELLS = W * H
 N_SLOTS = 4
 # ticks a wait runs before the player decides again (an event ends it sooner). Any later tick is
-# reached by waiting again, and a play in between by a wait and a delayed play together
+# reached by waiting again, so a play on any tick is a wait (or a few) and a play
 WAITS = (1, 2, 3, 5, 10, 20, 40)
-DELAYS = (0, 1, 2, 3, 5)               # a play goes out now (0) or in that many ticks
-N_DELAYS = len(DELAYS)
 ABILITY = len(WAITS)
 PLAY_BASE = ABILITY + 1
-N_ACTIONS = PLAY_BASE + N_SLOTS * CELLS * N_DELAYS
-LATE_TICKS = 40                        # a scheduled play that still can't be paid for this late is dropped
+N_ACTIONS = PLAY_BASE + N_SLOTS * CELLS
 MAX_UNITS = 64
 UNDERGROUND = 6                        # unit state while travelling underground (Miner, Goblin Drill)
 GRID_C = 10
 UNIT_F = 25
-N_SCALARS = 32
+N_SCALARS = 27
 N_UNIT_IDS = 1024
 
 
-def play_action(slot: int, col: int, row: int, delay: int = 0) -> int:
-    """The action that plays hand[slot] on tile (col, row) of the player's view in DELAYS[delay] ticks."""
-    return PLAY_BASE + (slot * CELLS + row * W + col) * N_DELAYS + delay
+def play_action(slot: int, col: int, row: int) -> int:
+    """The action that plays hand[slot] on tile (col, row) of the player's view now."""
+    return PLAY_BASE + slot * CELLS + row * W + col
 
 
 def tile_mask(mask: np.ndarray, slot: int) -> np.ndarray:
-    """(CELLS,) the tiles hand[slot] may be played on, from an action mask (the same for every delay)."""
-    return mask[PLAY_BASE:].reshape(N_SLOTS, CELLS, N_DELAYS)[slot, :, 0]
+    """(CELLS,) the tiles hand[slot] may be played on, from an action mask."""
+    return mask[PLAY_BASE:].reshape(N_SLOTS, CELLS)[slot]
 
 
 def wait_action(ticks: int) -> int:
@@ -197,8 +189,7 @@ class Encoder:
                                         key=len, reverse=True))
         return self._spells
 
-    def observe(self, b: EngineBattle, team: int, view=None, scheduled=()) -> dict:
-        """scheduled: the player's plays waiting to go out, as (tick, slot, ...) tuples."""
+    def observe(self, b: EngineBattle, team: int, view=None) -> dict:
         grid = np.zeros((GRID_C, H, W), np.float32)
         units = np.zeros((MAX_UNITS, UNIT_F), np.float32)
         ids = np.zeros(MAX_UNITS, np.int64)
@@ -295,26 +286,21 @@ class Encoder:
                 opp[i] = self.vocab.card_id.get(c, 0) if c else 0
             sc[24] = view.elixir / 10.0
             sc[25] = len(view.order) / 8.0
-        sc[26] = len(scheduled) / N_SLOTS
-        sc[27] = float(b.tick >= b.FIRST_PLAY_TICK)
-        for e in scheduled:                      # per hand slot: ticks until its scheduled play goes out
-            if 0 <= e[1] < N_SLOTS:              # (1 = this tick or overdue, 0 = nothing scheduled)
-                sc[28 + e[1]] = (max(0, e[0] - b.tick) + 1) / (DELAYS[-1] + 1)
+        sc[26] = float(b.tick >= b.FIRST_PLAY_TICK)
         return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "cycle": cycle, "opp": opp,
                 "scalars": sc}
 
     # ------------------------------------------------------------------ actions
     def decode(self, team: int, action: int):
-        """-> ("wait", ticks) | ("ability",) | (slot, x, y, delay): play hand[slot] at (x, y) in
-        arena coordinates in `delay` ticks."""
+        """-> ("wait", ticks) | ("ability",) | (slot, x, y): play hand[slot] at (x, y) in arena
+        coordinates now."""
         if action < ABILITY:
             return ("wait", WAITS[max(0, action)])
         if action == ABILITY:
             return ("ability",)
-        k, d = divmod(action - PLAY_BASE, N_DELAYS)
-        slot, cell = divmod(k, CELLS)
+        slot, cell = divmod(action - PLAY_BASE, CELLS)
         row, col = divmod(cell, W)
-        return slot, col * TILE + TILE // 2, self.view_y(team, row * TILE + TILE // 2), DELAYS[d]
+        return slot, col * TILE + TILE // 2, self.view_y(team, row * TILE + TILE // 2)
 
     @staticmethod
     def decided(b: EngineBattle) -> bool:
@@ -339,14 +325,13 @@ class Encoder:
         spot the play would use, and the server's position check): a tile is offered
         when a drop there stays where it was aimed. That covers every card's rules: the own half up
         to the front row, the towers' tiles, buildings already on the board, a building's whole
-        footprint, the pocket once a princess tower falls, cards that go anywhere. A card that can
-        be played now on a tile can be played there with any delay."""
+        footprint, the pocket once a princess tower falls, cards that go anywhere."""
         mask = np.zeros(N_ACTIONS, bool)
         mask[:ABILITY] = True                   # the waits
         if b.over or self.decided(b):
             return mask
         zones = b.zones
-        plays = mask[PLAY_BASE:].reshape(N_SLOTS, CELLS, N_DELAYS)      # a view into mask
+        plays = mask[PLAY_BASE:].reshape(N_SLOTS, CELLS)                # a view into mask
         pl = b.players[team]
         for s, c in enumerate(pl.hand[:4]):
             if not b.slot_ready(team, s):
@@ -355,7 +340,7 @@ class Encoder:
                 continue                        # nothing to copy yet
             p = zones[team][s]
             if p is not None:
-                plays[s] = p.reshape(-1)[:, None]
+                plays[s] = p.reshape(-1)
         return mask
 
 
@@ -507,13 +492,10 @@ class _Base:
             raise RuntimeError("the battle backend reports no drop zones: rebuild it (tools/parity/host/build.sh)")
         self._last = self._score()
         self.busy = [self.battle.tick, self.battle.tick]     # each player's next decision tick
-        # plays scheduled for later, per player: (tick to go out, slot, card, cost, x, y, action now)
-        self.scheduled: list[list[tuple]] = [[], []]
-        self.dropped = [0, 0]                                 # scheduled plays that could not go out
         self.views = [OpponentView(t, self.battle, self.cards) for t in (0, 1)]
 
     def _obs(self, team):
-        return self.enc.observe(self.battle, team, self.views[team], self.scheduled[team])
+        return self.enc.observe(self.battle, team, self.views[team])
 
     def _mask(self, team):
         return self.enc.action_mask(self.battle, team)
@@ -530,16 +512,8 @@ class _Base:
         if d[0] == "wait":
             wait = d[1]                        # decide again in that many ticks (or at an event)
         elif d != ("ability",):
-            slot, x, y, delay = d
-            if delay <= 0:
-                self._play_now(team, slot, x, y)
-            elif b.slot_ready(team, slot):
-                # reserve the slot and the elixir now (as a play on its way does) until it goes out
-                pl = b.players[team]
-                cost = pl.cost[slot] if slot < len(pl.cost) else 0
-                now = int(action) - (int(action) - PLAY_BASE) % N_DELAYS   # the same play with delay 0
-                self.scheduled[team].append((b.tick + delay, slot, pl.hand[slot], cost, x, y, now))
-                b.pending[team].append((slot, pl.hand[slot], cost, b.tick + delay + 1, "reserved"))
+            slot, x, y = d
+            self._play_now(team, slot, x, y)
             wait = 1                           # free to follow up (or wait) on the next tick
         self.busy[team] = b.tick + max(1, wait)
 
@@ -552,40 +526,6 @@ class _Base:
             # the tile's lower-left corner in the player's view: lands the same way for both sides
             x, y = x - TILE // 2, self.enc.view_y(team, self.enc.view_y(team, y) - TILE // 2)
         return self.battle.play(team, slot, x, y)
-
-    def _fire(self) -> bool:
-        """Send the scheduled plays whose tick has come. One that can't be paid for yet stays
-        (it goes out on the first tick it can, for up to LATE_TICKS); one whose tile is no longer
-        allowed, or whose card left the hand, is dropped. -> whether any is still overdue."""
-        b, overdue = self.battle, False
-        for team in (0, 1):
-            keep = []
-            for e in self.scheduled[team]:
-                tick, slot, card, cost, x, y, now = e
-                if tick > b.tick:
-                    keep.append(e)
-                    continue
-                pl = b.players[team]
-                b.pending[team] = [p for p in b.pending[team] if not (p[0] == slot and p[1] == card)]
-                if b.over or slot >= len(pl.hand) or pl.hand[slot] != card or self.enc.decided(b):
-                    self.dropped[team] += 1
-                elif not b.slot_ready(team, slot):
-                    if b.tick - tick >= LATE_TICKS:
-                        self.dropped[team] += 1
-                    else:                           # not affordable yet: hold the slot, try next tick
-                        b.pending[team].append((slot, card, cost, b.tick + 2, "reserved"))
-                        keep.append(e)
-                        overdue = True
-                elif self._mask(team)[now] and self._play_now(team, slot, x, y):
-                    pass
-                else:
-                    self.dropped[team] += 1
-            self.scheduled[team] = keep
-        return overdue
-
-    def _next_fire(self) -> int | None:
-        ticks = [e[0] for t in (0, 1) for e in self.scheduled[t]]
-        return min(ticks) if ticks else None
 
     def _acting(self, team):
         return not self.battle.over and self.battle.tick >= self.busy[team]
@@ -648,16 +588,10 @@ class _Base:
             # the backend runs tick by tick and stops on the first event for a waiting player:
             # one round trip instead of one per tick (more only when a run stops with nobody woken)
             while b.tick - t0 < ticks and not b.over:
-                overdue = self._fire()          # scheduled plays whose tick has come go out first
                 before = self._snapshot()
                 t1 = b.tick
                 waiting = [self.busy[t] > b.tick for t in (0, 1)]
                 run = ticks - (b.tick - t0)
-                nxt = self._next_fire()         # ... and the run stops at the next one's tick
-                if overdue:
-                    run = 1
-                elif nxt is not None and nxt > b.tick:
-                    run = min(run, nxt - b.tick)
                 # a play that never lands stops counting as spent when it expires; the backend
                 # can't see that, so the run also stops there and the check below sees it
                 expiries = [p[3] for t in (0, 1) if waiting[t] for p in b.pending[t] if p[3] > b.tick]
@@ -676,15 +610,9 @@ class _Base:
                     break
             return max(1, b.tick - t0)
         while b.tick - t0 < ticks and not b.over:
-            overdue = self._fire()
             before = self._snapshot()
             t1 = b.tick
-            step = ticks - (b.tick - t0)
-            nxt = self._next_fire()
-            if self.wake_on_events or overdue:
-                step = 1
-            elif nxt is not None and nxt > b.tick:
-                step = min(step, nxt - b.tick)
+            step = 1 if self.wake_on_events else ticks - (b.tick - t0)
             b.advance(step)
             for t in (0, 1):
                 self.views[t].update(b, before[1][t], b.tick - t1, before[1][1 - t])

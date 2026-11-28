@@ -45,9 +45,10 @@
   .card .c { color: var(--elixir); font-weight: 700; margin-right: 4px; }
   .card.next { border-style: dashed; }
   canvas { display: block; max-width: 100%; }
-  .hud { display: grid; grid-template-columns: 70px minmax(0, 1fr) 90px; align-items: center; gap: 10px; }
-  .hud .clock { text-align: right; }
+  .hud { display: grid; grid-template-columns: 70px minmax(0, 1fr) 160px; align-items: center; gap: 10px; }
+  .hud .time { text-align: right; white-space: nowrap; }
   .clock { font-variant-numeric: tabular-nums; font-size: 20px; font-weight: 700; }
+  .rate { color: #c45cff; font-weight: 700; font-size: 13px; margin-right: 10px; }
   .crowns { font-size: 18px; font-weight: 700; }
   .crowns .t0 { color: var(--blue); } .crowns .t1 { color: var(--red); }
   .side { width: 260px; max-width: 100%; }
@@ -69,7 +70,7 @@
     <div class="panel hud">
       <span class="crowns"><span class="t0" id="c0">0</span> – <span class="t1" id="c1">0</span></span>
       <span class="banner" id="status">connecting…</span>
-      <span class="clock" id="clock">3:00</span>
+      <span class="time"><span class="rate" id="rate"></span> <span class="clock" id="clock">3:00</span></span>
     </div>
     <canvas id="cv"></canvas>
     <input type="range" id="timeline" min="0" max="0" value="0" step="1" aria-label="Timeline">
@@ -166,10 +167,43 @@ function board() {
 let NAMES = {};
 let CARDS = new Set();          // the card names themselves (NAMES also has single units of a card)
 let RADIUS = {};                // effect / projectile name -> radius in tiles (the game's data)
-let SIZE = {radius: {}, tiles: {}};   // unit name -> collision radius / building footprint in tiles (the game's data)
+let ROLL = {};                  // rolling shot (Log, Barbarian Barrel) -> [half width, half depth] of its hit box, in tiles
+let LIFE = {};                  // area effect -> how long it lasts, ms (the game's data)
+let BUFF_SPEED = {};            // buff -> its speed change in % (-100 stopped, <0 slowed, >0 raged)
+const digStart = new Map();     // underground unit id -> where its trail starts (its first underground position)
+const since = new Map();        // "kind:id" -> the frame a unit started deploying / an area appeared
+let digGame = null;
+let SIZE = {radius: {}, tiles: {}, deploy: {}};   // unit name -> collision radius / building footprint in tiles, deploy time ms
 fetch("/names").then(r => r.json()).then(n => {
-  NAMES = n.names; CARDS = new Set(n.cards); RADIUS = n.radius || {}; SIZE = n.size || SIZE; lastShown = -1;
+  NAMES = n.names; CARDS = new Set(n.cards); RADIUS = n.radius || {}; ROLL = n.roll || {}; SIZE = n.size || SIZE;
+  LIFE = n.life || {}; BUFF_SPEED = n.buff_speed || {}; SPELLS = new Set(n.spells || []); lastShown = -1;
 }).catch(() => {});
+
+// the first frame (searching back from fi) in which test(frame) still holds, cached per key
+function firstFrame(key, fi, test) {
+  if (since.has(key)) return since.get(key);
+  let j = fi;
+  while (j > 0 && fi - j < 2400 && P.frames[j - 1] && test(P.frames[j - 1])) j--;
+  since.set(key, j);
+  return j;
+}
+
+// a pie that empties as time runs out (left = 1 full, 0 empty)
+function timePie(X, Y, r, left, col) {
+  ctx.fillStyle = "rgba(0,0,0,.35)"; ctx.beginPath(); ctx.arc(X, Y, r, 0, 7); ctx.fill();
+  ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(X, Y);
+  ctx.arc(X, Y, r, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * Math.max(0, Math.min(1, left))); ctx.closePath(); ctx.fill();
+}
+
+// what a buff does, by the game's data: "frozen" / "stunned" (stopped, Freeze vs a short stun),
+// "slowed", "raged", or null for the rest (invisibility, heals, marks...)
+function buffKind(name) {
+  const s = BUFF_SPEED[name];
+  if (s === undefined) return null;
+  if (s <= -100) return /Freeze/.test(name) && !/Zap/.test(name) ? "frozen" : "stunned";
+  return s < 0 ? "slowed" : s > 0 ? "raged" : null;
+}
+const BUFF_COL = {frozen: "#8fd8ff", stunned: "#ffe14d", slowed: "#4d8dff", raged: "#c45cff"};
 function nameOf(n) {
   if (!n) return n;
   if (NAMES[n]) return NAMES[n];
@@ -185,7 +219,30 @@ function spellName(n) {
   return CARDS.has(base) ? NAMES[base] : null;
 }
 
-function draw(F, N, frac, Pv) {
+// what to call anything drawn on the board: its official name when it has one (a card, a card's
+// own unit, a spell card's own projectile or area: LogProjectileRolling -> The Log), otherwise its
+// name in the engine, as is (a troop's shot, a death spawn, a side effect)
+let SPELLS = new Set();
+const TOWER_NAMES = {KingTower: "King Tower", PrincessTower: "Princess Tower"};
+function labelOf(n) {
+  if (!n) return "";
+  if (NAMES[n]) return NAMES[n];
+  if (TOWER_NAMES[n]) return TOWER_NAMES[n];
+  const base = n.replace(/(ProjectileRolling|ProjectileReRolling|Projectile|Rolling|Spell|_rework|_AeO|AOE|Area)$/i, "");
+  // a spell card's own projectile or area, or a spirit leaping at its target (the spirit itself)
+  if (base !== n && NAMES[base] && (SPELLS.has(base) || /Spirits?$/.test(base))) return NAMES[base];
+  return n;
+}
+
+// a label under (dy > 0) or over (dy < 0) a point, readable on any background
+function drawLabel(text, X, Y, size = 0.42, italic = false) {
+  ctx.font = `${italic ? "italic " : ""}${Math.max(9, S * size)}px system-ui`; ctx.textAlign = "center";
+  ctx.fillStyle = "#fff"; ctx.strokeStyle = "rgba(0,0,0,.7)"; ctx.lineWidth = 3;
+  ctx.strokeText(text, X, Y); ctx.fillText(text, X, Y);
+}
+
+const UNDERGROUND = 6;          // a unit's state while it digs (Miner, Goblin Drill)
+function draw(F, N, frac, Pv, fi = 0) {
   board();
   if (!F) return;
   // positions eased between this tick and the next
@@ -197,24 +254,65 @@ function draw(F, N, frac, Pv) {
   };
   const byId = new Map(F.units.map(u => [u[0], u]));
   const {blue, red, ink} = colors;
+  if (digGame !== P.game) { digStart.clear(); since.clear(); digGame = P.game; }
   if ($("targets").checked) {
-    ctx.lineWidth = 1; ctx.globalAlpha = 0.55;
+    ctx.globalAlpha = 0.55;
     for (const u of F.units) {
-      if (u[10] !== 2 || u[9]) continue;
       const t = byId.get(u[11]);
       if (!t) continue;
       const [x, y] = pos(u), [tx, ty] = pos(t);
+      if (u[9]) {
+        // a tower's shot: only at a unit in reach (an idle tower's target is left on a tower)
+        if (t[9] || Math.hypot(tx - x, ty - y) > 9000 || (u[12] && u[12][0].includes("i"))) continue;
+        ctx.lineWidth = 2; ctx.setLineDash([5, 4]);
+      } else {
+        if (u[10] !== 2) continue;
+        ctx.lineWidth = 1;
+      }
       ctx.strokeStyle = u[1] ? red : blue;
       ctx.beginPath(); ctx.moveTo(px(x), py(y)); ctx.lineTo(px(tx), py(ty)); ctx.stroke();
+      ctx.setLineDash([]);
     }
     ctx.globalAlpha = 1;
   }
-  const showNames = $("names").checked && S >= 14;
+  // plays: a ring that spreads from where each card was sent, for about a second
+  for (const [tk, team, card, sx, sy] of (F.sent || [])) {
+    const age = F.tick - tk + frac;
+    if (age < 0 || age > 24) continue;
+    const X = px(sx), Y = py(sy), k = age / 24;
+    ctx.globalAlpha = 1 - k; ctx.strokeStyle = team ? red : blue; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(X, Y, (0.4 + 1.2 * k) * S, 0, 7); ctx.stroke();
+    ctx.fillStyle = "#fff"; ctx.font = `600 ${Math.max(9, S * 0.45)}px system-ui`; ctx.textAlign = "center";
+    ctx.strokeStyle = "rgba(0,0,0,.7)"; ctx.lineWidth = 3;
+    ctx.strokeText(labelOf(card), X, Y - (0.6 + 1.2 * k) * S); ctx.fillText(labelOf(card), X, Y - (0.6 + 1.2 * k) * S);
+    ctx.globalAlpha = 1;
+  }
+  const showNames = $("names").checked;
   const order = [...F.units].sort((a, b) => (a[7] - b[7]) || (b[4] - a[4]));     // ground first, then air
   for (const u of order) {
     const [id, team, name, , , hp, mhp, air, bld, tower, state] = u;
     const [x, y] = pos(u);
     const col = team ? red : blue, X = px(x), Y = py(y);
+    if (state === UNDERGROUND) {
+      // a Miner / Goblin Drill digging: what a player sees is the dirt trail, not the unit
+      let st = digStart.get(id);
+      if (!st) {
+        let j = fi;
+        const has = k => P.frames[k] && P.frames[k].units.some(v => v[0] === id && v[10] === UNDERGROUND);
+        while (j > 0 && fi - j < 600 && has(j - 1)) j--;
+        const v = P.frames[j].units.find(v => v[0] === id) || u;
+        st = [v[3], v[4]];
+        digStart.set(id, st);
+      }
+      ctx.strokeStyle = "rgba(122,78,40,.75)"; ctx.lineWidth = Math.max(4, 0.45 * S); ctx.lineCap = "round";
+      ctx.setLineDash([Math.max(3, 0.3 * S), Math.max(2, 0.18 * S)]);
+      ctx.beginPath(); ctx.moveTo(px(st[0]), py(st[1])); ctx.lineTo(X, Y); ctx.stroke();
+      ctx.setLineDash([]); ctx.lineCap = "butt";
+      ctx.fillStyle = "#7a4e28"; ctx.strokeStyle = col; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.ellipse(X, Y, 0.45 * S, 0.3 * S, 0, 0, 7); ctx.fill(); ctx.stroke();
+      if (showNames) drawLabel(labelOf(name), X, Y + 0.3 * S + 11);
+      continue;
+    }
     ctx.globalAlpha = state === 4 ? 0.45 : 1;
     let half;
     if (tower) {
@@ -233,32 +331,65 @@ function draw(F, N, frac, Pv) {
       ctx.fillStyle = col; ctx.beginPath(); ctx.arc(X, Y, half, 0, 7); ctx.fill();
       ctx.strokeStyle = air ? "#fff" : ink; ctx.lineWidth = air ? 2 : 1; ctx.stroke();
     }
+    const st = u[12] || null;                                  // [tags, shield, shield max, [[buff, ms left]...]]
+    const tags = st ? st[0] : "";
+    ctx.globalAlpha = 1;
+    // buffs: a coloured ring per kind (frozen, stunned, slowed, raged)
+    if (st) {
+      const kinds = [...new Set(st[3].map(b => buffKind(b[0])).filter(Boolean))];
+      kinds.forEach((k, i) => {
+        ctx.strokeStyle = BUFF_COL[k]; ctx.lineWidth = 3;
+        if (k === "stunned") ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.arc(X, Y, half + 3 + 4 * i, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+        if (k === "frozen") { ctx.fillStyle = "rgba(170,225,255,.45)"; ctx.beginPath(); ctx.arc(X, Y, half, 0, 7); ctx.fill(); }
+      });
+    }
+    if (tags.includes("c")) {                                 // charging (Prince, Battle Ram...): a streak behind it
+      const n = nextPos.get(id), dx = n ? n[3] - u[3] : 0, dy = n ? n[4] - u[4] : (team ? -1 : 1);
+      const len = Math.hypot(dx, dy) || 1, ux = dx / len, uy = -dy / len;
+      ctx.strokeStyle = "#ff9d2e"; ctx.lineWidth = 3;
+      for (const o of [-0.35, 0, 0.35]) {
+        ctx.beginPath(); ctx.moveTo(X - ux * half + uy * o * half * 2, Y - uy * half - ux * o * half * 2);
+        ctx.lineTo(X - ux * (half + 0.8 * S) + uy * o * half * 2, Y - uy * (half + 0.8 * S) - ux * o * half * 2); ctx.stroke();
+      }
+    }
+    if (tower && (tags.includes("i") || tags.includes("a"))) {
+      // a king tower asleep (or waking up): greyed, with a sleep mark; awake kings look normal
+      ctx.fillStyle = tags.includes("a") ? "rgba(255,225,80,.35)" : "rgba(40,40,60,.45)";
+      ctx.fillRect(X - half, Y - half, 2 * half, 2 * half);
+      ctx.fillStyle = "#fff"; ctx.font = `700 ${Math.max(9, S * 0.55)}px system-ui`; ctx.textAlign = "center";
+      ctx.fillText(tags.includes("a") ? "!" : "z z", X + half * 0.55, Y - half * 0.45);
+    }
+    if (state === 4 && SIZE.deploy && SIZE.deploy[name]) {
+      // still landing: a clock that empties as its deploy time runs out
+      const f0 = firstFrame("d" + id, fi, f => f.units.some(v => v[0] === id && v[10] === 4));
+      const left = 1 - (F.tick + frac - P.frames[f0].tick) * 50 / SIZE.deploy[name];
+      timePie(X, Y, Math.max(5, half * 0.6), left, "rgba(255,255,255,.85)");
+    }
     if (mhp > 0) {
       const w = Math.max(2 * half, S * 0.9), f = Math.max(0, Math.min(1, hp / mhp));
       ctx.fillStyle = "rgba(0,0,0,.45)"; ctx.fillRect(X - w / 2, Y - half - 6, w, 4);
       ctx.fillStyle = f > 0.5 ? "#3fcf6a" : f > 0.25 ? "#f0c330" : "#ef4b3f";
       ctx.fillRect(X - w / 2, Y - half - 6, w * f, 4);
+      if (st && st[2] > 0 && st[1] > 0) {                     // a shield (Dark Prince, Guards...): a bar above
+        ctx.fillStyle = "rgba(0,0,0,.45)"; ctx.fillRect(X - w / 2, Y - half - 11, w, 4);
+        ctx.fillStyle = "#d9e6ff"; ctx.fillRect(X - w / 2, Y - half - 11, w * Math.min(1, st[1] / st[2]), 4);
+      }
     }
     if (tower) {
       ctx.fillStyle = "#fff"; ctx.font = `600 ${Math.max(9, S * 0.5)}px system-ui`; ctx.textAlign = "center";
       ctx.fillText(hp, X, Y + 4);
+      if (showNames) drawLabel(labelOf(name), X, Y + half + 11, 0.4);
     } else if (showNames) {
-      ctx.fillStyle = "#fff"; ctx.strokeStyle = "rgba(0,0,0,.7)"; ctx.lineWidth = 3;
-      ctx.font = `${Math.max(9, S * 0.45)}px system-ui`; ctx.textAlign = "center";
-      // a card (or a card's own unit) by its name; anything else by its internal name, as is
-      const nm = NAMES[name] || name;
-      {
-        const label = nm.length > 14 ? nm.slice(0, 13) + "…" : nm;
-        ctx.strokeText(label, X, Y + half + 11); ctx.fillText(label, X, Y + half + 11);
-      }
+      drawLabel(labelOf(name), X, Y + half + 11, 0.45);     // official name, else the engine's
     }
     ctx.globalAlpha = 1;
   }
-  if ($("fx").checked && F.fx) drawFx(F, N, frac, Pv);
+  if ($("fx").checked && F.fx) drawFx(F, N, frac, Pv, fi);
 }
 
 // projectiles: a bright dot with a short trail along its path; spell areas: a soft ring
-function drawFx(F, N, frac, Pv) {
+function drawFx(F, N, frac, Pv, fi = 0) {
   const nxt = new Map((N && N.fx || []).map(e => [e[0], e]));
   const prv = new Map((Pv && Pv.fx || []).map(e => [e[0], e]));
   const {blue, red} = colors;
@@ -273,12 +404,28 @@ function drawFx(F, N, frac, Pv) {
       ctx.beginPath(); ctx.arc(X, Y, ar, 0, 7); ctx.fill();
       ctx.globalAlpha = 0.8; ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]);
       ctx.globalAlpha = 1;
-      const lb = spellName(name) || name;                    // a card's spell area by its name, else the internal name
-      if ($("names").checked && S >= 14) {
-        ctx.fillStyle = "#fff"; ctx.strokeStyle = "rgba(0,0,0,.7)"; ctx.lineWidth = 3; ctx.textAlign = "center";
-        ctx.font = `italic ${Math.max(9, S * 0.42)}px system-ui`;
-        ctx.strokeText(lb, X, Y - ar - 3); ctx.fillText(lb, X, Y - ar - 3);
+      if ((LIFE[name] || 0) >= 1000) {
+        // a lasting spell (Poison, Freeze, Rage...): the part of its time left, as an arc on its edge
+        const f0 = firstFrame("f" + id, fi, f => (f.fx || []).some(v => v[0] === id));
+        const left = Math.max(0, 1 - (F.tick + frac - P.frames[f0].tick) * 50 / LIFE[name]);
+        ctx.strokeStyle = "#fff"; ctx.lineWidth = 3; ctx.globalAlpha = 0.9;
+        ctx.beginPath(); ctx.arc(X, Y, ar, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * left); ctx.stroke();
+        ctx.globalAlpha = 1;
       }
+      // a card's spell area by its name, else the engine's name
+      if ($("names").checked) drawLabel(spellName(name) || labelOf(name), X, Y - ar - 3, 0.42, true);
+      continue;
+    }
+    const box = ROLL[name];
+    if (box) {                                               // a rolling shot: its real hit box, across its path
+      const n2 = n || e, dx = (n2[6] ?? e[6]) || 0, dy = (n2[7] ?? e[7]) || 0;
+      const ang = (dx || dy) ? Math.atan2(-dy, dx) - Math.PI / 2 : 0;   // canvas y runs down
+      ctx.save(); ctx.translate(X, Y); ctx.rotate(ang);
+      const hw = box[0] * S, hd = box[1] * S;
+      ctx.globalAlpha = 0.5; ctx.fillStyle = "#a0662b"; ctx.fillRect(-hw, -hd, 2 * hw, 2 * hd);
+      ctx.globalAlpha = 1; ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.strokeRect(-hw, -hd, 2 * hw, 2 * hd);
+      ctx.restore();
+      if ($("names").checked) drawLabel(labelOf(name), X, Y - Math.max(hw, hd) * 0.6 - 4, 0.42, true);
       continue;
     }
     const big = /Fireball|Rocket|Log|Barrel|Snowball|Poison|Arrows|Spell/.test(name);
@@ -302,6 +449,8 @@ function drawFx(F, N, frac, Pv) {
     ctx.beginPath(); ctx.arc(X, Y, r, 0, 7); ctx.fill();
     ctx.shadowBlur = 0;
     ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.stroke();
+    // a spell by its card's name; a troop's or tower's shot by the engine's name, smaller
+    if ($("names").checked) drawLabel(labelOf(name), X, Y - r - 4, big ? 0.42 : 0.3, true);
   }
 }
 
@@ -311,6 +460,9 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", 
 const setText = (id, s) => { const el = $(id); if (el.textContent !== s) el.textContent = s; };
 function hud(F) {
   setText("clock", F.tick <= REG_END ? mmss(Math.min(3600, REG_END - F.tick)) : "OT " + mmss(Math.min(2400, OT_END - F.tick)));
+  // the elixir rate (the game's timeline: 2x from 2:00 in, 3x from 4:00 in)
+  const rate = F.rate || (F.tick < 2400 ? 1 : F.tick < 4800 ? 2 : 3);
+  setText("rate", rate > 1 ? `${rate}× elixir` : "");
   setText("c0", String(F.crowns[0])); setText("c1", String(F.crowns[1]));
   let st = "";
   if (F.over) st = F.winner === null ? "Draw" : (F.winner ? "Top wins" : "Bottom wins");
@@ -438,7 +590,7 @@ function frame(now) {
     if (!P.frames.length) { board(); return; }     // the next battle was just loaded
     P.head = Math.min(P.head, P.frames.length - 1);
     const i = Math.floor(P.head), F = P.frames[i];
-    draw(F, P.frames[i + 1], P.head - i, P.frames[Math.max(0, i - 3)]);
+    draw(F, P.frames[i + 1], P.head - i, P.frames[Math.max(0, i - 3)], i);
     if (i !== lastShown && now - lastPanel > 100) { panels(F); lastPanel = now; lastShown = i; }
     elixirBars(F, P.frames[i + 1], P.head - i);
     hud(F);

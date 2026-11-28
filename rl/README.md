@@ -19,9 +19,8 @@
   target offset, movement, and flags for spells in flight, spell areas and units underground),
   `unit_ids` (a hashed id per unit name), `hand` (4 hand cards + the
   next one), `cycle` (3: its own cycle after the next card, from the cards it played last; unknown
-  until it has played that many), `opp` (8: the opponent cards seen so far, see below), `scalars` (32: elixir, clock,
-  crowns, tower HP, hand costs and readiness, unit counts, the opponent's counted elixir, and
-  per hand slot the ticks until a play it scheduled goes out).
+  until it has played that many), `opp` (8: the opponent cards seen so far, see below), `scalars` (27: elixir, clock,
+  crowns, tower HP, hand costs and readiness, unit counts, the opponent's counted elixir).
 * **Hidden as in the game:** an enemy travelling underground (Miner, Goblin Drill) shows where it
   is (its trail) and how it moves, not its target or HP. Its path is not a straight line: the
   engine routes it by the bridge on its side first (measured: up to ~4 tiles off the straight
@@ -40,24 +39,18 @@
   300 after that and once more when it's gone; each piece of the player's own Elixir Golem that
   dies gives them 1 or 0.5, see `ELIXIR_ON_DEATH`). Cards they haven't played yet, including the
   starting hand, are unknown.
-* **Actions (11,528, discrete):**
+* **Actions (2,312, discrete):**
 
   | Action | What |
   |---|---|
   | `0..6` | wait 1, 2, 3, 5, 10, 20 or 40 ticks (`WAITS`), then decide again; something happening ends it sooner |
   | `7` | ability (not used yet, always masked) |
-  | `8 + (slot*576 + row*18 + col)*5 + d` | play a hand slot on a tile, now or in 1, 2, 3 or 5 ticks (`DELAYS[d]`); decides again on the next tick |
+  | `8 + slot*576 + row*18 + col` | play a hand slot on a tile now; decides again on the next tick |
 
-  `wait_action(ticks)` and `play_action(slot, col, row, delay)` build the indices (`WAIT` is the
-  usual 10-tick wait, what the rule-based bots use), and `tile_mask(mask, slot)` reads the tiles
-  a slot may go on. Every tick can still be reached: a later decision by waiting again, a play
-  at 4 or 6+ ticks by a short wait and a delayed play together.
-
-  A play scheduled for later takes its hand slot and its elixir at once and goes out on its
-  tick, so a play can be timed to the tick without the player having to act on that tick. If it can't be paid for then (the player spent the elixir meanwhile) it
-  goes out on the first tick it can, for up to 40 ticks; if its tile is no longer allowed it is
-  dropped (`env.dropped`). The player sees, per hand slot, how long until its scheduled play
-  goes out.
+  `wait_action(ticks)` and `play_action(slot, col, row)` build the indices (`WAIT` is the usual
+  10-tick wait, what the rule-based bots use), and `tile_mask(mask, slot)` reads the tiles a slot
+  may go on. Every tick can be reached: a play on a later tick is a wait (or a few) and then a
+  play, and if something happens during the wait the player decides again.
 
   Every wait ends early when something happens the player may want to answer: a card played by
   either side, a new enemy unit, an enemy crossing onto its half, damage to one of its towers,
@@ -79,7 +72,7 @@
     player's view. `tests/test_rl.py` (test_drop_zones*) pins these down.
   * **Elixir**: the game's own figure (`Player.spend`, what the play command checks a card's cost
     against: the bar, less plays on their way and what the last plays hold back for ~3 s), less
-    plays sent since and plays scheduled for later; the backend wakes a waiting player when one of
+    plays sent since; the backend wakes a waiting player when one of
     its cards becomes affordable by it. A refused play (`EngineBattle.refused`) frees its card at once.
   * **Mirror** plays as its player's last card (one more elixir): the game's check covers its
     tiles; it isn't offered before a card has been played.
@@ -106,8 +99,7 @@ workers and iterations (`--help`). Each environment keeps one backend process.
 * **The log** (`runs/<name>/log.jsonl`, one line per update) has, besides the losses:
   `win_vs_heuristic` / `win_vs_self` / `win_vs_snapshot` from the league's battles, `ep_s`
   (battle length), `plays` (cards the learner played per battle), `refused` (plays the backend
-  refused: should stay 0, anything else means the action mask is off), `dropped` (scheduled
-  plays that could not go out), `crashed` (battles whose
+  refused: should stay 0, anything else means the action mask is off), `crashed` (battles whose
   backend died: dropped, not counted) and `problem` lines when a worker was replaced.
 * **Stopping and failures:** Ctrl+C (or a kill, or a power cut) loses at most one update:
   `trainer.pt` is written whole after every update and the same command resumes. A backend that

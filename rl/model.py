@@ -8,12 +8,10 @@
        type:  each wait / ability / play hand slot 0..3
        tile:  for each hand slot, a map over the 32x18 board (per-cell features from the first
               conv layer plus the trunk, scored against a query made from that slot's card)
-       delay: for each hand slot, when the play goes out (now or in 1, 2, 3 or 5 ticks)
 
 The heads are composed into the flat action space of the env (N_ACTIONS logits):
-  logit(play slot s on tile c in d ticks) = type[s] + log_softmax over the legal tiles of s
-  (tile[s])[c] + log_softmax(delay[s])[d]
-so a softmax over the legal flat actions is exactly P(type) * P(tile | slot) * P(delay | slot). Sampling,
+  logit(play slot s on tile c) = type[s] + log_softmax over the legal tiles of s (tile[s])[c]
+so a softmax over the legal flat actions is exactly P(type) * P(tile | slot). Sampling,
 log-probabilities, entropy and masking then work on the flat logits as before; the mask has
 to be passed to forward() so the tile distribution is normalised over the legal tiles.
 
@@ -26,7 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as Fn
 
-from .env import CELLS, GRID_C, H, N_ACTIONS, N_DELAYS, N_SCALARS, N_SLOTS, PLAY_BASE, UNIT_F, WAIT, W
+from .env import CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, PLAY_BASE, UNIT_F, WAIT, W
 
 OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars")
 N_OTHER = PLAY_BASE                       # the waits, the ability
@@ -63,12 +61,6 @@ class ClashNet(nn.Module):
         self.query = nn.Linear(width + 16, CELL_F)
         nn.init.zeros_(self.query.weight)       # tiles start uniform over the legal ones
         nn.init.zeros_(self.query.bias)
-        # delay head: a fresh policy plays now about two times in three
-        self.delay = nn.Linear(width + 16, N_DELAYS)
-        nn.init.zeros_(self.delay.weight)
-        with torch.no_grad():
-            self.delay.bias.zero_()
-            self.delay.bias[0] = 3.0
         self.pi = self.pi_type                  # (kept for code that reads the head)
 
     def forward(self, obs: dict, mask: torch.Tensor | None = None):
@@ -92,13 +84,11 @@ class ClashNet(nn.Module):
         q = self.query(slot_in)                                               # [B, 4, CELL_F]
         tile = torch.einsum("bsf,bfc->bsc", q, cells) / CELL_F ** 0.5         # [B, 4, CELLS]
         if mask is not None:
-            # a tile is legal for every delay alike: read the legal tiles at delay 0
-            tm = mask[:, PLAY_BASE:].reshape(B, N_SLOTS, CELLS, N_DELAYS)[..., 0].to(tile.device)
+            tm = mask[:, PLAY_BASE:].reshape(B, N_SLOTS, CELLS).to(tile.device)
             tile = tile.masked_fill(~tm, -1e9)
         tile = Fn.log_softmax(tile, -1)
-        delay = Fn.log_softmax(self.delay(slot_in), -1)                       # [B, 4, N_DELAYS]
-        play = (t[:, N_OTHER:, None, None] + tile[:, :, :, None] + delay[:, :, None, :])
-        logits = torch.cat([t[:, :N_OTHER], play.reshape(B, N_SLOTS * CELLS * N_DELAYS)], 1)
+        play = t[:, N_OTHER:, None] + tile                                    # [B, 4, CELLS]
+        logits = torch.cat([t[:, :N_OTHER], play.reshape(B, N_SLOTS * CELLS)], 1)
         return logits, self.v(x).squeeze(-1)
 
 

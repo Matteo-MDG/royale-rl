@@ -208,7 +208,7 @@ def _rollout(args):
                     w = b.winner()
                     finished.append({"ret": s["ep_ret"], "won": w == me, "draw": w in (None, -1),
                                      "opp": s["opp_kind"], "ticks": b.tick, "plays": len(b.played[me]),
-                                     "refused": len(b.refused), "dropped": s["env"].dropped[me]})
+                                     "refused": len(b.refused)})
                 s.pop("carry", None)
                 if "writer" in s:
                     s["writer"].end_battle(s["env"])
@@ -597,7 +597,6 @@ def main(argv=None):
                 row["plays"] = round(float(np.mean([e["plays"] for e in eps])), 1)
                 row["draws"] = sum(e["draw"] for e in eps)
                 row["refused"] = sum(e["refused"] for e in eps)
-                row["dropped"] = sum(e["dropped"] for e in eps)   # scheduled plays that could not go out
             if crashed:
                 row["crashed"] = crashed
             if (it + 1) % a.snapshot_every == 0:

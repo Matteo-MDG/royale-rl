@@ -42,7 +42,9 @@ from rl.replay import PlayLog, display_names, frame_of, result_of  # noqa: E402
 PAGE = Path(__file__).resolve().parent / "viewer.html"
 NAMES = display_names(CardTable())
 CARD_KEYS = CardTable().playable_cards()
-RADIUS = json.loads((Path(__file__).resolve().parent / "effect_radius.json").read_text(encoding="utf-8"))["radius"]
+SPELL_KEYS = [k for k in CARD_KEYS if CardTable().kind(k) == "spell"]
+_FX = json.loads((Path(__file__).resolve().parent / "effect_radius.json").read_text(encoding="utf-8"))
+RADIUS, ROLL, LIFE, BUFF_SPEED = _FX["radius"], _FX.get("roll", {}), _FX.get("life", {}), _FX.get("buff_speed", {})
 SIZE = json.loads((Path(__file__).resolve().parent / "unit_size.json").read_text(encoding="utf-8"))
 SIZE.pop("about", None)
 
@@ -235,7 +237,8 @@ def make_handler(rec: Recorder, a):
             elif u.path == "/layout":
                 self._send(json.dumps({"off": OFF_BOARD}).encode(), "application/json")
             elif u.path == "/names":
-                self._send(json.dumps({"names": NAMES, "cards": CARD_KEYS, "radius": RADIUS, "size": SIZE}).encode(), "application/json")
+                self._send(json.dumps({"names": NAMES, "cards": CARD_KEYS, "spells": SPELL_KEYS, "radius": RADIUS, "roll": ROLL, "life": LIFE,
+                                       "buff_speed": BUFF_SPEED, "size": SIZE}).encode(), "application/json")
             elif u.path == "/index":
                 self._send(json.dumps(rec.index()).encode(), "application/json")
             elif u.path == "/frames":
