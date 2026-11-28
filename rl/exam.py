@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 import multiprocessing as mp
 import random
+import time
 from collections import defaultdict
 
 BASE_SEED = 1_000_003
@@ -159,20 +160,46 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
         todo = [s for s in sorted(run.glob("snap_*.pt"), reverse=True)
                 if s.name not in done and update_of(s) >= first]
         if not todo:
+            _progress(run, {"waiting": True, "opponent": opp})    # for the next snapshot
             stop.wait(30)
             continue
+        started = time.time()
+        tell = lambda n: _progress(run, {"player": todo[0].name, "opponent": opp, "games": games,  # noqa: E731
+                                         "done": n, "started": started})
+        tell(0)
         try:
-            res = exam(str(todo[0]), opp, decks, games, workers, pipes=pipes, stop=stop)
+            res = exam(str(todo[0]), opp, decks, games, workers, pipes=pipes, stop=stop, progress=tell)
         except ExamStopped:
+            _progress(run, None)
             return
         record(res, run)
         report(res)
 
 
-def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None) -> list:
+def _progress(run, state):
+    """runs/<name>/exam_now.json: the exam in progress (snapshot, opponent, battles done of all,
+    start time), or {"waiting": true} while there is no new snapshot to examine; "time" says
+    when it was last written (at least every 30 s), so a reader can tell a stopped run's
+    leftover. For the viewer's estimate of when the next result comes. None removes it."""
+    import json
+    import os
+    path = run / "exam_now.json"
+    try:
+        if state is None:
+            path.unlink(missing_ok=True)
+            return
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(state | {"time": time.time()}), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:                                 # (Windows: the viewer has it open) next time, then
+        pass
+
+
+def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, progress=None) -> list:
     """Play the games in `workers` processes. pipes: run on a policy server that is already
     running (the training run's), by adding the workers' pipes to this list it serves; otherwise
-    the exam starts its own. stop: a threading.Event that calls the exam off (ExamStopped)."""
+    the exam starts its own. stop: a threading.Event that calls the exam off (ExamStopped).
+    progress: called with the number of games done after each one."""
     from multiprocessing.connection import wait
     from .infer import raise_priority, worker_environment
     worker_environment()
@@ -218,6 +245,8 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None) -
                     kind, payload = "err", "its process ended"
                 if kind == "row":
                     rows.append(payload)
+                    if progress is not None:
+                        progress(len(rows))
                 elif kind == "done":
                     open_.discard(k)
                 else:
@@ -244,10 +273,10 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None) -
 
 
 def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 Cycle", games: int = 200,
-         workers: int = 4, pipes=None, stop=None) -> dict:
-    """Score `player` against `opponent` over the fixed games. Draws count half. pipes / stop:
-    run on an already running policy server (see _run_games)."""
-    rows = _run_games(player, opponent, decks, games, workers, pipes, stop)
+         workers: int = 4, pipes=None, stop=None, progress=None) -> dict:
+    """Score `player` against `opponent` over the fixed games. Draws count half. pipes / stop /
+    progress: see _run_games."""
+    rows = _run_games(player, opponent, decks, games, workers, pipes, stop, progress)
     wins = sum(r["won"] for r in rows)
     losses = sum(r["lost"] for r in rows)
     draws = games - wins - losses

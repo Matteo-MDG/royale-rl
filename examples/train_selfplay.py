@@ -797,7 +797,10 @@ def main(argv=None):
                    "pg": round(pg, 4), "vf": round(vl, 4), "entropy": round(ent, 3),
                    "ent_choice": round(ent_choice, 3), "floor_on": round(floor_on, 3),
                    "kl0": round(kl0, 5), "clip0": round(clip0, 4), "episodes": len(eps),
-                   "stage": stages[cur["stage"]][0]}
+                   "stage": stages[cur["stage"]][0],
+                   # the settings the viewer draws: the entropy floor (None: no floor) and the
+                   # exam score this stage needs to pass
+                   "ent_floor": a.ent_floor if a.ent else None, "pass_at": stages[cur["stage"]][2]}
             t_prev = t2
             if not all(math.isfinite(x) for x in (pg, vl, ent)):
                 raise SystemExit(f"stopped at iteration {it}: the update produced a non-number (loss {pg}, {vl}); "

@@ -20,6 +20,7 @@ writes: latest.pt, snap_*.pt).
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import random
 import re
@@ -231,6 +232,10 @@ class RunStats:
         self.notes: list[dict] = []
         self.totals = {"updates": 0, "battles": 0, "decisions": 0, "seconds": 0.0, "refused": 0, "crashed": 0}
         self.at: dict = {}          # update -> (training seconds, battles) by its end
+        # each number's own last KEEP updates that had it: a graph whose numbers stopped coming
+        # (wins vs the random bot after stage 0.5) keeps its line instead of emptying once those
+        # updates are older than the last KEEP
+        self.by_key: dict = {}
 
     def _read_log(self):
         path = self.folder / "log.jsonl"
@@ -267,7 +272,24 @@ class RunStats:
             d["at_s"], d["at_battles"] = round(t["seconds"]), t["battles"]
             self.at[d["it"]] = (d["at_s"], d["at_battles"])
             self.rows.append(d)
+            for k, v in d.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    self.by_key.setdefault(k, collections.deque(maxlen=self.KEEP)).append(d)
         self.rows = self.rows[-self.KEEP:]
+
+    def _older(self) -> dict:
+        """For each number, its updates from before the kept rows (only numbers that stopped
+        coming have any), with just that number and the update's place in the run."""
+        if not self.rows:
+            return {}
+        first = self.rows[0]["it"]
+        out = {}
+        for k, rows in self.by_key.items():
+            old = [{"it": r["it"], k: r[k], "at_s": r["at_s"], "at_battles": r["at_battles"]}
+                   for r in rows if r["it"] < first]
+            if old:
+                out[k] = old
+        return out
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -280,7 +302,7 @@ class RunStats:
                     except ValueError:
                         continue
                     row = {k: e.get(k) for k in ("player", "opponent", "games", "wins", "losses", "draws",
-                                                 "score", "ci95")}
+                                                 "score", "ci95", "time")}
                     m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
                     if m and int(m.group(1)) - 1 in self.at:      # snap_N is saved after update N-1
                         row["at_s"], row["at_battles"] = self.at[int(m.group(1)) - 1]
@@ -290,9 +312,31 @@ class RunStats:
             log = self.folder / "log.jsonl"
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
-            return {"run": self.folder.name, "rows": self.rows, "totals": self.totals, "exam": exam,
-                    "problems": self.problems, "notes": self.notes, "started": started, "updated": updated,
-                    "now": time.time()}
+            return {"run": self.folder.name, "rows": self.rows, "older": self._older(), "totals": self.totals, "exam": exam,
+                    "exam_now": self._exam_now(), "problems": self.problems, "notes": self.notes,
+                    "started": started, "updated": updated, "now": time.time()}
+
+    EXAM_S = 1200                   # an exam's usual length (200 battles on 2 battle programs, measured)
+
+    def _exam_now(self):
+        """The exam in progress (rl/exam.py writes exam_now.json), with "eta": when its result
+        should come, from its pace so far (the usual length until it has a few battles). None when
+        there is none, or the file is a stopped run's leftover (not written for 3 minutes)."""
+        try:
+            s = json.loads((self.folder / "exam_now.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        now = time.time()
+        if now - s.get("time", 0) > 180:
+            return None
+        if s.get("waiting"):                        # no snapshot to examine yet
+            return s
+        done, games, t0 = s.get("done", 0), s.get("games", 200), s.get("started", now)
+        if done >= 10:
+            s["eta"] = t0 + (now - t0) / done * games
+        else:
+            s["eta"] = t0 + self.EXAM_S
+        return s
 
 
 def make_handler(rec: Recorder, a):
