@@ -8,9 +8,11 @@ rl/backend_local.json); each environment keeps one such process running.
 
 Each iteration:
   1. the learner's weights are saved to runs/<name>/latest.pt;
-  2. every worker process loads them and plays `--steps` decisions spread over its
-     --envs-per-worker battles (the network runs batched over them), each against an opponent
-     drawn from the league (current policy / past snapshot / heuristic / random);
+  2. every worker process plays `--steps` decisions spread over its --envs-per-worker battles,
+     each against an opponent drawn from the league (current policy / past snapshot / heuristic
+     / random). Workers don't run the network: they send the observations to the main process,
+     which picks the moves for all workers at once on the GPU (rl/infer.py; workers never load
+     PyTorch, which sets aside ~1.4 GB of memory per process);
   3. the main process runs a PPO update on all segments (masked categorical policy, GAE).
      With --overlap (the default when the update runs on the GPU) the workers already play the
      next batch during the update, with the weights from before it.
@@ -27,67 +29,49 @@ import os
 import multiprocessing as mp
 import random
 import sys
+import threading
 import time
-from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
-import torch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from rl.agents import HeuristicAgent, RandomAgent, evaluate  # noqa: E402
+# Nothing at this level imports PyTorch: the workers are started fresh ("spawn") and import this
+# file again, and PyTorch would set aside ~1.4 GB of memory in each of them. The main process
+# imports it in main().
+from rl.agents import HeuristicAgent, RandomAgent  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.decks import DeckStage  # noqa: E402
-from rl.env import N_ACTIONS, WAIT, RewardConfig, TwoPlayerEnv, Vocab  # noqa: E402
-from rl.model import OBS_KEYS, ClashNet, TorchAgent, masked_dist, to_torch  # noqa: E402
+from rl.env import N_ACTIONS, OBS_KEYS, WAIT, RewardConfig, TwoPlayerEnv, Vocab  # noqa: E402
+from rl.infer import PolicyClient  # noqa: E402
+
+torch = None                # PyTorch, imported by main()
 
 # ----------------------------------------------------------------------------- workers
-# Each worker plays --envs-per-worker battles side by side and runs the network once per
-# decision round for all of them: the learner's moves and the "self" opponents' moves in one
-# batch, each league snapshot's moves in another. (One forward pass per decision costs about
-# 2.5x more per observation than a batch of 16.)
+# Each worker plays --envs-per-worker battles side by side. Once per decision round it asks the
+# main process (rl/infer.py) for the moves of every player deciding: the learner's and the "self"
+# opponents' from the current policy in one request, each league snapshot's in another.
 _W = {}
-SNAPSHOT_NETS = 4           # league snapshot nets a worker keeps loaded (~7 MB each)
 
 
 def _make_net(vocab):
+    from rl.model import ClashNet
     return ClashNet(len(vocab.units), len(vocab.cards))
 
 
-def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None):
-    torch.set_num_threads(1)
+def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, infer_conn=None):
     from rl.cards import CardTable
     from rl.decks import DeckStage
     data = CardTable()
-    vocab = Vocab(data)
     slots = [{"env": TwoPlayerEnv(data, reward=RewardConfig(**reward_kw),
                                   seed=seed + wid * 1000 + j), "obs": None} for j in range(n_envs)]
-    _W.update(slots=slots, vocab=vocab, net=_make_net(vocab), version=None, snaps=OrderedDict(),
+    _W.update(slots=slots, version=None, client=PolicyClient(infer_conn, slots=n_envs),
               rng=random.Random(seed + wid), stage=DeckStage.parse(deck_spec, data), wid=wid)
     if watch_dir and wid == 1:          # one battle of the first worker is saved for tools/viewer.py --run
         from rl.replay import BattleWriter
         slots[0]["writer"] = BattleWriter(Path(watch_dir), tag="w1_")
-
-
-def _snapshot_net(path):
-    """The loaded net for a league snapshot, or None when the cache is full of snapshots in use."""
-    snaps = _W["snaps"]
-    if path in snaps:
-        snaps.move_to_end(path)
-        return snaps[path]
-    if len(snaps) >= SNAPSHOT_NETS:
-        used = {s["opp"] for s in _W["slots"] if s.get("opp_kind") == "snapshot"}
-        old = next((p for p in snaps if p not in used), None)
-        if old is None:
-            return None
-        net = snaps.pop(old)
-    else:
-        net = _make_net(_W["vocab"])
-    net.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
-    snaps[path] = net
-    return net
 
 
 def _pick_opponent(league, mix):
@@ -95,11 +79,7 @@ def _pick_opponent(league, mix):
     rng = _W["rng"]
     kind = rng.choices(list(mix), weights=list(mix.values()))[0]
     if kind == "snapshot" and league:
-        path = rng.choice(league)
-        if _snapshot_net(path) is None:             # every cached net is in use: play one of those
-            path = rng.choice(list(_W["snaps"]))
-            _W["snaps"].move_to_end(path)
-        return "snapshot", path
+        return "snapshot", rng.choice(league)
     if kind == "heuristic":
         return "heuristic", HeuristicAgent(seed=rng.randrange(2 ** 31))
     if kind == "random":
@@ -119,21 +99,16 @@ def _new_episode(s, league, mix):
                                 "version": _W["version"]})
 
 
-@torch.no_grad()
-def _policy(net, obs_list, mask_list):
-    m = torch.as_tensor(np.stack(mask_list))
-    logits, v = net(to_torch(obs_list), m)
-    d = masked_dist(logits, m)
-    a = d.sample()
-    return a.tolist(), d.log_prob(a).tolist(), v.reshape(-1).tolist()
+def _policy(key, obs_list, mask_list):
+    """Moves from the main process's network `key` ("play" = the policy collecting this batch,
+    else a league snapshot's path): -> (actions, log-probabilities, values)."""
+    return _W["client"].policy(key, obs_list, mask_list)
 
 
 def _rollout(args):
-    latest, version, league, mix, n_steps = args
-    net, slots = _W["net"], _W["slots"]
-    if _W["version"] != version:
-        net.load_state_dict(torch.load(latest, map_location="cpu", weights_only=True))
-        _W["version"] = version
+    version, league, mix, n_steps = args
+    slots = _W["slots"]
+    _W["version"] = version
     if not _W.get("started"):
         # workers start their backend processes one after another, not all at the same moment
         time.sleep((_W["wid"] - 1) * 0.5)
@@ -144,49 +119,67 @@ def _rollout(args):
         s["buf"] = {k: [] for k in OBS_KEYS}
         s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms")}
     finished, crashed = [], 0
+    client = _W["client"]
+    t_ask, t_all = [0.0], time.perf_counter()
+
+    def ask(i):
+        """Send the request for battle i's next moves (answered in order; see the loop below):
+        the learner and a "self" opponent from the current policy, a league snapshot from its
+        own network. A player waiting out a wait action has no decision."""
+        s = slots[i]
+        mask = s["env"].action_masks()
+        acting = [s["info"][t]["acting"] for t in (0, 1)]
+        me, op = s["side"], 1 - s["side"]
+        play = [t for t in (me, op) if acting[t] and (t == me or s["opp_kind"] == "self")]
+        snap = [op] if s["opp_kind"] == "snapshot" and acting[op] else []
+        parts = [("play", [s["obs"][t] for t in play], [mask[t] for t in play])]
+        if snap:
+            parts.append((s["opp"], [s["obs"][op]], [mask[op]]))
+        t_s = time.perf_counter()
+        client.send(parts, slot=i)
+        t_ask[0] += time.perf_counter() - t_s
+        s["asked"] = (mask, acting, play, snap)
+
+    # Pipelined: a request is out for every battle at all times. Taking battle i's answer (the
+    # oldest one out), stepping battle i and asking again for it means the answer for the next
+    # battle is being worked out while this one runs in the battle program.
+    for i in range(len(slots)):
+        ask(i)
+    timing = os.environ.get("CRTIMING")         # (debug) where a worker's time goes
+    t_wait = t_step = 0.0
     for _ in range(max(1, n_steps // len(slots))):
-        masks = [s["env"].action_masks() for s in slots]
-        acting = [[s["info"][t]["acting"] for t in (0, 1)] for s in slots]
-        # the learner's side of every battle, plus the opponents that are the current policy, for
-        # the players deciding this step (a player waiting out a wait action has no decision)
-        batch = [(i, slots[i]["side"]) for i in range(len(slots)) if acting[i][slots[i]["side"]]]
-        batch += [(i, 1 - slots[i]["side"]) for i in range(len(slots))
-                  if slots[i]["opp_kind"] == "self" and acting[i][1 - slots[i]["side"]]]
-        acts, logps, vals = _policy(net, [slots[i]["obs"][t] for i, t in batch], [masks[i][t] for i, t in batch])             if batch else ([], [], [])
-        moves = [[WAIT, WAIT] for _ in slots]
-        for (i, t), a in zip(batch, acts):
-            moves[i][t] = a
-        mine = {i: (acts[j], logps[j], vals[j]) for j, (i, t) in enumerate(batch) if t == slots[i]["side"]}
-        # league snapshots: one batch per snapshot net
-        by_snap: dict = {}
         for i, s in enumerate(slots):
-            if s["opp_kind"] == "snapshot":
-                by_snap.setdefault(s["opp"], []).append(i)
-        for path, idx in by_snap.items():
-            snap = _snapshot_net(path)
-            ops = [(i, 1 - slots[i]["side"]) for i in idx if acting[i][1 - slots[i]["side"]]]
-            if not ops:
-                continue
-            a_op, _, _ = _policy(snap, [slots[i]["obs"][t] for i, t in ops], [masks[i][t] for i, t in ops])
-            for (i, t), a in zip(ops, a_op):
-                moves[i][t] = a
-        for i, s in enumerate(slots):
+            t_a = time.perf_counter()
+            (pa, pl, pv), *rest = client.recv()
+            t_b = time.perf_counter()
+            t_wait += t_b - t_a
+            mask, acting, play, snap = s.pop("asked")
             me, op = s["side"], 1 - s["side"]
-            if s["opp_kind"] in ("heuristic", "random") and acting[i][op]:
-                moves[i][op] = s["opp"](s["obs"][op], masks[i][op], s["info"][op])
-            nobs, r, done, ninfo = s["env"].step(tuple(moves[i]))
+            moves = [WAIT, WAIT]
+            mine = None
+            for t, a, lp, v in zip(play, pa, pl, pv):
+                moves[t] = a
+                if t == me:
+                    mine = (a, lp, v)
+            if snap:
+                moves[op] = rest[0][0][0]
+            if s["opp_kind"] in ("heuristic", "random") and acting[op]:
+                moves[op] = s["opp"](s["obs"][op], mask[op], s["info"][op])
+            t_c = time.perf_counter()
+            nobs, r, done, ninfo = s["env"].step(tuple(moves))
+            t_step += time.perf_counter() - t_c
             if "writer" in s:
                 s["writer"].frame(s["env"])
             tr = s["traj"]
-            if i in mine:
-                a, lp, v = mine[i]
+            if mine is not None:
+                a, lp, v = mine
                 for k in OBS_KEYS:
                     x = s["obs"][me][k]
                     s["buf"][k].append(x.astype(np.float16) if x.dtype == np.float32 else x)
                 tr["act"].append(a); tr["logp"].append(lp); tr["val"].append(v)
                 tr["t_ms"].append(s["info"][me]["t_ms"])        # battle time of this decision
                 tr["rew"].append(r[me] + s.pop("carry", 0.0)); tr["done"].append(done)
-                tr["mask"].append(np.packbits(masks[i][me]))
+                tr["mask"].append(np.packbits(mask[me]))
             elif tr["rew"]:
                 # while the learner waits, what comes in belongs to its last decision
                 tr["rew"][-1] += r[me]
@@ -215,7 +208,14 @@ def _rollout(args):
                 _new_episode(s, league, mix)
             else:
                 s["obs"], s["info"] = nobs, ninfo
-    _, _, last_v = _policy(net, [s["obs"][s["side"]] for s in slots], [s["env"].action_masks()[s["side"]] for s in slots])
+            ask(i)
+    for s in slots:                     # the requests still out: not played this batch
+        client.recv()
+        s.pop("asked", None)
+    if timing:
+        print(f"worker {_W['wid']}: waiting for moves {t_wait:.1f} s, battles {t_step:.1f} s, sending "
+              f"{t_ask[0]:.1f} s, all {time.perf_counter() - t_all:.1f} s", file=sys.stderr, flush=True)
+    _, _, last_v = _policy("play", [s["obs"][s["side"]] for s in slots], [s["env"].action_masks()[s["side"]] for s in slots])
     segs = []
     for s, lv in zip(slots, last_v):
         tr = s.pop("traj")
@@ -230,10 +230,11 @@ def _rollout(args):
     return segs, finished, crashed
 
 
-def _worker_main(conn, wid, initargs):
-    """A worker process: set up its battles, then play one batch per task received."""
+def _worker_main(conn, wid, initargs, infer_conn):
+    """A worker process: set up its battles, then play one batch per task received (asking for
+    moves over infer_conn)."""
     try:
-        _worker_init(wid, *initargs)
+        _worker_init(wid, *initargs, infer_conn=infer_conn)
         while True:
             task = conn.recv()
             if task is None:
@@ -251,6 +252,8 @@ def _worker_main(conn, wid, initargs):
                 s["env"].close()
             except Exception:                           # noqa: BLE001
                 pass
+        if "client" in _W:
+            _W["client"].close()
 
 
 class Workers:
@@ -268,10 +271,16 @@ class Workers:
 
     def _start(self, wid):
         parent, child = self.ctx.Pipe()
-        p = self.ctx.Process(target=_worker_main, args=(child, wid, self.initargs), daemon=True)
+        iparent, ichild = self.ctx.Pipe()               # its move requests (rl/infer.py)
+        p = self.ctx.Process(target=_worker_main, args=(child, wid, self.initargs, ichild), daemon=True)
         p.start()
         child.close()
-        return {"wid": wid, "proc": p, "conn": parent, "task": None, "since": time.time()}
+        ichild.close()
+        return {"wid": wid, "proc": p, "conn": parent, "iconn": iparent, "task": None, "since": time.time()}
+
+    def infer_connections(self):
+        """The workers' move-request pipes, for the policy server (re-read every round)."""
+        return [w["iconn"] for w in self.w]
 
     def _send(self, k, task):
         w = self.w[k]
@@ -287,6 +296,7 @@ class Workers:
         try:
             w["proc"].kill()
             w["conn"].close()
+            w["iconn"].close()
         except Exception:                               # noqa: BLE001
             pass
         self.w[k] = self._start(w["wid"])
@@ -371,6 +381,7 @@ def gae(rew, val, done, last_val, t_ms, t_end, gamma, lam):
 
 def ppo_update(net, opt, segs, a, n_actions):
     """PPO epochs on the device the net is on (the whole batch is copied there once)."""
+    from rl.model import masked_dist
     dev = next(net.parameters()).device
     # channels-last conv layout: about a quarter faster per minibatch on this CPU, same maths
     net.to(memory_format=torch.channels_last)
@@ -437,6 +448,9 @@ def save_atomic(obj, path: Path):
 
 
 def main(argv=None):
+    global torch
+    import torch as _torch
+    torch = _torch
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--name", default="selfplay")
     ap.add_argument("--workers", type=int, default=max(1, mp.cpu_count() - 2))
@@ -479,7 +493,7 @@ def main(argv=None):
                          "process dies is replaced at once)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",
-                    help="where the PPO update runs (the workers always play on the CPU)")
+                    help="where the PPO update runs and the moves are picked for all workers")
     ap.add_argument("--tf32", action="store_true",
                     help="let the GPU use TF32 for convolutions and matmuls: ~30%% faster update, results drift "
                          "slightly from the CPU's (off: same results as the CPU up to rounding)")
@@ -497,14 +511,21 @@ def main(argv=None):
                          "(win +1, loss -1, draw -0.5), so trading tower HP for a win is never penalised")
     ap.add_argument("--watch", action=argparse.BooleanOptionalAction, default=True,
                     help="save one worker's battles to runs/<name>/live/ for: python -I tools/viewer.py --run runs/<name>")
+    ap.add_argument("--exam-workers", type=int, default=2,
+                    help="battles at a time for the exam: every saved snapshot plays the fixed 200 battles against "
+                         "the heuristic (rl/exam.py, results in runs/<name>/exam.jsonl), newest first, on this "
+                         "run's GPU network server (0 = off; tools/exam.py --watch does the same separately)")
+    ap.add_argument("--exam-games", type=int, default=200)
     ap.add_argument("--smoke", action="store_true", help="2 workers, 2 tiny iterations")
     a = ap.parse_args(argv)
-    if a.workers * a.envs_per_worker > a.max_engines and not a.smoke:
-        ap.error(f"{a.workers} workers x {a.envs_per_worker} battles = {a.workers * a.envs_per_worker} backend processes, "
-                 f"more than --max-engines {a.max_engines}")
     if a.smoke:
         a.workers, a.steps, a.iterations, a.minibatch, a.eval_every, a.eval_games, a.snapshot_every = 2, 64, 2, 64, 2, 2, 1
         a.envs_per_worker = min(a.envs_per_worker, 4)
+        a.exam_workers = 0
+    engines = a.workers * a.envs_per_worker + a.exam_workers
+    if engines > a.max_engines:
+        ap.error(f"{a.workers} workers x {a.envs_per_worker} battles + {a.exam_workers} exam battles = {engines} backend "
+                 f"processes, more than --max-engines {a.max_engines}")
 
     torch.manual_seed(a.seed)
     np.random.seed(a.seed)
@@ -544,13 +565,41 @@ def main(argv=None):
         log.write(json.dumps(row) + "\n")
         log.flush()
 
+    from rl.infer import PolicyServer, raise_priority, worker_environment
+    worker_environment()                # before the workers start: they inherit it
+    raise_priority()                    # this process picks every battle's moves: don't let it queue
     pool = Workers(a.workers, (a.seed, reward_kw, a.envs_per_worker, a.decks,
                                str(run / "live") if a.watch else None), a.stall_timeout, problem)
+    exam_pipes: list = []               # the exam's workers' pipes, served alongside the training workers'
+    server = PolicyServer(lambda: pool.infer_connections() + exam_pipes, lambda: _make_net(vocab), device=a.device)
+    server.start()
+    exam_stop = threading.Event()
+    exam_thread = None
+    if a.exam_workers > 0:
+        from rl.exam import watch_run
+
+        def report(res):
+            print(json.dumps({"exam": Path(res["player"]).name, "won": res["wins"], "of": res["games"],
+                              "score": res["score"], "ci95": res["ci95"]}), flush=True)
+
+        def exam_loop():
+            # the run's snapshots, scored as they appear; a failure is logged and tried again later
+            while not exam_stop.is_set():
+                try:
+                    watch_run(run, exam_pipes, exam_stop, a.decks, a.exam_games, a.exam_workers, report=report)
+                except Exception as e:          # noqa: BLE001
+                    problem(f"exam: {type(e).__name__}: {e}; trying again in a minute")
+                    exam_stop.wait(60)
+
+        exam_thread = threading.Thread(target=exam_loop, daemon=True)
+        exam_thread.start()
 
     def collect(it):
-        # workers read latest.pt when they start; it isn't rewritten until this batch is in
+        # the batch is played by a copy of the weights as they are now ("play"); latest.pt is the
+        # same, for the viewer and the exam
+        server.set_net("play", net.state_dict())
         save_atomic(cpu_state(), latest)
-        pool.submit((str(latest), it, league, mix, a.steps))
+        pool.submit((it, league, mix, a.steps))
         return True
 
     def batch(pending, it):
@@ -604,6 +653,8 @@ def main(argv=None):
                 save_atomic(cpu_state(), snap)
                 league = (league + [str(snap)])[-20:]
             if a.eval_every and (it + 1) % a.eval_every == 0:
+                from rl.agents import evaluate
+                from rl.model import TorchAgent
                 eval_net = _make_net(vocab)
                 eval_net.load_state_dict(cpu_state())
                 res = evaluate(TorchAgent(eval_net, greedy=False), HeuristicAgent(seed=it), games=a.eval_games, seed=10_000 + it,
@@ -616,6 +667,10 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("stopped by the user; resume with the same command", flush=True)
     finally:
+        exam_stop.set()                         # its battles are called off (scored again next time)
+        if exam_thread is not None:
+            exam_thread.join(15)
+        server.stop()
         pool.close()                            # the workers' backend processes end with them
         if eval_env is not None:
             eval_env.close()

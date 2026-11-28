@@ -215,7 +215,74 @@ def follow_run(rec: Recorder, folder: Path):
         time.sleep(0.25)
 
 
+class RunStats:
+    """A training run's numbers for the page (--run): its log (one line per update, read as it
+    grows) and its exam results."""
+
+    KEEP = 600                      # updates kept for the trend lines
+
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self.lock = threading.Lock()
+        self.offset = 0
+        self.rows: list[dict] = []
+        self.problems: list[dict] = []
+        self.totals = {"updates": 0, "battles": 0, "decisions": 0, "seconds": 0.0, "refused": 0, "crashed": 0}
+
+    def _read_log(self):
+        path = self.folder / "log.jsonl"
+        try:
+            with path.open("rb") as fh:
+                fh.seek(self.offset)
+                chunk = fh.read()
+        except OSError:
+            return
+        end = chunk.rfind(b"\n")
+        if end < 0:
+            return
+        self.offset += end + 1
+        for ln in chunk[:end].decode("utf-8", "replace").splitlines():
+            try:
+                d = json.loads(ln)
+            except ValueError:
+                continue
+            if "it" not in d:
+                if "problem" in d:
+                    self.problems = (self.problems + [d])[-5:]
+                continue
+            t = self.totals
+            t["updates"] += 1
+            t["battles"] += d.get("episodes", 0) or 0
+            t["decisions"] += d.get("steps", 0) or 0
+            t["seconds"] += (d.get("steps", 0) or 0) / max(1, d.get("sps", 1) or 1)
+            t["refused"] += d.get("refused", 0) or 0
+            t["crashed"] += d.get("crashed", 0) or 0
+            self.rows.append(d)
+        self.rows = self.rows[-self.KEEP:]
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            self._read_log()
+            exam = []
+            try:
+                for ln in (self.folder / "exam.jsonl").read_text(encoding="utf-8").splitlines():
+                    try:
+                        e = json.loads(ln)
+                    except ValueError:
+                        continue
+                    exam.append({k: e.get(k) for k in ("player", "opponent", "games", "wins", "losses", "draws",
+                                                       "score", "ci95")})
+            except OSError:
+                pass
+            log = self.folder / "log.jsonl"
+            started = log.stat().st_ctime if log.exists() else None
+            updated = log.stat().st_mtime if log.exists() else None
+            return {"run": self.folder.name, "rows": self.rows, "totals": self.totals, "exam": exam,
+                    "problems": self.problems, "started": started, "updated": updated, "now": time.time()}
+
+
 def make_handler(rec: Recorder, a):
+    stats = RunStats(Path(a.run)) if a.run else None
     class H(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -239,6 +306,9 @@ def make_handler(rec: Recorder, a):
             elif u.path == "/names":
                 self._send(json.dumps({"names": NAMES, "cards": CARD_KEYS, "spells": SPELL_KEYS, "radius": RADIUS, "roll": ROLL, "life": LIFE,
                                        "buff_speed": BUFF_SPEED, "size": SIZE}).encode(), "application/json")
+            elif u.path == "/stats":
+                body = json.dumps(stats.snapshot() if stats else {"run": None})
+                self._send(body.encode(), "application/json")
             elif u.path == "/index":
                 self._send(json.dumps(rec.index()).encode(), "application/json")
             elif u.path == "/frames":

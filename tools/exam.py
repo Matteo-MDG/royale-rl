@@ -4,6 +4,9 @@
     python -I tools/exam.py runs/run1/snap_000500.pt --vs runs/run1/snap_000250.pt
     python -I tools/exam.py --watch runs/run1 --workers 3              score each new snapshot
 
+The training run already scores its own snapshots (train_selfplay.py --exam-workers, on by
+default); --watch is for a run trained without it.
+
 Results are printed and, for a policy inside runs/<name>/, appended to runs/<name>/exam.jsonl.
 """
 from __future__ import annotations
@@ -17,15 +20,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from rl.exam import exam  # noqa: E402
+from rl.exam import exam, record as record_result, scored  # noqa: E402
 
 
 def record(res: dict, path: str | None):
     print(json.dumps(res), flush=True)
     if path and Path(path).suffix == ".pt":
-        out = Path(path).parent / "exam.jsonl"
-        with out.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(res | {"time": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
+        record_result(res, Path(path).parent)
 
 
 def main(argv=None):
@@ -39,17 +40,14 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.watch:
         run = Path(a.watch)
-        done = set()
-        log = run / "exam.jsonl"
-        if log.exists():
-            done = {json.loads(ln)["player"] for ln in log.read_text(encoding="utf-8").splitlines() if ln.strip()}
+        done = scored(run)
         while True:
             # the newest unscored snapshot first, so the score shown is current even when
             # snapshots appear faster than an exam takes; older ones are filled in afterwards
-            todo = [s for s in sorted(run.glob("snap_*.pt"), reverse=True) if str(s) not in done]
+            todo = [s for s in sorted(run.glob("snap_*.pt"), reverse=True) if s.name not in done]
             if todo:
                 record(exam(str(todo[0]), a.vs, a.decks, a.games, a.workers), str(todo[0]))
-                done.add(str(todo[0]))
+                done.add(todo[0].name)
             else:
                 time.sleep(30)
     if not a.player:

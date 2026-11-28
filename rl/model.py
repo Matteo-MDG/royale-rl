@@ -24,9 +24,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as Fn
 
-from .env import CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, PLAY_BASE, UNIT_F, WAIT, W
+from .env import CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, OBS_KEYS, PLAY_BASE, UNIT_F, WAIT, W  # noqa: F401
 
-OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars")
 N_OTHER = PLAY_BASE                       # the waits, the ability
 N_TYPES = N_OTHER + N_SLOTS
 CELL_F = 32

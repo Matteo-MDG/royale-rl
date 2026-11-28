@@ -90,11 +90,27 @@
 `python -I examples/train_selfplay.py --smoke` checks the whole loop; a real run uses more
 workers and iterations (`--help`). Each environment keeps one backend process.
 
+* **Who runs what** (`rl/infer.py`): the worker processes only play battles and never load
+  PyTorch (it sets aside ~1.4 GB of memory per process, which grew the Windows page file to tens
+  of GB with 14 workers). They hand the observations of the players deciding to the main process
+  through shared memory and get the moves back; the main process picks them for all workers at
+  once on the GPU, replaying a recorded CUDA graph of the network (one launch instead of ~50).
+  Each worker asks for one battle's moves while it runs its other battle. Measured with 14
+  workers: ~1,600-1,900 decisions/s (1,150-1,300 with each worker running the network on the
+  CPU) and ~6 GB set aside instead of ~25 GB. The exam (`rl/exam.py`) works the same way.
+* **The exam runs inside training** (`--exam-workers 2`, 0 = off): every saved snapshot plays the
+  fixed 200 battles against the heuristic, newest first, on the training run's own GPU network
+  server (one copy of PyTorch and the network on the GPU, not two). Results go to
+  `runs/<name>/exam.jsonl` (what the viewer shows) and are printed as `{"exam": ...}` lines.
+  Stopping training calls the exam in progress off; that snapshot is scored after a restart.
+  `CRTIMING=1` prints where workers and the server spend their time; `CRNOGRAPH=1` turns the
+  graphs off.
+
 * **Discount:** `--gamma` and `--lam` are per second of battle time (decisions are unevenly
   spaced: a wait of 2 s is discounted like eight 0.25 s steps). `--gamma` 0.996 halves every
   ~3 minutes, so the result at the end reaches back over the whole battle.
 * **Batch and step:** 14 workers x 2 battles, `--steps 1024` rounds each: ~9,000 decisions and a
-  dozen or two finished battles per update, about 9 s. `--lr 1e-4`; an update stops early once
+  dozen or two finished battles per update, about 5 s. `--lr 1e-4`; an update stops early once
   the policy is `--target-kl` (0.03) away from the one that played the batch.
 * **The log** (`runs/<name>/log.jsonl`, one line per update) has, besides the losses:
   `win_vs_heuristic` / `win_vs_self` / `win_vs_snapshot` from the league's battles, `ep_s`

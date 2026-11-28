@@ -4,7 +4,12 @@ Game g uses seed BASE_SEED + g for the battle and the deck draw, and the examine
 takes the bottom side on even games and the top side on odd ones. With 200 games a 50% score
 has a 95% interval of about +-7 points (the old 20-game check: +-22).
 
-Players are given as specs: "heuristic", "random", or the path of a saved policy (.pt).
+Players are given as specs: "heuristic", "random", or the path of a saved policy (.pt). A policy
+plays as it does in training: it samples its moves from its probabilities (it doesn't always take
+the single most likely one).
+
+The battles run in worker processes that never load PyTorch; a saved policy's moves are picked in
+the exam's own process, on the GPU when there is one (rl/infer.py).
 """
 from __future__ import annotations
 
@@ -17,39 +22,33 @@ BASE_SEED = 1_000_003
 _X = {}
 
 
-def load_agent(spec: str, cards, seed: int):
+def load_agent(spec: str, cards, seed: int, client=None):
+    """An agent for a player spec. A saved policy's moves come from the policy server (client)."""
     from .agents import HeuristicAgent, RandomAgent
     if spec == "heuristic":
         return HeuristicAgent(seed=seed)
     if spec == "random":
         return RandomAgent(seed=seed)
-    import torch
-    from .env import Vocab
-    from .model import ClashNet, TorchAgent
-    vocab = Vocab(cards)
-    net = ClashNet(len(vocab.units), len(vocab.cards))
-    st = torch.load(spec, map_location="cpu", weights_only=False)
-    net.load_state_dict(st["net"] if isinstance(st, dict) and "net" in st else st)
-    net.eval()
-    return TorchAgent(net, greedy=False)
+    from .infer import RemoteAgent
+    return RemoteAgent(client, spec, greedy=False)
 
 
-def _init(player, opponent, decks):
-    import torch
-    torch.set_num_threads(1)
+def _init(player, opponent, decks, infer_conn=None):
     from .cards import CardTable
     from .decks import DeckStage
     from .env import TwoPlayerEnv
+    from .infer import PolicyClient
     cards = CardTable()
     _X.update(cards=cards, env=TwoPlayerEnv(cards), stage=DeckStage.parse(decks, cards),
-              player=player, opponent=opponent, agents={})
+              player=player, opponent=opponent, agents={},
+              client=PolicyClient(infer_conn) if infer_conn is not None else None)
 
 
 def _agent(spec, seed, role):
     # one agent per side, even when both sides are the same kind (rule-based agents keep state)
     a = _X["agents"].get((spec, role))
     if a is None:
-        a = _X["agents"][(spec, role)] = load_agent(spec, _X["cards"], seed)
+        a = _X["agents"][(spec, role)] = load_agent(spec, _X["cards"], seed, _X["client"])
     if hasattr(a, "seed"):
         a.seed(seed)
     return a
@@ -84,12 +83,149 @@ def wilson(k: float, n: int, z: float = 1.96) -> tuple[float, float]:
     return max(0.0, c - h), min(1.0, c + h)
 
 
-def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 Cycle", games: int = 200,
-         workers: int = 4) -> dict:
-    """Score `player` against `opponent` over the fixed games. Draws count half."""
+def _worker(conn, infer_conn, player, opponent, decks, games):
+    """An exam worker: play its share of the games, sending each result as it is done."""
+    try:
+        _init(player, opponent, decks, infer_conn)
+        for g in games:
+            conn.send(("row", _game(g)))
+        conn.send(("done", None))
+    except Exception as e:                              # noqa: BLE001 (reported to the exam)
+        try:
+            conn.send(("err", f"{type(e).__name__}: {e}"))
+        except (OSError, ValueError):
+            pass
+    finally:
+        if "env" in _X:
+            _X["env"].close()
+        if _X.get("client") is not None:
+            _X["client"].close()
+
+
+class ExamStopped(Exception):
+    """The exam was called off (the training run it belongs to is stopping)."""
+
+
+def scored(run_dir) -> set:
+    """The file names of the snapshots already in a run's exam.jsonl (by name: the paths recorded
+    may be relative or absolute)."""
+    import json
+    from pathlib import Path
+    log = Path(run_dir) / "exam.jsonl"
+    if not log.exists():
+        return set()
+    return {Path(json.loads(ln)["player"]).name for ln in log.read_text(encoding="utf-8").splitlines() if ln.strip()}
+
+
+def record(res: dict, run_dir):
+    """Append an exam result to the run's exam.jsonl (what the viewer and tools/exam.py read)."""
+    import json
+    import time
+    from pathlib import Path
+    with (Path(run_dir) / "exam.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(res | {"time": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
+
+
+def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: int = 200, workers: int = 2,
+              opponent: str = "heuristic", report=print):
+    """Score every snapshot of a run as it appears, newest first (so the score shown is current;
+    older ones are filled in afterwards), on a running policy server. Until `stop` is set."""
+    from pathlib import Path
+    run = Path(run_dir)
+    done = scored(run)
+    while not stop.is_set():
+        todo = [s for s in sorted(run.glob("snap_*.pt"), reverse=True) if s.name not in done]
+        if not todo:
+            stop.wait(30)
+            continue
+        try:
+            res = exam(str(todo[0]), opponent, decks, games, workers, pipes=pipes, stop=stop)
+        except ExamStopped:
+            return
+        record(res, run)
+        done.add(todo[0].name)
+        report(res)
+
+
+def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None) -> list:
+    """Play the games in `workers` processes. pipes: run on a policy server that is already
+    running (the training run's), by adding the workers' pipes to this list it serves; otherwise
+    the exam starts its own. stop: a threading.Event that calls the exam off (ExamStopped)."""
+    from multiprocessing.connection import wait
+    from .infer import raise_priority, worker_environment
+    worker_environment()
+    if pipes is None:
+        raise_priority()
     ctx = mp.get_context("spawn")
-    with ctx.Pool(workers, initializer=_init, initargs=(player, opponent, decks)) as pool:
-        rows = pool.map(_game, range(games), chunksize=1)
+    procs, conns, iconns = [], [], []
+    for k in range(workers):
+        parent, child = ctx.Pipe()
+        iparent, ichild = ctx.Pipe()
+        share = list(range(k, games, workers))
+        p = ctx.Process(target=_worker, args=(child, ichild, player, opponent, decks, share), daemon=True)
+        p.start()
+        child.close()
+        ichild.close()
+        procs.append(p)
+        conns.append(parent)
+        iconns.append(iparent)
+    server = None
+    if pipes is not None:
+        pipes.extend(iconns)                    # the running server picks them up on its next round
+    elif any(s not in ("heuristic", "random") for s in (player, opponent)):
+        import torch
+        from .cards import CardTable
+        from .env import Vocab
+        from .infer import PolicyServer
+        from .model import ClashNet
+        vocab = Vocab(CardTable())
+        server = PolicyServer(lambda: iconns, lambda: ClashNet(len(vocab.units), len(vocab.cards)),
+                              device="cuda" if torch.cuda.is_available() else "cpu")
+        server.prepare()                        # the saved policy's moves through a recorded graph
+        server.start()
+    rows, open_ = [], set(range(workers))
+    try:
+        while open_:
+            if stop is not None and stop.is_set():
+                raise ExamStopped()
+            for c in wait([conns[k] for k in open_], timeout=2.0):
+                k = conns.index(c)
+                try:
+                    kind, payload = c.recv()
+                except (EOFError, OSError):
+                    kind, payload = "err", "its process ended"
+                if kind == "row":
+                    rows.append(payload)
+                elif kind == "done":
+                    open_.discard(k)
+                else:
+                    raise RuntimeError(f"exam worker {k}: {payload}")
+            for k in list(open_):
+                if not procs[k].is_alive() and not conns[k].poll():
+                    raise RuntimeError(f"exam worker {k}: its process ended")
+    finally:
+        if server is not None:
+            server.stop()
+        if stop is not None and stop.is_set():
+            for p in procs:                     # called off: don't wait for the battles to end
+                p.kill()
+        for p in procs:
+            p.join(5)
+            if p.is_alive():
+                p.kill()
+        if pipes is not None:
+            for c in iconns:
+                if c in pipes:
+                    pipes.remove(c)
+                c.close()
+    return sorted(rows, key=lambda r: r["game"])
+
+
+def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 Cycle", games: int = 200,
+         workers: int = 4, pipes=None, stop=None) -> dict:
+    """Score `player` against `opponent` over the fixed games. Draws count half. pipes / stop:
+    run on an already running policy server (see _run_games)."""
+    rows = _run_games(player, opponent, decks, games, workers, pipes, stop)
     wins = sum(r["won"] for r in rows)
     losses = sum(r["lost"] for r in rows)
     draws = games - wins - losses

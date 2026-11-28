@@ -78,6 +78,7 @@ GRID_C = 10
 UNIT_F = 25
 N_SCALARS = 27
 N_UNIT_IDS = 1024
+OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars")    # the observation's parts
 
 
 def play_action(slot: int, col: int, row: int) -> int:

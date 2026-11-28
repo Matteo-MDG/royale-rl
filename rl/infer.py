@@ -1,0 +1,425 @@
+"""Choosing moves with the network in one place (the main process, on the GPU) for battles that
+run in other processes.
+
+Worker processes play battles and never load PyTorch: loading it sets aside ~1.4 GB of memory in
+every process (its GPU libraries), which with 14+ workers made Windows grow the page file to tens
+of GB. Each worker instead hands the observations of the players deciding to the main process
+(PolicyClient) and gets back the moves, their log-probabilities and the value estimates. The main
+process answers all workers from one thread (PolicyServer), batching what has arrived into one
+forward pass per network, on the GPU when there is one.
+
+The observations go through shared memory, not the pipe: a Windows pipe holds 8 KB, so sending a
+request's ~60 KB of observations blocked each worker until the server read it (that took most of
+a worker's time). Each worker owns a block of shared memory with room for every battle it plays
+(a "slot" each, plus one for one-off requests); a request on the pipe only says which rows to read.
+A slot's rows are written again only after its answer came back, so the server always reads a
+complete request.
+
+A request is a list of parts, each for one network: (key, observations, masks). Networks are named
+by key: "play" (the policy collecting the current batch, set with set_net) or the path of a saved
+policy (.pt, loaded on first use, a few kept). A worker may send several requests before reading
+the answers (they come back in order): it asks for one battle's moves and runs another meanwhile.
+
+This module imports PyTorch only inside PolicyServer, so workers can import it freely.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+from collections import OrderedDict
+from multiprocessing import shared_memory
+
+import numpy as np
+
+from .env import OBS_KEYS
+
+ROWS = 4                        # observations a slot holds (a request has at most 3: two players + a snapshot)
+
+
+def worker_environment():
+    """Settings for worker processes, made before they start (they inherit the environment):
+    numpy's maths library would otherwise set aside memory for every core in each worker."""
+    for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(k, "1")
+
+
+def raise_priority():
+    """Run this process above normal priority (Windows): it picks the moves for every battle, and
+    with the battles keeping all cores busy it would otherwise wait its turn for each one."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            k32.SetPriorityClass.restype = wintypes.BOOL
+            k32.SetPriorityClass(k32.GetCurrentProcess(), 0x8000)      # ABOVE_NORMAL_PRIORITY_CLASS
+        except Exception:                           # noqa: BLE001 (only a speed-up)
+            pass
+
+
+def _views(buf, spec, n_slots, rows):
+    """numpy arrays over a shared block: per field, shape (n_slots, rows, *field shape)."""
+    out, off = {}, 0
+    for name, shape, dtype in spec:
+        dt = np.dtype(dtype)
+        n = n_slots * rows * int(np.prod(shape)) * dt.itemsize
+        out[name] = np.ndarray((n_slots, rows, *shape), dt, buffer=buf, offset=off)
+        off += (n + 63) // 64 * 64
+    return out, off
+
+
+class PolicyClient:
+    """A worker's end: hand over observations, get moves (torch-free). slots: battles that may
+    have a request out at the same time (slot `slots` is used by policy())."""
+
+    def __init__(self, conn, slots: int = 1):
+        self.conn, self.slots = conn, slots
+        self.shm = self.views = None
+
+    def _setup(self, obs, mask):
+        spec = [(k, tuple(obs[k].shape), obs[k].dtype.str) for k in OBS_KEYS] + [("mask", tuple(mask.shape), "|b1")]
+        n_slots = self.slots + 1
+        size = sum((n_slots * ROWS * int(np.prod(s)) * np.dtype(d).itemsize + 63) // 64 * 64 for _, s, d in spec)
+        self.shm = shared_memory.SharedMemory(create=True, size=size)
+        self.views, _ = _views(self.shm.buf, spec, n_slots, ROWS)
+        self.conn.send(("hello", self.shm.name, spec, n_slots, ROWS))
+
+    def _put(self, slot, row, obs, mask):
+        if self.shm is None:
+            self._setup(obs, mask)
+        for k in OBS_KEYS:
+            self.views[k][slot, row] = obs[k]
+        self.views["mask"][slot, row] = mask
+
+    def send(self, parts: list, slot: int = 0, greedy: bool = False):
+        """Ask without waiting. parts: [(key, obs_list, mask_list), ...] (lists may be empty)."""
+        msg, row = [], 0
+        for key, obs_list, mask_list in parts:
+            if not obs_list:
+                msg.append(None)
+                continue
+            if row + len(obs_list) > ROWS:
+                raise ValueError(f"a request holds at most {ROWS} observations")
+            for o, m in zip(obs_list, mask_list):
+                self._put(slot, row, o, m)
+                row += 1
+            msg.append((key, slot, row - len(obs_list), len(obs_list), greedy))
+        self.conn.send(msg)
+
+    def recv(self) -> list:
+        """The answer to the oldest request not read yet: per part (actions, log-probs, values)."""
+        r = self.conn.recv()
+        if isinstance(r, tuple) and r and r[0] == "error":
+            raise RuntimeError(f"the policy server failed: {r[1]}")
+        return [x if x is not None else ([], [], []) for x in r]
+
+    def policy(self, key: str, obs_list: list, mask_list: list, greedy: bool = False):
+        """Ask and wait: -> (actions, log-probabilities, values), one each per observation."""
+        if not obs_list:
+            return [], [], []
+        acts, logps, vals = [], [], []
+        for i in range(0, len(obs_list), ROWS):         # (in pieces of what one request holds)
+            self.send([(key, obs_list[i:i + ROWS], mask_list[i:i + ROWS])], slot=self.slots, greedy=greedy)
+            a, lp, v = self.recv()[0]
+            acts += a; logps += lp; vals += v
+        return acts, logps, vals
+
+    def close(self):
+        if self.shm is not None:
+            self.views = None
+            self.shm.close()
+            try:
+                self.shm.unlink()
+            except Exception:                       # noqa: BLE001 (Windows frees it with the last handle)
+                pass
+            self.shm = None
+
+
+class RemoteAgent:
+    """An agent(obs, mask, info) whose moves come from the server's network `key`."""
+
+    def __init__(self, client: PolicyClient, key: str, greedy: bool = False):
+        self.client, self.key, self.greedy = client, key, greedy
+
+    def __call__(self, obs, mask, info):
+        return int(self.client.policy(self.key, [obs], [mask], self.greedy)[0][0])
+
+
+class PolicyServer(threading.Thread):
+    """Answers the workers' PolicyClient requests. connections(): the current list of pipe ends
+    (read each round, so a replaced worker's new pipe is picked up). make_net(): a fresh network."""
+
+    CACHE = 24                      # saved policies kept loaded (league snapshots, ~7 MB each)
+
+    def __init__(self, connections, make_net, device: str = "cpu"):
+        super().__init__(daemon=True)
+        import torch
+        self.torch = torch
+        self.connections, self.make_net, self.device = connections, make_net, device
+        self.nets: OrderedDict = OrderedDict()
+        # "play" / "spare" -> batch size -> a recorded CUDA graph (see _record_graphs)
+        self.graphs: dict = {}
+        self.spare = None           # the network saved policies are copied into for their graphs
+        self.shared: dict = {}      # pipe -> (shared block, its views)
+        self.lock = threading.Lock()
+        self.stopping = False
+        self.served = 0             # observations answered (for the log)
+        # (debug, CRTIMING set) where the server's time goes
+        self.timing = ({"rounds": 0, "requests": 0, "groups": 0, "read": 0.0, "answer": 0.0, "send": 0.0}
+                       if os.environ.get("CRTIMING") else None)
+
+    def set_net(self, key: str, state_dict):
+        """Put (or replace) network `key` with these weights (copied into the same memory, so the
+        recorded graphs of "play" keep working with the new weights)."""
+        with self.lock:
+            net = self.nets.get(key)
+            if net is None:
+                net = self.nets[key] = self.make_net().to(self.device).eval()
+            net.load_state_dict(state_dict)
+            if key == "play" and "play" not in self.graphs and self._graphs_on():
+                try:
+                    self.graphs["play"] = self._record_graphs(net)
+                except Exception as e:              # noqa: BLE001 (the plain way still works)
+                    print(f"policy server: no CUDA graphs ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+                    self.graphs.pop("play", None)
+        self.prepare()
+
+    def _graphs_on(self) -> bool:
+        return self.device.startswith("cuda") and not os.environ.get("CRNOGRAPH")
+
+    def prepare(self):
+        """Record the graphs of the spare network that saved policies (league snapshots, an
+        examined policy) are copied into before each answer. Called before the workers ask: a
+        graph is recorded while nothing else runs on the GPU."""
+        with self.lock:
+            if "spare" in self.graphs or not self._graphs_on():
+                return
+            try:
+                self.spare = self.make_net().to(self.device).eval()
+                self.graphs["spare"] = self._record_graphs(self.spare)
+            except Exception as e:                  # noqa: BLE001 (the plain way still works)
+                print(f"policy server: no CUDA graphs for saved policies ({type(e).__name__}: {e})",
+                      file=sys.stderr, flush=True)
+                self.graphs.pop("spare", None)
+
+    # Batch sizes with a recorded graph of "play": a request batch is padded up to the next one.
+    # Replaying a graph launches the whole network at once; run op by op, launching its ~50 GPU
+    # operations costs more than computing them (measured: 1.15 vs 2.74 ms for 20 observations).
+    BUCKETS = (8, 16, 32, 64)
+
+    def _record_graphs(self, net) -> dict:
+        """-> batch size -> a recorded graph of `net` (forward pass and sampling)."""
+        torch = self.torch
+        graphs = {}
+        from .env import GRID_C, H, MAX_UNITS, N_ACTIONS, N_SCALARS, UNIT_F, W
+        shapes = {"grid": ((GRID_C, H, W), torch.float32), "units": ((MAX_UNITS, UNIT_F), torch.float32),
+                  "unit_ids": ((MAX_UNITS,), torch.int64), "hand": ((5,), torch.int64), "cycle": ((3,), torch.int64),
+                  "opp": ((8,), torch.int64), "scalars": ((N_SCALARS,), torch.float32)}
+        for P in self.BUCKETS:
+            st = {k: torch.zeros((P, *s), dtype=d, device=self.device) for k, (s, d) in shapes.items()}
+            st_m = torch.zeros((P, N_ACTIONS), dtype=torch.bool, device=self.device)
+            st_m[:, 0] = True                       # (a legal move in every row while recording)
+            st_u = torch.rand((P, N_ACTIONS), device=self.device)
+            host = {k: torch.zeros(st[k].shape, dtype=st[k].dtype).pin_memory() for k in shapes}
+            host_m = torch.zeros(st_m.shape, dtype=torch.bool).pin_memory()
+
+            def body():
+                logits, v = net(st, st_m)
+                lg = logits.masked_fill(~st_m, -1e9)
+                # Gumbel-max: argmax(logits + Gumbel noise) is a sample of softmax(logits)
+                a = (lg - torch.log(-torch.log(st_u.clamp_min(1e-20)))).argmax(-1)
+                return a, torch.log_softmax(lg, -1).gather(1, a[:, None])[:, 0], v.reshape(-1)
+
+            with torch.inference_mode():
+                side = torch.cuda.Stream()
+                side.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side):
+                    for _ in range(3):
+                        body()
+                torch.cuda.current_stream().wait_stream(side)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, capture_error_mode="thread_local"):
+                    out = body()
+            graphs[P] = {"g": g, "in": st, "m": st_m, "u": st_u, "host": host, "host_m": host_m, "out": out}
+        return graphs
+
+    def _answer_graph(self, name, parts, n):
+        """An answer through a recorded graph of network `name`: -> flat (acts, logps, vals)."""
+        torch = self.torch
+        P = next(p for p in self.BUCKETS if p >= n)
+        gr = self.graphs[name][P]
+        with torch.inference_mode():
+            for k in OBS_KEYS:
+                h = gr["host"][k].numpy()
+                np.concatenate([v[k][s, i:i + c] for v, s, i, c in parts], out=h[:n])
+                h[n:] = h[0]                        # padding rows: copies of a real one
+                gr["in"][k].copy_(gr["host"][k], non_blocking=True)
+            hm = gr["host_m"].numpy()
+            np.concatenate([v["mask"][s, i:i + c] for v, s, i, c in parts], out=hm[:n])
+            hm[n:] = hm[0]
+            gr["m"].copy_(gr["host_m"], non_blocking=True)
+            gr["u"].uniform_()
+            gr["g"].replay()
+            a, lp, val = (x[:n].cpu() for x in gr["out"])
+        return a.tolist(), lp.tolist(), val.tolist()
+
+    def _net(self, key: str):
+        net = self.nets.get(key)
+        if net is None:
+            st = self.torch.load(key, map_location="cpu", weights_only=False)
+            net = self.make_net()
+            net.load_state_dict(st["net"] if isinstance(st, dict) and "net" in st else st)
+            net = net.to(self.device).eval()
+            self.nets[key] = net
+            while len(self.nets) > self.CACHE:
+                old = next((k for k in self.nets if k != "play"), None)
+                if old is None:
+                    break
+                self.nets.pop(old)
+        else:
+            self.nets.move_to_end(key)
+        return net
+
+    def stop(self):
+        self.stopping = True
+
+    def _forget(self, c):
+        sh = self.shared.pop(c, None)
+        if sh is not None:
+            try:
+                sh[0].close()
+            except Exception:                       # noqa: BLE001
+                pass
+
+    def _fits(self, name, parts) -> bool:
+        """Do these observations have the shapes and types the graphs were recorded with?"""
+        gr = self.graphs[name][self.BUCKETS[0]]
+        v = parts[0][0]
+        for k in OBS_KEYS:
+            if v[k].shape[2:] != tuple(gr["host"][k].shape[1:]) or v[k].dtype != gr["host"][k].numpy().dtype:
+                return False
+        return v["mask"].shape[2:] == tuple(gr["host_m"].shape[1:])
+
+    def _answer(self, key, greedy, parts):
+        """One forward pass for every part asking network `key`. parts: (views, slot, start, n).
+        -> per part (acts, logps, vals)."""
+        torch = self.torch
+        from .model import masked_dist
+        n_all = sum(p[3] for p in parts)
+        name = "play" if key == "play" else "spare"
+        if not greedy and name in self.graphs and n_all <= self.BUCKETS[-1] and self._fits(name, parts):
+            with self.lock:
+                if name == "spare":
+                    # the saved policy's weights into the spare network the graphs were recorded on
+                    src, dst = list(self._net(key).state_dict().values()), list(self.spare.state_dict().values())
+                    with torch.inference_mode():
+                        torch._foreach_copy_(dst, src)
+                a, lp, val = self._answer_graph(name, parts, n_all)
+            out, j = [], 0
+            for *_, n in parts:
+                out.append((a[j:j + n], lp[j:j + n], val[j:j + n]))
+                j += n
+            return out
+        with self.lock, torch.inference_mode():
+            net = self._net(key)
+            ob = {k: torch.as_tensor(np.concatenate([v[k][s, i:i + n] for v, s, i, n in parts]), device=self.device)
+                  for k in OBS_KEYS}
+            for k in OBS_KEYS:
+                if ob[k].dtype == torch.float16:
+                    ob[k] = ob[k].float()
+            m = torch.as_tensor(np.concatenate([v["mask"][s, i:i + n] for v, s, i, n in parts]), device=self.device)
+            logits, val = net(ob, m)
+            if greedy:
+                a = logits.masked_fill(~m, -1e9).argmax(-1)
+                lp = torch.zeros_like(val)
+            else:
+                d = masked_dist(logits, m)
+                a = d.sample()
+                lp = d.log_prob(a)
+            a, lp, val = a.tolist(), lp.tolist(), val.reshape(-1).tolist()
+        out, j = [], 0
+        for *_, n in parts:
+            out.append((a[j:j + n], lp[j:j + n], val[j:j + n]))
+            j += n
+        return out
+
+    def run(self):
+        from multiprocessing.connection import wait
+        while not self.stopping:
+            conns = [c for c in self.connections() if c is not None and not c.closed]
+            for c in list(self.shared):
+                if c not in conns:
+                    self._forget(c)                 # a replaced worker's block
+            if not conns:
+                threading.Event().wait(0.05)
+                continue
+            try:
+                ready = wait(conns, timeout=0.1)
+            except (OSError, ValueError):           # a pipe closed while waiting (a worker replaced)
+                continue
+            t_round = time.perf_counter()
+            # every request waiting on a ready pipe (a worker may have sent more than one)
+            reqs = []
+            for c in ready:
+                try:
+                    while True:
+                        msg = c.recv()
+                        if isinstance(msg, tuple) and msg and msg[0] == "hello":
+                            _, name, spec, n_slots, rows = msg
+                            self._forget(c)
+                            shm = shared_memory.SharedMemory(name=name)
+                            self.shared[c] = (shm, _views(shm.buf, spec, n_slots, rows)[0])
+                        else:
+                            reqs.append((c, msg))
+                        if not c.poll():
+                            break
+                except (EOFError, OSError):
+                    self._forget(c)                 # that worker is gone; it will be replaced
+            if not reqs:
+                continue
+            t_read = time.perf_counter()
+            # one forward pass per network over all parts that ask it
+            groups: dict = {}
+            for r, (c, msg) in enumerate(reqs):
+                views = self.shared.get(c, (None, None))[1]
+                for j, part in enumerate(msg):
+                    if part is not None:
+                        key, slot, start, n, greedy = part
+                        groups.setdefault((key, greedy), []).append((r, j, (views, slot, start, n)))
+            answers = [[None] * len(msg) for _, msg in reqs]
+            failed: dict = {}                       # request -> why one of its networks failed
+            for (key, greedy), items in groups.items():
+                try:
+                    res = self._answer(key, greedy, [it[2] for it in items])
+                except Exception as e:              # noqa: BLE001 (answered, so no worker is left waiting)
+                    for r, _, _ in items:
+                        failed[r] = f"{key}: {type(e).__name__}: {e}"
+                    continue
+                for (r, j, _), x in zip(items, res):
+                    answers[r][j] = x
+                    self.served += len(x[0])
+            t_answer = time.perf_counter()
+            for r, (c, _) in enumerate(reqs):
+                try:
+                    c.send(("error", failed[r]) if r in failed else answers[r])
+                except (OSError, ValueError):
+                    pass
+            if self.timing is not None:
+                t = self.timing
+                t["rounds"] += 1
+                t["requests"] += len(reqs)
+                t["groups"] += len(groups)
+                t["read"] += t_read - t_round
+                t["answer"] += t_answer - t_read
+                t["send"] += time.perf_counter() - t_answer
+                if t["rounds"] % 2000 == 0:
+                    n = t["rounds"]
+                    print(f"server: {t['requests'] / n:.1f} requests and {t['groups'] / n:.1f} networks per round; "
+                          f"ms per round: read {1000 * t['read'] / n:.2f}, answer {1000 * t['answer'] / n:.2f}, "
+                          f"send {1000 * t['send'] / n:.2f}", file=sys.stderr, flush=True)
+        for c in list(self.shared):
+            self._forget(c)

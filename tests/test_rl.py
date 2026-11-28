@@ -98,6 +98,28 @@ class Encoding(unittest.TestCase):
         b.zones[0][2] = None                                              # no zone reported: not offered
         self.assertFalse(tile_mask(enc.action_mask(b, 0), 2).any())
 
+    def test_policy_server(self):
+        """Moves picked by the main process for a worker (rl/infer.py): legal, one per observation."""
+        import multiprocessing as mp
+        from rl.env import Vocab
+        from rl.infer import PolicyClient, PolicyServer
+        from rl.model import ClashNet
+        enc, b = Encoder(CARDS), FakeBattle(elixir=10.0)
+        vocab = Vocab(CARDS)
+        mine, theirs = mp.Pipe()
+        server = PolicyServer(lambda: [theirs], lambda: ClashNet(len(vocab.units), len(vocab.cards)))
+        server.set_net("play", ClashNet(len(vocab.units), len(vocab.cards)).state_dict())
+        server.start()
+        try:
+            obs, mask = enc.observe(b, 0), enc.action_mask(b, 0)
+            acts, logps, vals = PolicyClient(mine).policy("play", [obs, obs, obs], [mask, mask, mask])
+            self.assertEqual((len(acts), len(logps), len(vals)), (3, 3, 3))
+            self.assertTrue(all(mask[a] for a in acts) and all(lp <= 0 for lp in logps))
+            with self.assertRaises(RuntimeError):                     # an unknown network: reported, not hung
+                PolicyClient(mine).policy("no_such_file.pt", [obs], [mask])
+        finally:
+            server.stop()
+
     def test_decode_round_trip(self):
         enc = Encoder(CARDS)
         a = play_action(1, 4, 7)
