@@ -71,8 +71,8 @@ def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, infer_
     data = CardTable()
     slots = [{"env": TwoPlayerEnv(data, reward=RewardConfig(**reward_kw),
                                   seed=seed + wid * 1000 + j), "obs": None} for j in range(n_envs)]
-    _W.update(slots=slots, version=None, client=PolicyClient(infer_conn, slots=n_envs),
-              rng=random.Random(seed + wid), stage=DeckStage.parse(deck_spec, data), wid=wid)
+    _W.update(slots=slots, version=None, client=PolicyClient(infer_conn, slots=n_envs), data=data,
+              rng=random.Random(seed + wid), stage=DeckStage.parse(deck_spec, data), deck_spec=deck_spec, wid=wid)
     if watch_dir and wid == 1:          # one battle of the first worker is saved for tools/viewer.py --run
         from rl.replay import BattleWriter
         slots[0]["writer"] = BattleWriter(Path(watch_dir), tag="w1_")
@@ -115,9 +115,14 @@ def _policy(key, obs_list, mask_list):
 
 
 def _rollout(args):
-    version, league, mix, n_steps, battles = args
+    version, league, mix, n_steps, battles, *more = args
     slots = _W["slots"]
     _W["version"], _W["battles"] = version, battles
+    if more and more[0] and more[0] != _W["deck_spec"]:
+        # the curriculum moved to a stage with other decks: battles from now on draw from them
+        # (the ones already running finish with theirs)
+        from rl.decks import DeckStage
+        _W["stage"], _W["deck_spec"] = DeckStage.parse(more[0], _W["data"]), more[0]
     if not _W.get("started"):
         # workers start their backend processes one after another, not all at the same moment
         time.sleep((_W["wid"] - 1) * 0.5)
@@ -590,8 +595,11 @@ def main(argv=None):
     ap.add_argument("--decks", default="mirror:Hog 2.6 Cycle",
                     help="curriculum deck stage (rl.decks.DeckStage): 'mirror:Hog 2.6 Cycle' (stage 1), "
                          "'archetypes:A|B|C|D' then 'archetypes' (stage 2), 'pool' (stage 3)")
-    ap.add_argument("--stages", default="0.5=random@0.2:0.95,1=heuristic:0.95",
-                    help="the curriculum, name=opponent:pass score, in order. In each stage the league's 'stage' share "
+    ap.add_argument("--stages", default="0.5=random@0.2:0.95,1=heuristic:0.95,"
+                                        "2=heuristic:0.9;archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0",
+                    help="the curriculum, name=opponent:pass score[;decks], in order (decks: a --decks spec for that "
+                         "stage's battles and exam; default --decks). Stage 2: each side draws one of 4 archetypes, "
+                         "passing at 90%% since some matchups favour the bot's deck. In each stage the league's 'stage' share "
                          "plays that opponent and the exam tests every snapshot against it; once a snapshot saved in "
                          "the stage scores at least the pass score, training moves on to the next stage (saved in "
                          "trainer.pt). Stage 0.5: a random bot playing a random card on 20%% of its decisions, so there "
@@ -632,13 +640,17 @@ def main(argv=None):
     net = _make_net(vocab).to(a.device)
     opt = torch.optim.Adam(net.parameters(), lr=a.lr)
     start = 0
-    # the curriculum: [(name, opponent, pass score)]; cur: the stage now and the first update in it
+    # the curriculum: [(name, opponent, pass score, decks)]; cur: the stage now and the first update in it
     stages = []
     for item in a.stages.split(","):
-        name, rest = item.split("=")
+        name, rest = item.split("=", 1)
+        rest, _, decks = rest.partition(";")
         opp, score = rest.split(":")
-        stages.append((name.strip(), opp.strip(), float(score)))
+        decks = decks.strip() or a.decks
+        DeckStage.parse(decks, CardTable())         # (fails early on a bad deck spec)
+        stages.append((name.strip(), opp.strip(), float(score), decks))
     cur = {"stage": 0, "since": 0}
+    moved_on = None
     ckpt = run / "trainer.pt"
     if ckpt.exists() and not a.smoke:
         st = torch.load(ckpt, map_location="cpu", weights_only=False)
@@ -649,6 +661,16 @@ def main(argv=None):
         print(f"resumed from iteration {start}")
         for f in keep_milestones(run):              # stage passes not kept yet (e.g. from before this existed)
             print(f"  kept {f}", flush=True)
+        # a stage the log says was passed while it was the last one (a stage added since): on to the next
+        passed = set()
+        for ln in (run / "log.jsonl").read_text(encoding="utf-8").splitlines() if (run / "log.jsonl").exists() else []:
+            try:
+                passed.add(json.loads(ln).get("passed"))
+            except ValueError:
+                pass
+        while stages[cur["stage"]][0] in passed and cur["stage"] + 1 < len(stages):
+            moved_on = stages[cur["stage"]][0]
+            cur = {"stage": cur["stage"] + 1, "since": start}
     league = sorted(str(p) for p in run.glob("snap_*.pt"))[-20:]      # as while running: the last 20
 
     def mix_for(k):
@@ -662,9 +684,10 @@ def main(argv=None):
 
     mix = mix_for(cur["stage"])
     print(f"stage {stages[cur['stage']][0]}: against the {stages[cur['stage']][1]} bot until a snapshot's exam "
-          f"reaches {stages[cur['stage']][2]:.0%}", flush=True)
+          f"reaches {stages[cur['stage']][2]:.0%}; decks {stages[cur['stage']][3]}", flush=True)
     reward_kw = {"tower_damage": a.tower_damage}
     stage = DeckStage.parse(a.decks, CardTable())  # (also fails early on a bad --decks)
+    decks_now = lambda: stages[cur["stage"]][3]   # noqa: E731 (the current stage's decks)
     # battles finished in this run so far, restarts included (for the viewer's battle numbers)
     battles_done = [0]
     if (run / "log.jsonl").exists() and not a.smoke:
@@ -696,14 +719,20 @@ def main(argv=None):
         log.write(json.dumps(row) + "\n")
         log.flush()
 
+    if moved_on is not None:
+        nxt = stages[cur["stage"]]
+        note(f"stage {moved_on} was passed before this stage was added; stage {nxt[0]} begins: against the "
+             f"{nxt[1]} bot until an exam reaches {nxt[2]:.0%}, decks {nxt[3]}", stage=nxt[0], at_update=start)
+
     def check_stage(it):
         """Move on to the next stage once an exam of a snapshot from this stage passes."""
         nonlocal mix
         while exam_results:
             res = exam_results.pop(0)
-            name, opp, need = stages[cur["stage"]]
+            name, opp, need, decks = stages[cur["stage"]]
             m = re.search(r"snap_0*(\d+)", str(res["player"]))
-            if res["opponent"] != opp or not m or int(m.group(1)) - 1 < cur["since"] or res["score"] < need:
+            if (res["opponent"] != opp or res.get("decks", decks) != decks or not m
+                    or int(m.group(1)) - 1 < cur["since"] or res["score"] < need):
                 continue
             if cur["stage"] + 1 < len(stages):
                 cur["stage"] += 1
@@ -711,7 +740,8 @@ def main(argv=None):
                 mix = mix_for(cur["stage"])
                 nxt = stages[cur["stage"]]
                 note(f"stage {name} passed ({Path(res['player']).name}: {res['score']:.1%} against the {opp} bot); "
-                     f"stage {nxt[0]} begins: against the {nxt[1]} bot until an exam reaches {nxt[2]:.0%}",
+                     f"stage {nxt[0]} begins: against the {nxt[1]} bot until an exam reaches {nxt[2]:.0%}"
+                     + (f", decks {nxt[3]}" if nxt[3] != decks else ""),
                      stage=nxt[0], passed=name, at_update=it)
             elif not cur.get("done"):
                 cur["done"] = True
@@ -746,7 +776,7 @@ def main(argv=None):
             # snapshots saved in this stage); a failure is logged and tried again later
             while not exam_stop.is_set():
                 try:
-                    watch_run(run, exam_pipes, exam_stop, a.decks, a.exam_games, a.exam_workers, report=report,
+                    watch_run(run, exam_pipes, exam_stop, decks_now, a.exam_games, a.exam_workers, report=report,
                               opponent=lambda: stages[cur["stage"]][1], since=lambda: cur["since"])
                 except Exception as e:          # noqa: BLE001
                     # Ctrl+C reaches the exam's battle programs too: when training is stopping, a
@@ -764,7 +794,7 @@ def main(argv=None):
         # same, for the viewer and the exam
         server.set_net("play", net.state_dict())
         save_atomic(cpu_state(), latest)
-        pool.submit((it, league, mix, a.steps, battles_done[0]))
+        pool.submit((it, league, mix, a.steps, battles_done[0], decks_now()))
         return True
 
     def batch(pending, it):

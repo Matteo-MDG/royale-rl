@@ -236,6 +236,8 @@ class RunStats:
         # (wins vs the random bot after stage 0.5) keeps its line instead of emptying once those
         # updates are older than the last KEEP
         self.by_key: dict = {}
+        self.stage_starts: list[dict] = []      # [{"it", "stage"}]: the first update of each stage
+        self._stage = None
 
     def _read_log(self):
         path = self.folder / "log.jsonl"
@@ -271,6 +273,10 @@ class RunStats:
             # where in the run this update ends: training time (pauses don't count) and battles
             d["at_s"], d["at_battles"] = round(t["seconds"]), t["battles"]
             self.at[d["it"]] = (d["at_s"], d["at_battles"])
+            if d.get("stage") is not None and d["stage"] != self._stage:
+                if self._stage is not None:         # (not the stage the run began in)
+                    self.stage_starts.append({"it": d["it"], "stage": d["stage"]})
+                self._stage = d["stage"]
             self.rows.append(d)
             for k, v in d.items():
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -301,7 +307,7 @@ class RunStats:
                         e = json.loads(ln)
                     except ValueError:
                         continue
-                    row = {k: e.get(k) for k in ("player", "opponent", "games", "wins", "losses", "draws",
+                    row = {k: e.get(k) for k in ("player", "opponent", "decks", "games", "wins", "losses", "draws",
                                                  "score", "ci95", "time")}
                     m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
                     if m and int(m.group(1)) - 1 in self.at:      # snap_N is saved after update N-1
@@ -313,6 +319,7 @@ class RunStats:
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
             return {"run": self.folder.name, "rows": self.rows, "older": self._older(), "totals": self.totals, "exam": exam,
+                    "stage_starts": self.stage_starts,
                     "exam_now": self._exam_now(), "problems": self.problems, "notes": self.notes,
                     "started": started, "updated": updated, "now": time.time()}
 

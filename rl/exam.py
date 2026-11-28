@@ -111,9 +111,9 @@ class ExamStopped(Exception):
     """The exam was called off (the training run it belongs to is stopping)."""
 
 
-def scored(run_dir, opponent: str | None = None) -> set:
+def scored(run_dir, opponent: str | None = None, decks: str | None = None) -> set:
     """The file names of the snapshots already in a run's exam.jsonl (by name: the paths recorded
-    may be relative or absolute), against `opponent` (any when None)."""
+    may be relative or absolute), against `opponent` and with `decks` (any when None)."""
     import json
     from pathlib import Path
     log = Path(run_dir) / "exam.jsonl"
@@ -124,7 +124,8 @@ def scored(run_dir, opponent: str | None = None) -> set:
         if not ln.strip():
             continue
         e = json.loads(ln)
-        if opponent is None or e.get("opponent", "heuristic") == opponent:
+        if ((opponent is None or e.get("opponent", "heuristic") == opponent)
+                and (decks is None or e.get("decks", "mirror:Hog 2.6 Cycle") == decks)):
             out.add(Path(e["player"]).name)
     return out
 
@@ -142,16 +143,18 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
               opponent="heuristic", report=print, since=None):
     """Score every snapshot of a run as it appears, newest first (so the score shown is current;
     older ones are filled in afterwards), on a running policy server. Until `stop` is set.
-    opponent: a player spec, or a function giving it (it is read before each exam: the curriculum
-    moves on). since: a function giving the first update whose snapshots count (older ones are
-    skipped: the snapshots of an earlier stage)."""
+    opponent / decks: a player spec / deck spec, or a function giving it (read before each exam:
+    the curriculum moves on). since: a function giving the first update whose snapshots count
+    (older ones are skipped: the snapshots of an earlier stage)."""
     import re
     from pathlib import Path
     run = Path(run_dir)
+    deck_spec = decks
     while not stop.is_set():
         opp = opponent() if callable(opponent) else opponent
+        decks = deck_spec() if callable(deck_spec) else deck_spec
         first = since() if since else 0
-        done = scored(run, opp)
+        done = scored(run, opp, decks)
 
         def update_of(p):
             m = re.search(r"snap_0*(\d+)", p.name)
@@ -160,11 +163,11 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
         todo = [s for s in sorted(run.glob("snap_*.pt"), reverse=True)
                 if s.name not in done and update_of(s) >= first]
         if not todo:
-            _progress(run, {"waiting": True, "opponent": opp})    # for the next snapshot
+            _progress(run, {"waiting": True, "opponent": opp, "decks": decks})    # for the next snapshot
             stop.wait(30)
             continue
         started = time.time()
-        tell = lambda n: _progress(run, {"player": todo[0].name, "opponent": opp, "games": games,  # noqa: E731
+        tell = lambda n: _progress(run, {"player": todo[0].name, "opponent": opp, "decks": decks, "games": games,  # noqa: E731
                                          "done": n, "started": started})
         tell(0)
         try:

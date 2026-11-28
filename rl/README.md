@@ -98,10 +98,17 @@ workers and iterations (`--help`). Each environment keeps one backend process.
   Each worker asks for one battle's moves while it runs its other battle. Measured with 14
   workers: ~1,600-1,900 decisions/s (1,150-1,300 with each worker running the network on the
   CPU) and ~6 GB set aside instead of ~25 GB. The exam (`rl/exam.py`) works the same way.
-* **Stages** (`--stages`, default `0.5=random@0.2:0.95,1=heuristic:0.95`): half of the battles
-  (`--opponents stage:0.5,self:0.3,snapshot:0.2`) are against the current stage's opponent, and
-  the exam tests every snapshot against it; once a snapshot saved in the stage scores 95% the run
-  moves on by itself (saved in trainer.pt, logged as a `note` line). Stage 0.5 is a random bot
+* **Stages** (`--stages`, default `0.5=random@0.2:0.95,1=heuristic:0.95,2=heuristic:0.9;archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0`,
+  each `name=opponent:pass score[;decks]`): half of the battles
+  (`--opponents stage:0.5,self:0.3,snapshot:0.2`) are against the current stage's opponent, with
+  that stage's decks (`--decks` when it names none), and the exam tests every snapshot against it
+  with those decks; once a snapshot saved in the stage scores its pass mark the run moves on by
+  itself (saved in trainer.pt, logged as a `note` line; the workers and the exam switch decks with
+  it). A run resumed with a stage added after the one its log says it passed moves on to the new
+  one. Stage 2 (each side draws one of 4 archetypes) passes at 90%: with different decks some
+  matchups favour the bot's deck (heuristic vs heuristic, Golem Beatdown beat X-Bow both ways).
+  The heuristic plays any deck by card kind and cost (spells only on 3+ bunched enemies, so a bait
+  deck's Goblin Barrel is mostly held back). Stage 0.5 is a random bot
   that plays a random card on 1 decision in 5 (a new AI wins ~60% against it; against the plain
   5% random bot it wins 95% from the start, against the heuristic 0%), so the AI gets wins to
   learn from before it meets the heuristic in stage 1. (run2, against the heuristic from the
