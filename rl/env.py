@@ -31,9 +31,10 @@ Observation (dict):
 Action (Discrete):
   i < len(WAITS)          wait WAITS[i] ticks, then decide again (sooner if something happens)
   ABILITY                 ability (not used yet, always masked)
-  SAVE_BASE + j           save up: wait until the elixir free to spend reaches SAVES[j], not woken
-                          by a card becoming affordable (anything else still wakes it, and full
-                          elixir does)
+  SAVE_BASE + slot        save up for hand[slot]: wait until its cost is free to spend
+  SAVE_BANK               save up to BANK (9) elixir free to spend
+                          While saving only threats wake it (see _woken), not a card becoming
+                          affordable or a card played on the far side
   PLAY_BASE + slot*576 + row*18 + col
                           play hand[slot] at tile (col, row) now; decide again next tick
 A play on a later tick is a wait followed by a play.
@@ -46,8 +47,9 @@ info["acting"] says whether that player decides now (other players' actions are 
 Every wait ends early (wake_on_events, default on) when something happens that the player
 may want to answer: a card played by either side, a new enemy unit, an enemy crossing onto
 its half, damage to one of its towers, one of its units dying, a card in its hand becoming
-affordable (while saving up: reaching the elixir it saves for instead), full elixir, or the first
-tick plays are taken.
+affordable, 9 elixir (FULL_WAKE), or the first tick plays are taken. A save-up only ends for
+what it saves for or a threat (an enemy crossing onto its half or appearing there, damage to one
+of its towers, one of its units dying).
 """
 from __future__ import annotations
 
@@ -77,9 +79,16 @@ ABILITY = len(WAITS)
 # save up to this much elixir free to spend: one decision instead of saying "not yet" every time a
 # card becomes affordable (which is how a player who spends at ~3 elixir never gets to an 8-elixir
 # Golem). It still wakes for anything to answer, and at full elixir
-SAVES = (6, 8, 10)
+# Saving up for a card in hand (one per slot: its cost, whatever the deck) or to BANK elixir for a
+# big push. BANK is 9, not 10: a play takes its elixir only when it lands (~1 s), so a bar woken
+# at 10 wastes what it gains meanwhile (0.35 elixir, 0.7 in double elixir). (Until run3 update
+# ~1940 the saves were to 6, 8 and 10 elixir and every event woke them: they rarely got to 8.)
+BANK = 9
+SAVES = tuple(f"slot{s}" for s in range(N_SLOTS)) + (f"bank{BANK}",)
 SAVE_BASE = ABILITY + 1
-SAVE_LONG = 400                        # (ticks: a save ends by its elixir or an event well before this)
+SAVE_BANK = SAVE_BASE + N_SLOTS
+SAVE_LONG = 600                        # (ticks: a save ends by its elixir or a threat well before this)
+FULL_WAKE = 9.0                        # a normal wait ends at this much elixir (see BANK)
 PLAY_BASE = SAVE_BASE + len(SAVES)
 N_ACTIONS = PLAY_BASE + N_SLOTS * CELLS
 MAX_UNITS = 64
@@ -110,9 +119,9 @@ def wait_action(ticks: int) -> int:
     return WAITS.index(ticks)
 
 
-def save_action(elixir: int) -> int:
-    """Save up until `elixir` (one of SAVES) is free to spend."""
-    return SAVE_BASE + SAVES.index(elixir)
+def save_action(slot: int | None = None) -> int:
+    """Save up for hand[slot]'s card, or (slot None) to BANK elixir."""
+    return SAVE_BANK if slot is None else SAVE_BASE + slot
 
 
 WAIT = wait_action(10)                 # the usual wait: half a second, or until something happens
@@ -312,17 +321,31 @@ class Encoder:
 
     # ------------------------------------------------------------------ actions
     def decode(self, team: int, action: int):
-        """-> ("wait", ticks) | ("ability",) | ("save", elixir) | (slot, x, y): play hand[slot]
-        at (x, y) in arena coordinates now."""
+        """-> ("wait", ticks) | ("ability",) | ("save", slot or None for the bank) | (slot, x, y):
+        play hand[slot] at (x, y) in arena coordinates now."""
         if action < ABILITY:
             return ("wait", WAITS[max(0, action)])
         if action == ABILITY:
             return ("ability",)
         if action < PLAY_BASE:
-            return ("save", SAVES[action - SAVE_BASE])
+            return ("save", None if action == SAVE_BANK else action - SAVE_BASE)
         slot, cell = divmod(action - PLAY_BASE, CELLS)
         row, col = divmod(cell, W)
         return slot, col * TILE + TILE // 2, self.view_y(team, row * TILE + TILE // 2)
+
+    @staticmethod
+    def save_cost(b: EngineBattle, team: int, slot: int):
+        """The elixir to save up for hand[slot] (its cost), None when there is no card to save
+        for (an empty slot, a play of it on its way, a Mirror with nothing to mirror, over 10)."""
+        pl = b.players[team]
+        if slot >= len(pl.hand) or pl.hand[slot] in ("-", "") or slot >= len(pl.cost):
+            return None
+        if any(p[0] == slot for p in b.pending[team]):
+            return None
+        if pl.hand[slot] == MIRROR and b.mirrored(team) is None:
+            return None
+        cost = pl.cost[slot]
+        return cost if 0 < cost <= 10 else None
 
     @staticmethod
     def decided(b: EngineBattle) -> bool:
@@ -353,8 +376,12 @@ class Encoder:
         if b.over or self.decided(b):
             return mask
         free = b.free_elixir(team)
-        for j, e in enumerate(SAVES):           # saving up to more than is free now
-            mask[SAVE_BASE + j] = free < e
+        if b.tick >= b.FIRST_PLAY_TICK:
+            pl = b.players[team]
+            for s in range(N_SLOTS):            # for a card in hand it can't pay for yet
+                cost = self.save_cost(b, team, s)
+                mask[SAVE_BASE + s] = cost is not None and free < cost
+            mask[SAVE_BANK] = free < BANK
         zones = b.zones
         plays = mask[PLAY_BASE:].reshape(N_SLOTS, CELLS)                # a view into mask
         pl = b.players[team]
@@ -540,8 +567,9 @@ class _Base:
         if d[0] == "wait":
             wait = d[1]                        # decide again in that many ticks (or at an event)
         elif d[0] == "save":
-            # until that much is free to spend (the wake below), or an event
-            self.save_to[team], wait = d[1], SAVE_LONG
+            # until that much is free to spend (the wake below), or a threat
+            target = BANK if d[1] is None else self.enc.save_cost(b, team, d[1])
+            self.save_to[team], wait = (target, SAVE_LONG) if target else (None, WAITS[WAIT])
         elif d != ("ability",):
             slot, x, y = d
             self._play_now(team, slot, x, y)
@@ -563,33 +591,42 @@ class _Base:
 
     def _snapshot(self):
         b = self.battle
-        return ({u.id: (u.team, u.hp, u.y, u.tower) for u in b.units}, [b.players[t].elixir for t in (0, 1)],
+        return ({u.id: (u.team, u.hp, u.y, u.tower, u.state) for u in b.units}, [b.players[t].elixir for t in (0, 1)],
                 [len(b.played[t]) for t in (0, 1)], [b.free_elixir(t) for t in (0, 1)])
 
     def _woken(self, team, before) -> bool:
-        """Did something happen since `before` that a waiting player may want to answer?"""
+        """Did something happen since `before` that a waiting player may want to answer? (The
+        backend checks the same list every tick: tools/parity/host/scen.c woke.)
+
+        A player saving up (save_to) only answers threats: reaching what it saves for, an enemy
+        crossing onto its half or appearing / coming up there, damage to one of its towers, one of
+        its units dying. A normal wait also ends for a card played on either side, any new enemy
+        unit, a spell of theirs arriving, a card becoming affordable, 9 elixir (FULL_WAKE: a play
+        takes its elixir only when it lands ~1 s later, so waking at 10 wastes what the bar gains
+        meanwhile) and the first tick plays are taken."""
         b = self.battle
         units, elixir, played, free = before
         pl = b.players[team]
-        if len(b.played[team]) > played[team]:
-            return True                                           # a card of mine landed
-        if len(b.played[1 - team]) > played[1 - team]:
-            return True                                           # the opponent played a card
-        if self.views[team].arrived:
-            return True                                           # one of theirs on its way arrived (hit)
-        if b.tick == b.FIRST_PLAY_TICK:
-            return True                                           # plays are taken from now on
-        if pl.elixir >= 10 > elixir[team]:
-            return True                                           # full elixir
-        if b.tick >= b.FIRST_PLAY_TICK:
-            f = b.free_elixir(team)
-            save = self.save_to[team]
-            if save is not None:
-                if free[team] < save <= f:
-                    return True                                   # saved up as far as it meant to
-            elif any(free[team] < c <= f for c in pl.cost[:4]):
-                return True                                       # a card became affordable
-        mid = ARENA_H // 2
+        save = self.save_to[team]
+        mine = (lambda y: y < ARENA_H // 2) if team == 0 else (lambda y: y >= ARENA_H // 2)
+        if save is not None:
+            if b.tick >= b.FIRST_PLAY_TICK and free[team] < save <= b.free_elixir(team):
+                return True                                       # saved up as far as it meant to
+        else:
+            if len(b.played[team]) > played[team]:
+                return True                                       # a card of mine landed
+            if len(b.played[1 - team]) > played[1 - team]:
+                return True                                       # the opponent played a card
+            if self.views[team].arrived:
+                return True                                       # one of theirs on its way arrived (hit)
+            if b.tick == b.FIRST_PLAY_TICK:
+                return True                                       # plays are taken from now on
+            if pl.elixir >= FULL_WAKE > elixir[team]:
+                return True                                       # (nearly) full elixir
+            if b.tick >= b.FIRST_PLAY_TICK:
+                f = b.free_elixir(team)
+                if any(free[team] < c <= f for c in pl.cost[:4]):
+                    return True                                   # a card became affordable
         now = set()
         for u in b.units:
             now.add(u.id)
@@ -600,9 +637,12 @@ class _Base:
             elif u.state == UNDERGROUND:
                 continue                                          # noticed when it comes up
             elif old is None:
-                return True                                       # a new enemy unit
-            elif (u.y < mid <= old[2]) if team == 0 else (u.y >= mid > old[2]):
+                if save is None or mine(u.y):
+                    return True                                   # a new enemy unit (saving: on my half)
+            elif mine(u.y) and not mine(old[2]):
                 return True                                       # it crossed onto my half
+            elif save is not None and old[4] == UNDERGROUND and mine(u.y):
+                return True                                       # it came up on my half
         return any(v[0] == team and i not in now for i, v in units.items())   # one of mine died
 
     def _afford_at(self, team) -> float:
@@ -638,7 +678,9 @@ class _Base:
                 expiries += [e for t in (0, 1) if waiting[t] for e in b.hold_expiries(t)]
                 if expiries:
                     run = min(run, min(expiries) - b.tick)
-                watch = [i for t in (0, 1) if waiting[1 - t] for i, _ in transit_objects(b, t)]
+                # (a player saving up isn't woken by their spells arriving: only by what they hit)
+                watch = [i for t in (0, 1) if waiting[1 - t] and self.save_to[1 - t] is None
+                         for i, _ in transit_objects(b, t)]
                 b.advance_until_event(run, waiting, [self._afford_at(t) for t in (0, 1)], watch)
                 for t in (0, 1):
                     self.views[t].update(b, before[1][t], b.tick - t1, before[1][1 - t])

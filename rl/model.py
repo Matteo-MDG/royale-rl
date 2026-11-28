@@ -68,10 +68,9 @@ class ClashNet(nn.Module):
         self.pi = self.pi_type                  # (kept for code that reads the head)
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
-        """Also loads a network saved before the save-up actions existed (run3 until update ~1600,
-        its snapshots): their type head has no rows for them, so rows are added there, with no
-        weights and the bias of the least-chosen wait (tried now and then, as the other rarely
-        used waits are), and everything the network had learned stays as it was."""
+        """Also loads a network saved with an older set of save-up actions (run3 before update
+        ~1625: none; ~1625-1940: to 6, 8 and 10 elixir), its snapshots included: see
+        upgrade_state_dict. Everything else the network had learned stays as it was."""
         return super().load_state_dict(upgrade_state_dict(state_dict), strict, assign)
 
     def forward(self, obs: dict, mask: torch.Tensor | None = None):
@@ -106,21 +105,38 @@ class ClashNet(nn.Module):
         return logits, self.v(torch.cat([x, kind.float()], -1)).squeeze(-1)
 
 
+OLD_SAVES = 3                              # the 6 / 8 / 10 elixir save-ups (run3 updates ~1625-1940)
+
+
 def upgrade_state_dict(sd: dict) -> dict:
-    """A state dict from before the save-up actions (see ClashNet.load_state_dict) -> one with
-    them; others unchanged."""
-    n_old = N_TYPES - len(SAVES)
+    """A state dict from an older action layout (see ClashNet.load_state_dict) -> the current one;
+    others unchanged. Two older layouts: no save-ups at all, and the three fixed save-ups (to 6, 8
+    and 10 elixir). The type head's rows for the save-ups are replaced by len(SAVES) new ones:
+    from no save-ups, no weights and the least-chosen wait's bias; from the fixed ones, their
+    average (what it had learned about when to save), with the bias lowered so that saving as a
+    whole starts out as likely as before."""
+    import math
+    n = N_TYPES - len(SAVES)
     out = dict(sd)
     for k in ("pi_type.weight", "pi.weight", "pi_type.bias", "pi.bias"):
-        if k not in sd or sd[k].shape[0] != n_old:
+        if k not in sd:
             continue
         old = sd[k]
-        if k.endswith("weight"):
-            new = old.new_zeros((len(SAVES),) + tuple(old.shape[1:]))
+        if old.shape[0] == n:                                   # no save-ups yet
+            if k.endswith("weight"):
+                new = old.new_zeros((len(SAVES),) + tuple(old.shape[1:]))
+            else:
+                new = old.new_full((len(SAVES),), float(old[:SAVE_BASE - 1].min()))     # (not the ability)
+            rest = old[SAVE_BASE:]
+        elif old.shape[0] == n + OLD_SAVES:                     # the fixed save-ups
+            saves = old[SAVE_BASE:SAVE_BASE + OLD_SAVES].mean(0)
+            if k.endswith("bias"):
+                saves = saves + math.log(OLD_SAVES / len(SAVES))
+            new = saves.unsqueeze(0).expand((len(SAVES),) + tuple(saves.shape)).clone()
+            rest = old[SAVE_BASE + OLD_SAVES:]
         else:
-            waits = old[:SAVE_BASE - 1]                                      # (not the ability)
-            new = old.new_full((len(SAVES),), float(waits.min()))
-        out[k] = torch.cat([old[:SAVE_BASE], new, old[SAVE_BASE:]], 0)
+            continue
+        out[k] = torch.cat([old[:SAVE_BASE], new, rest], 0)
     return out
 
 

@@ -749,7 +749,7 @@ const METRICS = [
   ["Learning", [
     {key: "ent_choice", label: "Choice entropy", avg: 10, fmt: v => v.toFixed(2), desc:
       "How spread out its choices are between waiting and each card (not counting where a card goes): " +
-      "0 = always the same, ~2.6 = all 14 options equally (7 waits, 3 save-ups, 4 cards). The dashed line is the floor (its exact value shows when you hover the graph): training only " +
+      "0 = always the same, ~2.8 = all 16 options equally (7 waits, 5 save-ups, 4 cards). The dashed line is the floor (its exact value shows when you hover the graph): training only " +
       "pushes this up while it is below the floor, so the AI can't narrow into one habit; above it, wins alone " +
       "decide. (A push that never stopped made run2, and run3 until its restart with the floor, play more and more " +
       "cards.) Above the floor it still tries things: it picks its moves by chance from its own odds. Falling " +
@@ -783,10 +783,12 @@ const METRICS = [
     {key: "plays", label: "Cards per battle", avg: 20, fmt: v => v.toFixed(0), desc:
       "Cards the learning AI plays in a battle."},
     {key: "saves", optional: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:
-      "How often a battle it chose to save up (wait until 6, 8 or 10 elixir is free to spend) instead of a " +
-      "normal wait. While saving it isn't asked again just because a card became affordable, so building up " +
-      "to a Golem or a big push is one decision instead of dozens; anything it may want to answer (an enemy " +
-      "card, an enemy crossing, damage to its towers, full elixir) still wakes it."},
+      "How often a battle it chose to save up instead of a normal wait: for a card in its hand it can't pay " +
+      "for yet (until that card's cost is free), or to 9 elixir for a big push (not 10: a card takes its " +
+      "elixir only when it lands ~1 s later, so a full bar wastes elixir meanwhile). While saving only threats " +
+      "wake it: an enemy crossing onto its half or appearing there, damage to its towers, one of its units " +
+      "dying. Not a card played on the far side or a card becoming affordable, so building up to a Golem is " +
+      "one decision instead of dozens. (Until update ~1940: saves to 6, 8 or 10 that every event woke.)"},
     {key: "draws", label: "Draws", avg: 20, fmt: v => v.toFixed(1), desc:
       "Draws per update (both towers level at the end). Penalised (−0.5), so these should stay rare."},
     {key: "refused", label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
@@ -980,7 +982,7 @@ async function pollStats() {
     const t = d.totals, last = rows[rows.length - 1];
     const ago = d.updated ? d.now - d.updated : null;
     $("trainHead").textContent = `update ${last ? last.it : 0} · ${t.battles.toLocaleString()} battles · ` +
-      `${t.decisions.toLocaleString()} decisions · running ${dur(d.now - (d.started || d.now))}` +
+      `${t.decisions.toLocaleString()} decisions · trained ${dur(t.seconds)}` +     // (time spent training, pauses not counted)
       (ago !== null ? ` · last update ${dur(ago)} ago` : "");
     // how much training time one update takes now (for "about N min" in the descriptions)
     const recent = rows.slice(-20).filter(r => r.steps && r.sps);
@@ -1107,8 +1109,11 @@ async function pollStats() {
     box.hidden = !pr;
     if (pr) {
       const ago = pr.after_update !== undefined ? t.updates - pr.after_update : null;
-      const after = ago === null ? "" : ago > 0 ? ` · ${ago.toLocaleString()} updates ago, training carried on`
-                                                 : " · just now";
+      // a problem that stopped the run (it says "stopping") vs one training got past by itself
+      const stopped = /stopping/.test(pr.problem || "");
+      const after = ago === null ? "" : ago > 0
+        ? ` · ${ago.toLocaleString()} updates ago, ` + (stopped ? "training stopped here and was restarted later" : "training carried on")
+        : stopped ? " · training stopped" : " · just now";
       box.innerHTML = `<b>Last problem · ${esc(pr.time || "")}${esc(after)}</b><span class="msg">${esc(pr.problem)}</span>`;
     }
   } catch (e) { /* the server is busy or gone: try again next time */ }

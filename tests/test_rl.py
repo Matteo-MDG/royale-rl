@@ -55,6 +55,11 @@ class FakeBattle:
     def tower_fraction(self, team):
         return 1.0
 
+    pending = ([], [])
+
+    def mirrored(self, team):
+        return None
+
     def free_elixir(self, team):
         return self.players[team].elixir
 
@@ -136,36 +141,49 @@ class Encoding(unittest.TestCase):
             self.assertEqual(x.grad.item(), -1.0 if push else 0.0)   # lower loss = higher entropy
 
     def test_save_actions(self):
-        """Saving up decodes to ("save", N) and is offered only while less than N is free."""
-        from rl.env import PLAY_BASE, SAVE_BASE, SAVES, save_action
+        """Saving up for a slot is offered only for a card it can't pay for yet, the bank only
+        under 9 elixir; both decode to ("save", slot or None)."""
+        from rl.env import BANK, PLAY_BASE, SAVE_BANK, SAVE_BASE, SAVES, save_action
         enc = Encoder(CARDS)
-        self.assertEqual(SAVE_BASE + len(SAVES), PLAY_BASE)
-        for n in SAVES:
-            self.assertEqual(enc.decode(0, save_action(n)), ("save", n))
-        m = enc.action_mask(FakeBattle(elixir=7.0), 0)
-        self.assertEqual([bool(m[save_action(n)]) for n in SAVES], [n > 7 for n in SAVES])
-        self.assertFalse(enc.action_mask(FakeBattle(elixir=10.0), 0)[SAVE_BASE:PLAY_BASE].any())
+        self.assertEqual((SAVE_BASE + len(SAVES), SAVE_BANK, BANK), (PLAY_BASE, SAVE_BASE + 4, 9))
+        self.assertEqual(enc.decode(0, save_action(1)), ("save", 1))
+        self.assertEqual(enc.decode(0, save_action()), ("save", None))
+        m = enc.action_mask(FakeBattle(elixir=3.0), 0)            # Knight 3, Fireball 4, Archer 3, Cannon 3
+        self.assertEqual([bool(m[save_action(s)]) for s in range(4)], [False, True, False, False])
+        self.assertTrue(m[save_action()])
+        self.assertFalse(enc.action_mask(FakeBattle(elixir=9.0), 0)[SAVE_BASE:PLAY_BASE].any())
 
     def test_upgrade_old_network(self):
-        """A network saved before the save-up actions loads: its other rows stay as they were and
-        the new rows start with no weights and the least-chosen wait's bias."""
+        """Networks saved with older save-ups load: the other rows stay as they were; from none,
+        the new rows have no weights and the least-chosen wait's bias; from the fixed 6/8/10 ones,
+        their average, with saving as a whole as likely as before."""
+        import math
         import torch
         from rl.env import SAVE_BASE, SAVES, Vocab
-        from rl.model import ClashNet
+        from rl.model import OLD_SAVES, ClashNet
         vocab = Vocab(CARDS)
         net = ClashNet(len(vocab.units), len(vocab.cards))
         sd = {k: v.clone() for k, v in net.state_dict().items()}
-        old = dict(sd)
-        for k in ("pi_type.weight", "pi_type.bias", "pi.weight", "pi.bias"):
-            if k in old:
-                old[k] = torch.cat([sd[k][:SAVE_BASE], sd[k][SAVE_BASE + len(SAVES):]], 0)
-        new = ClashNet(len(vocab.units), len(vocab.cards))
-        new.load_state_dict(old)
-        w, b = new.pi_type.weight.detach(), new.pi_type.bias.detach()
-        self.assertTrue(torch.equal(w[:SAVE_BASE], sd["pi_type.weight"][:SAVE_BASE]))
-        self.assertTrue(torch.equal(w[SAVE_BASE + len(SAVES):], sd["pi_type.weight"][SAVE_BASE + len(SAVES):]))
-        self.assertEqual(w[SAVE_BASE:SAVE_BASE + len(SAVES)].abs().sum().item(), 0.0)
-        self.assertTrue(torch.allclose(b[SAVE_BASE:SAVE_BASE + len(SAVES)], old["pi_type.bias"][:SAVE_BASE - 1].min()))
+        keys = [k for k in ("pi_type.weight", "pi_type.bias", "pi.weight", "pi.bias") if k in sd]
+        after = SAVE_BASE + len(SAVES)
+        for n_old in (0, OLD_SAVES):
+            old = dict(sd)
+            extras = {part: torch.randn((n_old,) + tuple(sd["pi_type." + part].shape[1:])) for part in ("weight", "bias")}
+            for k in keys:                      # (pi is the same layer as pi_type: the same values)
+                old[k] = torch.cat([sd[k][:SAVE_BASE], extras[k.split(".")[1]], sd[k][after:]], 0)
+            new = ClashNet(len(vocab.units), len(vocab.cards))
+            new.load_state_dict(old)
+            w, b = new.pi_type.weight.detach(), new.pi_type.bias.detach()
+            self.assertTrue(torch.equal(w[:SAVE_BASE], sd["pi_type.weight"][:SAVE_BASE]))
+            self.assertTrue(torch.equal(w[after:], sd["pi_type.weight"][after:]))
+            if n_old == 0:
+                self.assertEqual(w[SAVE_BASE:after].abs().sum().item(), 0.0)
+                self.assertTrue(torch.allclose(b[SAVE_BASE:after], old["pi_type.bias"][:SAVE_BASE - 1].min()))
+            else:
+                ow, ob = old["pi_type.weight"][SAVE_BASE:SAVE_BASE + n_old], old["pi_type.bias"][SAVE_BASE:SAVE_BASE + n_old]
+                self.assertTrue(torch.allclose(w[SAVE_BASE:after], ow.mean(0).expand(len(SAVES), -1)))
+                # the chance of saving at all stays the same: sum of exp(bias) over the save rows
+                self.assertAlmostEqual(b[SAVE_BASE:after].exp().sum().item(), ob.mean().exp().item() * n_old, places=4)
 
     def test_card_floor(self):
         """A card the policy (almost) never plays when it could is pushed up; cards above the floor
@@ -316,11 +334,11 @@ class WithBackend(unittest.TestCase):
         env.close()
 
     def test_save_up(self):
-        """A player saving up to 8 isn't woken when a card becomes affordable on the way, only at
-        8 free to spend (nothing else happens: the other side only waits)."""
+        """A player saving up (the bank: 9 elixir) isn't woken when its cards become affordable
+        on the way, only at 9 free to spend (nothing else happens: the other side only waits)."""
         import random
         from rl.decks import DeckStage
-        from rl.env import TwoPlayerEnv, save_action
+        from rl.env import BANK, TwoPlayerEnv, save_action
         stage = DeckStage.parse("mirror:Hog 2.6 Cycle", CARDS)
         for seed in range(30):
             env = TwoPlayerEnv(seed=seed)
@@ -334,18 +352,45 @@ class WithBackend(unittest.TestCase):
                 continue
             # drain elixir with a Fireball on the enemy's princess tower (no unit of its own to die)
             obs, _, _, info = env.step([WAIT, play_action(spell[0], 3, 25)])
-            while not info[1]["acting"] or b.free_elixir(1) >= 8 or len(b.played[1]) == 0:
+            while not info[1]["acting"] or len(b.played[1]) == 0:
                 obs, _, _, info = env.step([wait_action(40), WAIT if info[1]["acting"] else 0])
             free0 = b.free_elixir(1)
-            between = [c for c in b.players[1].cost[:4] if free0 < c < 8]
-            obs, _, _, info = env.step([wait_action(40), save_action(8)])
+            between = [c for c in b.players[1].cost[:4] if free0 < c < BANK]
+            obs, _, _, info = env.step([wait_action(40), save_action()])
             while not info[1]["acting"]:
                 obs, _, _, info = env.step([wait_action(40), 0])
-            self.assertGreaterEqual(b.free_elixir(1), 8)            # woken at 8, not before
+            self.assertGreaterEqual(b.free_elixir(1), BANK)          # woken at 9, not before
             env.close()
             if between:                                             # a card became affordable on the way
                 return
-        self.skipTest("no seed with a Fireball in hand and a card costing between the drained elixir and 8")
+        self.skipTest("no seed with a Fireball in hand and a card costing between the drained elixir and 9")
+
+    def test_save_ignores_far_plays(self):
+        """While saving up, the opponent playing a card on its own half (a Log rolling there) does
+        not wake the player; reaching its 9 elixir does."""
+        import random
+        from rl.decks import DeckStage
+        from rl.env import BANK, TwoPlayerEnv, save_action
+        stage = DeckStage.parse("mirror:Hog 2.6 Cycle", CARDS)
+        for seed in range(40):
+            env = TwoPlayerEnv(seed=seed)
+            obs, info = env.reset(seed=seed, decks=stage.sample(random.Random(seed)))
+            b = env.battle
+            while b.tick < b.FIRST_PLAY_TICK + 5 or not (info[0]["acting"] and info[1]["acting"]):
+                obs, _, _, info = env.step([WAIT if info[0]["acting"] else 0, WAIT if info[1]["acting"] else 0])
+            log = [s for s in range(4) if b.players[0].hand[s] == "Log" and b.slot_ready(0, s)]
+            if not log or b.free_elixir(1) >= BANK:
+                env.close()
+                continue
+            # team 1 starts saving; team 0 throws its Log at its own back line on the same tick
+            obs, _, _, info = env.step([play_action(log[0], 9, 2), save_action()])
+            while not info[1]["acting"]:
+                obs, _, _, info = env.step([wait_action(40) if info[0]["acting"] else 0, 0])
+            self.assertTrue(len(b.played[0]) > 0)                    # the Log went out meanwhile
+            self.assertGreaterEqual(b.free_elixir(1), BANK)          # and didn't wake it
+            env.close()
+            return
+        self.skipTest("no seed with a Log ready for team 0")
 
     def test_wait_then_play(self):
         """A play on a later tick is a wait and then a play: it goes out on exactly that tick, and

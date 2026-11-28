@@ -39,21 +39,29 @@
   300 after that and once more when it's gone; each piece of the player's own Elixir Golem that
   dies gives them 1 or 0.5, see `ELIXIR_ON_DEATH`). Cards they haven't played yet, including the
   starting hand, are unknown.
-* **Actions (2,315, discrete):**
+* **Actions (2,317, discrete):**
 
   | Action | What |
   |---|---|
   | `0..6` | wait 1, 2, 3, 5, 10, 20 or 40 ticks (`WAITS`), then decide again; something happening ends it sooner |
   | `7` | ability (not used yet, always masked) |
-  | `8..10` | save up until 6, 8 or 10 elixir is free to spend (`SAVES`; offered while less is free): not woken by a card becoming affordable, anything else still wakes it, and full elixir |
-  | `11 + slot*576 + row*18 + col` | play a hand slot on a tile now; decides again on the next tick |
+  | `8..11` | save up for the card in hand slot 0..3 (until its cost is free to spend; offered while it can't be paid for) |
+  | `12` | save up to 9 elixir (`BANK`; offered under 9) |
+  | `13 + slot*576 + row*18 + col` | play a hand slot on a tile now; decides again on the next tick |
 
-  Saving up (added at run3 update ~1600) makes "build up to a Golem" one decision: with only waits,
-  every card becoming affordable asked the player again, and an AI that had learned to spend at ~3
-  elixir never reached an 8-elixir card. Networks saved before it load with the three new outputs
-  added (`ClashNet.load_state_dict`: no weights, the bias of the least-chosen wait). The backend's
-  "wake" takes a negative level for a player saving up (tools/parity/host/scen.c).
-  `wait_action(ticks)`, `save_action(elixir)` and `play_action(slot, col, row)` build the indices (`WAIT` is the usual
+  Saving up makes "build up to a Golem" one decision: with only waits, every card becoming
+  affordable asked the player again, and an AI that had learned to spend at ~3 elixir never reached
+  an 8-elixir card. While saving, only threats wake it: what it saves for being free to spend, an
+  enemy crossing onto its half or appearing / coming up there, damage to one of its towers, one of
+  its units dying; not a card played on the far side, a new enemy unit there or a card becoming
+  affordable. The bank is 9, not 10, and a normal wait's "full elixir" wake is at 9 too
+  (`FULL_WAKE`): a card takes its elixir only when it lands ~1 s after it is sent, so a player
+  woken at 10 wastes what the bar gains meanwhile (0.35 elixir, 0.7 in double elixir).
+  History: run3 got save-ups to 6, 8 and 10 elixir at update ~1625 (every event still woke them:
+  they rarely reached 8, and Golem was never played), then these at ~1940. Networks saved with
+  either older layout load (`ClashNet.load_state_dict`, `upgrade_state_dict`). The backend's
+  "wake" takes a negative level for a player saving up (tools/parity/host/scen.c woke).
+  `wait_action(ticks)`, `save_action(slot or None)` and `play_action(slot, col, row)` build the indices (`WAIT` is the usual
   10-tick wait, what the rule-based bots use), and `tile_mask(mask, slot)` reads the tiles a slot
   may go on. Every tick can be reached: a play on a later tick is a wait (or a few) and then a
   play, and if something happens during the wait the player decides again.
@@ -171,12 +179,14 @@ workers and iterations (`--help`). Each environment keeps one backend process.
 
 * **Discount:** `--gamma` and `--lam` are per second of battle time (decisions are unevenly
   spaced: a wait of 2 s is discounted like eight 0.25 s steps). `--gamma` 0.996 halves every
-  ~3 minutes, so the result at the end reaches back over the whole battle. `--lam` 0.95 (~20 s:
-  how far back real outcomes reach before the win prediction stands in for them); it was 0.81
-  (~5 s) until run3 update ~1740, too short to link saving up (~15 s) or a Golem's walk (~20-30 s)
-  to what they bring: run3 learned only short-term play (spend at ~3 elixir, react).
-* **Batch and step:** 14 workers x 2 battles, `--steps 1024` rounds each: ~9,000 decisions and a
-  dozen or two finished battles per update, about 5 s. `--lr 1e-4`; an update stops early once
+  ~3 minutes, so the result at the end reaches back over the whole battle. `--lam` 0.98 (how far
+  back real outcomes reach before the win prediction stands in for them: 40 s later still counts
+  45%); it was 0.81 (~5 s) until run3 update ~1740, too short to link saving up (~15 s) or a
+  Golem's walk (~20-30 s) to what they bring (run3 learned only short-term play: spend at ~3
+  elixir, react), then 0.95 until ~2190. A longer reach is noisier, so from then on the batch is
+  1.5x (`--steps 1536`; 2048 brought Windows to 31.4 of its 31.9 GB commit limit).
+* **Batch and step:** 14 workers x 2 battles, `--steps 1536` rounds each (1024 until run3 update
+  ~2225): ~11,500 decisions and ~25 finished battles per update, about 5 s. `--lr 1e-4`; an update stops early once
   the policy is `--target-kl` (0.03) away from the one that played the batch.
 * **The log** (`runs/<name>/log.jsonl`, one line per update) has, besides the losses:
   `win_vs_heuristic` / `win_vs_self` / `win_vs_snapshot` from the league's battles, `ep_s`

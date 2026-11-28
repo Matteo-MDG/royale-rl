@@ -597,7 +597,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--name", default="selfplay")
     ap.add_argument("--workers", type=int, default=max(1, mp.cpu_count() - 2))
-    ap.add_argument("--steps", type=int, default=1024,
+    ap.add_argument("--steps", type=int, default=1536,
                     help="decision rounds per worker per iteration, over all its battles (1024 x 14 workers gives "
                          "~9,000 decisions and a few dozen finished battles per update: with only the result "
                          "rewarded, a small batch holds too few results to learn from)")
@@ -617,11 +617,13 @@ def main(argv=None):
                     help="discount per second of battle time. The only reward is the result at the end, so it has "
                          "to reach back over a whole battle: 0.996 halves every ~3 minutes (0.988 would leave 11%% "
                          "of a win at the first second of a 3-minute battle)")
-    ap.add_argument("--lam", type=float, default=0.95,
+    ap.add_argument("--lam", type=float, default=0.98,
                     help="GAE lambda per second of battle time: how far back a battle's real outcome reaches "
-                         "before the win prediction stands in for it (0.95: ~20 s). Was 0.81 (~5 s) until run3 "
-                         "update ~1740: too short to link saving up (~15 s) and a Golem's walk (~20-30 s) to "
-                         "what they bring, so it only learned short-term play (spend at ~3 elixir, react)")
+                         "before the win prediction stands in for it (0.98: 40 s later still counts 45%%). Was 0.81 "
+                         "(~5 s) until run3 update ~1740, too short to link saving up (~15 s) and a Golem's walk "
+                         "(~20-30 s) to what they bring, so it only learned short-term play; then 0.95 until ~2190. "
+                         "The longer reach is noisier, hence --steps 1536 (was 1024; 2048 brought Windows to 31.4 "
+                         "of its 31.9 GB commit limit) from then on"),
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf", type=float, default=0.5)
     ap.add_argument("--ent", type=float, default=0.01,
@@ -739,13 +741,18 @@ def main(argv=None):
         st = torch.load(ckpt, map_location="cpu", weights_only=False)
         net.load_state_dict(st["net"])          # (adds the save-up rows to a network from before them)
         opt.load_state_dict(st["opt"])
-        # the optimizer's running averages for those rows: none yet (zeros), like a new parameter's
+        # the optimizer's running averages for the save-up rows (from no save-ups, or the old
+        # fixed ones): none yet (zeros), like a new parameter's
         from rl.env import SAVE_BASE, SAVES
+        from rl.model import OLD_SAVES
         for p in net.parameters():
             for k, v in list(opt.state.get(p, {}).items()):
-                if torch.is_tensor(v) and v.dim() >= 1 and v.shape != p.shape and v.shape[0] + len(SAVES) == p.shape[0]:
+                if not (torch.is_tensor(v) and v.dim() >= 1 and v.shape != p.shape):
+                    continue
+                old = {p.shape[0] - len(SAVES): 0, p.shape[0] - len(SAVES) + OLD_SAVES: OLD_SAVES}.get(v.shape[0])
+                if old is not None:
                     pad = v.new_zeros((len(SAVES),) + tuple(v.shape[1:]))
-                    opt.state[p][k] = torch.cat([v[:SAVE_BASE], pad, v[SAVE_BASE:]], 0)
+                    opt.state[p][k] = torch.cat([v[:SAVE_BASE], pad, v[SAVE_BASE + old:]], 0)
         start = st["iteration"] + 1
         cur = {"stage": min(st.get("stage", 0), len(stages) - 1), "since": st.get("stage_since", 0)}
         names = [s[0] for s in stages]
@@ -937,7 +944,7 @@ def main(argv=None):
                    "pg": round(pg, 4), "vf": round(vl, 4), "entropy": round(ent, 3),
                    "ent_choice": round(ent_choice, 3), "floor_on": round(floor_on, 3),
                    **({"save_floor": a.save_floor, "save_on": round(save_on, 3)} if a.save_floor and a.save_coef else {}),
-                   "lam": a.lam, "opponents": a.opponents,
+                   "lam": a.lam, "opponents": a.opponents, "save_kind": "card+bank9", "steps_per_worker": a.steps,
                    **({"cards_low": round(cards_low, 2), "card_floor": a.card_floor} if a.card_floor and a.card_coef else {}),
                    "kl0": round(kl0, 5), "clip0": round(clip0, 4), "episodes": len(eps),
                    "stage": stages[cur["stage"]][0],
