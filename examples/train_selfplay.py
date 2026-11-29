@@ -70,6 +70,14 @@ CHANGES = {
 }
 
 
+def deck_scores(by_matchup) -> dict:
+    """{deck: score} from an exam's by_matchup ("A vs B": score): each deck's matchups averaged."""
+    out = {}
+    for k, v in (by_matchup or {}).items():
+        out.setdefault(k.split(" vs ")[0], []).append(v)
+    return {d: sum(v) / len(v) for d, v in out.items()}
+
+
 def _card_counts(deck_cards, played) -> dict:
     """{card: times played} over a deck's cards (0 for one never played), from (tick, card, cost)."""
     out = {c: 0 for c in deck_cards}
@@ -890,6 +898,9 @@ def main(argv=None):
     ap.add_argument("--big-play-floor", type=float, default=0.10,
                     help="while a big card in hand can be played, the smallest chance of playing it. 0 = off")
     ap.add_argument("--big-floor-coef", type=float, default=0.01, help="strength of the big-card floors' push (0 = off)")
+    ap.add_argument("--deck-pass", type=float, default=0.8,
+                    help="in a stage with several decks, an exam passes only if each deck also scores at least this "
+                         "(its battles' share of the exam); the overall pass mark stays the stage's. 0 = overall only")
     ap.add_argument("--xbow-floor", type=float, default=0.0,
                     help="when it plays an X-Bow, the smallest share of that choice on tiles where it reaches an "
                          "enemy tower (see xbow_floor_term). 0 = off (the default since run3 update ~3650: with "
@@ -1146,7 +1157,9 @@ def main(argv=None):
              f"decks {nxt[3]}", stage=nxt[0], at_update=start)
 
     def check_stage(it):
-        """Move on to the next stage once an exam of a snapshot from this stage passes."""
+        """Move on to the next stage once an exam of a snapshot from this stage passes: its
+        overall score reaches the stage's mark and, with several decks, each deck's reaches
+        --deck-pass (so a strong deck can't carry a weak one)."""
         nonlocal mix
         while exam_results:
             res = exam_results.pop(0)
@@ -1154,6 +1167,9 @@ def main(argv=None):
             m = re.search(r"snap_0*(\d+)", str(res["player"]))
             if (res["opponent"] != opp or res.get("decks", decks) != decks or not m
                     or int(m.group(1)) - 1 < cur["since"] or res["score"] < need):
+                continue
+            weakest = deck_scores(res.get("by_matchup"))
+            if a.deck_pass and len(weakest) > 1 and min(weakest.values()) < a.deck_pass:
                 continue
             if cur["stage"] + 1 < len(stages):
                 cur["stage"] += 1
@@ -1263,7 +1279,9 @@ def main(argv=None):
                    "stage": stages[cur["stage"]][0],
                    # the settings the viewer draws: the entropy floor (None: no floor) and the
                    # exam score this stage needs to pass
-                   "ent_floor": a.ent_floor if a.ent else None, "pass_at": stages[cur["stage"]][2]}
+                   "ent_floor": a.ent_floor if a.ent else None, "pass_at": stages[cur["stage"]][2],
+                   # the score each deck also needs, in a stage with several decks
+                   **({"pass_each": a.deck_pass} if a.deck_pass and "|" in stages[cur["stage"]][3] else {})}
             if deck_learn:
                 row["deck_learn"] = deck_learn      # the learning numbers above, by deck (ppo_update)
             t_prev = t2

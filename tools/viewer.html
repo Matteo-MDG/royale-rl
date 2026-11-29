@@ -728,7 +728,8 @@ const METRICS = [
     {key: "exam15", optional: true, exam: "heuristic", decks: "mirror:Hog 2.6 Cycle|", starts: "1.5", until: "1.5", label: "Exam vs heuristic, 4 mirrors", fmt: v => pct(v), desc:
       "Stage 1.5's score: each saved AI plays the same 200 battles against the rule-based bot, both sides with the " +
       "same deck, one of 4 archetypes per battle (Hog 2.6 Cycle, Classic Log Bait, Golem Beatdown, X-Bow 3.0). " +
-      "With equal decks the score measures play, not which deck is stronger. Passes at 90%."},
+      "With equal decks the score measures play, not which deck is stronger. Passes at 90% overall with at least " +
+      "80% for each deck (pick a deck above to see its own score and that mark)."},
     {key: "exam2", exam: "heuristic", decks: "archetypes", starts: "2", label: "Exam vs heuristic, 4 decks", fmt: v => pct(v), desc:
       "Stage 2's score: each saved AI plays the same 200 battles against the rule-based bot, each side with one " +
       "of 4 archetypes (Hog 2.6 Cycle, Classic Log Bait, Golem Beatdown, X-Bow 3.0), so it has to play and " +
@@ -1255,6 +1256,10 @@ async function pollStats() {
             (lx && lx[0].games ? ` (about ${Math.round(lx[0].games / Object.keys(lx[0].by_matchup).length)} of the ${lx[0].games} battles)` : "") +
             `, so each point is rougher than the all-decks score. One point per exam.`;
           if (!dx.length) wait = "no exam yet";
+          // its own mark: what each deck needs (if the stage has one), else the overall one
+          // (80% for a several-deck stage until training logs its own: --deck-pass)
+          const each = (last && last.pass_each) || (/\||archetypes/.test(m.decks || "") ? 0.8 : null);
+          if (each) { goal = each; lineName = "Each deck needs"; }
           split = true;
         }
         const nx = nextResult(m);
@@ -1309,6 +1314,7 @@ async function pollStats() {
         note = ` Showing ${deck} only: the average over its own moves in each update` +
           (lastN ? ` (${lastN[deck].n.toLocaleString()} in the newest)` : "") + `, then over the last ${n} updates${mins(n)}.` +
           (m.key === "ent_choice" ? " The floor acts on all decks' moves together, so one deck can sit below it while the average is above." : "");
+        if (m.key === "ent_choice") goal = undefined;     // (the floor is on all decks' moves together: drawn there only)
         if (!s.ys.length) wait = "from the next update";
         else if (s.ys.length === 1 && perUpdate) wait = `next ~${clock(d.now + perUpdate)}`;
         split = true;

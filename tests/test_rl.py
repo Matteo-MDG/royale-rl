@@ -425,6 +425,15 @@ class Encoding(unittest.TestCase):
         self.assertEqual((got["Lightning"]["started"], got["Lightning"]["ended"]), (1, 1))
         self.assertNotIn("Zap", got)
 
+    def test_deck_scores(self):
+        """A deck's exam score for the per-deck pass mark: its matchups averaged."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        got = train_selfplay.deck_scores({"Hog vs Hog": 0.9, "Golem vs Golem": 0.5, "Golem vs Hog": 0.7})
+        self.assertEqual(got["Hog"], 0.9)
+        self.assertAlmostEqual(got["Golem"], 0.6)
+        self.assertEqual(train_selfplay.deck_scores(None), {})
+
     def test_card_counts(self):
         """Each battle counts how often each card of its deck was played, 0 for one never played."""
         sys.path.insert(0, str(ROOT / "examples"))
