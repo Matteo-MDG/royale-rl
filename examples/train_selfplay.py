@@ -106,6 +106,28 @@ def deck_scores(by_matchup) -> dict:
     return {d: sum(v) / len(v) for d, v in out.items()}
 
 
+def add_end(to: dict, e: dict) -> None:
+    """Adds one finished battle's ending (e["end"], TwoPlayerEnv.end_summary) to a deck's logged
+    sums, to["ends"][won / lost / draw]: battles (n), how each ended (king / regulation / overtime
+    / tiebreak), seconds, crowns taken and given up, elixir it and the opponent let run over. Only
+    battles against the stage's bot: against itself or a snapshot both sides are the AI."""
+    en = e.get("end")
+    if not en or e.get("opp") in ("self", "snapshot"):
+        return
+    res = to.setdefault("ends", {}).setdefault("draw" if e["draw"] else "won" if e["won"] else "lost", {})
+    for k, v in (("n", 1), (en["how"], 1), ("secs", e["ticks"] * 0.05), ("crowns", en["crowns"][0]),
+                 ("crowns_opp", en["crowns"][1]), ("leak", en["leak"][0]), ("leak_opp", en["leak"][1])):
+        res[k] = round(res.get(k, 0) + v, 2)
+    # its own towers that fell, and its state each time (TwoPlayerEnv.falls_summary): fall_n, ...
+    for k, v in (en.get("falls") or {}).items():
+        res["fall_" + k] = round(res.get("fall_" + k, 0) + v, 2)
+    # elixir held on average (per battle, summed: the viewer divides by n), and plays: all / with
+    # no enemy on its half, its own and the bot's
+    if "held" in en:
+        for k, v in zip(("held", "held_opp", "plays", "calm", "plays_opp", "calm_opp"), en["held"] + en["plays"]):
+            res[k] = round(res.get(k, 0) + v, 2)
+
+
 def _card_counts(deck_cards, played) -> dict:
     """{card: times played} over a deck's cards (0 for one never played), from (tick, card, cost)."""
     out = {c: 0 for c in deck_cards}
@@ -298,6 +320,9 @@ def _rollout(args):
                                      "big_saves": s["env"].save_summary(me),
                                      # its spells (what they reached) and the opponent's X-Bows (how long they stood)
                                      "spells": s["env"].spell_summary(me), "enemy_xbows": s["env"].xbow_summary(me),
+                                     # how it ended (King Tower / crown lead at 3:00 / overtime / tiebreak),
+                                     # the crowns, and the elixir each side let run over at a full bar
+                                     "end": s["env"].end_summary(me),
                                      "refused": len(b.refused)})
                 s.pop("carry", None)
                 if "writer" in s:
@@ -1535,6 +1560,7 @@ def main(argv=None):
                         ex = e.get("enemy_xbows")
                         if ex and ex[0]:
                             b["enemy_xbows"] = [x + y for x, y in zip(b.get("enemy_xbows", [0, 0.0, 0]), ex)]
+                        add_end(b, e)
                         bs = b.setdefault("big_saves", {})
                         for c, counts in (e.get("big_saves") or {}).items():
                             to = bs.setdefault(c, {})

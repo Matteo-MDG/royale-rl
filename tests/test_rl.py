@@ -868,6 +868,75 @@ class WithBackend(unittest.TestCase):
         self.assertEqual(b.refused, [])
         env.close()
 
+    def test_end_summary(self):
+        """How a battle ended, and the elixir run over at a full bar: none before the bar is full,
+        then exactly the refill past 10 for a player who never plays; a whole battle between bots
+        ends one of the four ways with the winner ahead on crowns (or a tiebreak), and its sums
+        go to the deck's log only for battles against the bot."""
+        from examples.train_selfplay import add_end
+        from rl.agents import HeuristicAgent
+        from rl.env import TwoPlayerEnv, refill
+        env = TwoPlayerEnv(seed=3)
+        obs, info = env.reset(seed=3)
+        b = env.battle
+        t0, start = env._elx0
+        while b.tick < 150:
+            obs, _, _, info = env.step([WAIT, WAIT])
+        self.assertEqual(env.end_summary(0)["leak"], [0.0, 0.0])
+        while b.tick < 700:
+            obs, _, _, info = env.step([WAIT, WAIT])
+        over = start[0] + refill(t0, b.tick) - 10
+        self.assertGreater(over, 5)
+        self.assertAlmostEqual(env.end_summary(0)["leak"][0], over, delta=0.02)
+        obs, info = env.reset(seed=12)
+        b, bots, done = env.battle, (HeuristicAgent(seed=12), HeuristicAgent(seed=13)), False
+        while not done:
+            m = env.action_masks()
+            obs, _, done, info = env.step([bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else WAIT for t in (0, 1)])
+        w, end = b.winner(), env.end_summary(0)
+        self.assertIn(end["how"], ("king", "regulation", "overtime", "tiebreak"))
+        self.assertEqual(end["crowns"], list(b.crowns()))
+        self.assertEqual(env.end_summary(1)["crowns"], list(b.crowns())[::-1])
+        if end["how"] != "tiebreak":
+            self.assertGreater(b.crowns()[w], b.crowns()[1 - w])
+        self.assertEqual(end["how"] == "king", 3 in b.crowns())
+        self.assertLess(max(end["leak"]), 3)            # the bot plays whenever it can
+        e = {"end": end, "opp": "heuristic", "won": w == 0, "draw": False, "ticks": b.tick}
+        to = {}
+        add_end(to, e)
+        add_end(to, e)
+        add_end(to, dict(e, opp="self"))
+        res = to["ends"]["won" if w == 0 else "lost"]
+        self.assertEqual((res["n"], res[end["how"]], res["crowns"]), (2, 2, 2 * end["crowns"][0]))
+        # each tower that fell, once, under its owner: as many as the crowns the other side took
+        for t in (0, 1):
+            self.assertEqual(env.end_summary(t)["falls"]["n"], b.crowns()[1 - t])
+        self.assertEqual(res["fall_n"], 2 * end["falls"]["n"])
+        # plays counted (all, and with no enemy on its half) and the elixir held, for both sides
+        own, calm, opp, calm_opp = end["plays"]
+        self.assertTrue(0 < calm < own <= len(b.played[0]) + 1 and 0 < calm_opp < opp <= len(b.played[1]) + 1)
+        self.assertTrue(all(0 < h < 10 for h in end["held"]))
+        self.assertEqual((res["plays"], res["calm"]), (2 * own, 2 * calm))
+        # a player that saves up whenever it may: its towers fall while it is saving
+        import numpy as np
+        from rl.env import PLAY_BASE, SAVE_BANK, SAVE_BASE
+        obs, info = env.reset(seed=5)
+        b, bot, done = env.battle, HeuristicAgent(seed=5), False
+        while not done:
+            m = env.action_masks()
+            a1 = WAIT
+            if info[1]["acting"]:
+                saves = [i for i in range(SAVE_BASE, SAVE_BANK + 1) if m[1][i]]
+                plays = np.flatnonzero(m[1][PLAY_BASE:])
+                a1 = saves[0] if saves else PLAY_BASE + int(plays[len(plays) // 2]) if len(plays) else WAIT
+            obs, _, done, info = env.step([bot(obs[0], m[0], info[0]) if info[0]["acting"] else WAIT, a1])
+        f = env.end_summary(1)["falls"]
+        self.assertEqual(f["n"], b.crowns()[0])
+        self.assertGreater(f["n"], 0)
+        self.assertGreater(f["saving"], 0)
+        self.assertEqual(f["low"], sum(x["free"] <= 2 for x in env.tower_falls[1]))
+        env.close()
+
     def test_opponent_view(self):
         """Counting from the plays alone matches the opponent's real elixir and cycle."""
         self._count(HOG)

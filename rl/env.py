@@ -569,6 +569,101 @@ class _Base:
         self.save_to = [None, None]            # elixir a player is saving up to (a save action), else None
         self.save_tier = [0, 0]                # ...and how threats wake it (SAVE_TIERS: 0 the wide list)
         self.views = [OpponentView(t, self.battle, self.cards) for t in (0, 1)]
+        # measured only (see end_summary): each bar at the start, whether overtime was reached, and
+        # how and when the battle was decided
+        self._elx0 = (self.battle.tick, [p.elixir for p in self.battle.players])
+        self._overtime = False
+        self._end = None
+        # measured only (see _track_falls): per player, its towers that fell and its state then
+        self._fallen = set()
+        self.tower_falls = [[], []]
+        # measured only: plays (all, and with no enemy on the player's half: _count_play) and the
+        # elixir each player held, summed over ticks (_track_end), until the battle is decided
+        self.play_count, self.calm_plays = [0, 0], [0, 0]
+        self._held = [0.0, 0.0]
+        self._held_tick = self.battle.tick
+
+    def _end_now(self) -> tuple:
+        """(how the battle stands decided, tick, each bar, the elixir each side's plays cost so far)."""
+        b = self.battle
+        king = any(b.towers[3 * k].hp <= 0 for k in (0, 1) if len(b.towers) > 3 * k)
+        how = ("king" if king else "tiebreak" if b.tick > OVERTIME_END_TICK
+               else "overtime" if self._overtime else "regulation")
+        return (how, b.tick, [p.elixir for p in b.players], [sum(c or 0 for _, _, c in b.played[t]) for t in (0, 1)])
+
+    def _track_end(self):
+        """Measured only: keeps how the battle was decided and each bar at that moment (what a bar
+        gains while the battle winds down can't be spent, so it isn't counted as wasted). A battle
+        decided on the first look after the 3:00 was decided by them (a crown lead)."""
+        b = self.battle
+        if self._end is None and not b.crashed:
+            self._track_falls()
+            # the elixir held since the last look, taken at its level now (it only rises between
+            # decisions, so this reads a little high within one wait)
+            dt = b.tick - self._held_tick
+            if dt > 0 and b.tick >= b.FIRST_PLAY_TICK:
+                for t in (0, 1):
+                    self._held[t] += b.free_elixir(t) * dt
+            self._held_tick = b.tick
+        if self._end is None and not b.crashed and (b.over or self.enc.decided(b)):
+            self._end = self._end_now()
+        self._overtime = self._overtime or b.tick > REGULATION_TICKS
+
+    FALL_SPENT_TICKS = 200                 # (10 s: "what it had spent just before" a tower fell)
+
+    def _track_falls(self):
+        """Measured only: for each tower that fell since the last look (before the battle was
+        decided), its owner's state at that moment: the elixir it had free to spend, the
+        opponent's, what its own plays cost in the 10 s before, and whether it was saving up then
+        (for a card: which, and its SAVE_TIERS tier; or to BANK). The look comes after each
+        advance, so a fall is seen up to one wait late (a wait is at most a few seconds; tower
+        damage wakes most save-ups much earlier)."""
+        b = self.battle
+        for i, tw in enumerate(b.towers):
+            if i in self._fallen or tw.hp > 0:
+                continue
+            self._fallen.add(i)
+            t = tw.team
+            if t not in (0, 1):
+                continue
+            tr = self.save_track[t]
+            save = None if self.save_to[t] is None else (tr["card"] if tr else "bank" if self.save_to[t] == BANK else "card")
+            self.tower_falls[t].append({
+                "tick": b.tick, "king": i == 3 * t,
+                "free": round(b.free_elixir(t), 2), "free_opp": round(b.free_elixir(1 - t), 2),
+                "spent10": sum(c or 0 for tk, _, c in b.played[t] if b.tick - tk <= self.FALL_SPENT_TICKS),
+                "save": save, "tier": self.save_tier[t] if save is not None else None})
+
+    def falls_summary(self, team) -> dict:
+        """Sums over `team`'s towers that fell this battle (see _track_falls): n, free (elixir it
+        had), free_opp (the opponent's), spent10, low (2 elixir or less), saving (any save-up),
+        saving_win (for a tier-1 card: a win condition)."""
+        fs = self.tower_falls[team]
+        return {"n": len(fs), "free": round(sum(f["free"] for f in fs), 2),
+                "free_opp": round(sum(f["free_opp"] for f in fs), 2), "spent10": sum(f["spent10"] for f in fs),
+                "low": sum(f["free"] <= 2 for f in fs), "saving": sum(f["save"] is not None for f in fs),
+                "saving_win": sum(f["tier"] == 1 for f in fs)}
+
+    def end_summary(self, team) -> dict:
+        """How this battle ended, for `team` (measured only): "how" ("king": a King Tower fell,
+        "regulation": a crown lead when the 3:00 were up, "overtime": a tower taken in overtime,
+        "tiebreak": overtime ran out), "crowns" [own, enemy] and "leak" [own, enemy]: the elixir
+        each bar would have gained while it stood full, up to the moment the battle was decided
+        (what it started with + the refill - what its plays cost - what it held then; elixir from
+        Elixir Collectors and the like is not counted, so with those it reads low)."""
+        b = self.battle
+        how, t1, held, spent = self._end or self._end_now()
+        t0, start = self._elx0
+        leak = [round(max(0.0, start[t] + refill(t0, t1) - spent[t] - held[t]), 2) for t in (0, 1)]
+        c = b.crowns()
+        span = max(1, t1 - max(t0, b.FIRST_PLAY_TICK))
+        avg = [round(self._held[t] / span, 2) for t in (0, 1)]
+        return {"how": how, "crowns": [c[team], c[1 - team]], "leak": [leak[team], leak[1 - team]],
+                "falls": self.falls_summary(team),
+                # the elixir it held on average (free to spend), own and the opponent's, and its plays:
+                # [all, with no enemy on its half], own then the opponent's
+                "held": [avg[team], avg[1 - team]],
+                "plays": [self.play_count[team], self.calm_plays[team], self.play_count[1 - team], self.calm_plays[1 - team]]}
 
     def _obs(self, team):
         return self.enc.observe(self.battle, team, self.views[team])
@@ -600,9 +695,21 @@ class _Base:
                 self.save_tier[team] = SAVE_TIERS.get(self._slot_card(team, d[1]), 0)
         elif d != ("ability",):
             slot, x, y = d
+            self._count_play(team)
             self._play_now(team, slot, x, y)
             wait = 1                           # free to follow up (or wait) on the next tick
         self.busy[team] = b.tick + max(1, wait)
+
+    def _count_play(self, team):
+        """Measured only: counts the player's plays before the battle is decided, and those made
+        with no enemy troop or building on its half ("calm": nothing to answer, so the elixir goes
+        to an attack or to a card placed ahead of time)."""
+        if self._end is not None:
+            return
+        b, view = self.battle, self.enc.view_y
+        self.play_count[team] += 1
+        if not any(u.team != team and not u.tower and view(team, u.y) < ARENA_H // 2 for u in b.units):
+            self.calm_plays[team] += 1
 
     BIG_SAVE_COST = 5                      # the save-ups measured: for cards costing this much or more
 
@@ -984,6 +1091,7 @@ class _Base:
             before = {u.id: (u.team, u.name, u.target, u.hp) for u in b.units}
         ticks = self._advance(ticks)
         self._track_xbows()
+        self._track_end()
         (f0, c0), (f1, c1) = self._last, self._score()
         self._last = (f1, c1)
         big = self._big_damage(before) if measure else [0.0, 0.0]          # (measure_big: logged, not rewarded)
