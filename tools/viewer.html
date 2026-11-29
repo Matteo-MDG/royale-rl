@@ -311,9 +311,12 @@ const UNDERGROUND = 6;          // a unit's state while it digs (Miner, Goblin D
 function draw(F, N, frac, Pv, fi = 0) {
   board();
   if (!F) return;
-  // positions eased between this tick and the next
+  // positions eased between this frame and the next. Frames are recorded at decisions, so they
+  // can be many ticks apart: `now` is the game time (ticks, fractional) the picture shows
   const nextPos = new Map();
   if (N && frac > 0) for (const u of N.units) nextPos.set(u[0], u);
+  // (units are eased even while landing: they get pushed apart, knocked back or pulled then too)
+  const now = F.tick + (N ? frac * (N.tick - F.tick) : 0);
   const pos = u => {
     const n = nextPos.get(u[0]);
     return n ? [u[3] + (n[3] - u[3]) * frac, u[4] + (n[4] - u[4]) * frac] : [u[3], u[4]];
@@ -429,7 +432,7 @@ function draw(F, N, frac, Pv, fi = 0) {
     if (state === 4 && SIZE.deploy && SIZE.deploy[name]) {
       // still landing: a clock that empties as its deploy time runs out
       const f0 = firstFrame("d" + id, fi, f => f.units.some(v => v[0] === id && v[10] === 4));
-      const left = 1 - (F.tick + frac - P.frames[f0].tick) * 50 / SIZE.deploy[name];
+      const left = 1 - (now - P.frames[f0].tick) * 50 / SIZE.deploy[name];
       timePie(X, Y, Math.max(5, half * 0.6), left, "rgba(255,255,255,.85)");
     }
     if (mhp > 0) {
@@ -1239,7 +1242,9 @@ async function pollStats() {
         const snapOf = e => +((String(e.player).match(/snap_0*(\d+)/) || [])[1] || 0);
         const mine = d.exam.filter(e => typeof e.score === "number" && examOf(m, e.opponent, e.decks));
         const ex = [...mine].sort((a, b) => snapOf(a) - snapOf(b));
-        const e = mine.slice(-1)[0];                                                  // the newest scored
+        // the newest snapshot's exam (not the last one run: with nothing new to score the exam
+        // fills in older snapshots, which would otherwise show an old score here)
+        const e = ex[ex.length - 1];
         v = e ? e.score : null;
         // the score its stage needs: the run's own (logged) while it is the current stage
         goal = (STAGE_EXAM[stage] === m.key && last && last.pass_at) || (m.key === "exam2" ? 0.9 : 0.95);

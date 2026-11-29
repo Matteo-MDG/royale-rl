@@ -160,14 +160,17 @@ workers and iterations (`--help`). Each environment keeps one backend process.
   Golem 0.5, Lightning 0.3 in stage 2): its first random tries wasted elixir, so it stopped trying.
   Logged as `cards_low` (cards below the floor). The entropy floor can't catch this: the overall
   spread stays healthy while one card is dropped.
-* **Save floor** (`--save-floor 0.02 --save-coef 0.01`, on by default): on decisions where a card
+* **Save floor** (`--save-floor 0.02 --save-coef 0.01`; off by default since run3 update ~4510, when
+  it hadn't acted in 150 updates): on decisions where a card
   in hand can't be played yet and a save-up is offered, the AI keeps at least a 2% chance of saving
   up (averaged over a minibatch, pushed in log terms); above that wins alone decide. The card floor
   never counted a Golem (only playable cards count, and an AI spending at ~3 elixir never has 8),
   and the save-ups died out on their own (14 -> 4 a battle in ~110 updates: saving wasn't yet
   followed by a good play). Logged as `save_on` (share of minibatches it pushed in).
-* **Big-card floors** (`--big-save-floor 0.05 --big-play-floor 0.10 --big-floor-coef 0.01`, on by
-  default; big = `--big-card-cost` 5+ elixir): for each big card in hand, averaged over a
+* **Big-card floors** (`--big-save-floor 0.05 --big-play-floor 0.10 --big-floor-coef 0.01`; off by
+  default since run3 update ~4510: Golem was played ~40% and X-Bow ~75% of the time once affordable,
+  far above the floors, which by then mostly pushed situational spells like Rocket; big =
+  `--big-card-cost` 5+ elixir): for each big card in hand, averaged over a
   minibatch: while it can't be paid for and saving up for it is offered, at least a 5% chance of
   "save up for this card"; while it can be played, at least a 10% chance of playing it. Pushed in
   log terms below the floors; above them wins alone decide. Logged as `big_save_low` /

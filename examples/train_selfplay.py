@@ -915,9 +915,10 @@ def main(argv=None):
                          "above it wins alone decide. Against cards the AI went off early and stopped trying "
                          "(run3: Fireball 0.1, Cannon 0.4, Golem 0.5 a battle). Off by default (0); 0.01 = 1%%")
     ap.add_argument("--card-coef", type=float, default=0.01, help="strength of the card floor's push")
-    ap.add_argument("--save-floor", type=float, default=0.02,
+    ap.add_argument("--save-floor", type=float, default=0.0,
                     help="the smallest chance of saving up on a decision where a card in hand can't be played "
-                         "yet (see save_term); below it pushed back up, above it wins alone decide. 0 = off")
+                         "yet (see save_term); below it pushed back up, above it wins alone decide. 0 = off (the "
+                         "default since run3 update ~4510: it hadn't acted in 150 updates)")
     ap.add_argument("--save-coef", type=float, default=0.01, help="strength of the save floor's push")
     ap.add_argument("--big-card-cost", type=int, default=5, help="what counts as a big card for the floors below")
     ap.add_argument("--big-save-floor", type=float, default=0.05,
@@ -925,7 +926,9 @@ def main(argv=None):
                          "(see big_floor_term). 0 = off")
     ap.add_argument("--big-play-floor", type=float, default=0.10,
                     help="while a big card in hand can be played, the smallest chance of playing it. 0 = off")
-    ap.add_argument("--big-floor-coef", type=float, default=0.01, help="strength of the big-card floors' push (0 = off)")
+    ap.add_argument("--big-floor-coef", type=float, default=0.0,
+                    help="strength of the big-card floors' push, e.g. 0.01 (0 = off: the default since run3 update "
+                         "~4510, when Golem and X-Bow were played far above the floors on their own)")
     ap.add_argument("--deck-pass", type=float, default=0.8,
                     help="in a stage with several decks, an exam passes only if each deck also scores at least this "
                          "(its battles' share of the exam); the overall pass mark stays the stage's. 0 = overall only")
