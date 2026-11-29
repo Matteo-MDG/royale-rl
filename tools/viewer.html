@@ -789,6 +789,16 @@ const METRICS = [
       "wake it: an enemy crossing onto its half or appearing there, damage to its towers, one of its units " +
       "dying. Not a card played on the far side or a card becoming affordable, so building up to a Golem is " +
       "one decision instead of dozens. (Until update ~1940: saves to 6, 8 or 10 that every event woke.)"},
+    {key: "big_plays", optional: true, label: "Big cards played per battle", avg: 20, fmt: v => v.toFixed(2), desc:
+      "How many cards costing 5+ elixir (Golem, X-Bow, Rocket, Lightning, Inferno Tower...) it played per battle. " +
+      "The big-card floors (from the violet line) push it to save up for one it can't afford yet and to play one once " +
+      "it can, at least now and then, so it finds out what they are good for; how often beyond that is up to wins."},
+    {key: "big_dmg", optional: true, label: "Big-card damage", avg: 20, fmt: v => pct(v), desc:
+      "Tower damage its 5+ elixir cards did per battle (units: Golem and its Golemites, X-Bow, Balloon...; " +
+      "spells: Rocket, Lightning...), as a " +
+      "share of the enemy's total tower HP. While the temporary big-card reward runs (the violet lines mark its " +
+      "start and end) it gets a bonus for this, fading to 0, to give it a reason to try its big cards; after " +
+      "that only wins count again. Rising means its big cards are actually hitting towers."},
     {key: "draws", label: "Draws", avg: 20, fmt: v => v.toFixed(1), desc:
       "Draws per update (both towers level at the end). Penalised (−0.5), so these should stay rare."},
     {key: "refused", label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:

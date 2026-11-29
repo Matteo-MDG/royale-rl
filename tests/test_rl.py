@@ -235,6 +235,43 @@ class Encoding(unittest.TestCase):
                 loss.backward()
                 self.assertLess(logits.grad[:, SAVE_BASE:PLAY_BASE].sum().item(), 0)    # pushed up
 
+    def test_big_floors(self):
+        """A big card (5+) that is never saved up for while unaffordable, or never played while
+        playable, is pushed up; cheap cards are left alone."""
+        import types
+        import torch
+        from rl.env import SAVE_BASE
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        B = 40
+        cost = torch.zeros(20, dtype=torch.long)
+        cost[5], cost[6] = 8, 2                                  # card 5: big, card 6: cheap
+        opts = types.SimpleNamespace(card_cost=cost, big_card_cost=5, big_save_floor=0.05, big_play_floor=0.10,
+                                     big_floor_coef=0.01)
+        hand = torch.tensor([[5, 6, 6, 6, 6]] * B)
+        for slot_playable in (False, True):
+            mask = torch.zeros(B, N_ACTIONS, dtype=torch.bool)
+            mask[:, :SAVE_BASE - 1] = True
+            if slot_playable:
+                mask[:, PLAY_BASE:PLAY_BASE + 4 * CELLS] = True          # every card playable
+            else:
+                mask[:, SAVE_BASE] = True                              # saving up for slot 0 offered
+                mask[:, PLAY_BASE + CELLS:PLAY_BASE + 4 * CELLS] = True  # slot 0 (the big card) can't be played
+            logits = torch.zeros(B, N_ACTIONS)
+            logits[:, SAVE_BASE] -= 12                                 # never saves up for it
+            logits[:, PLAY_BASE:PLAY_BASE + CELLS] -= 12               # never plays it
+            logits.requires_grad_(True)
+            probs = torch.softmax(logits.masked_fill(~mask, -1e9), -1)
+            loss, save_low, play_low = train_selfplay.big_floor_term(probs, hand, mask, opts)
+            loss.backward()
+            if slot_playable:
+                self.assertEqual((save_low, play_low), (0.0, 1.0))
+                self.assertLess(logits.grad[:, PLAY_BASE:PLAY_BASE + CELLS].sum().item(), 0)
+            else:
+                self.assertEqual((save_low, play_low), (1.0, 0.0))
+                self.assertLess(logits.grad[:, SAVE_BASE].sum().item(), 0)
+
     def test_keep_milestones(self):
         """A stage pass in a run's log copies that snapshot to runs/snapshots once, with an index line."""
         import json
@@ -364,6 +401,34 @@ class WithBackend(unittest.TestCase):
             if between:                                             # a card became affordable on the way
                 return
         self.skipTest("no seed with a Fireball in hand and a card costing between the drained elixir and 9")
+
+    def test_big_card_damage(self):
+        """Tower damage by a side's own 6+ elixir units (Golem, Golemites) is credited to it; a deck
+        without big cards gets none; with the reward off nothing is counted."""
+        import random
+        from rl.agents import HeuristicAgent
+        from rl.decks import DeckStage
+        from rl.env import RewardConfig, TwoPlayerEnv
+        decks = DeckStage.parse("vs:Golem Beatdown/Hog 2.6 Cycle", CARDS).sample(random.Random(1), 0)
+        for weight in (1.0, 0.0):
+            env = TwoPlayerEnv(CARDS, reward=RewardConfig(big_damage=weight), seed=3)
+            obs, info = env.reset(seed=1, decks=decks)
+            bots = (HeuristicAgent(seed=1), HeuristicAgent(seed=9))
+            total, done = [0.0, 0.0], False
+            while not done:
+                m = env.action_masks()
+                obs, _, done, info = env.step(tuple(ag(obs[t], m[t], info[t]) if info[t]["acting"] else 0
+                                                    for t, ag in enumerate(bots)))
+                total = [total[i] + env.last_big[i] for i in (0, 1)]
+            env.close()
+            self.assertEqual(env.big_units[1], set())                     # Hog 2.6: nothing costs 6+
+            self.assertEqual(total[1], 0.0)
+            if weight:
+                self.assertIn("Golemite", env.big_units[0])
+                self.assertGreater(total[0], 0.0)                         # its Golems hit towers
+                self.assertLessEqual(total[0], 1.0)
+            else:
+                self.assertEqual(total[0], 0.0)
 
     def test_save_ignores_far_plays(self):
         """While saving up, the opponent playing a card on its own half (a Log rolling there) does

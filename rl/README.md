@@ -166,6 +166,27 @@ workers and iterations (`--help`). Each environment keeps one backend process.
   never counted a Golem (only playable cards count, and an AI spending at ~3 elixir never has 8),
   and the save-ups died out on their own (14 -> 4 a battle in ~110 updates: saving wasn't yet
   followed by a good play). Logged as `save_on` (share of minibatches it pushed in).
+* **Big-card floors** (`--big-save-floor 0.05 --big-play-floor 0.10 --big-floor-coef 0.01`, on by
+  default; big = `--big-card-cost` 5+ elixir): for each big card in hand, averaged over a
+  minibatch: while it can't be paid for and saving up for it is offered, at least a 5% chance of
+  "save up for this card"; while it can be played, at least a 10% chance of playing it. Pushed in
+  log terms below the floors; above them wins alone decide. Logged as `big_save_low` /
+  `big_play_low` (big cards under each floor) and `big_plays` (5+ cards played per battle). Added
+  at run3 update ~2810: it had never played a Golem and rarely an X-Bow; the general save floor
+  mostly brought saves to 9, the card floor's 0.5% hardly ever tried an 8-elixir card once it could,
+  and the big-card damage reward had nothing to reward.
+* **Big-card damage reward** (`--big-damage W --big-from U --big-fade N`, off by default): a
+  temporary bonus for tower damage done by the learner's own cards costing 5+
+  (`RewardConfig.big_damage`): their units (Golem and its Golemites, X-Bow, Balloon, Three
+  Musketeers...: a damaged tower's loss is split evenly among the units attacking it, and the big
+  cards' share counts) and their spells (Rocket, Lightning...: damage no unit was dealing, within
+  4 s of a big spell leaving the hand), as a fraction of the enemy's total tower HP. The weight
+  starts at update U and fades linearly
+  to 0 over N updates; logged as `big_w` and `big_dmg`. It bends the wins-only reward for that
+  stretch, to give the AI a reason to try its big cards: run3 never played a Golem (even with 8
+  elixir and the Golem in hand it spent elsewhere). Not a general tower-damage bonus, which would
+  pay as much for chip damage with the cards it already plays. Measured, bot vs bot: Golem units
+  10-24% of the enemy's tower HP per battle, X-Bow 14-23%, Log Bait's Rocket ~1%.
 * **The win prediction knows the opponent's kind** (obs `opp_kind`, set by the trainer for the
   learner's side): only the value head reads it, never the policy, which still sees only what a
   player sees.

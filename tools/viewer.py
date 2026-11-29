@@ -291,6 +291,8 @@ class RunStats:
                    "save floor": d.get("save_floor", "off"),
                    "credit horizon": d.get("lam", 0.81),
                    "batch": d.get("steps_per_worker", 1024),
+                   "big reward": "on" if d.get("big_w", 0) > 0 else "off",
+                   "big floors": d.get("big_floors", "off"),
                    "battle mix": d.get("opponents", "stage:0.5,self:0.3,snapshot:0.2"),
                    # the kind of save-ups (to 6/8/10 before this was logged)
                    "save kind": d.get("save_kind", "fixed" if "saves" in d else None) if "plays" in d else self._set.get("save kind")}
@@ -309,6 +311,12 @@ class RunStats:
                     elif k == "save floor":
                         self.events.append({"it": d["it"], "what": "Save floor turned off" if v == "off" else
                                             f"Save floor turned on ({v:.0%})" if was == "off" else f"Save floor {was:.0%} → {v:.0%}"})
+                    elif k == "big floors":
+                        self.events.append({"it": d["it"], "what": "Big-card floors " +
+                                            ("off" if v == "off" else f"on ({v}: save up for / play 5+ elixir cards)")})
+                    elif k == "big reward":
+                        self.events.append({"it": d["it"], "what": "Big-card damage reward " +
+                                            (f"starts (weight {d.get('big_w')}, fading to 0)" if v == "on" else "ended")})
                     elif k == "batch":
                         self.events.append({"it": d["it"], "what": f"Batch {was} → {v} decision rounds per worker"})
                     elif k == "credit horizon":

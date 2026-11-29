@@ -141,6 +141,14 @@ class RewardConfig:
                                   # only the result counts, trading tower HP for a win is fine
     crown: float = 0.0            # bonus per crown taken (minus crowns lost)
     elixir_waste: float = 0.0     # penalty per second spent at full elixir
+    # x fraction of the enemy's total tower HP removed by the player's own cards costing big_cost
+    # or more: their units (Golem and its Golemites, X-Bow, Balloon, Three Musketeers...: a damaged
+    # tower's loss is split evenly among the units attacking it, and the big cards' units' share
+    # counts) and their spells (Rocket, Lightning...: damage no unit was dealing, within
+    # BIG_SPELL_TICKS of a big spell leaving the hand). Off by default; the trainer sets it per
+    # batch, fading to 0 (train_selfplay.py --big-damage)
+    big_damage: float = 0.0
+    big_cost: int = 5
 
 
 PLACEMENT_FILE = Path(__file__).resolve().parent / "placement.json"
@@ -535,6 +543,10 @@ class _Base:
         if decks is None:
             decks = (self.pool.sample(self.rng), self.pool.sample(self.rng))
         self.decks = decks
+        # the units of each side's big cards (see RewardConfig.big_damage): the card's own name,
+        # plus the units some leave behind or come as
+        self.big_units = [self._big_units(d) for d in decks]
+        self.last_big = [0.0, 0.0]
         # the battle takes each deck in cycle order (the first 4 are the starting hand); the
         # shuffle is part of setting the match up, as in the game
         order = [self.rng.sample(list(d.cards), len(d.cards)) for d in decks]
@@ -708,19 +720,86 @@ class _Base:
                 break
         return max(1, b.tick - t0)
 
+    # units a card leaves behind or comes as, under other names than the card's
+    BIG_EXTRA_UNITS = {"Golem": ("Golemite",), "ThreeMusketeers": ("Musketeer",)}
+    BIG_SPELL_TICKS = 80                  # a big spell's tower damage comes within 4 s of playing it
+
+    def _big_units(self, deck) -> set:
+        """The unit names of `deck`'s troop and building cards costing big_cost or more (its
+        spells are found by cost when they are played: see _big_damage)."""
+        out = set()
+        for c in getattr(deck, "cards", ()) or ():
+            try:
+                big = self.cards.cost(c) >= self.rcfg.big_cost and self.cards.kind(c) in ("troop", "building")
+            except (KeyError, TypeError):
+                continue
+            if big:
+                out.add(c)
+                out.update(self.BIG_EXTRA_UNITS.get(c, ()))
+        return out
+
+    def _big_damage(self, before) -> list[float]:
+        """For each side: the fraction of the enemy's total tower HP its big cards' units removed
+        since `before` ({id: (team, name, target, hp)} of every unit then)."""
+        b = self.battle
+        now = {u.id: u for u in b.units}
+        total = [sum(m for tw, m in zip(b.towers, b.tower_max) if tw.team == t) or 1 for t in (0, 1)]
+        out = [0.0, 0.0]
+        for tid, (team, _, _, hp) in before.items():
+            tw = now.get(tid)
+            if not (tid in self._tower_ids):
+                continue
+            lost = hp - (tw.hp if tw is not None else 0)
+            if lost <= 0:
+                continue
+            side = 1 - team                                          # who did it
+            # the units attacking it, before or after (a unit may have died doing it)
+            hitters = {i for i, v in before.items() if v[0] == side and v[2] == tid}
+            hitters |= {u.id for u in b.units if u.team == side and u.target == tid}
+            if not hitters:
+                # no unit was on it: a spell. Credited when one of the side's big spells left its
+                # hand in the last BIG_SPELL_TICKS
+                if self._big_spell_lately(side):
+                    out[side] += lost / total[team]
+                continue
+            names = [before[i][1] if i in before else now[i].name for i in hitters]
+            big = sum(1 for n in names if n in self.big_units[side])
+            out[side] += big / len(hitters) * lost / total[team]
+        return out
+
+    def _big_spell_lately(self, side) -> bool:
+        """Did one of `side`'s spells costing big_cost or more leave its hand in the last
+        BIG_SPELL_TICKS? (Its plays, newest last: only the recent end is looked at.)"""
+        b = self.battle
+        for tk, card, cost in reversed(b.played[side]):
+            if b.tick - tk > self.BIG_SPELL_TICKS:
+                return False
+            try:
+                if (cost or 0) >= self.rcfg.big_cost and self.cards.kind(card) == "spell":
+                    return True
+            except (KeyError, TypeError):
+                continue
+        return False
+
     def _advance_and_reward(self, ticks=None):
         """ticks (default: to the earliest next decision), then [reward of team 0, of team 1]."""
         b, rc = self.battle, self.rcfg
         if ticks is None:
             ticks = max(1, min(self.busy) - b.tick)
         full = [b.players[t].elixir >= 10 for t in (0, 1)]
+        if rc.big_damage:
+            self._tower_ids = {u.id for u in b.towers}
+            before = {u.id: (u.team, u.name, u.target, u.hp) for u in b.units}
         ticks = self._advance(ticks)
         (f0, c0), (f1, c1) = self._last, self._score()
         self._last = (f1, c1)
+        big = self._big_damage(before) if rc.big_damage else [0.0, 0.0]
+        self.last_big = big
         out = []
         for t in (0, 1):
             o = 1 - t
             r = rc.tower_damage * ((f0[o] - f1[o]) - (f0[t] - f1[t]))
+            r += rc.big_damage * big[t]
             r += rc.crown * ((c1[t] - c0[t]) - (c1[o] - c0[o]))
             if full[t]:
                 r -= rc.elixir_waste * ticks * TICK_MS / 1000
