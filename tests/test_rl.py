@@ -868,6 +868,53 @@ class WithBackend(unittest.TestCase):
         self.assertEqual(b.refused, [])
         env.close()
 
+    def test_matchup_targets(self):
+        """Stage 2's pass marks: a mirror needs the given mark, a favoured pairing more and its
+        reverse less (the same skill edge on both), each deck its pairings' average, overall the
+        pairings weighted as the fixed exam draws them; none for a mirror stage. Deck shares can be
+        measured from each deck's own mark."""
+        import math
+        from examples.train_selfplay import deck_weights, matchup_targets
+        from rl.cards import CardTable
+        from rl.decks import MATCHUP_ODDS
+        spec = "archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0"
+        marks, per_deck, overall = matchup_targets(spec, 0.85, 200, CardTable())
+        self.assertAlmostEqual(marks[("Golem Beatdown", "Golem Beatdown")], 0.85)
+        hog_golem, golem_hog = marks[("Hog 2.6 Cycle", "Golem Beatdown")], marks[("Golem Beatdown", "Hog 2.6 Cycle")]
+        self.assertGreater(hog_golem, 0.85)
+        self.assertLess(golem_hog, 0.85)
+        logit = lambda p: math.log(p / (1 - p))
+        # the same edge: in log-odds, each pairing's mark minus its equal-skill odds is the mirror's
+        for k, m in marks.items():
+            self.assertAlmostEqual(logit(m) - logit(MATCHUP_ODDS.get(k, 0.5)), logit(0.85), places=9)
+        self.assertAlmostEqual(per_deck["Golem Beatdown"], sum(marks[("Golem Beatdown", y)] for y in
+                               ("Hog 2.6 Cycle", "Classic Log Bait", "Golem Beatdown", "X-Bow 3.0")) / 4)
+        self.assertTrue(min(per_deck.values()) < overall < max(per_deck.values()))
+        self.assertIsNone(matchup_targets("mirror:Hog 2.6 Cycle|Golem Beatdown", 0.85, 200, CardTable()))
+        self.assertIsNone(matchup_targets(spec, 0, 200, CardTable()))
+        w = deck_weights([{d: per_deck[d] for d in per_deck} | {"Hog 2.6 Cycle": 0.4}], list(per_deck), per_deck, 0.1, 1.0)
+        self.assertEqual(max(w, key=w.get), "Hog 2.6 Cycle")
+        self.assertEqual(sorted(w.values())[:3], [0.1, 0.1, 0.1])     # the others are at their own marks
+
+    def test_deck_weights_go_to_the_learning_side(self):
+        """In a stage where each side draws its own deck, the training weights pick the learning
+        side's deck (either team); without weights the draw is as it always was (exam games keep
+        their decks)."""
+        import random
+        from rl.cards import CardTable
+        from rl.decks import DeckStage
+        spec = "archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0"
+        st = DeckStage.parse(spec, CardTable())
+        plain = [tuple(d.label for d in st.sample(random.Random(s), s % 2)) for s in range(40)]
+        st.weights = [0.0, 0.0, 1.0, 0.0]                  # only Golem for the learning side
+        for side in (0, 1):
+            for s in range(40):
+                decks = st.sample(random.Random(s), side)
+                self.assertEqual(decks[side].label, "Golem Beatdown")
+        st.weights = None
+        self.assertEqual(plain, [tuple(d.label for d in st.sample(random.Random(s), s % 2)) for s in range(40)])
+        self.assertTrue(any(a != b for a, b in plain))   # (each side its own deck)
+
     def test_end_summary(self):
         """How a battle ended, and the elixir run over at a full bar: none before the bar is full,
         then exactly the refill past 10 for a player who never plays; a whole battle between bots

@@ -42,6 +42,18 @@ ARCHETYPES = {
     "Hog EQ": ["Hog Rider", "Earthquake", "Valkyrie", "Musketeer", "Skeletons", "Ice Spirit", "The Log", "Fireball"],
 }
 
+# How often the first deck beats the second between players of equal skill, from community matchup
+# guides (2026-11-29: TrophyCoach on countering Hog cycle and X-Bow, GuildOrder's archetype chart,
+# StatsRoyale's X-Bow guide; opinions, not measured win rates). A pair not listed (and a mirror) is
+# even. Used for stage pass marks that allow for the matchup (train_selfplay --matchup-mirror).
+_ODDS = {("Hog 2.6 Cycle", "Golem Beatdown"): 0.62,       # Hog's cycle outpaces the slow Golem
+         ("Golem Beatdown", "X-Bow 3.0"): 0.60,           # "probably the hardest matchup" for X-Bow
+         ("Classic Log Bait", "Golem Beatdown"): 0.58,    # Inferno Tower; one chart says Golem can stall
+         ("Classic Log Bait", "Hog 2.6 Cycle"): 0.55,     # Log Bait wins on one chart, "complicated" on another
+         ("X-Bow 3.0", "Hog 2.6 Cycle"): 0.55,            # Hog struggles to break the X-Bow's defence
+         ("X-Bow 3.0", "Classic Log Bait"): 0.50}         # no source: taken as even
+MATCHUP_ODDS = {**_ODDS, **{(b, a): round(1 - p, 2) for (a, b), p in _ODDS.items()}}
+
 
 class DeckError(ValueError):
     pass
@@ -201,4 +213,10 @@ class DeckStage:
         if self.theirs:
             d1 = rng.choice(self.theirs)
             return (d0, d1) if side == 0 else (d1, d0)
-        return (d0, d0 if self.mirror else rng.choice(self.decks))
+        if self.mirror:
+            return (d0, d0)
+        d1 = rng.choice(self.decks)
+        # with weights (training's --deck-focus: how often the learning side plays each deck) the
+        # weighted draw is the learning side's; without, the order stays as it always was (the
+        # exam's fixed games keep their decks)
+        return (d1, d0) if self.weights and side == 1 else (d0, d1)

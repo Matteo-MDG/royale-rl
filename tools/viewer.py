@@ -251,7 +251,10 @@ class RunStats:
                   "opponents", "big_damage", "big_from", "big_fade", "big_save_floor", "big_play_floor",
                   "big_floor_coef", "xbow_floor", "xbow_coef"}
     # settings with a line in words when they change (none when they first appear: CHANGES has that)
-    _LABELS = {"deck_share_mark": lambda a, b: f"Deck shares measured from {a:.0%} → {b:.0%}" if b
+    _LABELS = {"matchup_mirror": lambda a, b: (f"Matchup pass marks: a mirror needs {a:.0%} → {b:.0%}" if b
+                                               else "Matchup pass marks off (90% overall, 80% each deck)"),
+               "deck_margin": lambda a, b: f"Each deck may be {a:.0%} → {b:.0%} under its own mark",
+               "deck_share_mark": lambda a, b: f"Deck shares measured from {a:.0%} → {b:.0%}" if b
                                                 else "Deck shares measured from the stage's pass mark",
                "save_floors": lambda a, b: f"Save floors {a or 'none'} \u2192 {b or 'none'}",
                "card_save_coef": lambda a, b: f"Card save floors' push {a} \u2192 {b}" if b else "Card save floors off",
@@ -264,7 +267,8 @@ class RunStats:
                "deck_min_share": lambda a, b: f"Each deck's smallest share of training battles {a:.0%} → {b:.0%}",
                "deck_exams": lambda a, b: f"Deck shares judged on the last {a} → {b} exams"}
     _NOT_TRAINING = {"name", "iterations", "watch", "smoke", "stall_timeout", "timing", "exam_workers", "exam_games",
-                     "device", "max_engines", "overlap", "tf32", "seed"}
+                     "device", "max_engines", "overlap", "tf32", "seed",
+                     "move_to"}       # (a stage moved to by hand: the stage's own line marks it)
 
     def _started(self, d: dict):
         """A training start (train_selfplay logs its settings and CHANGES): a line at its first

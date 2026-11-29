@@ -74,15 +74,47 @@ CHANGES = {
     "spell-aim": "Spell-aim floor: at least half of each spell's chance on tiles where it reaches an enemy unit or tower",
     "spell-aim-targets": "Spell-aim targets: enemy troops and buildings, and a tower only when low (1,000 HP or less)",
     "golem-save": "Golem save floor: at least a 6% chance to save up for a Golem in hand",
-    "deck-share-90": "Deck shares: by each deck's gap below the stage's 90% mark (was below 80%)",
+    "matchup-marks": "Stage 2 pass marks by matchup: a mirror needs 85%, each pairing its odds plus the same skill edge (overall ~85%)",
+    "deck-share-side":"Deck shares go to the AI's own deck when each side draws its own (stage 2); before, half went to the bot's",
+    "deck-share-90":"Deck shares: by each deck's gap below the stage's 90% mark (was below 80%)",
 }
 
 
-def deck_weights(exams: list, decks: list, mark: float, min_share: float, focus: float) -> dict | None:
+def matchup_targets(spec: str, mirror: float, games: int, cards) -> tuple | None:
+    """Pass marks that allow for the matchup, for a stage where each side draws its own deck
+    ("archetypes:..."; None for any other). Each pairing (AI's deck, bot's deck) gets the odds
+    between equal players (rl.decks.MATCHUP_ODDS, even when not listed) shifted by one fixed skill
+    edge in log-odds (as in Elo, skill and matchup add up there), sized so a mirror needs `mirror`.
+    -> ({(mine, theirs): mark}, {deck: its pairings' marks averaged, as the exam's per-deck score
+    averages its pairings}, the overall mark: the pairings' marks weighted by how often the fixed
+    exam of `games` battles draws each, as its score weights them)."""
+    if not mirror or not spec.startswith("archetypes:"):
+        return None
+    import random as _random
+    from collections import Counter
+    from rl.decks import MATCHUP_ODDS
+    from rl.exam import BASE_SEED
+    logit = lambda p: math.log(p / (1 - p))                   # noqa: E731
+    edge = logit(mirror)
+    labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
+    marks = {(x, y): 1 / (1 + math.exp(-(logit(MATCHUP_ODDS.get((x, y), 0.5)) + edge))) for x in labels for y in labels}
+    per_deck = {x: sum(marks[(x, y)] for y in labels) / len(labels) for x in labels}
+    stage = DeckStage.parse(spec, cards)
+    drawn = Counter()
+    for g in range(games):                                    # (the exam's own draw: rl/exam.py _game)
+        side = g % 2
+        d = stage.sample(_random.Random(BASE_SEED + g), side)
+        drawn[(d[side].label, d[1 - side].label)] += 1
+    overall = sum(marks[k] * n for k, n in drawn.items()) / max(1, sum(drawn.values()))
+    return marks, per_deck, overall
+
+
+def deck_weights(exams: list, decks: list, mark, min_share: float, focus: float) -> dict | None:
     """{deck: share of training battles} from recent exams' per-deck scores (`exams`: a list of
-    {deck: score}): each deck gets min_share, the rest goes to the decks below `mark`, by how far
-    below raised to `focus` (2: a deck twice as far gets four times as much). None (all alike)
-    when no exam has these decks or every deck is at the mark. Exams themselves stay even."""
+    {deck: score}): each deck gets min_share, the rest goes to the decks below `mark` (one for all,
+    or {deck: its own}), by how far below raised to `focus` (2: a deck twice as far gets four times
+    as much). None (all alike) when no exam has these decks or every deck is at the mark. Exams
+    themselves stay even."""
     avg = {}
     for d in decks:
         v = [e[d] for e in exams if d in e]
@@ -90,7 +122,7 @@ def deck_weights(exams: list, decks: list, mark: float, min_share: float, focus:
             avg[d] = sum(v) / len(v)
     if len(avg) < len(decks):
         return None
-    gap = {d: max(0.0, mark - avg[d]) ** focus for d in decks}
+    gap = {d: max(0.0, (mark[d] if isinstance(mark, dict) else mark) - avg[d]) ** focus for d in decks}
     total = sum(gap.values())
     if total <= 0:
         return None
@@ -1056,7 +1088,18 @@ def main(argv=None):
                          "~4510, when Golem and X-Bow were played far above the floors on their own)")
     ap.add_argument("--deck-pass", type=float, default=0.8,
                     help="in a stage with several decks, an exam passes only if each deck also scores at least this "
-                         "(its battles' share of the exam); the overall pass mark stays the stage's. 0 = overall only")
+                         "(its battles' share of the exam); the overall pass mark stays the stage's. 0 = overall only. "
+                         "(A stage where each side draws its own deck uses --matchup-mirror instead)")
+    ap.add_argument("--matchup-mirror", type=float, default=0.85,
+                    help="in a stage where each side draws its own deck (stage 2), pass marks that allow for the "
+                         "matchup (see matchup_targets): the mark for a mirror pairing; every pairing's mark is its "
+                         "odds between equal players shifted by the same skill edge (Golem vs Hog ~78%%, Hog vs "
+                         "Golem ~90%%), each deck needs its pairings' average less --deck-margin, the exam overall "
+                         "the average of all (~85%%). Also the marks the deck shares are measured from. 0 = off "
+                         "(the stage's own mark and --deck-pass)")
+    ap.add_argument("--deck-margin", type=float, default=0.08,
+                    help="with --matchup-mirror: how far under its own mark a deck may score in a passing exam "
+                         "(its ~50 battles of the 200 swing by about that much)")
     ap.add_argument("--save-floors", default="",      # run3 4928-5104: Golem:0.06; off once idle (8.7%, ~1 Golem/battle)
                     help="save floors for chosen cards, CARD:FLOOR,... (see card_save_term): the smallest chance of "
                          "saving up for that card when it is in hand and not affordable. '' = none")
@@ -1144,6 +1187,10 @@ def main(argv=None):
                          "trainer.pt). Stage 0.5: a random bot playing a random card on 20%% of its decisions, so there "
                          "are wins to learn from (measured: a new AI wins ~60%% against it, 95%% against the 5%% one "
                          "'random', 0%% against the heuristic); stage 1: the heuristic")
+    ap.add_argument("--move-to", default="",
+                    help="on resuming, move to this stage now (by name, e.g. 2) without passing the one the run is "
+                         "in; logged as a note. Saved in trainer.pt, so later restarts need not repeat it. (run3 "
+                         "2026-11-29: 1.5 -> 2 at ~82%% on the mirror exams; a stage 2 exam of snap_5800 scored 72%%)")
     ap.add_argument("--opponents", default="stage:0.7,self:0.2,snapshot:0.1",
                     help="league mix, kind:weight (stage = the current stage's opponent; self, snapshot, heuristic, random). "
                          "Was stage:0.5,self:0.3,snapshot:0.2 until run3 update ~1740: with 4 decks each got ~2 bot "
@@ -1270,6 +1317,12 @@ def main(argv=None):
         while stages[cur["stage"]][0] in passed and cur["stage"] + 1 < len(stages):
             moved_on = stages[cur["stage"]][0]
             cur = {"stage": cur["stage"] + 1, "since": start}
+        if a.move_to:
+            if a.move_to not in names:
+                raise SystemExit(f"--move-to {a.move_to}: no such stage (stages: {', '.join(names)})")
+            if names[cur["stage"]] != a.move_to:
+                moved_on = ("by hand", names[cur["stage"]])
+                cur = {"stage": names.index(a.move_to), "since": start}
     league = sorted(str(p) for p in run.glob("snap_*.pt"))[-20:]      # as while running: the last 20
 
     def mix_for(k):
@@ -1341,7 +1394,9 @@ def main(argv=None):
 
     if moved_on is not None:
         nxt = stages[cur["stage"]]
-        why = (f"the stage list changed (the run was in stage {moved_on[1]})" if isinstance(moved_on, tuple)
+        why = (f"moved on by hand from stage {moved_on[1]} (not passed)" if isinstance(moved_on, tuple)
+               and moved_on[0] == "by hand"
+               else f"the stage list changed (the run was in stage {moved_on[1]})" if isinstance(moved_on, tuple)
                else f"stage {moved_on} was passed before this stage was added")
         note(f"{why}; stage {nxt[0]} begins: against the {nxt[1]} bot until an exam reaches {nxt[2]:.0%}, "
              f"decks {nxt[3]}", stage=nxt[0], at_update=start)
@@ -1354,12 +1409,18 @@ def main(argv=None):
         while exam_results:
             res = exam_results.pop(0)
             name, opp, need, decks = stages[cur["stage"]]
+            tg = targets_now()
+            if tg:
+                need = tg[2]                          # (the matchup marks: see --matchup-mirror)
             m = re.search(r"snap_0*(\d+)", str(res["player"]))
             if (res["opponent"] != opp or res.get("decks", decks) != decks or not m
                     or int(m.group(1)) - 1 < cur["since"] or res["score"] < need):
                 continue
             weakest = deck_scores(res.get("by_matchup"))
-            if a.deck_pass and len(weakest) > 1 and min(weakest.values()) < a.deck_pass:
+            if tg:
+                if any(weakest.get(d, 0.0) < t - a.deck_margin for d, t in tg[1].items()):
+                    continue
+            elif a.deck_pass and len(weakest) > 1 and min(weakest.values()) < a.deck_pass:
                 continue
             if cur["stage"] + 1 < len(stages):
                 cur["stage"] += 1
@@ -1418,6 +1479,24 @@ def main(argv=None):
 
     weights_cache = {"size": -1, "spec": None, "w": None}
 
+    def even_shares():
+        """Each deck's share while none is weighted (no exam in this stage yet), for a stage with
+        several decks and --deck-focus on; else None."""
+        spec = decks_now()
+        if not a.deck_focus or "|" not in spec:
+            return None
+        labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
+        return {d: round(1 / len(labels), 3) for d in labels}
+
+    targets_cache: dict = {}
+
+    def targets_now():
+        """The current stage's matchup pass marks (matchup_targets), or None."""
+        spec = decks_now()
+        if spec not in targets_cache:
+            targets_cache[spec] = matchup_targets(spec, a.matchup_mirror, a.exam_games, CardTable())
+        return targets_cache[spec]
+
     def weights_now():
         """How often each of the current stage's decks is drawn in training battles (--deck-focus):
         from its recent exams, the further below --deck-pass a deck is, the more it plays. None
@@ -1440,8 +1519,9 @@ def main(argv=None):
                 rows.append((int(m.group(1)), e["by_matchup"]))
         rows.sort()
         labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
+        tg = targets_now()
         w = deck_weights([deck_scores(b) for _, b in rows[-a.deck_exams:]], labels,
-                         a.deck_share_mark or stages[cur["stage"]][2], a.deck_min_share, a.deck_focus)
+                         a.deck_share_mark or (tg[1] if tg else stages[cur["stage"]][2]), a.deck_min_share, a.deck_focus)
         weights_cache.update(size=size, spec=spec, w=w)
         return w
 
@@ -1498,11 +1578,16 @@ def main(argv=None):
                    "stage": stages[cur["stage"]][0],
                    # the settings the viewer draws: the entropy floor (None: no floor) and the
                    # exam score this stage needs to pass
-                   "ent_floor": a.ent_floor if a.ent else None, "pass_at": stages[cur["stage"]][2],
-                   # the score each deck also needs, in a stage with several decks
-                   **({"pass_each": a.deck_pass} if a.deck_pass and "|" in stages[cur["stage"]][3] else {}),
+                   "ent_floor": a.ent_floor if a.ent else None,
+                   "pass_at": round(targets_now()[2], 4) if targets_now() else stages[cur["stage"]][2],
+                   # the score each deck also needs, in a stage with several decks (with matchup
+                   # marks: {deck: its own}, and each deck's own mark before the margin)
+                   **({"pass_each": {d: round(t - a.deck_margin, 4) for d, t in targets_now()[1].items()},
+                       "deck_marks": {d: round(t, 4) for d, t in targets_now()[1].items()}} if targets_now()
+                      else {"pass_each": a.deck_pass} if a.deck_pass and "|" in stages[cur["stage"]][3] else {}),
                    # how often each deck was drawn for training battles (--deck-focus)
-                   **({"deck_weights": weights_now()} if weights_now() else {})}
+                   # (even until the stage's first exam: logged too, so the viewer shows them)
+                   **({"deck_weights": weights_now() or even_shares()} if weights_now() or even_shares() else {})}
             if deck_learn:
                 row["deck_learn"] = deck_learn      # the learning numbers above, by deck (ppo_update)
             t_prev = t2
