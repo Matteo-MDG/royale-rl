@@ -562,6 +562,7 @@ class _Base:
         self._last = self._score()
         self.busy = [self.battle.tick, self.battle.tick]     # each player's next decision tick
         self.save_to = [None, None]            # elixir a player is saving up to (a save action), else None
+        self.save_tier = [0, 0]                # ...and how threats wake it (SAVE_TIERS: 0 the wide list)
         self.views = [OpponentView(t, self.battle, self.cards) for t in (0, 1)]
 
     def _obs(self, team):
@@ -581,12 +582,15 @@ class _Base:
         self._track_save(team, d)
         wait = WAITS[WAIT]                     # (the ability, not used yet: as the usual wait)
         self.save_to[team] = None
+        self.save_tier[team] = 0
         if d[0] == "wait":
             wait = d[1]                        # decide again in that many ticks (or at an event)
         elif d[0] == "save":
             # until that much is free to spend (the wake below), or a threat
             target = BANK if d[1] is None else self.enc.save_cost(b, team, d[1])
             self.save_to[team], wait = (target, SAVE_LONG) if target else (None, WAITS[WAIT])
+            if target and d[1] is not None:
+                self.save_tier[team] = SAVE_TIERS.get(self._slot_card(team, d[1]), 0)
         elif d != ("ability",):
             slot, x, y = d
             self._play_now(team, slot, x, y)
@@ -657,19 +661,37 @@ class _Base:
 
     def _snapshot(self):
         b = self.battle
-        return ({u.id: (u.team, u.hp, u.y, u.tower, u.state) for u in b.units}, [b.players[t].elixir for t in (0, 1)],
+        return ({u.id: (u.team, u.hp, u.y, u.tower, u.state, u.x) for u in b.units}, [b.players[t].elixir for t in (0, 1)],
                 [len(b.played[t]) for t in (0, 1)], [b.free_elixir(t) for t in (0, 1)])
+
+    TOWER_REACH = 7500                     # a princess tower's range (7.5 tiles): an enemy this close threatens it
+
+    @classmethod
+    def near_my_towers(cls, units, team, x, y) -> bool:
+        """Is (x, y) within TOWER_REACH of one of `team`'s towers still standing? units: the
+        battle's units (towers with hp > 0 among them)."""
+        return any(u.tower and u.team == team and u.hp > 0 and (u.x - x) ** 2 + (u.y - y) ** 2 <= cls.TOWER_REACH ** 2
+                   for u in units)
 
     def _woken(self, team, before) -> bool:
         """Did something happen since `before` that a waiting player may want to answer? (The
         backend checks the same list every tick: tools/parity/host/scen.c woke.)
 
-        A player saving up (save_to) only answers threats: reaching what it saves for, an enemy
-        crossing onto its half or appearing / coming up there, damage to one of its towers, one of
-        its units dying. A normal wait also ends for a card played on either side, any new enemy
-        unit, a spell of theirs arriving, a card becoming affordable, 9 elixir (FULL_WAKE: a play
-        takes its elixir only when it lands ~1 s later, so waking at 10 wastes what the bar gains
-        meanwhile) and the first tick plays are taken."""
+        A player saving up (save_to) answers only threats: reaching what it saves for, damage to
+        one of its towers, and by what it saves for (save_tier, SAVE_TIERS):
+          1, a big win condition (Golem, X-Bow...): an enemy coming within reach of one of its
+             standing towers (TOWER_REACH: arriving, appearing or coming up there), nothing
+             further off;
+          2, a big spell (Rocket, Lightning...): an enemy crossing onto its half or appearing /
+             coming up there, not one of its units dying;
+          0, anything else (defensive buildings like Inferno Tower, cheap cards, banking to 9):
+             that, and one of its units dying.
+        (run3: with one wide list 98% of the Golem's save-ups were cut short; tier 1 for every
+        5+ card, ~3880-3990, also delayed Inferno Tower's and Log Bait fell ~9 points.)
+        A normal wait ends for a card played on either side, any new enemy unit, one crossing
+        onto its half, one of its units dying, a spell of theirs arriving, a card becoming
+        affordable, 9 elixir (FULL_WAKE: a play takes its elixir only when it lands ~1 s later,
+        so waking at 10 wastes what the bar gains meanwhile) and the first tick plays are taken."""
         b = self.battle
         units, elixir, played, free = before
         pl = b.players[team]
@@ -694,6 +716,8 @@ class _Base:
                 if any(free[team] < c <= f for c in pl.cost[:4]):
                     return True                                   # a card became affordable
         now = set()
+        tier = self.save_tier[team] if save is not None else 0
+        towers_then = [_Pos(*v) for v in units.values() if v[3] and v[0] == team]
         for u in b.units:
             now.add(u.id)
             old = units.get(u.id)
@@ -702,6 +726,13 @@ class _Base:
                     return True                                   # my tower took damage
             elif u.state == UNDERGROUND:
                 continue                                          # noticed when it comes up
+            elif tier == 1:
+                # saving for a big win condition: an enemy now within reach of a standing tower
+                # of mine that wasn't before
+                if self.near_my_towers(b.units, team, u.x, u.y) and not (
+                        old is not None and old[4] != UNDERGROUND
+                        and self.near_my_towers(towers_then, team, old[5], old[2])):
+                    return True
             elif old is None:
                 if save is None or mine(u.y):
                     return True                                   # a new enemy unit (saving: on my half)
@@ -709,6 +740,8 @@ class _Base:
                 return True                                       # it crossed onto my half
             elif save is not None and old[4] == UNDERGROUND and mine(u.y):
                 return True                                       # it came up on my half
+        if tier:
+            return False                                          # (tiers 1-2: not for one of mine dying)
         return any(v[0] == team and i not in now for i, v in units.items())   # one of mine died
 
     def _afford_at(self, team) -> float:
@@ -722,7 +755,8 @@ class _Base:
         if self.save_to[team] is not None:
             # saving up: the backend wakes it when that much is free to spend (given as a negative
             # level, whole elixir), not when a card becomes affordable
-            return -float(self.save_to[team]) if self.save_to[team] > free else 0.0
+            # (+100 x its tier: the backend wakes it by the tier's list, see _woken)
+            return -float(self.save_to[team] + 100 * self.save_tier[team]) if self.save_to[team] > free else 0.0
         above = [c for c in b.players[team].cost[:4] if c > free]
         return min(above) + (b.players[team].elixir - free) if above else 0.0
 
@@ -924,6 +958,25 @@ class ClashEnv(_Base, gym.Env):
             if self._acting(me):
                 break
         return self._obs(me), r, b.over, False, self._info(me, with_battle=False)
+
+
+# How a save-up is woken, by the card it saves for (see TwoPlayerEnv._woken); others: tier 0.
+# 1: big win conditions - cards whose job is damaging towers and that you save up for to start a
+#    push (guides: Sportskeeda / Red Bull / SkyCoach "win condition"); 2: big spells, used to finish
+#    a tower or punish a push. Cheap win conditions (Hog Rider, Goblin Barrel, Miner...) need no
+#    tier: saving for them takes a couple of seconds. Defensive buildings stay 0: they must be down
+#    before a push arrives.
+SAVE_TIERS = {**{c: 1 for c in ("Golem", "Xbow", "LavaHound", "ElectroGiant", "ThreeMusketeers", "Giant",
+                                "RoyalGiant", "GoblinGiant", "Balloon", "Mortar")},
+              **{c: 2 for c in ("Rocket", "Lightning", "Graveyard")}}
+
+
+class _Pos:
+    """A unit as _snapshot keeps it (team, hp, y, tower, state, x), for near_my_towers."""
+    __slots__ = ("team", "hp", "y", "tower", "state", "x")
+
+    def __init__(self, team, hp, y, tower, state, x):
+        self.team, self.hp, self.y, self.tower, self.state, self.x = team, hp, y, tower, state, x
 
 
 class TwoPlayerEnv(_Base):

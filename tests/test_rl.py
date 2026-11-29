@@ -396,6 +396,49 @@ class Encoding(unittest.TestCase):
         other = torch.tensor([[1, 2, 3, 4, 5]] * B)                          # no X-Bow in hand: nothing
         self.assertEqual(train_selfplay.xbow_floor_term(probs, other, mask, opts)[1], -1.0)
 
+    def test_save_wakes_near_towers(self):
+        """Saving up for a big win condition (tier 1), only an enemy coming within reach of a
+        standing tower (7.5 tiles) wakes the player, not one crossing the river further off, nor
+        one of its units dying; for a big spell (tier 2) the crossing wakes it, a unit dying not;
+        banking (tier 0) and a normal wait still wake for both."""
+        import copy
+        import types
+        from rl.engine import Unit
+        from rl.env import TwoPlayerEnv
+        env = object.__new__(TwoPlayerEnv)
+        pl = types.SimpleNamespace(elixir=3.0, cost=[8, 2, 3, 4])
+        towers = [Unit(id=5000003 + i, team=1, name="T", x=x, y=y, hp=3000, max_hp=3000, tower=True)
+                  for i, (x, y) in enumerate(((9000, 29000), (3500, 25500), (14500, 25500)))]
+        enemy = Unit(id=7, team=0, name="Knight", x=3500, y=15000, hp=1000, max_hp=1000)
+        mine = Unit(id=8, team=1, name="Skeleton", x=9000, y=20000, hp=50, max_hp=50)
+        b = types.SimpleNamespace(players=[pl, pl], played=[[], []], FIRST_PLAY_TICK=90, tick=500,
+                                  free_elixir=lambda t: 3.0, units=towers + [enemy, mine])
+        env.battle, env.views = b, [types.SimpleNamespace(arrived=False)] * 2
+
+        def woken(save, move=None, kill=False, tier=1):
+            env.save_to, env.save_tier = [None, save], [0, tier if save is not None else 0]
+            b.units = towers + [enemy, mine]
+            before = env._snapshot()
+            now = [copy.copy(u) for u in b.units]
+            if move:
+                now[3].y = move
+            if kill:
+                now = now[:4]
+            b.units = now
+            return env._woken(1, before)
+        self.assertFalse(woken(8, move=16500))      # saving: crossed the river, 9 tiles from the tower
+        self.assertTrue(woken(None, move=16500))    # a normal wait: woken
+        self.assertTrue(woken(8, move=18500))       # saving: now 7 tiles from a princess tower
+        self.assertFalse(woken(8, kill=True))       # saving: one of its units died
+        self.assertTrue(woken(None, kill=True))     # a normal wait: woken
+        self.assertTrue(woken(9, move=16500, tier=0))       # banking: crossing the river wakes it
+        self.assertTrue(woken(9, kill=True, tier=0))        # banking: one of its units dying too
+        self.assertTrue(woken(6, move=16500, tier=2))       # a big spell: the crossing wakes it
+        self.assertFalse(woken(6, kill=True, tier=2))       # ...one of its units dying doesn't
+        from rl.env import SAVE_TIERS
+        self.assertEqual((SAVE_TIERS["Golem"], SAVE_TIERS["Xbow"], SAVE_TIERS["Rocket"], SAVE_TIERS.get("InfernoTower", 0)),
+                         (1, 1, 2, 0))
+
     def test_big_save_tracking(self):
         """Save-ups for big cards are counted: started, how they ended (reached / interrupted /
         battle over) and what the next decision was. Small cards' save-ups aren't."""

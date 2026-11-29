@@ -67,6 +67,9 @@ _ONE_HOT[None] = np.zeros(len(OPP_KINDS), np.float32)
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     "tile-pos": "Tiles get their own position features: the AI can learn where on the board to play",
+    "save-wakes": "Save-ups are cut short only by threats to its towers (an enemy within tower range, tower damage)",
+    "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
+    "save-tiers": "Save-up tiers: win conditions (Golem, X-Bow) tower-range only; big spells (Rocket, Lightning) not for units dying; Inferno Tower and the rest as before",
 }
 
 
