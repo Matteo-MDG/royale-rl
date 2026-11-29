@@ -175,6 +175,14 @@ workers and iterations (`--help`). Each environment keeps one backend process.
   at run3 update ~2810: it had never played a Golem and rarely an X-Bow; the general save floor
   mostly brought saves to 9, the card floor's 0.5% hardly ever tried an 8-elixir card once it could,
   and the big-card damage reward had nothing to reward.
+* **X-Bow placement floor** (`--xbow-floor 0.3`, on with the big-card floors): when it could play
+  an X-Bow on a tile that reaches an enemy tower (within its 11.5-tile range plus the tower's
+  radius: on the own half the two rows before the river), at least 30% of the chance of playing it
+  goes to such tiles; above that wins decide where. Logged as `xbow_in_range`. Added at run3
+  update ~3290: it played X-Bows mid-field or at the back, none in range, so it never saw one work
+  (X-Bow mirror exam down to 9-17%). Its push has its own strength, `--xbow-coef 0.05`: at the
+  other floors' 0.01 run3 stayed at 15-20% in range for 90 updates (then fell toward 10%), the win
+  signal pushing back as hard; raised at update ~3440.
 * **Big-card damage reward** (`--big-damage W --big-from U --big-fade N`, off by default): a
   temporary bonus for tower damage done by the learner's own cards costing 5+
   (`RewardConfig.big_damage`): their units (Golem and its Golemites, X-Bow, Balloon, Three

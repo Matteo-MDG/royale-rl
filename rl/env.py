@@ -787,13 +787,14 @@ class _Base:
         if ticks is None:
             ticks = max(1, min(self.busy) - b.tick)
         full = [b.players[t].elixir >= 10 for t in (0, 1)]
-        if rc.big_damage:
+        measure = rc.big_damage or getattr(self, "measure_big", False)
+        if measure:
             self._tower_ids = {u.id for u in b.towers}
             before = {u.id: (u.team, u.name, u.target, u.hp) for u in b.units}
         ticks = self._advance(ticks)
         (f0, c0), (f1, c1) = self._last, self._score()
         self._last = (f1, c1)
-        big = self._big_damage(before) if rc.big_damage else [0.0, 0.0]
+        big = self._big_damage(before) if measure else [0.0, 0.0]          # (measure_big: logged, not rewarded)
         self.last_big = big
         out = []
         for t in (0, 1):

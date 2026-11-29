@@ -72,6 +72,8 @@ def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, infer_
     data = CardTable()
     slots = [{"env": TwoPlayerEnv(data, reward=RewardConfig(**reward_kw),
                                   seed=seed + wid * 1000 + j), "obs": None} for j in range(n_envs)]
+    for s in slots:
+        s["env"].measure_big = True            # big cards' tower damage is logged, rewarded only with --big-damage
     _W.update(slots=slots, version=None, client=PolicyClient(infer_conn, slots=n_envs), data=data,
               rng=random.Random(seed + wid), stage=DeckStage.parse(deck_spec, data), deck_spec=deck_spec, wid=wid)
     if watch_dir and wid == 1:          # one battle of the first worker is saved for tools/viewer.py --run
@@ -138,7 +140,7 @@ def _rollout(args):
         if s["obs"] is None:
             _new_episode(s, league, mix)
         s["buf"] = {k: [] for k in OBS_KEYS}
-        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms")}
+        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck")}
     finished, crashed = [], 0
     client = _W["client"]
     t_ask, t_all = [0.0], time.perf_counter()
@@ -205,6 +207,8 @@ def _rollout(args):
                     s["buf"][k].append(x.astype(np.float16) if x.dtype == np.float32 else x)
                 tr["act"].append(a); tr["logp"].append(lp); tr["val"].append(v)
                 tr["t_ms"].append(s["info"][me]["t_ms"])        # battle time of this decision
+                dk = s["env"].decks[me]
+                tr["deck"].append(dk.label or dk.source)            # (its learning numbers per deck)
                 tr["rew"].append(r[me] + s.pop("carry", 0.0)); tr["done"].append(done)
                 tr["mask"].append(np.packbits(mask[me]))
             elif tr["rew"]:
@@ -230,6 +234,7 @@ def _rollout(args):
                                      "opp": s["opp_kind"], "ticks": b.tick, "plays": len(b.played[me]),
                                      "saves": s.pop("saves", 0), "big": s.pop("big", 0.0),
                                      "big_plays": sum(1 for _, _, c in b.played[me] if (c or 0) >= 5),
+                                     "deck": s["env"].decks[me].label or s["env"].decks[me].source,
                                      "refused": len(b.refused)})
                 s.pop("carry", None)
                 if "writer" in s:
@@ -255,7 +260,8 @@ def _rollout(args):
                      "logp": np.array(tr["logp"]), "val": np.array(tr["val"], np.float32),
                      "rew": np.array(tr["rew"], np.float32), "done": np.array(tr["done"]),
                      "mask": np.stack(tr["mask"]), "last_val": float(lv),
-                     "t_ms": np.array(tr["t_ms"], np.int64), "t_end": int(s["info"][s["side"]]["t_ms"])})
+                     "t_ms": np.array(tr["t_ms"], np.int64), "t_end": int(s["info"][s["side"]]["t_ms"]),
+                     "deck": tr["deck"]})
     return segs, finished, crashed
 
 
@@ -425,6 +431,13 @@ def ppo_update(net, opt, segs, a, n_actions):
     adv = (adv - adv.mean()) / (adv.std() + 1e-8)
     adv, ret = torch.as_tensor(adv, device=dev).float(), torch.as_tensor(ret, device=dev).float()
     n = len(act)
+    # each decision's deck, for the per-deck learning numbers (decks[K]: none recorded)
+    decks = sorted({x for s in segs for x in s.get("deck", ()) if x})
+    K = len(decks)
+    did = torch.as_tensor(np.concatenate([[decks.index(x) if x else K for x in s["deck"]] if s.get("deck")
+                                           else np.full(len(s["act"]), K) for s in segs]).astype(np.int64), device=dev)
+    sums_all = torch.zeros(5, K + 1, device=dev)     # entropy, choice entropy, value loss, policy loss, count
+    sums_first = torch.zeros(3, K + 1, device=dev)   # (first pass) KL, clipped, count
     stats = []
     too_far = False
     for epoch in range(a.epochs):
@@ -440,10 +453,11 @@ def ppo_update(net, opt, segs, a, n_actions):
             logp = d.log_prob(act[idx])
             ratio = torch.exp(logp - old_logp[idx])
             ad = adv[idx]
-            pg = -torch.min(ratio * ad, ratio.clamp(1 - a.clip, 1 + a.clip) * ad).mean()
-            vl = 0.5 * (v - ret[idx]).pow(2).mean()
-            ent = d.entropy().mean()                # over all actions (logged)
-            ent_choice = choice_entropy(d.probs).mean()
+            pg_each = -torch.min(ratio * ad, ratio.clamp(1 - a.clip, 1 + a.clip) * ad)
+            vl_each = 0.5 * (v - ret[idx]).pow(2)
+            ent_each = d.entropy()                  # over all actions (logged)
+            ch_each = choice_entropy(d.probs)
+            pg, vl, ent, ent_choice = pg_each.mean(), vl_each.mean(), ent_each.mean(), ch_each.mean()
             # The bonus for varied play counts only the choice (wait / ability / which card), not
             # the tile: over the flat action space a card has hundreds of tiles against 7 waits,
             # so the bonus rewarded playing cards as often as possible on scattered tiles, and with
@@ -453,25 +467,79 @@ def ppo_update(net, opt, segs, a, n_actions):
             card_loss, cards_low = card_term(d.probs, ob["hand"], mask[idx], a)
             save_loss, save_on = save_term(d.probs, mask[idx], a)
             bigf_loss, big_save_low, big_play_low = big_floor_term(d.probs, ob["hand"], mask[idx], a)
+            xb_loss, xb_share = xbow_floor_term(d.probs, ob["hand"], mask[idx], a)
             loss = (pg + a.vf * vl + a.ent * ent_loss + a.card_coef * card_loss + a.save_coef * save_loss
-                    + a.big_floor_coef * bigf_loss)
+                    + a.big_floor_coef * bigf_loss + a.xbow_coef * xb_loss)
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
             opt.step()
             with torch.no_grad():
                 # how far the playing policy is from the one being trained, and how much the clip bites
-                kl = (old_logp[idx] - logp).mean()
-                clipped = ((ratio - 1).abs() > a.clip).float().mean()
+                kl_each = old_logp[idx] - logp
+                clip_each = ((ratio - 1).abs() > a.clip).float()
+                kl, clipped = kl_each.mean(), clip_each.mean()
+                # the same by deck (added up on the device; read once at the end)
+                one = torch.ones_like(ad)
+                sums_all.index_add_(1, did[idx], torch.stack([ent_each, ch_each, vl_each, pg_each, one]))
+                if epoch == 0:
+                    sums_first.index_add_(1, did[idx], torch.stack([kl_each, clip_each, one]))
             stats.append((pg.item(), vl.item(), ent.item(), kl.item(), clipped.item(), ent_choice.item(), floor_on,
-                          cards_low, save_on, big_save_low, big_play_low))
+                          cards_low, save_on, big_save_low, big_play_low, xb_share))
             if epoch > 0 and a.target_kl and stats[-1][3] > a.target_kl:
                 too_far = True              # the policy has moved far enough from the one that played
                 break
     n_mb = min(len(stats), (n + a.minibatch - 1) // a.minibatch)
     first = np.mean(stats[:n_mb], axis=0)       # the first pass over the batch, before it has fit it
     mean = np.mean(stats, axis=0)
-    return (mean[0], mean[1], mean[2], first[3], first[4], mean[5], mean[6], mean[7], mean[8], mean[9], mean[10]), n
+    # (the X-Bow share: -1 where no X-Bow could be aimed in range; averaged over the rest)
+    xb = [st[11] for st in stats if st[11] >= 0]
+    # per deck: {deck: {ent_choice, entropy, vf, pg (all passes), kl0, clip0 (first pass), n decisions}}
+    sa, sf = sums_all.cpu().numpy(), sums_first.cpu().numpy()
+    by_deck = {dk: {"ent_choice": round(float(sa[1, i] / sa[4, i]), 3), "entropy": round(float(sa[0, i] / sa[4, i]), 3),
+                    "vf": round(float(sa[2, i] / sa[4, i]), 4), "pg": round(float(sa[3, i] / sa[4, i]), 4),
+                    "kl0": round(float(sf[0, i] / sf[2, i]), 5) if sf[2, i] else None,
+                    "clip0": round(float(sf[1, i] / sf[2, i]), 4) if sf[2, i] else None, "n": int(sf[2, i])}
+               for i, dk in enumerate(decks) if sa[4, i]}
+    return (mean[0], mean[1], mean[2], first[3], first[4], mean[5], mean[6], mean[7], mean[8], mean[9], mean[10],
+            float(np.mean(xb)) if xb else -1.0), n, by_deck
+
+
+def xbow_tiles(device):
+    """(CELLS,) bool: the tiles, in a player's own view, from which an X-Bow reaches an enemy tower:
+    within its range (11.5 tiles, the game's data) plus the tower's radius (princess 1, king 1.4)
+    of a tower's centre. On the own half that is the two rows before the river, in each lane."""
+    from rl.env import CELLS, TILE, W
+    towers = [(3500, 25500, 1000), (14500, 25500, 1000), (9000, 29000, 1400)]
+    out = []
+    for c in range(CELLS):
+        row, col = divmod(c, W)
+        x, y = col * TILE + TILE // 2, row * TILE + TILE // 2
+        out.append(any(math.hypot(x - tx, y - ty) <= 11500 + r for tx, ty, r in towers))
+    return torch.tensor(out, device=device)
+
+
+def xbow_floor_term(probs, hand, mask, a):
+    """The X-Bow placement floor as a loss term (multiplied by a.xbow_coef), and the share
+    (logged, -1 when there was none to measure): of the chance of playing an X-Bow, how much goes
+    to tiles where it reaches an enemy tower (xbow_tiles), averaged over the decisions where an
+    X-Bow could be played on such a tile. Below a.xbow_floor it is pushed up in log terms, above
+    it wins alone decide where. run3 played X-Bows but none in range of a tower (mid-field, at
+    the back), so it never saw one work."""
+    zero = probs.new_zeros(())
+    if not a.big_floor_coef or not a.xbow_coef or not a.xbow_floor or a.xbow_id is None:
+        return zero, -1.0
+    from rl.env import CELLS, N_SLOTS, PLAY_BASE
+    legal = mask[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)                         # [B, 4, CELLS]
+    good = legal & a.xbow_tile_mask                                                  # in-range legal tiles
+    where = (hand[:, :N_SLOTS].long() == a.xbow_id) & good.any(-1)                   # [B, 4]
+    if not where.any():
+        return zero, -1.0
+    tiles = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
+    share = (tiles * good).sum(-1) / (tiles.sum(-1) + 1e-12)                         # [B, 4]
+    mean = share[where].mean()
+    gap = torch.relu(math.log(a.xbow_floor) - torch.log(mean + 1e-12))
+    return gap, float(mean.item())
 
 
 def big_floor_term(probs, hand, mask, a):
@@ -705,6 +773,12 @@ def main(argv=None):
     ap.add_argument("--big-play-floor", type=float, default=0.10,
                     help="while a big card in hand can be played, the smallest chance of playing it. 0 = off")
     ap.add_argument("--big-floor-coef", type=float, default=0.01, help="strength of the big-card floors' push (0 = off)")
+    ap.add_argument("--xbow-floor", type=float, default=0.3,
+                    help="when it plays an X-Bow, the smallest share of that choice on tiles where it reaches an "
+                         "enemy tower (see xbow_floor_term). 0 = off")
+    ap.add_argument("--xbow-coef", type=float, default=0.05,
+                    help="strength of the X-Bow placement floor's push (0 = off). 0.01 (the other floors') "
+                         "left run3 flat at 15-20%% in range for 90 updates against the win signal")
     ap.add_argument("--big-damage", type=float, default=0.0,
                     help="a temporary reward for tower damage done by the learner's cards costing 5+: their units "
                          "(Golem and its Golemites, X-Bow, Balloon...) and spells (Rocket, Lightning...; see "
@@ -791,6 +865,8 @@ def main(argv=None):
     # each card id's elixir cost, for the big-card floors (id 0 = no card)
     _table = CardTable()
     a.card_cost = torch.tensor([0] + [max(0, _table.cost(c)) for c in vocab.cards[1:]], device=a.device)
+    a.xbow_id = vocab.card_id.get("Xbow")                    # (the X-Bow placement floor)
+    a.xbow_tile_mask = xbow_tiles(a.device)
     net = _make_net(vocab).to(a.device)
     opt = torch.optim.Adam(net.parameters(), lr=a.lr)
     start = 0
@@ -900,7 +976,8 @@ def main(argv=None):
           f"save floor {a.save_floor or 'off'}", flush=True)
     if a.big_floor_coef:
         print(f"big-card floors ({a.big_card_cost}+ elixir): save up for one at least {a.big_save_floor:.0%}, "
-              f"play one once affordable at least {a.big_play_floor:.0%}", flush=True)
+              f"play one once affordable at least {a.big_play_floor:.0%}; X-Bows aimed in range of a tower at "
+              f"least {a.xbow_floor:.0%} (push {a.xbow_coef})", flush=True)
     if a.big_damage:
         print(f"big-card damage reward {a.big_damage} from update {a.big_from}, fading to 0 by "
               f"{a.big_from + a.big_fade}", flush=True)
@@ -1023,7 +1100,7 @@ def main(argv=None):
                 pending = collect(it + 1)       # the next batch plays with the weights from before this update
             if not segs:                        # (only if every worker's battles broke)
                 continue
-            (pg, vl, ent, kl0, clip0, ent_choice, floor_on, cards_low, save_on, big_save_low, big_play_low), n =                 ppo_update(net, opt, segs, a, n_actions)
+            (pg, vl, ent, kl0, clip0, ent_choice, floor_on, cards_low, save_on, big_save_low, big_play_low, xb_share), n, deck_learn = ppo_update(net, opt, segs, a, n_actions)
             t2 = time.time()
             row = {"it": it, "steps": n, "sps": round(n / (t2 - (t_prev if a.overlap else t0))),
                    "wait_s": round(t1 - t0, 2), "update_s": round(t2 - t1, 2),
@@ -1035,12 +1112,16 @@ def main(argv=None):
                    **({"big_floors": f"save {a.big_save_floor} play {a.big_play_floor}",
                        "big_save_low": round(big_save_low, 2), "big_play_low": round(big_play_low, 2)}
                       if a.big_floor_coef else {}),
+                   **({"xbow_floor": a.xbow_floor, "xbow_coef": a.xbow_coef, "xbow_in_range": round(xb_share, 3)}
+                      if a.big_floor_coef and a.xbow_floor and xb_share >= 0 else {}),
                    **({"cards_low": round(cards_low, 2), "card_floor": a.card_floor} if a.card_floor and a.card_coef else {}),
                    "kl0": round(kl0, 5), "clip0": round(clip0, 4), "episodes": len(eps),
                    "stage": stages[cur["stage"]][0],
                    # the settings the viewer draws: the entropy floor (None: no floor) and the
                    # exam score this stage needs to pass
                    "ent_floor": a.ent_floor if a.ent else None, "pass_at": stages[cur["stage"]][2]}
+            if deck_learn:
+                row["deck_learn"] = deck_learn      # the learning numbers above, by deck (ppo_update)
             t_prev = t2
             if not all(math.isfinite(x) for x in (pg, vl, ent)):
                 raise SystemExit(f"stopped at iteration {it}: the update produced a non-number (loss {pg}, {vl}); "
@@ -1057,8 +1138,36 @@ def main(argv=None):
                 row["plays"] = round(float(np.mean([e["plays"] for e in eps])), 1)
                 row["saves"] = round(float(np.mean([e.get("saves", 0) for e in eps])), 1)
                 row["big_plays"] = round(float(np.mean([e.get("big_plays", 0) for e in eps])), 2)
-                if a.big_damage:
-                    row["big_dmg"] = round(float(np.mean([e.get("big", 0.0) for e in eps])), 4)
+                row["big_dmg"] = round(float(np.mean([e.get("big", 0.0) for e in eps])), 4)
+                # the same by the learner's deck, so the viewer can show one deck: {deck: {opponent:
+                # [wins (a draw counts half), battles, reward summed]}} (the viewer adds them up over
+                # updates; one update has only a few battles per deck)
+                per = {}
+                for e in eps:
+                    if e.get("deck"):
+                        w = per.setdefault(e["deck"], {}).setdefault(e["opp"], [0.0, 0, 0.0])
+                        w[0] += e["won"] + 0.5 * e["draw"]
+                        w[1] += 1
+                        w[2] = round(w[2] + e["ret"], 3)
+                if per:
+                    row["deck_stats"] = per
+                # per deck, summed over its battles (the viewer divides): battles, seconds, cards
+                # played, save-ups, big cards played, big-card damage, draws, refused plays
+                bat = {}
+                for e in eps:
+                    if e.get("deck"):
+                        b = bat.setdefault(e["deck"], {"n": 0, "ep_s": 0.0, "plays": 0, "saves": 0, "big_plays": 0,
+                                                       "big_dmg": 0.0, "draws": 0, "refused": 0})
+                        b["n"] += 1
+                        b["ep_s"] = round(b["ep_s"] + e["ticks"] * 0.05, 1)
+                        b["plays"] += e["plays"]
+                        b["saves"] += e.get("saves", 0)
+                        b["big_plays"] += e.get("big_plays", 0)
+                        b["big_dmg"] = round(b["big_dmg"] + e.get("big", 0.0), 5)
+                        b["draws"] += int(e["draw"])
+                        b["refused"] += e["refused"]
+                if bat:
+                    row["deck_battles"] = bat
                 row["draws"] = sum(e["draw"] for e in eps)
                 row["refused"] = sum(e["refused"] for e in eps)
             if crashed:

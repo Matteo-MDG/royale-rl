@@ -140,6 +140,41 @@ class Encoding(unittest.TestCase):
             self.assertEqual(on, 1.0 if push else 0.0)
             self.assertEqual(x.grad.item(), -1.0 if push else 0.0)   # lower loss = higher entropy
 
+    def test_learning_by_deck(self):
+        """An update also reports its learning numbers per deck (each decision tagged with its
+        battle's deck, a segment may hold two); each deck's numbers average its own decisions."""
+        import types
+        import torch
+        from rl.env import Vocab
+        from rl.model import ClashNet
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs, mask = enc.observe(b, 0), enc.action_mask(b, 0)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        acts = np.flatnonzero(mask)[:6]
+
+        def seg(decks):
+            n = len(decks)
+            return {"obs": {k: np.stack([obs[k]] * n) for k in obs}, "act": np.resize(acts, n),
+                    "logp": np.full(n, -3.0, np.float32), "val": np.zeros(n, np.float32),
+                    "rew": np.zeros(n, np.float32), "done": np.zeros(n, bool), "mask": np.stack([np.packbits(mask)] * n),
+                    "last_val": 0.0, "t_ms": np.arange(n, dtype=np.int64) * 1000, "t_end": n * 1000, "deck": decks}
+        segs = [seg(["Hog"] * 5 + ["Golem"] * 3), seg(["Golem"] * 4)]
+        a = types.SimpleNamespace(epochs=2, minibatch=6, clip=0.2, vf=0.5, ent=0.0, ent_floor=None, card_coef=0.0,
+                                  card_floor=0.0, save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0,
+                                  xbow_floor=0.0, xbow_id=None, card_cost=None, big_card_cost=5, gamma=0.996,
+                                  lam=0.98, target_kl=None)
+        opt = torch.optim.Adam(net.parameters(), lr=1e-4)
+        _, n, by_deck = train_selfplay.ppo_update(net, opt, segs, a, N_ACTIONS)
+        self.assertEqual(n, 12)
+        self.assertEqual(sorted(by_deck), ["Golem", "Hog"])
+        self.assertEqual((by_deck["Hog"]["n"], by_deck["Golem"]["n"]), (5, 7))
+        for d in by_deck.values():
+            self.assertTrue(all(d[k] is not None and np.isfinite(d[k]) for k in ("ent_choice", "entropy", "vf", "pg", "kl0", "clip0")))
+            self.assertGreaterEqual(d["clip0"], 0.0)
+
     def test_save_actions(self):
         """Saving up for a slot is offered only for a card it can't pay for yet, the bank only
         under 9 elixir; both decode to ("save", slot or None)."""
@@ -271,6 +306,34 @@ class Encoding(unittest.TestCase):
             else:
                 self.assertEqual((save_low, play_low), (1.0, 0.0))
                 self.assertLess(logits.grad[:, SAVE_BASE].sum().item(), 0)
+
+    def test_xbow_floor(self):
+        """X-Bow plays aimed away from the tiles that reach a tower are pushed toward them; the
+        in-range tiles are the two rows before the river."""
+        import types
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        tiles = train_selfplay.xbow_tiles("cpu").reshape(H, W)
+        self.assertTrue(tiles[13:15].any() and not tiles[:13].any())         # own half: rows 13-14 only
+        B = 30
+        opts = types.SimpleNamespace(big_floor_coef=0.01, xbow_coef=0.05, xbow_floor=0.3, xbow_id=7,
+                                     xbow_tile_mask=tiles.reshape(-1))
+        mask = torch.zeros(B, N_ACTIONS, dtype=torch.bool)
+        mask[:, :PLAY_BASE] = True
+        mask[:, PLAY_BASE:PLAY_BASE + 15 * W] = True                         # slot 0: its own half
+        logits = torch.zeros(B, N_ACTIONS)
+        logits[:, PLAY_BASE + 13 * W:PLAY_BASE + 15 * W] -= 12              # never aims in range
+        logits.requires_grad_(True)
+        probs = torch.softmax(logits.masked_fill(~mask, -1e9), -1)
+        hand = torch.tensor([[7, 1, 2, 3, 4]] * B)                           # slot 0: the X-Bow (id 7)
+        loss, share = train_selfplay.xbow_floor_term(probs, hand, mask, opts)
+        loss.backward()
+        self.assertLess(share, 0.01)
+        self.assertLess(logits.grad[:, PLAY_BASE + 13 * W:PLAY_BASE + 15 * W].sum().item(), 0)    # pushed there
+        other = torch.tensor([[1, 2, 3, 4, 5]] * B)                          # no X-Bow in hand: nothing
+        self.assertEqual(train_selfplay.xbow_floor_term(probs, other, mask, opts)[1], -1.0)
 
     def test_keep_milestones(self):
         """A stage pass in a run's log copies that snapshot to runs/snapshots once, with an index line."""

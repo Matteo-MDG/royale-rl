@@ -293,6 +293,9 @@ class RunStats:
                    "batch": d.get("steps_per_worker", 1024),
                    "big reward": "on" if d.get("big_w", 0) > 0 else "off",
                    "big floors": d.get("big_floors", "off"),
+                   "xbow floor": d.get("xbow_floor", "off") if "plays" in d else self._set.get("xbow floor"),
+                   # its push (0.01, the other floors', before this was logged)
+                   "xbow push": (d.get("xbow_coef", 0.01) if "xbow_floor" in d else None) if "plays" in d else self._set.get("xbow push"),
                    "battle mix": d.get("opponents", "stage:0.5,self:0.3,snapshot:0.2"),
                    # the kind of save-ups (to 6/8/10 before this was logged)
                    "save kind": d.get("save_kind", "fixed" if "saves" in d else None) if "plays" in d else self._set.get("save kind")}
@@ -311,6 +314,11 @@ class RunStats:
                     elif k == "save floor":
                         self.events.append({"it": d["it"], "what": "Save floor turned off" if v == "off" else
                                             f"Save floor turned on ({v:.0%})" if was == "off" else f"Save floor {was:.0%} → {v:.0%}"})
+                    elif k == "xbow floor":
+                        self.events.append({"it": d["it"], "what": "X-Bow placement floor " +
+                                            ("off" if v == "off" else f"on: at least {v:.0%} of X-Bows aimed in range of a tower")})
+                    elif k == "xbow push":
+                        self.events.append({"it": d["it"], "what": f"X-Bow placement floor's push {was} → {v}"})
                     elif k == "big floors":
                         self.events.append({"it": d["it"], "what": "Big-card floors " +
                                             ("off" if v == "off" else f"on ({v}: save up for / play 5+ elixir cards)")})
@@ -362,7 +370,7 @@ class RunStats:
                     except ValueError:
                         continue
                     row = {k: e.get(k) for k in ("player", "opponent", "decks", "games", "wins", "losses", "draws",
-                                                 "score", "ci95", "time")}
+                                                 "score", "ci95", "time", "by_matchup")}
                     m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
                     if m and int(m.group(1)) - 1 in self.at:      # snap_N is saved after update N-1
                         row["at_s"], row["at_battles"] = self.at[int(m.group(1)) - 1]
