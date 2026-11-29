@@ -297,6 +297,9 @@ class RunStats:
                    # its push (0.01, the other floors', before this was logged)
                    "xbow push": (d.get("xbow_coef", 0.01) if "xbow_floor" in d else None) if "plays" in d else self._set.get("xbow push"),
                    "battle mix": d.get("opponents", "stage:0.5,self:0.3,snapshot:0.2"),
+                   # the network's layout; run3 started the tile position features (update 3541)
+                   # in the same restart as the per-deck learning numbers, before "net" was logged
+                   "network": d.get("net") or ("tile-pos" if "deck_learn" in d else "base"),
                    # the kind of save-ups (to 6/8/10 before this was logged)
                    "save kind": d.get("save_kind", "fixed" if "saves" in d else None) if "plays" in d else self._set.get("save kind")}
             for k, v in now.items():
@@ -334,6 +337,9 @@ class RunStats:
                         self.events.append({"it": d["it"], "what": f"Battle mix: {mix}"})
                     elif k == "save kind":
                         self.events.append({"it": d["it"], "what": "Save-ups now: for a card in hand or to 9 elixir; only threats wake them"})
+                    elif k == "network":
+                        self.events.append({"it": d["it"], "what": "Tiles get their own position features: the AI can "
+                                                                   "learn where on the board to play"})
                     elif k == "save-ups":
                         self.events.append({"it": d["it"], "what": "Save-up actions " + ("added" if v == "on" else "removed")})
                     else:

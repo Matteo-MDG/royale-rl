@@ -140,6 +140,33 @@ class Encoding(unittest.TestCase):
             self.assertEqual(on, 1.0 if push else 0.0)
             self.assertEqual(x.grad.item(), -1.0 if push else 0.0)   # lower loss = higher entropy
 
+    def test_tile_positions(self):
+        """The tile head has learned per-tile position features. A network from before them
+        loads and plays exactly as it did; once the features move, empty tiles can differ."""
+        import torch
+        from rl.env import Vocab
+        from rl.model import ClashNet, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs, mask = to_torch(enc.observe(b, 0)), torch.as_tensor(enc.action_mask(b, 0))[None]
+        torch.manual_seed(1)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            net.query.weight.normal_(0, 0.5)                 # (a fresh tile head is flat: give it a shape)
+        old = {k: v for k, v in net.state_dict().items() if k != "tile_pos.pos"}
+        old["cell.0.weight"] = old["cell.0.weight"][:, :64]  # the layout before position features
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)
+        self.assertEqual(net2.state_dict()["cell.0.weight"].shape, net.state_dict()["cell.0.weight"].shape)
+        with torch.no_grad():
+            la, _ = net(obs, mask)
+            lb, _ = net2(obs, mask)
+            self.assertTrue(torch.allclose(la, lb, atol=1e-5))
+            net2.tile_pos.pos.normal_()
+            lc, _ = net2(obs, mask)
+        self.assertFalse(torch.allclose(la, lc, atol=1e-3))
+        self.assertGreater(sum(p.numel() for p in net2.tile_pos.parameters()), 0)
+        self.assertIs(list(net2.parameters())[-1], net2.tile_pos.pos)    # last: a saved optimizer lines up
+
     def test_learning_by_deck(self):
         """An update also reports its learning numbers per deck (each decision tagged with its
         battle's deck, a segment may hold two); each deck's numbers average its own decisions."""

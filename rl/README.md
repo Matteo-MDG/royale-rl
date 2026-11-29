@@ -182,7 +182,12 @@ workers and iterations (`--help`). Each environment keeps one backend process.
   update ~3290: it played X-Bows mid-field or at the back, none in range, so it never saw one work
   (X-Bow mirror exam down to 9-17%). Its push has its own strength, `--xbow-coef 0.05`: at the
   other floors' 0.01 run3 stayed at 15-20% in range for 90 updates (then fell toward 10%), the win
-  signal pushing back as hard; raised at update ~3440.
+  signal pushing back as hard; raised at update ~3440. It still stayed at 12-20%: about chance
+  (30 of the 232 building tiles are in range, 12.9%). The tile head could not tell empty tiles
+  apart: it scored a tile from the units within about a tile of it and a summary that was the
+  same for every tile, with nothing saying where the tile is. So it now has learned per-tile
+  position features (`TilePos` in rl/model.py, 8 per tile, starting at zero: an older network
+  loads and plays as before, see `upgrade_state_dict`; a saved optimizer gets no history for them).
 * **Big-card damage reward** (`--big-damage W --big-from U --big-fade N`, off by default): a
   temporary bonus for tower damage done by the learner's own cards costing 5+
   (`RewardConfig.big_damage`): their units (Golem and its Golemites, X-Bow, Balloon, Three

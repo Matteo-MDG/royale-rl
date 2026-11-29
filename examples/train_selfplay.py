@@ -889,7 +889,19 @@ def main(argv=None):
     if ckpt.exists() and not a.smoke:
         st = torch.load(ckpt, map_location="cpu", weights_only=False)
         net.load_state_dict(st["net"])          # (adds the save-up rows to a network from before them)
-        opt.load_state_dict(st["opt"])
+        so = st["opt"]
+        n_now = len(opt.state_dict()["param_groups"][0]["params"])
+        if len(so["param_groups"][0]["params"]) == n_now - 1:
+            # from before the tiles' position features (the last parameter): no history for it
+            so["param_groups"][0]["params"] = list(so["param_groups"][0]["params"]) + [n_now - 1]
+        opt.load_state_dict(so)
+        # the tile head's first layer got the position features' inputs (the last columns): no
+        # history for those either
+        for p in net.parameters():
+            for k, v in list(opt.state.get(p, {}).items()):
+                if torch.is_tensor(v) and v.dim() == 4 and v.shape != p.shape and v.shape[1] < p.shape[1]:
+                    pad = v.new_zeros((v.shape[0], p.shape[1] - v.shape[1]) + tuple(v.shape[2:]))
+                    opt.state[p][k] = torch.cat([v, pad], 1)
         # the optimizer's running averages for the save-up rows (from no save-ups, or the old
         # fixed ones): none yet (zeros), like a new parameter's
         from rl.env import SAVE_BASE, SAVES
@@ -1108,6 +1120,7 @@ def main(argv=None):
                    "ent_choice": round(ent_choice, 3), "floor_on": round(floor_on, 3),
                    **({"save_floor": a.save_floor, "save_on": round(save_on, 3)} if a.save_floor and a.save_coef else {}),
                    "lam": a.lam, "opponents": a.opponents, "save_kind": "card+bank9", "steps_per_worker": a.steps,
+                   "net": "tile-pos",               # the network's layout (the viewer marks a change)
                    **({"big_w": round(big_weight(it), 4)} if a.big_damage else {}),
                    **({"big_floors": f"save {a.big_save_floor} play {a.big_play_floor}",
                        "big_save_low": round(big_save_low, 2), "big_play_low": round(big_play_low, 2)}

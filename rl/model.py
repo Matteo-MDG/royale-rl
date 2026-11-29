@@ -7,7 +7,8 @@
   -> trunk -> value, and a factorised policy:
        type:  each wait / ability / save-up / play hand slot 0..3
        tile:  for each hand slot, a map over the 32x18 board (per-cell features from the first
-              conv layer plus the trunk, scored against a query made from that slot's card)
+              conv layer, the trunk and the tile's own learned position features, scored against
+              a query made from that slot's card)
 
 The heads are composed into the flat action space of the env (N_ACTIONS logits):
   logit(play slot s on tile c) = type[s] + log_softmax over the legal tiles of s (tile[s])[c]
@@ -30,6 +31,19 @@ from .env import (CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, OBS_KEYS, OPP
 N_OTHER = PLAY_BASE                       # the waits, the ability, the save-ups
 N_TYPES = N_OTHER + N_SLOTS
 CELL_F = 32
+POS_F = 8                                 # learned features per tile: where on the board it is
+
+
+class TilePos(nn.Module):
+    """Each tile's own learned features (POS_F x 32 x 18), for the tile head. Without them the
+    head saw only the units within about a tile and a summary that is the same for every tile, so
+    on empty ground every tile looked alike: it couldn't learn "two rows before the river" (run3
+    aimed X-Bows in range ~15% of the time, ~13% by chance). Start at zero: no change until
+    training finds a use for them."""
+
+    def __init__(self):
+        super().__init__()
+        self.pos = nn.Parameter(torch.zeros(POS_F, H, W))
 
 
 class ClashNet(nn.Module):
@@ -61,11 +75,14 @@ class ClashNet(nn.Module):
             self.pi_type.bias[SAVE_BASE:SAVE_BASE + len(SAVES)] = -3.0     # saving up: tried now and then
         # tile head
         self.cell_ctx = nn.Linear(width, 32)
-        self.cell = nn.Sequential(nn.Conv2d(32 + 32, 64, 1), nn.ReLU(), nn.Conv2d(64, CELL_F, 1))
+        self.cell = nn.Sequential(nn.Conv2d(32 + 32 + POS_F, 64, 1), nn.ReLU(), nn.Conv2d(64, CELL_F, 1))
         self.query = nn.Linear(width + 16, CELL_F)
         nn.init.zeros_(self.query.weight)       # tiles start uniform over the legal ones
         nn.init.zeros_(self.query.bias)
         self.pi = self.pi_type                  # (kept for code that reads the head)
+        # registered last, so the parameters before it keep their order (a saved optimizer's
+        # state lines up; see upgrade_state_dict)
+        self.tile_pos = TilePos()
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         """Also loads a network saved with an older set of save-up actions (run3 before update
@@ -89,7 +106,8 @@ class ClashNet(nn.Module):
 
         t = self.pi_type(x)                                                   # [B, N_TYPES]
         ctx = self.cell_ctx(x)[:, :, None, None].expand(-1, -1, H, W)
-        cells = self.cell(torch.cat([f1, ctx], 1)).flatten(2)                 # [B, CELL_F, CELLS]
+        pos = self.tile_pos.pos[None].expand(B, -1, -1, -1).to(f1.dtype)
+        cells = self.cell(torch.cat([f1, ctx, pos], 1)).flatten(2)            # [B, CELL_F, CELLS]
         slot_in = torch.cat([x[:, None].expand(-1, N_SLOTS, -1), h[:, :N_SLOTS]], -1)        # [B, 4, width + 16]
         q = self.query(slot_in)                                               # [B, 4, CELL_F]
         tile = torch.einsum("bsf,bfc->bsc", q, cells) / CELL_F ** 0.5         # [B, 4, CELLS]
@@ -137,6 +155,16 @@ def upgrade_state_dict(sd: dict) -> dict:
         else:
             continue
         out[k] = torch.cat([old[:SAVE_BASE], new, rest], 0)
+    # from before the tiles' position features: their weights in the tile head's first layer
+    # are small random ones (the size of the others), the features zero - so the network plays as
+    # before, and both can learn (zero weights on zero features would never move)
+    w = sd.get("cell.0.weight")
+    if w is not None and w.shape[1] == 64:
+        g = torch.Generator().manual_seed(0)
+        extra = torch.randn((w.shape[0], POS_F) + tuple(w.shape[2:]), generator=g) * float(w.float().std())
+        out["cell.0.weight"] = torch.cat([w, extra.to(w.dtype)], 1)
+    if "tile_pos.pos" not in sd and "conv1.0.weight" in sd:
+        out["tile_pos.pos"] = torch.zeros(POS_F, H, W)
     return out
 
 
