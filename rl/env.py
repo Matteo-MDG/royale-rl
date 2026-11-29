@@ -551,6 +551,11 @@ class _Base:
         # per card, how they ended and what came next (see _track_save, save_summary)
         self.save_track = [None, None]
         self.save_log = [{}, {}]
+        # measured only: each player's spells (what was in reach when cast, see _track_spell) and
+        # the opponent's X-Bows (how long each stood, see _track_xbows)
+        self.spell_log = [{}, {}]
+        self.spell_pending = [[], []]          # spells cast and not landed yet (see _check_spells)
+        self.enemy_xbows = [{}, {}]            # per player: the opponent's X-Bow id -> [first tick seen, last]
         # the battle takes each deck in cycle order (the first 4 are the starting hand); the
         # shuffle is part of setting the match up, as in the game
         order = [self.rng.sample(list(d.cards), len(d.cards)) for d in decks]
@@ -580,6 +585,8 @@ class _Base:
         b = self.battle
         d = self.enc.decode(team, int(action))
         self._track_save(team, d)
+        if d[0] not in ("wait", "ability", "save"):
+            self._queue_spell(team, self._slot_card(team, d[0]), d[1], d[2])
         wait = WAITS[WAIT]                     # (the ability, not used yet: as the usual wait)
         self.save_to[team] = None
         self.save_tier[team] = 0
@@ -636,6 +643,98 @@ class _Base:
 
     SAVE_KEYS = ("started", "reached", "interrupted", "ended", "r_played_it", "r_other_card", "r_resaved", "r_waited",
                  "i_resaved", "i_played_it", "i_other_card", "i_waited")
+
+    # what each spell reaches (tiles): a circle of that radius around where it lands, or for a
+    # rolling one (The Log, Barbarian Barrel) a strip that wide either side, rolling that far
+    # forward (game data: tools/effect_radius.json, the cards' ranges)
+    SPELL_AREA = {"Fireball": ("circle", 2.5), "Rocket": ("circle", 2.0), "Lightning": ("circle", 3.5),
+                  "Tornado": ("circle", 5.5), "Zap": ("circle", 2.5), "Poison": ("circle", 3.5),
+                  "Freeze": ("circle", 3.0), "Earthquake": ("circle", 3.5), "Snowball": ("circle", 2.5),
+                  "Arrows": ("circle", 4.0), "Log": ("roll", 1.95, 10.1), "BarbLog": ("roll", 1.3, 4.5)}
+    SPELL_KEYS = ("casts", "units", "empty", "tower")
+
+    def _queue_spell(self, team, card, x, y):
+        """A spell just cast: measured when it lands (_check_spells)."""
+        if card in self.SPELL_AREA:
+            n = sum(1 for _, c, _ in self.battle.played[team] if c == card)
+            self.spell_pending[team].append({"card": card, "x": x, "y": y, "t": self.battle.tick, "n": n})
+
+    def _spell_fx(self, team, p):
+        """The projectile of a pending spell still flying from the king tower, if any."""
+        for e in getattr(self.battle, "effects", []):
+            if e[2] == team and e[1] == 4 and e[3].startswith(p["card"]) and e[3].endswith("Spell"):
+                tgt = e[-1]
+                if not tgt or (abs(tgt[0] - p["x"]) <= 600 and abs(tgt[1] - p["y"]) <= 600):
+                    return e[0]
+        return None
+
+    def _check_spells(self, before):
+        """Measure the spells that landed in the last run (after each run of the battle): a spell
+        has landed once its card has gone out (the play landed) and, for one flying from the king
+        tower (Fireball, Rocket), its projectile is gone. Enemy units that died in that run count
+        as hit when their last position was in the area. One that never lands (refused, expired)
+        is dropped after 10 s."""
+        b = self.battle
+        for team in (0, 1):
+            keep = []
+            for p in self.spell_pending[team]:
+                out = sum(1 for _, c, _ in b.played[team] if c == p["card"]) > p["n"]
+                if not out or self._spell_fx(team, p) is not None:
+                    if b.tick - p["t"] <= 200:
+                        keep.append(p)
+                    continue
+                now = {u.id for u in b.units}
+                killed = [_Pos(*v) for i, v in before[0].items() if v[0] != team and i not in now and not v[3]]
+                self._track_spell(team, p["card"], p["x"], p["y"], killed)
+            self.spell_pending[team] = keep
+
+    def _pending_spell_fx(self) -> list:
+        """The projectiles of both players' pending spells (the battle run stops when one lands)."""
+        return [i for t in (0, 1) for p in self.spell_pending[t] for i in [self._spell_fx(t, p)] if i is not None]
+
+    def _track_spell(self, team, card, x, y, killed=()):
+        """Measure a spell where it lands (nothing here changes play): the enemy units in its area
+        (troops and buildings, not towers; within half a tile of the edge, for their size; ones it
+        just killed included), whether it reaches an enemy tower, and casts that reach neither
+        ('empty'). (Until run3 update ~4700 this was measured when cast.)"""
+        area = self.SPELL_AREA.get(card)
+        if area is None:
+            return
+        fwd = 1 if team == 0 else -1          # rolling spells roll toward the enemy
+
+        def inside(u, pad):
+            dx, dy = (u.x - x) / TILE, (u.y - y) / TILE
+            if area[0] == "circle":
+                return dx * dx + dy * dy <= (area[1] + pad) ** 2
+            along = dy * fwd
+            return abs(dx) <= area[1] + pad and -pad <= along <= area[2] + pad
+        foes = [u for u in self.battle.units if u.team != team and u.hp > 0 and u.state != UNDERGROUND] + list(killed)
+        units = sum(1 for u in foes if not u.tower and inside(u, 0.5))
+        tower = any(u.tower and inside(u, 1.5) for u in foes)
+        c = self.spell_log[team].setdefault(card, {k: 0 for k in self.SPELL_KEYS})
+        c["casts"] += 1
+        c["units"] += units
+        c["tower"] += int(tower)
+        c["empty"] += int(units == 0 and not tower)
+
+    def _track_xbows(self):
+        """Measured only: for each player, the opponent's X-Bows on the board and the ticks they stood."""
+        for u in self.battle.units:
+            if u.name == "Xbow" and u.hp > 0:
+                t = self.enemy_xbows[1 - u.team].setdefault(u.id, [self.battle.tick, self.battle.tick])
+                t[1] = self.battle.tick
+
+    def spell_summary(self, team) -> dict:
+        """{spell: {casts, units (enemy units in reach, summed), empty, tower}} of this battle."""
+        return {c: dict(v) for c, v in self.spell_log[team].items()}
+
+    def xbow_summary(self, team) -> list:
+        """[the opponent's X-Bows, seconds they stood in all, how many fell within 25 s (an X-Bow
+        lasts about 30 s on its own; one still up when the battle ended doesn't count as fallen)]."""
+        end = self.battle.tick
+        xs = list(self.enemy_xbows[team].values())
+        return [len(xs), round(sum((b - a) * TICK_MS / 1000 for a, b in xs), 1),
+                sum(1 for a, b in xs if (b - a) * TICK_MS / 1000 < 25 and b < end - 2)]
 
     def save_summary(self, team) -> dict:
         """{card: counts} of this battle's big-card save-ups (SAVE_KEYS); one still under way
@@ -781,7 +880,10 @@ class _Base:
                 # (a player saving up isn't woken by their spells arriving: only by what they hit)
                 watch = [i for t in (0, 1) if waiting[1 - t] and self.save_to[1 - t] is None
                          for i, _ in transit_objects(b, t)]
+                # (and stop when a player's own spell lands, to measure it there: no decision changes)
+                watch += [i for i in self._pending_spell_fx() if i not in watch]
                 b.advance_until_event(run, waiting, [self._afford_at(t) for t in (0, 1)], watch)
+                self._check_spells(before)
                 for t in (0, 1):
                     self.views[t].update(b, before[1][t], b.tick - t1, before[1][1 - t])
                 woke = False
@@ -796,6 +898,7 @@ class _Base:
             t1 = b.tick
             step = 1 if self.wake_on_events else ticks - (b.tick - t0)
             b.advance(step)
+            self._check_spells(before)
             for t in (0, 1):
                 self.views[t].update(b, before[1][t], b.tick - t1, before[1][1 - t])
             if not self.wake_on_events:
@@ -880,6 +983,7 @@ class _Base:
             self._tower_ids = {u.id for u in b.towers}
             before = {u.id: (u.team, u.name, u.target, u.hp) for u in b.units}
         ticks = self._advance(ticks)
+        self._track_xbows()
         (f0, c0), (f1, c1) = self._last, self._score()
         self._last = (f1, c1)
         big = self._big_damage(before) if measure else [0.0, 0.0]          # (measure_big: logged, not rewarded)

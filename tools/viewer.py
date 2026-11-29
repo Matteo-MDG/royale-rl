@@ -251,7 +251,10 @@ class RunStats:
                   "opponents", "big_damage", "big_from", "big_fade", "big_save_floor", "big_play_floor",
                   "big_floor_coef", "xbow_floor", "xbow_coef"}
     # settings with a line in words when they change (none when they first appear: CHANGES has that)
-    _LABELS = {"deck_focus": lambda a, b: "Deck shares: by the gap below 80% " +
+    _LABELS = {"spell_aim_tower_hp": lambda a, b: f"Spell-aim: a tower counts as a target at {a:.0f} → {b:.0f} HP or less",
+               "spell_aim_floor": lambda a, b: f"Spell-aim floor {a:.0%} \u2192 {b:.0%}" if b else "Spell-aim floor off",
+               "spell_aim_coef": lambda a, b: f"Spell-aim floor's push {a} \u2192 {b}" if b else "Spell-aim floor off",
+               "deck_focus": lambda a, b: "Deck shares: by the gap below 80% " +
                                           ("squared" if a == 2 else f"to the power {a}") + " → " +
                                           ("in proportion to the gap" if b == 1 else f"to the power {b}"),
                "deck_min_share": lambda a, b: f"Each deck's smallest share of training battles {a:.0%} → {b:.0%}",
@@ -417,7 +420,7 @@ class RunStats:
                     except ValueError:
                         continue
                     row = {k: e.get(k) for k in ("player", "opponent", "decks", "games", "wins", "losses", "draws",
-                                                 "score", "ci95", "time", "by_matchup")}
+                                                 "score", "ci95", "time", "by_matchup", "seconds")}
                     m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
                     if m and int(m.group(1)) - 1 in self.at:      # snap_N is saved after update N-1
                         row["at_s"], row["at_battles"] = self.at[int(m.group(1)) - 1]

@@ -499,6 +499,104 @@ class Encoding(unittest.TestCase):
         self.assertAlmostEqual(got["Golem"], 0.6)
         self.assertEqual(train_selfplay.deck_scores(None), {})
 
+    def test_spell_and_xbow_tracking(self):
+        """A spell cast counts the enemy units in its area (a circle, or The Log's strip rolling
+        toward the enemy) and whether it reaches a tower; one reaching neither is 'empty'. The
+        opponent's X-Bows are timed from when they appear to when they are gone."""
+        import types
+        from rl.engine import Unit
+        from rl.env import TwoPlayerEnv
+        env = object.__new__(TwoPlayerEnv)
+        foe = [Unit(id=1, team=1, name="Knight", x=3000, y=20000, hp=100, max_hp=100),
+               Unit(id=2, team=1, name="Archer", x=4000, y=21000, hp=100, max_hp=100),
+               Unit(id=3, team=1, name="PrincessTower", x=3500, y=25500, hp=3000, max_hp=3000, tower=True),
+               Unit(id=4, team=0, name="Knight", x=3000, y=20000, hp=100, max_hp=100)]       # (its own: not counted)
+        env.battle = types.SimpleNamespace(units=foe, tick=100)
+        env.spell_log, env.enemy_xbows = [{}, {}], [{}, {}]
+        env._track_spell(0, "Fireball", 3500, 20500)        # both enemy troops within 2.5 tiles, no tower
+        env._track_spell(0, "Fireball", 9000, 10000)        # nothing there
+        env._track_spell(0, "Rocket", 3500, 25500)          # on the tower
+        env._track_spell(0, "Log", 3000, 17000)             # rolls up the lane: both troops within reach
+        env._track_spell(0, "Knight", 3000, 17000)          # (not a spell: not counted)
+        got = env.spell_summary(0)
+        self.assertEqual(got["Fireball"], {"casts": 2, "units": 2, "empty": 1, "tower": 0})
+        self.assertEqual(got["Rocket"]["tower"], 1)
+        self.assertEqual(got["Log"]["units"], 2)
+        self.assertNotIn("Knight", got)
+        xb = Unit(id=9, team=1, name="Xbow", x=3500, y=18000, hp=1000, max_hp=1000)
+        env.battle.units = [xb]
+        for tick in (200, 300, 400):                         # stands 10 s, then is gone
+            env.battle.tick = tick
+            env._track_xbows()
+        env.battle.units, env.battle.tick = [], 900
+        env._track_xbows()
+        self.assertEqual(env.xbow_summary(0), [1, 10.0, 1])  # one X-Bow, 10 s, fell early
+        self.assertEqual(env.xbow_summary(1), [0, 0, 0])
+
+    def test_spell_measured_at_landing(self):
+        """A spell is measured when it lands: a flying one waits until its projectile is gone,
+        and an enemy it killed on the way in still counts as reached."""
+        import types
+        from rl.engine import Unit
+        from rl.env import TwoPlayerEnv
+        env = object.__new__(TwoPlayerEnv)
+        knight = Unit(id=1, team=1, name="Knight", x=3000, y=20000, hp=100, max_hp=100)
+        env.battle = types.SimpleNamespace(units=[knight], tick=100, played=[[], []], effects=[])
+        env.spell_log, env.spell_pending = [{}, {}], [[], []]
+        env._queue_spell(0, "Fireball", 3000, 20000)
+        before = env_snapshot = ({1: (1, 100, 20000, False, 0, 3000)}, None, None, None)
+        env._check_spells(before)                          # not out of hand yet: still pending
+        self.assertEqual(len(env.spell_pending[0]), 1)
+        env.battle.played[0].append((110, "Fireball", 4))
+        env.battle.effects = [(77, 4, 0, "FireballSpell", 9000, 5000, 0.0, 0.0, (3000, 20000))]
+        env._check_spells(before)                          # flying: still pending
+        self.assertEqual(env._pending_spell_fx(), [77])
+        env.battle.effects, env.battle.units = [], []      # landed, and the Knight died from it
+        env._check_spells(before)
+        self.assertEqual(env.spell_pending[0], [])
+        self.assertEqual(env.spell_summary(0)["Fireball"], {"casts": 1, "units": 1, "empty": 0, "tower": 0})
+
+    def test_spell_aim_floor(self):
+        """The spell-aim floor: the share of a spell's chance on tiles from which it reaches an
+        enemy (a Fireball circle around it; The Log's strip rolling up the rows), pushed up when
+        below the floor."""
+        import types
+        import torch
+        from rl.env import Vocab
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        vocab = Vocab(CARDS)
+        k = train_selfplay.spell_kernels(vocab, "cpu")
+        fb, log = vocab.card_id["Fireball"], vocab.card_id["Log"]
+        B = 2
+        grid = torch.zeros(B, GRID_C, H, W)
+        grid[:, 4, 20, 5] = 0.6                                    # one enemy troop (its HP) at row 20, column 5
+        mask = torch.zeros(B, N_ACTIONS, dtype=torch.bool)
+        mask[:, 0] = True
+        mask[:, PLAY_BASE:PLAY_BASE + CELLS] = True                # slot 0: anywhere
+        logits = torch.zeros(B, N_ACTIONS, requires_grad=True)
+        probs = torch.softmax(logits.masked_fill(~mask, -1e9), -1)
+        opts = types.SimpleNamespace(spell_kernels=k, spell_aim_floor=0.5, spell_aim_coef=0.01)
+        loss, shares = train_selfplay.spell_aim_term(probs, grid, torch.tensor([[fb, 0, 0, 0, 0]] * B), mask, opts)
+        n_reach = sum(1 for r in range(H) for c in range(W) if (r - 20) ** 2 + (c - 5) ** 2 <= 9)   # radius 2.5 + 0.5
+        self.assertAlmostEqual(shares["aim_Fireball"], n_reach / CELLS, places=4)
+        loss.backward()
+        self.assertGreater(-logits.grad[0, PLAY_BASE + 20 * W + 5].item(), 0)   # pushed toward the enemy
+        # The Log cast at row 12 rolls up to row ~22: it reaches the enemy at row 20; cast at row 21 it doesn't
+        _, s2 = train_selfplay.spell_aim_term(probs.detach(), grid, torch.tensor([[log, 0, 0, 0, 0]] * B), mask, opts)
+        self.assertIn("aim_Log", s2)
+        _, kk, R = k[log]
+        self.assertEqual(kk[0, 0, R + 8, R].item(), 1.0)          # 8 rows ahead: in its strip
+        self.assertEqual(kk[0, 0, R - 1, R].item(), 0.0)          # behind it: not
+        # a healthy tower is no target (the decision is left out); a low one (<= 1000 HP) is
+        tower = torch.zeros(B, GRID_C, H, W)
+        tower[:, 7, 25, 3] = 3.0                                   # 3000 HP
+        hand_fb = torch.tensor([[fb, 0, 0, 0, 0]] * B)
+        self.assertEqual(train_selfplay.spell_aim_term(probs.detach(), tower, hand_fb, mask, opts)[1], {})
+        tower[:, 7, 25, 3] = 0.8                                   # 800 HP
+        self.assertIn("aim_Fireball", train_selfplay.spell_aim_term(probs.detach(), tower, hand_fb, mask, opts)[1])
+
     def test_card_counts(self):
         """Each battle counts how often each card of its deck was played, 0 for one never played."""
         sys.path.insert(0, str(ROOT / "examples"))

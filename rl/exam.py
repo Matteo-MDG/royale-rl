@@ -175,6 +175,7 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
         except ExamStopped:
             _progress(run, None)
             return
+        res["seconds"] = round(time.time() - started)       # how long it took (the viewer's estimates)
         record(res, run)
         report(res)
 

@@ -71,6 +71,8 @@ CHANGES = {
     "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
     "save-tiers": "Save-up tiers: win conditions (Golem, X-Bow) tower-range only; big spells (Rocket, Lightning) not for units dying; Inferno Tower and the rest as before",
     "deck-focus": "Training battles weighted toward the decks furthest below 80% on recent exams (exams stay even)",
+    "spell-aim": "Spell-aim floor: at least half of each spell's chance on tiles where it reaches an enemy unit or tower",
+    "spell-aim-targets": "Spell-aim targets: enemy troops and buildings, and a tower only when low (1,000 HP or less)",
 }
 
 
@@ -292,6 +294,8 @@ def _rollout(args):
                                      "cards": _card_counts(s["env"].decks[me].cards, b.played[me]),
                                      # its save-ups for big cards: how they ended, what came next
                                      "big_saves": s["env"].save_summary(me),
+                                     # its spells (what they reached) and the opponent's X-Bows (how long they stood)
+                                     "spells": s["env"].spell_summary(me), "enemy_xbows": s["env"].xbow_summary(me),
                                      "refused": len(b.refused)})
                 s.pop("carry", None)
                 if "writer" in s:
@@ -525,8 +529,9 @@ def ppo_update(net, opt, segs, a, n_actions):
             save_loss, save_on = save_term(d.probs, mask[idx], a)
             bigf_loss, big_save_low, big_play_low = big_floor_term(d.probs, ob["hand"], mask[idx], a)
             xb_loss, xb_share = xbow_floor_term(d.probs, ob["hand"], mask[idx], a)
+            aim_loss, aims = spell_aim_term(d.probs, ob["grid"], ob["hand"], mask[idx], a)
             loss = (pg + a.vf * vl + a.ent * ent_loss + a.card_coef * card_loss + a.save_coef * save_loss
-                    + a.big_floor_coef * bigf_loss + a.xbow_coef * xb_loss)
+                    + a.big_floor_coef * bigf_loss + a.xbow_coef * xb_loss + getattr(a, "spell_aim_coef", 0.0) * aim_loss)
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
@@ -543,6 +548,7 @@ def ppo_update(net, opt, segs, a, n_actions):
                     sums_first.index_add_(1, did[idx], torch.stack([kl_each, clip_each, one]))
                 places = place_shares(d.probs, ob["hand"], mask[idx], a, ob["scalars"])
                 places.update(card_chances(d.probs, ob["hand"], mask[idx], a))
+                places.update(aims)
             stats.append((pg.item(), vl.item(), ent.item(), kl.item(), clipped.item(), ent_choice.item(), floor_on,
                           cards_low, save_on, big_save_low, big_play_low, xb_share, places))
             if epoch > 0 and a.target_kl and stats[-1][3] > a.target_kl:
@@ -568,6 +574,73 @@ def ppo_update(net, opt, segs, a, n_actions):
                for i, dk in enumerate(decks) if sa[4, i]}
     return (mean[0], mean[1], mean[2], first[3], first[4], mean[5], mean[6], mean[7], mean[8], mean[9], mean[10],
             float(np.mean(xb)) if xb else -1.0, {k: float(np.mean(v)) for k, v in pl.items()}), n, by_deck
+
+
+def spell_kernels(vocab, device) -> dict:
+    """{card id: (name, conv weight [1, 1, k, k], pad)}: for each spell (TwoPlayerEnv.SPELL_AREA),
+    the tile offsets from where it is cast that its area reaches (a circle, or The Log's /
+    Barbarian Barrel's strip rolling forward: up the rows in a player's own view), half a tile
+    wider for the units' size. Convolved with where enemies are, it gives the tiles from which
+    the spell would reach one."""
+    from rl.env import TwoPlayerEnv
+    out = {}
+    for card, area in TwoPlayerEnv.SPELL_AREA.items():
+        if card not in vocab.card_id:
+            continue
+        if area[0] == "circle":
+            rr = area[1] + 0.5
+            R = int(math.floor(rr))
+            offs = [(dr, dc) for dr in range(-R, R + 1) for dc in range(-R, R + 1) if dr * dr + dc * dc <= rr * rr]
+        else:
+            w, length = int(math.floor(area[1] + 0.5)), int(math.floor(area[2] + 0.5))
+            R = max(w, length)
+            offs = [(dr, dc) for dr in range(0, length + 1) for dc in range(-w, w + 1)]
+        k = torch.zeros(1, 1, 2 * R + 1, 2 * R + 1, device=device)
+        for dr, dc in offs:
+            k[0, 0, R + dr, R + dc] = 1.0
+        out[vocab.card_id[card]] = (card, k, R)
+    return out
+
+
+def spell_aim_term(probs, grid, hand, mask, a):
+    """The spell-aim floor as a loss term (multiplied by a.spell_aim_coef), and per spell the
+    share logged: of the chance of casting that spell, how much goes to tiles from which its area
+    reaches a target, averaged over the decisions where it could be cast and could reach one. A
+    target: an enemy troop or building (grid channels 4-6, their HP), or an enemy tower only when
+    it is low (channel 7, its HP: at most a.spell_aim_tower_hp). A healthy tower doesn't count:
+    chipping one is sometimes right (a win condition that won't get through), so the floor neither
+    pushes it nor counts it as aimed; with no target in reach at all the decision is left out. Each spell
+    below a.spell_aim_floor is pushed up in log terms; above it wins alone decide. run3 (update
+    ~4740, measured where they land): The Log reached nothing on 44-54% of casts, Barbarian
+    Barrel 59%, Rocket 66%; Tornado and Lightning ~15%."""
+    zero = probs.new_zeros(())
+    kernels = getattr(a, "spell_kernels", None) or {}
+    if not kernels:
+        return zero, {}
+    from rl.env import CELLS, N_SLOTS, PLAY_BASE
+    g = grid.float()
+    troops = g[:, 4:7].sum(1, keepdim=True) > 0                                      # enemy troops / buildings
+    tower_hp = g[:, 7:8]
+    low_tower = (tower_hp > 0) & (tower_hp <= getattr(a, "spell_aim_tower_hp", 1000) / 1000.0)
+    enemy = (troops | low_tower).float()                                            # [B, 1, H, W]
+    legal = mask[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
+    tiles = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
+    ids = hand[:, :N_SLOTS].long()
+    loss, shares = zero, {}
+    for cid, (name, k, R) in kernels.items():
+        here = ids == cid                                                           # [B, 4]
+        if not here.any():
+            continue
+        reach = (torch.nn.functional.conv2d(enemy, k, padding=R) > 0).flatten(1)     # [B, CELLS]
+        good = legal & reach[:, None, :]
+        at = here & good.any(-1)
+        if not at.any():
+            continue
+        share = ((tiles * good).sum(-1) / (tiles.sum(-1) + 1e-12))[at].mean()
+        shares["aim_" + name] = float(share.item())
+        if a.spell_aim_coef and a.spell_aim_floor:
+            loss = loss + torch.relu(math.log(a.spell_aim_floor) - torch.log(share + 1e-12))
+    return loss, shares
 
 
 def xbow_tiles(device):
@@ -932,6 +1005,16 @@ def main(argv=None):
     ap.add_argument("--deck-pass", type=float, default=0.8,
                     help="in a stage with several decks, an exam passes only if each deck also scores at least this "
                          "(its battles' share of the exam); the overall pass mark stays the stage's. 0 = overall only")
+    ap.add_argument("--spell-aim-floor", type=float, default=0.8,
+                    help="for each spell, the smallest share of its chance of being cast that goes to tiles where it "
+                         "reaches an enemy unit or tower (see spell_aim_term). 0 = off. (Started at 0.5 at run3 "
+                         "update ~4780: only Rocket was below it; The Log sat at ~51% and still reached nothing "
+                         "on half its casts. A tower is always reachable from somewhere, so the floor covers "
+                         "every decision a spell can be cast)")
+    ap.add_argument("--spell-aim-coef", type=float, default=0.01, help="strength of the spell-aim floor's push (0 = off)")
+    ap.add_argument("--spell-aim-tower-hp", type=float, default=1000,
+                    help="for the spell-aim floor, an enemy tower counts as a target only at this much HP or less "
+                         "(about a third of a princess tower); otherwise only enemy troops and buildings do"),
     ap.add_argument("--deck-focus", type=float, default=1.0,
                     help="in a stage with several decks, give the decks furthest below --deck-pass (on recent "
                          "exams) more of the training battles: by the gap raised to this power (1: in proportion "
@@ -1042,6 +1125,7 @@ def main(argv=None):
     a.places = {name: (vocab.card_id[card], place_tiles(kind, a.device)) for name, (card, kind) in PLACES.items()
                 if card in vocab.card_id}
     a.chance_ids = {name: vocab.card_id[card] for name, card in CHANCES.items() if card in vocab.card_id}
+    a.spell_kernels = spell_kernels(vocab, a.device)          # (the spell-aim floor, and its logged shares)
     net = _make_net(vocab).to(a.device)
     opt = torch.optim.Adam(net.parameters(), lr=a.lr)
     start = 0
@@ -1402,6 +1486,14 @@ def main(argv=None):
                         cs = b.setdefault("cards", {})
                         for c, k in (e.get("cards") or {}).items():
                             cs[c] = cs.get(c, 0) + k
+                        sp = b.setdefault("spells", {})
+                        for c, counts in (e.get("spells") or {}).items():
+                            to = sp.setdefault(c, {})
+                            for k, v in counts.items():
+                                to[k] = to.get(k, 0) + v
+                        ex = e.get("enemy_xbows")
+                        if ex and ex[0]:
+                            b["enemy_xbows"] = [x + y for x, y in zip(b.get("enemy_xbows", [0, 0.0, 0]), ex)]
                         bs = b.setdefault("big_saves", {})
                         for c, counts in (e.get("big_saves") or {}).items():
                             to = bs.setdefault(c, {})
