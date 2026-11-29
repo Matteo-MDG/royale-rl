@@ -468,6 +468,28 @@ class Encoding(unittest.TestCase):
         self.assertEqual((got["Lightning"]["started"], got["Lightning"]["ended"]), (1, 1))
         self.assertNotIn("Zap", got)
 
+    def test_deck_weights(self):
+        """Training battles go mostly to the decks furthest below the mark (gap squared), every
+        deck keeps its minimum; all at the mark or no exams: all alike (None). A weighted stage
+        draws its decks that often."""
+        import random
+        from rl.decks import DeckStage
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        decks = ["A", "B", "C", "D"]
+        exams = [{"A": 0.95, "B": 0.85, "C": 0.40, "D": 0.60}, {"A": 0.90, "B": 0.85, "C": 0.40, "D": 0.60}]
+        w = train_selfplay.deck_weights(exams, decks, 0.8, 0.1, 2.0)
+        self.assertEqual((w["A"], w["B"]), (0.1, 0.1))
+        self.assertAlmostEqual(w["C"], 0.1 + 0.6 * 0.16 / 0.2, places=3)      # gaps .4 and .2, squared
+        self.assertAlmostEqual(sum(w.values()), 1.0, places=2)
+        self.assertIsNone(train_selfplay.deck_weights([{"A": 0.9, "B": 0.9, "C": 0.9, "D": 0.9}], decks, 0.8, 0.1, 2.0))
+        self.assertIsNone(train_selfplay.deck_weights([], decks, 0.8, 0.1, 2.0))
+        stage = DeckStage.parse("mirror:Hog 2.6 Cycle|Golem Beatdown", CARDS)
+        stage.weights = [0.1, 0.9]
+        rng = random.Random(1)
+        golem = sum(stage.sample(rng)[0].label == "Golem Beatdown" for _ in range(2000)) / 2000
+        self.assertTrue(0.86 < golem < 0.94)
+
     def test_deck_scores(self):
         """A deck's exam score for the per-deck pass mark: its matchups averaged."""
         sys.path.insert(0, str(ROOT / "examples"))

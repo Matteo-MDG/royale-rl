@@ -70,7 +70,28 @@ CHANGES = {
     "save-wakes": "Save-ups are cut short only by threats to its towers (an enemy within tower range, tower damage)",
     "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
     "save-tiers": "Save-up tiers: win conditions (Golem, X-Bow) tower-range only; big spells (Rocket, Lightning) not for units dying; Inferno Tower and the rest as before",
+    "deck-focus": "Training battles weighted toward the decks furthest below 80% on recent exams (exams stay even)",
 }
+
+
+def deck_weights(exams: list, decks: list, mark: float, min_share: float, focus: float) -> dict | None:
+    """{deck: share of training battles} from recent exams' per-deck scores (`exams`: a list of
+    {deck: score}): each deck gets min_share, the rest goes to the decks below `mark`, by how far
+    below raised to `focus` (2: a deck twice as far gets four times as much). None (all alike)
+    when no exam has these decks or every deck is at the mark. Exams themselves stay even."""
+    avg = {}
+    for d in decks:
+        v = [e[d] for e in exams if d in e]
+        if v:
+            avg[d] = sum(v) / len(v)
+    if len(avg) < len(decks):
+        return None
+    gap = {d: max(0.0, mark - avg[d]) ** focus for d in decks}
+    total = sum(gap.values())
+    if total <= 0:
+        return None
+    rest = max(0.0, 1.0 - min_share * len(decks))
+    return {d: round(min_share + rest * gap[d] / total, 3) for d in decks}
 
 
 def deck_scores(by_matchup) -> dict:
@@ -160,6 +181,10 @@ def _rollout(args):
         # (the ones already running finish with theirs)
         from rl.decks import DeckStage
         _W["stage"], _W["deck_spec"] = DeckStage.parse(more[0], _W["data"]), more[0]
+    if len(more) > 2:
+        # how often each deck is drawn for the learner's battles (deck_weights; None: all alike)
+        w = more[2]
+        _W["stage"].weights = [w.get(d.label, 0.0) for d in _W["stage"].decks] if w else None
     if not _W.get("started"):
         # workers start their backend processes one after another, not all at the same moment
         time.sleep((_W["wid"] - 1) * 0.5)
@@ -904,6 +929,15 @@ def main(argv=None):
     ap.add_argument("--deck-pass", type=float, default=0.8,
                     help="in a stage with several decks, an exam passes only if each deck also scores at least this "
                          "(its battles' share of the exam); the overall pass mark stays the stage's. 0 = overall only")
+    ap.add_argument("--deck-focus", type=float, default=1.0,
+                    help="in a stage with several decks, give the decks furthest below --deck-pass (on recent "
+                         "exams) more of the training battles: by the gap raised to this power (1: in proportion "
+                         "to the gap; 2: twice as far behind, four times the share - run3 ~4261-4380 had 2, "
+                         "Golem 61% / X-Bow 19%, and X-Bow stalled). 0 = every deck alike. Exams stay even")
+    ap.add_argument("--deck-min-share", type=float, default=0.1,
+                    help="with --deck-focus, the smallest share of training battles any deck gets")
+    ap.add_argument("--deck-exams", type=int, default=3,
+                    help="with --deck-focus, how many recent exams a deck's score is averaged over")
     ap.add_argument("--xbow-floor", type=float, default=0.0,
                     help="when it plays an X-Bow, the smallest share of that choice on tiles where it reaches an "
                          "enemy tower (see xbow_floor_term). 0 = off (the default since run3 update ~3650: with "
@@ -1229,12 +1263,41 @@ def main(argv=None):
         exam_thread = threading.Thread(target=exam_loop, daemon=True)
         exam_thread.start()
 
+    weights_cache = {"size": -1, "spec": None, "w": None}
+
+    def weights_now():
+        """How often each of the current stage's decks is drawn in training battles (--deck-focus):
+        from its recent exams, the further below --deck-pass a deck is, the more it plays. None
+        (all alike) without several decks or exams. Re-read when exam.jsonl grows."""
+        spec = decks_now()
+        if not a.deck_focus or "|" not in spec:
+            return None
+        f = run / "exam.jsonl"
+        size = f.stat().st_size if f.exists() else 0
+        if size == weights_cache["size"] and spec == weights_cache["spec"]:
+            return weights_cache["w"]
+        rows = []
+        for ln in f.read_text(encoding="utf-8").splitlines() if size else []:
+            try:
+                e = json.loads(ln)
+            except ValueError:
+                continue
+            m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
+            if m and e.get("decks") == spec and e.get("by_matchup") and int(m.group(1)) - 1 >= cur["since"]:
+                rows.append((int(m.group(1)), e["by_matchup"]))
+        rows.sort()
+        labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
+        w = deck_weights([deck_scores(b) for _, b in rows[-a.deck_exams:]], labels,
+                         a.deck_pass or 0.8, a.deck_min_share, a.deck_focus)
+        weights_cache.update(size=size, spec=spec, w=w)
+        return w
+
     def collect(it):
         # the batch is played by a copy of the weights as they are now ("play"); latest.pt is the
         # same, for the viewer and the exam
         server.set_net("play", net.state_dict())
         save_atomic(cpu_state(), latest)
-        pool.submit((it, league, mix, a.steps, battles_done[0], decks_now(), big_weight(it)))
+        pool.submit((it, league, mix, a.steps, battles_done[0], decks_now(), big_weight(it), weights_now()))
         return True
 
     def batch(pending, it):
@@ -1284,7 +1347,9 @@ def main(argv=None):
                    # exam score this stage needs to pass
                    "ent_floor": a.ent_floor if a.ent else None, "pass_at": stages[cur["stage"]][2],
                    # the score each deck also needs, in a stage with several decks
-                   **({"pass_each": a.deck_pass} if a.deck_pass and "|" in stages[cur["stage"]][3] else {})}
+                   **({"pass_each": a.deck_pass} if a.deck_pass and "|" in stages[cur["stage"]][3] else {}),
+                   # how often each deck was drawn for training battles (--deck-focus)
+                   **({"deck_weights": weights_now()} if weights_now() else {})}
             if deck_learn:
                 row["deck_learn"] = deck_learn      # the learning numbers above, by deck (ppo_update)
             t_prev = t2

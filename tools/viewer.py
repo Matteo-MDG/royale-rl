@@ -250,6 +250,12 @@ class RunStats:
     _OWN_LINES = {"card_floor", "card_coef", "ent", "ent_floor", "save_floor", "save_coef", "lam", "steps",
                   "opponents", "big_damage", "big_from", "big_fade", "big_save_floor", "big_play_floor",
                   "big_floor_coef", "xbow_floor", "xbow_coef"}
+    # settings with a line in words when they change (none when they first appear: CHANGES has that)
+    _LABELS = {"deck_focus": lambda a, b: "Deck shares: by the gap below 80% " +
+                                          ("squared" if a == 2 else f"to the power {a}") + " → " +
+                                          ("in proportion to the gap" if b == 1 else f"to the power {b}"),
+               "deck_min_share": lambda a, b: f"Each deck's smallest share of training battles {a:.0%} → {b:.0%}",
+               "deck_exams": lambda a, b: f"Deck shares judged on the last {a} → {b} exams"}
     _NOT_TRAINING = {"name", "iterations", "watch", "smoke", "stall_timeout", "timing", "exam_workers", "exam_games",
                      "device", "max_engines", "overlap", "tf32", "seed"}
 
@@ -265,7 +271,13 @@ class RunStats:
             if k in self._OWN_LINES or k in self._NOT_TRAINING or old.get(k) == new.get(k):
                 continue
             show = lambda v: "off" if v is None or v is False else "on" if v is True else v   # noqa: E731
-            self.events.append({"it": d["start"], "what": f"--{k.replace('_', '-')} {show(old.get(k))} \u2192 {show(new.get(k))}"})
+            if k in self._LABELS:
+                if old.get(k) is None:
+                    continue                # (just added: its line is a CHANGES entry)
+                what = self._LABELS[k](old.get(k), new.get(k))
+            else:
+                what = f"--{k.replace('_', '-')} {show(old.get(k))} \u2192 {show(new.get(k))}"
+            self.events.append({"it": d["start"], "what": what})
         for cid, what in (d.get("changes") or {}).items():
             if cid not in (prev.get("changes") or {}):
                 self.events.append({"it": d["start"], "what": what})

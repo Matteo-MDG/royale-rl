@@ -1023,14 +1023,19 @@ function buildTrain() {
 // window of updates (one update has only a few per deck); its learning numbers average its own
 // moves. The rest (speed, the update's own settings) stay one number, marked "all decks"
 let deckSel = (() => { try { return localStorage.getItem("deckSel") || ""; } catch (e) { return ""; } })();
-function deckPicker(decks) {
+function deckPicker(decks, shares) {
   const box = $("deckPick"), sel = decks.includes(deckSel) ? deckSel : "";
   box.hidden = decks.length < 2;
-  const key = decks.join("|");
+  const key = decks.join("|") + JSON.stringify(shares || {});
   if (box._key !== key) {
     box._key = key;
+    // with --deck-focus, each deck's share of the training battles now (exams stay even)
+    const share = k => shares && shares[k] !== undefined ? ` · ${Math.round(shares[k] * 100)}%` : "";
     box.innerHTML = ["", ...decks].map(k => `<button type="button" data-deck="${esc(k)}" data-tip="${k
-      ? "Every graph that can be split by deck, for " + esc(k) + " only" : "All graphs for all decks together"}">${k ? esc(k) : "All decks"}</button>`).join("");
+      ? "Every graph that can be split by deck, for " + esc(k) + " only" +
+        (share(k) ? `. It gets ${Math.round(shares[k] * 100)}% of the training battles now: the decks furthest below ` +
+                    "80% on recent exams get more (exams stay even)" : "")
+      : "All graphs for all decks together"}">${k ? esc(k) + share(k) : "All decks"}</button>`).join("");
     for (const b of box.querySelectorAll("button")) b.addEventListener("click", () => {
       deckSel = b.dataset.deck;
       try { localStorage.setItem("deckSel", deckSel); } catch (e) { /* not kept: fine */ }
@@ -1217,7 +1222,7 @@ async function pollStats() {
     for (const e of d.exam) if (e.by_matchup && stageExam && examOf(stageExam, e.opponent, e.decks))
       for (const k of Object.keys(e.by_matchup)) decks.add(k.split(" vs ")[0]);
     for (const r of rows.slice(-50)) for (const k of Object.keys(r.deck_stats || r.deck_wins || {})) decks.add(k);
-    const pick = deckPicker([...decks].sort());
+    const pick = deckPicker([...decks].sort(), last && last.deck_weights);
     for (const [group, ms] of METRICS) for (const m of ms) {
       let v, ser, goal = m.line, note = "", what = "", wait, lineName;
       const deck = pick;
