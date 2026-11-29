@@ -73,6 +73,8 @@ CHANGES = {
     "deck-focus": "Training battles weighted toward the decks furthest below 80% on recent exams (exams stay even)",
     "spell-aim": "Spell-aim floor: at least half of each spell's chance on tiles where it reaches an enemy unit or tower",
     "spell-aim-targets": "Spell-aim targets: enemy troops and buildings, and a tower only when low (1,000 HP or less)",
+    "golem-save": "Golem save floor: at least a 6% chance to save up for a Golem in hand",
+    "deck-share-90": "Deck shares: by each deck's gap below the stage's 90% mark (was below 80%)",
 }
 
 
@@ -530,8 +532,10 @@ def ppo_update(net, opt, segs, a, n_actions):
             bigf_loss, big_save_low, big_play_low = big_floor_term(d.probs, ob["hand"], mask[idx], a)
             xb_loss, xb_share = xbow_floor_term(d.probs, ob["hand"], mask[idx], a)
             aim_loss, aims = spell_aim_term(d.probs, ob["grid"], ob["hand"], mask[idx], a)
+            csave_loss = card_save_term(d.probs, ob["hand"], mask[idx], a)
             loss = (pg + a.vf * vl + a.ent * ent_loss + a.card_coef * card_loss + a.save_coef * save_loss
-                    + a.big_floor_coef * bigf_loss + a.xbow_coef * xb_loss + getattr(a, "spell_aim_coef", 0.0) * aim_loss)
+                    + a.big_floor_coef * bigf_loss + a.xbow_coef * xb_loss + getattr(a, "spell_aim_coef", 0.0) * aim_loss
+                    + getattr(a, "card_save_coef", 0.0) * csave_loss)
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
@@ -680,6 +684,29 @@ ENEMY_HP = slice(8, 11)
 # <name>_save_chance (when it can't afford the card: the chance it picks "save up for it") and
 # <name>_play_chance (when it can play it: the chance it plays it now, anywhere)
 CHANCES = {"golem": "Golem", "xbow": "Xbow"}
+
+
+def card_save_term(probs, hand, mask, a):
+    """Save floors for chosen cards (--save-floors, e.g. Golem:0.06) as a loss term (multiplied by
+    a.card_save_coef): for each, its chance of "save up for this card" averaged over the decisions
+    where that save-up is offered (the card in hand, not affordable yet); below its floor it is
+    pushed up in log terms, above it wins alone decide. run3 ~4910: with no floor, the chance of
+    saving for the Golem slid from 8.5% to 5.7% and Golems per battle from 1.1 to 0.7."""
+    zero = probs.new_zeros(())
+    floors = getattr(a, "card_save_ids", None) or {}
+    if not floors or not getattr(a, "card_save_coef", 0.0):
+        return zero
+    from rl.env import N_SLOTS, SAVE_BASE
+    ok = mask[:, SAVE_BASE:SAVE_BASE + N_SLOTS]
+    p = probs[:, SAVE_BASE:SAVE_BASE + N_SLOTS]
+    loss = zero
+    for cid, floor in floors.items():
+        at = (hand[:, :N_SLOTS].long() == cid) & ok
+        rows = at.any(-1)
+        if rows.any():
+            mean = (p * at).sum(-1)[rows].mean()
+            loss = loss + torch.relu(math.log(floor) - torch.log(mean + 1e-12))
+    return loss
 
 
 def card_chances(probs, hand, mask, a) -> dict:
@@ -1005,13 +1032,20 @@ def main(argv=None):
     ap.add_argument("--deck-pass", type=float, default=0.8,
                     help="in a stage with several decks, an exam passes only if each deck also scores at least this "
                          "(its battles' share of the exam); the overall pass mark stays the stage's. 0 = overall only")
+    ap.add_argument("--save-floors", default="",      # run3 4928-5104: Golem:0.06; off once idle (8.7%, ~1 Golem/battle)
+                    help="save floors for chosen cards, CARD:FLOOR,... (see card_save_term): the smallest chance of "
+                         "saving up for that card when it is in hand and not affordable. '' = none")
+    ap.add_argument("--card-save-coef", type=float, default=0.01, help="strength of the --save-floors push (0 = off)")
     ap.add_argument("--spell-aim-floor", type=float, default=0.8,
                     help="for each spell, the smallest share of its chance of being cast that goes to tiles where it "
                          "reaches an enemy unit or tower (see spell_aim_term). 0 = off. (Started at 0.5 at run3 "
                          "update ~4780: only Rocket was below it; The Log sat at ~51% and still reached nothing "
                          "on half its casts. A tower is always reachable from somewhere, so the floor covers "
                          "every decision a spell can be cast)")
-    ap.add_argument("--spell-aim-coef", type=float, default=0.01, help="strength of the spell-aim floor's push (0 = off)")
+    ap.add_argument("--spell-aim-coef", type=float, default=0.0,
+                    help="strength of the spell-aim floor's push (0 = off; the shares are logged either way). run3 "
+                         "from ~4780 to after the snap_5100 exam: 0.01; off once Fireball/Rocket/Lightning/Tornado held 97-98% on their own and "
+                         "The Log sat at ~73% however long it was pushed")
     ap.add_argument("--spell-aim-tower-hp", type=float, default=1000,
                     help="for the spell-aim floor, an enemy tower counts as a target only at this much HP or less "
                          "(about a third of a princess tower); otherwise only enemy troops and buildings do"),
@@ -1020,6 +1054,11 @@ def main(argv=None):
                          "exams) more of the training battles: by the gap raised to this power (1: in proportion "
                          "to the gap; 2: twice as far behind, four times the share - run3 ~4261-4380 had 2, "
                          "Golem 61% / X-Bow 19%, and X-Bow stalled). 0 = every deck alike. Exams stay even")
+    ap.add_argument("--deck-share-mark", type=float, default=0.0,
+                    help="with --deck-focus, the score a deck's gap is measured from: 0 = the stage's overall pass "
+                         "mark (90%% in stage 1.5). (Until run3 update ~5050 it was the 80%% each-deck mark: a deck "
+                         "near 80%% got almost nothing extra although the decks must average 90%%, and X-Bow, cut from "
+                         "~33%% to 14%% of the battles, slid from 80%% to ~60%% in training)")
     ap.add_argument("--deck-min-share", type=float, default=0.1,
                     help="with --deck-focus, the smallest share of training battles any deck gets")
     ap.add_argument("--deck-exams", type=int, default=3,
@@ -1126,6 +1165,8 @@ def main(argv=None):
                 if card in vocab.card_id}
     a.chance_ids = {name: vocab.card_id[card] for name, card in CHANCES.items() if card in vocab.card_id}
     a.spell_kernels = spell_kernels(vocab, a.device)          # (the spell-aim floor, and its logged shares)
+    a.card_save_ids = {vocab.card_id[c]: float(f) for c, f in (kv.split(":") for kv in a.save_floors.split(",") if kv)
+                       if c in vocab.card_id}                   # (--save-floors)
     net = _make_net(vocab).to(a.device)
     opt = torch.optim.Adam(net.parameters(), lr=a.lr)
     start = 0
@@ -1375,7 +1416,7 @@ def main(argv=None):
         rows.sort()
         labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
         w = deck_weights([deck_scores(b) for _, b in rows[-a.deck_exams:]], labels,
-                         a.deck_pass or 0.8, a.deck_min_share, a.deck_focus)
+                         a.deck_share_mark or stages[cur["stage"]][2], a.deck_min_share, a.deck_focus)
         weights_cache.update(size=size, spec=spec, w=w)
         return w
 

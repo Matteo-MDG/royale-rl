@@ -597,6 +597,35 @@ class Encoding(unittest.TestCase):
         tower[:, 7, 25, 3] = 0.8                                   # 800 HP
         self.assertIn("aim_Fireball", train_selfplay.spell_aim_term(probs.detach(), tower, hand_fb, mask, opts)[1])
 
+    def test_card_save_floor(self):
+        """A save floor for one card (the Golem): its "save up for it" chance, when offered, is
+        pushed up below the floor and left alone above it; other cards aren't affected."""
+        import types
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        from rl.env import SAVE_BASE
+        train_selfplay.torch = torch
+        B = 3
+        mask = torch.zeros(B, N_ACTIONS, dtype=torch.bool)
+        mask[:, 0] = True
+        mask[:, SAVE_BASE + 1] = True                              # save for slot 1 offered
+        hand = torch.tensor([[1, 9, 2, 3, 4]] * B)                 # slot 1: the Golem (id 9)
+        opts = types.SimpleNamespace(card_save_ids={9: 0.06}, card_save_coef=0.01)
+        for save_logit, pushed in ((-6.0, True), (0.0, False)):    # ~0.25% vs 50% chance
+            logits = torch.zeros(B, N_ACTIONS)
+            logits[:, SAVE_BASE + 1] = save_logit
+            logits.requires_grad_(True)
+            probs = torch.softmax(logits.masked_fill(~mask, -1e9), -1)
+            loss = train_selfplay.card_save_term(probs, hand, mask, opts)
+            if pushed:
+                loss.backward()
+                self.assertLess(logits.grad[:, SAVE_BASE + 1].sum().item(), 0)   # pushed up
+            else:
+                self.assertEqual(float(loss), 0.0)
+        other = types.SimpleNamespace(card_save_ids={9: 0.06}, card_save_coef=0.01)
+        self.assertEqual(float(train_selfplay.card_save_term(probs, torch.tensor([[1, 2, 3, 4, 5]] * B), mask, other)), 0.0)
+
     def test_card_counts(self):
         """Each battle counts how often each card of its deck was played, 0 for one never played."""
         sys.path.insert(0, str(ROOT / "examples"))
