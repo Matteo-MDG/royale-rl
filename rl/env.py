@@ -547,6 +547,10 @@ class _Base:
         # plus the units some leave behind or come as
         self.big_units = [self._big_units(d) for d in decks]
         self.last_big = [0.0, 0.0]
+        # save-ups for a big card (5+ elixir), measured only: the one under way per player and,
+        # per card, how they ended and what came next (see _track_save, save_summary)
+        self.save_track = [None, None]
+        self.save_log = [{}, {}]
         # the battle takes each deck in cycle order (the first 4 are the starting hand); the
         # shuffle is part of setting the match up, as in the game
         order = [self.rng.sample(list(d.cards), len(d.cards)) for d in decks]
@@ -574,6 +578,7 @@ class _Base:
         """Action index -> wait / ability / card play; sets the player's next decision tick."""
         b = self.battle
         d = self.enc.decode(team, int(action))
+        self._track_save(team, d)
         wait = WAITS[WAIT]                     # (the ability, not used yet: as the usual wait)
         self.save_to[team] = None
         if d[0] == "wait":
@@ -587,6 +592,55 @@ class _Base:
             self._play_now(team, slot, x, y)
             wait = 1                           # free to follow up (or wait) on the next tick
         self.busy[team] = b.tick + max(1, wait)
+
+    BIG_SAVE_COST = 5                      # the save-ups measured: for cards costing this much or more
+
+    def _slot_card(self, team, slot):
+        hand = self.battle.players[team].hand
+        return hand[slot] if slot is not None and 0 <= slot < len(hand) else None
+
+    def _track_save(self, team, d):
+        """Measure save-ups for big cards (nothing here changes play). At each decision: the
+        save-up under way ends - 'reached' (what it saved for is free to spend) or 'interrupted'
+        (woken first: a threat, or the 30 s limit) - and what it does now is counted: for an
+        interrupted one, 'resaved' (saves for the same card again), 'played_it', 'other_card' or
+        'waited' (a wait, or saving for something else); for a reached one, 'played_it' or not.
+        Then a new save-up for a big card starts one."""
+        log = self.save_log[team]
+        tr = self.save_track[team]
+        if tr is not None:
+            c = log[tr["card"]]
+            reached = self.battle.free_elixir(team) >= tr["target"]
+            c["reached" if reached else "interrupted"] += 1
+            if d[0] == "save":
+                nxt = "resaved" if self._slot_card(team, d[1]) == tr["card"] else "waited"
+            elif d[0] in ("wait", "ability"):
+                nxt = "waited"
+            else:
+                nxt = "played_it" if self._slot_card(team, d[0]) == tr["card"] else "other_card"
+            c[("r_" if reached else "i_") + nxt] += 1
+        self.save_track[team] = None
+        if d[0] == "save" and d[1] is not None:
+            card = self._slot_card(team, d[1])
+            try:
+                big = card is not None and card != MIRROR and self.cards.cost(card) >= self.BIG_SAVE_COST
+            except (KeyError, TypeError):
+                big = False
+            if big:
+                self.save_track[team] = {"card": card, "target": self.enc.save_cost(self.battle, team, d[1])}
+                log.setdefault(card, {k: 0 for k in self.SAVE_KEYS})["started"] += 1
+
+    SAVE_KEYS = ("started", "reached", "interrupted", "ended", "r_played_it", "r_other_card", "r_resaved", "r_waited",
+                 "i_resaved", "i_played_it", "i_other_card", "i_waited")
+
+    def save_summary(self, team) -> dict:
+        """{card: counts} of this battle's big-card save-ups (SAVE_KEYS); one still under way
+        when the battle ended counts as 'ended'."""
+        tr = self.save_track[team]
+        if tr is not None:
+            self.save_log[team][tr["card"]]["ended"] += 1
+            self.save_track[team] = None
+        return {c: dict(v) for c, v in self.save_log[team].items()}
 
     def _play_now(self, team, slot, x, y) -> bool:
         hand = self.battle.players[team].hand

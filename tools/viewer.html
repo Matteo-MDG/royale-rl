@@ -69,7 +69,10 @@
   .banner { font-weight: 700; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   label { display: flex; align-items: center; gap: 6px; }
   /* training panel (--run) */
-  .train { width: 340px; max-width: 100%; }
+  .train { width: 700px; max-width: 100%; }
+  /* the graphs of a section in two columns (one on a narrow screen) */
+  .train .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 20px; }
+  @media (max-width: 760px) { .train .grid2 { grid-template-columns: minmax(0, 1fr); } }
   .train h3 { margin: 16px 0 2px; padding: 4px 8px; font-size: 13px; font-weight: 800; text-transform: uppercase;
               letter-spacing: .08em; color: var(--ink); background: var(--blue-soft); border-left: 4px solid var(--blue);
               border-radius: 4px; }
@@ -89,7 +92,8 @@
   .deckpick[hidden] { display: none; }
   .deckpick button { padding: 2px 9px; font-size: 12px; border-radius: 999px; color: var(--muted); }
   .deckpick button[aria-pressed="true"] { color: var(--ink); background: var(--blue-soft); border-color: var(--blue); }
-  .metric.shared .name::after { content: "all decks"; display: block; white-space: nowrap; font-weight: 400; font-size: 11px; color: var(--muted); }
+  /* while a deck is picked: "all decks" on a graph that isn't split by deck, "X-Bow deck" on one card's graph */
+  .metric .name[data-tag]::after { content: attr(data-tag); display: block; white-space: nowrap; font-weight: 400; font-size: 11px; color: var(--muted); }
   .metric { display: grid; grid-template-columns: minmax(0, 1fr) auto 96px; gap: 2px 8px; align-items: center;
             padding: 5px 0; border-bottom: 1px solid var(--line); }
   .metric .name { font-weight: 600; font-size: 13px; }
@@ -746,9 +750,6 @@ const METRICS = [
     {key: "win_vs_snapshot", label: "Wins vs old selves", avg: 20, fmt: v => pct(v), desc:
       "Battles against earlier saved versions of itself. Above 50% means it beats its past self, " +
       "so it is still improving."},
-    {key: "win_vs_self", label: "Wins vs itself", avg: 20, fmt: v => pct(v), desc:
-      "Battles against its current self: about 50% by design (both sides are the same AI). " +
-      "Only a check that both sides are treated alike."},
     {key: "ep_return", label: "Reward per battle", avg: 20, fmt: v => sgn(v, 2), desc:
       "Its average result: +1 a win, −1 a loss, −0.5 a draw. This is all it is trained on."},
   ]],
@@ -795,14 +796,37 @@ const METRICS = [
       "wake it: an enemy crossing onto its half or appearing there, damage to its towers, one of its units " +
       "dying. Not a card played on the far side or a card becoming affordable, so building up to a Golem is " +
       "one decision instead of dozens. (Until update ~1940: saves to 6, 8 or 10 that every event woke.)"},
-    {key: "big_plays", optional: true, label: "Big cards played per battle", avg: 20, fmt: v => v.toFixed(2), desc:
-      "How many cards costing 5+ elixir (Golem, X-Bow, Rocket, Lightning, Inferno Tower...) it played per battle. " +
-      "The big-card floors (from the violet line) push it to save up for one it can't afford yet and to play one once " +
-      "it can, at least now and then, so it finds out what they are good for; how often beyond that is up to wins."},
-    {key: "xbow_in_range", optional: true, label: "X-Bows aimed in range", avg: 20, fmt: v => pct(v), desc:
-      "When it could play an X-Bow, how much of that choice went to tiles where it reaches an enemy tower (the two " +
-      "rows before the river, from the X-Bow's 11.5-tile range in the game data). The X-Bow floor keeps this at " +
-      "30% or more, so it sees what an X-Bow in range does; above that, wins decide where it goes."},
+    {key: "xbow_in_range", optional: true, only: "X-Bow", label: "X-Bows aimed in range", avg: 20, fmt: v => pct(v), desc:
+      "When it could play an X-Bow where it reaches an enemy tower that still stands (its 11.5-tile range from the " +
+      "game data: the two rows before the river while both Princess Towers stand; after one falls, that lane no " +
+      "longer counts and spots in the opened side that reach the King Tower do), how much of that choice went " +
+      "there. Placing at random would give about 13% with all towers up. A floor kept this at 30% or more until " +
+      "update ~3650 (it had passed 80% on its own once it could see where tiles are); now only measured."},
+    {key: "golem_back", optional: true, only: "Golem", label: "Golems placed at the back", avg: 20, fmt: v => pct(v), desc:
+      "When it could play a Golem at the back (the 5 rows behind and beside its King Tower, up to the Princess " +
+      "Towers), how much of that choice went there: it walks slowly while support builds up behind it. Only " +
+      "measured, nothing pushes it: placing at random would give about 26% (62 of the 238 tiles a Golem can go on)."},
+    {key: "golem_bridge", optional: true, only: "Golem", label: "Golems placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+      "The same for the 3 rows before the river: a Golem there reaches a tower sooner, with less support behind it. " +
+      "Only measured: about 22% at random. The rest of its Golems go in between."},
+    {key: "hog_bridge", optional: true, only: "Hog", label: "Hog Riders placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+      "When it could play a Hog Rider, how much of that choice went to the 3 rows before the river, where it crosses " +
+      "at once. Only measured: about 22% at random (a Hog Rider further back can still be right, e.g. with a slow push)."},
+    {key: "barrel_tower", optional: true, only: "Log Bait", label: "Goblin Barrels on a tower", avg: 20, fmt: v => pct(v), desc:
+      "When it could play a Goblin Barrel, how much of that choice went onto an enemy tower (within 1.5 tiles of a " +
+      "Princess Tower's centre, 2 of the King Tower's). Only measured: about 5% at random (30 of the 576 tiles)."},
+    {key: "golem_save_chance", optional: true, only: "Golem", label: "Chance it saves up for a Golem", avg: 20, fmt: v => pct(v), desc:
+      "At a decision where a Golem is in hand but not affordable yet, the chance it picks \"save up for the Golem\" " +
+      "(averaged over those decisions). The big-card save floor keeps this at 2% or more."},
+    {key: "golem_play_chance", optional: true, only: "Golem", label: "Chance it plays a Golem it can afford", avg: 20, fmt: v => pct(v), desc:
+      "At a decision where it could play a Golem, the chance it plays it then (anywhere). The big-card play floor " +
+      "keeps this at 5% or more."},
+    {key: "xbow_save_chance", optional: true, only: "X-Bow", label: "Chance it saves up for an X-Bow", avg: 20, fmt: v => pct(v), desc:
+      "At a decision where an X-Bow is in hand but not affordable yet, the chance it picks \"save up for the X-Bow\". " +
+      "The big-card save floor keeps this at 2% or more."},
+    {key: "xbow_play_chance", optional: true, only: "X-Bow", label: "Chance it plays an X-Bow it can afford", avg: 20, fmt: v => pct(v), desc:
+      "At a decision where it could play an X-Bow, the chance it plays it then (anywhere). The big-card play floor " +
+      "keeps this at 5% or more."},
     {key: "big_dmg", optional: true, label: "Big-card damage", avg: 20, fmt: v => pct(v), desc:
       "Tower damage its 5+ elixir cards did per battle (units: Golem and its Golemites, X-Bow, Balloon...; " +
       "spells: Rocket, Lightning...), as a " +
@@ -810,12 +834,10 @@ const METRICS = [
       "start and end) it gets a bonus for this, fading to 0, to give it a reason to try its big cards; after " +
       "that only wins count again. Rising means its big cards are actually hitting towers. (Not measured between " +
       "updates ~3004 and ~3320, while no reward ran.)"},
-    {key: "draws", label: "Draws", avg: 20, fmt: v => v.toFixed(1), desc:
-      "Draws per update (both towers level at the end). Penalised (−0.5), so these should stay rare."},
-    {key: "refused", label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
+    {key: "refused", onlyIfAny: true, label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
       "Plays the game rejected, all run. Must stay 0: anything else means the AI was offered a " +
       "move the game doesn't allow."},
-    {key: "crashed", label: "Crashed battles", sum: true, fmt: v => v.toFixed(0), bad: v => v > 5, desc:
+    {key: "crashed", onlyIfAny: true, label: "Crashed battles", sum: true, fmt: v => v.toFixed(0), bad: v => v > 5, desc:
       "Battles whose battle program died, all run. They are dropped (not counted as a win or loss)."},
   ]],
   ["Speed", [
@@ -969,12 +991,16 @@ let trainBuilt = false;
 function buildTrain() {
   let html = `<div class="deckpick" id="deckPick" role="group" aria-label="Which deck the graphs show" hidden></div>`;
   for (const [group, ms] of METRICS) {
-    html += `<h3>${group}</h3>`;
+    html += `<h3>${group}</h3><div class="grid2">`;
     for (const m of ms) html += `<div class="metric"><span class="name">${m.label}<span class="info" id="md_${m.key}" ` +
       `tabindex="0" aria-label="What this means">?</span></span><span class="val" id="mv_${m.key}">–</span>` +
       `<canvas id="ms_${m.key}"></canvas>` + (m.exam ? `<span class="next" id="mn_${m.key}" hidden></span>` : "") + `</div>`;
+    html += `</div>`;
   }
-  $("train").innerHTML = html;
+  $("train").innerHTML = html.replace('<h3>Speed</h3>',
+    `<h3>Cards played</h3><div class="next" id="cardNote"></div><div class="grid2" id="cardRows"></div>` +
+    `<h3>Saving up for big cards</h3><div class="next" id="saveNote"></div><div class="grid2" id="saveRows"></div>` +
+    `<h3>Speed</h3>`);
   for (const c of document.querySelectorAll(".metric canvas")) {
     c.addEventListener("mousemove", e => sparkHover(c, e));
     c.addEventListener("mouseleave", () => sparkLeave(c));
@@ -1058,6 +1084,92 @@ const DECK_BATTLES = {ep_s: "battle", plays: "battle", saves: "battle", big_play
                       draws: "update", refused: "total"};
 // the learning graphs by deck (training logs deck_learn: each averaged over that deck's moves)
 const DECK_LEARN = new Set(["ent_choice", "entropy", "vf", "kl0", "clip0", "pg"]);
+
+// rows of graphs made per deck (Cards played, Saving up for big cards): items [{label, desc(count),
+// get(row) -> [amount, count] | null, fmt}], each added up over the last 20 updates (pooled)
+function dynRows(boxId, prefix, key, items, stageStarts, events) {
+  const box = $(boxId);
+  if (box._key !== key) {
+    box._key = key;
+    box.innerHTML = items.map((it, i) => `<div class="metric"><span class="name">${esc(it.label)}<span class="info" ` +
+      `id="${prefix}d_${i}" tabindex="0" aria-label="What this means">?</span></span><span class="val" id="${prefix}v_${i}">–</span>` +
+      `<canvas id="${prefix}s_${i}"></canvas></div>`).join("");
+    items.forEach((it, i) => {
+      const cnv = $(prefix + "s_" + i), q = $(prefix + "d_" + i);
+      cnv.addEventListener("mousemove", ev => sparkHover(cnv, ev));
+      cnv.addEventListener("mouseleave", () => sparkLeave(cnv));
+      q.addEventListener("mouseenter", () => infoShow(q));
+      q.addEventListener("focus", () => infoShow(q));
+      q.addEventListener("mouseleave", () => $("tip").hidden = true);
+      q.addEventListener("blur", () => $("tip").hidden = true);
+    });
+  }
+  items.forEach((it, i) => {
+    const s = pooled(rows_now, it.get, 20);
+    const v = s.ys.length ? s.ys[s.ys.length - 1] : null;
+    $(prefix + "v_" + i).textContent = v === null ? "–" : it.fmt(v);
+    $(prefix + "d_" + i)._desc = it.desc(s.count);
+    const xs = s.xs.slice(-300);
+    spark($(prefix + "s_" + i), {ys: s.ys.slice(-300), xs, fmt: it.fmt, what: "", marks: stageMarks(xs, stageStarts, events),
+                                 wait: s.ys.length ? (s.ys.length < 2 ? "needs 2 updates" : "") : "none yet"});
+  });
+}
+let rows_now = [];
+const deckB = (r, deck) => r.deck_battles && r.deck_battles[deck];
+
+// how often it plays each card of the picked deck: per battle, its battles in the last 20 updates
+// added up (training logs deck_battles[deck].cards); with all decks, a note to pick one
+function renderCards(rows, deck, stageStarts, events) {
+  rows_now = rows;
+  const cards = [...new Set(rows.filter(r => (deckB(r, deck) || {}).cards).flatMap(r => Object.keys(deckB(r, deck).cards)))];
+  $("cardNote").textContent = !deck ? "Pick a deck above to see how often it plays each of its cards."
+                                    : cards.length ? "" : "Counted from the next update on.";
+  dynRows("cardRows", "c", "cards|" + deck + "|" + cards.join("|"), cards.map(c => ({
+    label: nameOf(c), fmt: x => x.toFixed(2),
+    get: r => !r.deck_battles ? null : (deckB(r, deck) || {}).cards ? [deckB(r, deck).cards[c] || 0, deckB(r, deck).n]
+                                     : deckB(r, deck) ? null : [0, 0],
+    desc: n => `How many times per battle it played ${nameOf(c)} with ${deck}: its battles in the last 20 updates ` +
+               `added up` + (n ? ` (${n} battles now)` : "") + `, and so is each point of the line.`})), stageStarts, events);
+}
+
+// its save-ups for the picked deck's big cards (5+ elixir; training logs deck_battles[deck].big_saves):
+// how many it starts, how many get there, and what it does after one is cut short or gets there
+function renderSaves(rows, deck, stageStarts, events) {
+  rows_now = rows;
+  const saves = r => (deckB(r, deck) || {}).big_saves;
+  const cards = [...new Set(rows.filter(saves).flatMap(r => Object.keys(saves(r))))];
+  $("saveNote").textContent = !deck ? "Pick a deck above to see how its save-ups for its big cards go."
+    : cards.length ? "Each over the last 20 updates' battles. A save-up is cut short by a threat: an enemy " +
+                     "crossing onto its half, its tower taking damage, one of its units dying."
+    : "Counted from the next update on (only decks with a card costing 5+ elixir).";
+  const items = [];
+  for (const c of cards) {
+    const n = nameOf(c);
+    const g = (num, den) => r => {
+      if (!r.deck_battles) return null;
+      const x = (saves(r) || {})[c];
+      if (!deckB(r, deck)) return [0, 0];
+      if (!x) return den === "battles" ? [0, deckB(r, deck).n] : [0, 0];
+      const d = den === "battles" ? deckB(r, deck).n : den.reduce((t, k) => t + (x[k] || 0), 0);
+      return [x[num] || 0, d];
+    };
+    items.push(
+      {label: `Save-ups for ${n} per battle`, fmt: x => x.toFixed(2), get: g("started", "battles"),
+       desc: k => `How many times per battle it chose to save up for ${n} (with ${deck})` + (k ? `, over ${k} battles.` : ".")},
+      {label: `${n} save-ups that got there`, fmt: x => pct(x), get: g("reached", ["reached", "interrupted", "ended"]),
+       desc: k => `Of its save-ups for ${n}, how many reached its cost before anything cut them short or the battle ended` +
+                  (k ? ` (${k} save-ups).` : ".")},
+      {label: `${n}: cut short, then saved again`, fmt: x => pct(x), get: g("i_resaved", ["interrupted"]),
+       desc: k => `After a save-up for ${n} was cut short by a threat, how often its next decision was to save up for ` +
+                  `${n} again` + (k ? ` (${k} cut short).` : ".")},
+      {label: `${n}: cut short, then played another card`, fmt: x => pct(x), get: g("i_other_card", ["interrupted"]),
+       desc: k => `After a save-up for ${n} was cut short, how often it played a different card next (spending what it ` +
+                  `had saved). The rest: it played ${n} anyway or waited` + (k ? ` (${k} cut short).` : ".")},
+      {label: `${n}: got there, then played it`, fmt: x => pct(x), get: g("r_played_it", ["reached"]),
+       desc: k => `After saving up enough for ${n}, how often it played it next` + (k ? ` (${k} times it got there).` : ".")});
+  }
+  dynRows("saveRows", "v", "saves|" + deck + "|" + cards.join("|"), items, stageStarts, events);
+}
 
 const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
   return h ? `${h} h ${m} min` : m ? `${m} min` : `${s} s`; };
@@ -1200,10 +1312,6 @@ async function pollStats() {
         if (!s.ys.length) wait = "from the next update";
         else if (s.ys.length === 1 && perUpdate) wait = `next ~${clock(d.now + perUpdate)}`;
         split = true;
-      } else if (deck && m.key === "xbow_in_range" && !/x-bow/i.test(deck)) {
-        // (only the X-Bow deck has one)
-        v = null; ser = {ys: [], xs: []}; wait = "X-Bow deck only"; split = true;
-        note = ` ${deck} has no X-Bow: pick X-Bow 3.0 (or all decks) to see this.`;
       } else if (m.sum) {
         v = t[m.key] || 0;
         const s = seriesOf(rows, m.key, 1);
@@ -1228,17 +1336,25 @@ async function pollStats() {
               `line: it is measured over all of an update's ~9,000 moves, so it needs less smoothing.`;
         }
       }
-      if (deck && m.key === "xbow_in_range") split = true;
+      // a graph of one deck's card (X-Bow, Golem, Hog Rider, Goblin Barrel) is that deck's whichever
+      // deck is picked: still shown, tagged with its deck when another is picked
+      const other = !!deck && !!m.only && !deck.toLowerCase().includes(m.only.toLowerCase());
+      if (deck && m.only) split = true;
       const shared = !!deck && !split;
       if (shared) note += " (One number for all decks: this one isn't split by deck.)";
-      const el = $("mv_" + m.key);
-      el.closest(".metric").classList.toggle("shared", shared);
+      if (other) note += ` (Only the ${m.only} deck has this card, so this graph is that deck's, whichever deck is picked.)`;
+      const el = $("mv_" + m.key), nameEl = el.closest(".metric").querySelector(".name");
+      if (shared) nameEl.dataset.tag = "all decks";
+      else if (other) nameEl.dataset.tag = `${m.only} deck only`;
+      else delete nameEl.dataset.tag;
       // a graph that belongs to stages the run has finished isn't shown (stage 0.5's random bot,
       // stage 1's Hog mirror exam once the run is past them)
       el.closest(".metric").hidden = !!(m.until && stage && +stage > +m.until) ||
         // nor another stage's exam: only the current stage's is in use (run3 spent a while in
         // stage 2 before moving back to 1.5, so stage 2's has old points)
         !!(m.exam && stage && STAGE_EXAM[stage] && STAGE_EXAM[stage] !== m.key) ||
+        // a health check that has stayed at 0 (refused plays, crashed battles): shown once one happens
+        !!(m.onlyIfAny && !(t[m.key] > 0) && !rows.some(r => r[m.key] > 0)) ||
         !!(m.optional && (deck ? !rows.some(r => r[m.key] !== undefined) && !(m.exam && STAGE_EXAM[stage] === m.key)
                                : (v === null || v === undefined) && STAGE_EXAM[stage] !== m.key));   // (a setting the run has off: nothing logged)
       el.textContent = v === null || v === undefined ? "–" : typeof v === "string" ? v : m.fmt(v);
@@ -1249,6 +1365,8 @@ async function pollStats() {
       spark($("ms_" + m.key), {ys: ser.ys.slice(-300), xs, goal, fmt: m.fmt, what, wait, marks: stageMarks(xs, d.stage_starts, d.events),
                                line: goal !== undefined && lineName ? `${lineName} (dashed line): ${m.fmt(goal)}` : ""});
     }
+    renderCards(rows, pick, d.stage_starts, d.events);
+    renderSaves(rows, pick, d.stage_starts, d.events);
     // the stage it is in, and the last stage change
     $("trainStage").hidden = !stage;
     // one box for the stage: what it is, and when it began (the stage-change note) after which

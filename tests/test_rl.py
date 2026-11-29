@@ -334,6 +334,40 @@ class Encoding(unittest.TestCase):
                 self.assertEqual((save_low, play_low), (1.0, 0.0))
                 self.assertLess(logits.grad[:, SAVE_BASE].sum().item(), 0)
 
+    def test_place_shares(self):
+        """Where it places some cards (logged, no push): uniform over a half of 15 rows puts
+        1/3 at the back (5 rows) and 1/5 at the bridge (3 rows); a card not in hand: no entry.
+        The tower tiles are on the enemy side, around its three towers."""
+        import types
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        tower = train_selfplay.place_tiles("tower", "cpu").any(0).reshape(H, W)            # (one row per tower)
+        self.assertTrue(tower[24:31].any() and not tower[:20].any())
+        B = 4
+        mask = torch.zeros(B, N_ACTIONS, dtype=torch.bool)
+        mask[:, :PLAY_BASE] = True
+        mask[:, PLAY_BASE + CELLS:PLAY_BASE + CELLS + 15 * W] = True          # slot 1: its own half
+        probs = torch.softmax(torch.zeros(B, N_ACTIONS).masked_fill(~mask, -1e9), -1)
+        opts = types.SimpleNamespace(places={"golem_back": (9, train_selfplay.place_tiles("back", "cpu")),
+                                             "golem_bridge": (9, train_selfplay.place_tiles("bridge", "cpu")),
+                                             "hog_bridge": (8, train_selfplay.place_tiles("bridge", "cpu"))})
+        hand = torch.tensor([[1, 9, 2, 3, 4]] * B)                            # slot 1: the Golem (id 9)
+        got = train_selfplay.place_shares(probs, hand, mask, opts)
+        self.assertEqual(sorted(got), ["golem_back", "golem_bridge"])          # (no Hog Rider in hand)
+        self.assertAlmostEqual(got["golem_back"], 1 / 3, places=4)
+        self.assertAlmostEqual(got["golem_bridge"], 1 / 5, places=4)
+        # X-Bow in range counts only the enemy towers still standing: on the own half, 32 tiles
+        # (rows 13-14) reach a princess tower; with the left one (x 3500) down, the 16 on the right
+        opts = types.SimpleNamespace(places={"xbow_in_range": (7, train_selfplay.place_tiles("xbow", "cpu"))})
+        hand = torch.tensor([[1, 7, 2, 3, 4]] * B)
+        scal = torch.ones(B, N_SCALARS)
+        self.assertAlmostEqual(train_selfplay.place_shares(probs, hand, mask, opts, scal)["xbow_in_range"], 32 / 270, places=4)
+        scal[:, 9] = 0.0
+        self.assertAlmostEqual(train_selfplay.place_shares(probs, hand, mask, opts, scal)["xbow_in_range"], 16 / 270, places=4)
+        self.assertEqual(train_selfplay.place_shares(probs, hand, mask, opts), {})      # (no tower HP given)
+
     def test_xbow_floor(self):
         """X-Bow plays aimed away from the tiles that reach a tower are pushed toward them; the
         in-range tiles are the two rows before the river."""
@@ -361,6 +395,62 @@ class Encoding(unittest.TestCase):
         self.assertLess(logits.grad[:, PLAY_BASE + 13 * W:PLAY_BASE + 15 * W].sum().item(), 0)    # pushed there
         other = torch.tensor([[1, 2, 3, 4, 5]] * B)                          # no X-Bow in hand: nothing
         self.assertEqual(train_selfplay.xbow_floor_term(probs, other, mask, opts)[1], -1.0)
+
+    def test_big_save_tracking(self):
+        """Save-ups for big cards are counted: started, how they ended (reached / interrupted /
+        battle over) and what the next decision was. Small cards' save-ups aren't."""
+        import types
+        from rl.env import TwoPlayerEnv
+        env = object.__new__(TwoPlayerEnv)
+        pl = types.SimpleNamespace(hand=["Golem", "Zap", "Knight", "Lightning"], cost=[8, 2, 3, 6])
+        state = {"free": 3.0}
+        env.battle = types.SimpleNamespace(players=[pl, pl], free_elixir=lambda t: state["free"])
+        env.cards = types.SimpleNamespace(cost=lambda c: {"Golem": 8, "Zap": 2, "Knight": 3, "Lightning": 6}[c])
+        env.enc = types.SimpleNamespace(save_cost=lambda b, t, s: pl.cost[s])
+        env.save_track, env.save_log = [None, None], [{}, {}]
+        env._track_save(0, ("save", 0))                 # save for the Golem at 3 elixir
+        state["free"] = 5.0
+        env._track_save(0, ("save", 0))                 # cut short at 5: saves for it again
+        state["free"] = 6.0
+        env._track_save(0, (2, 0, 0))                   # cut short again: plays the Knight
+        env._track_save(0, ("save", 0))                 # a new one...
+        state["free"] = 8.0
+        env._track_save(0, (0, 0, 0))                   # ...gets there: plays the Golem
+        env._track_save(0, ("save", 1))                 # (the Zap isn't big: not counted)
+        env._track_save(0, ("save", 3))                 # a save for Lightning, still going at the end
+        got = env.save_summary(0)
+        g = got["Golem"]
+        self.assertEqual((g["started"], g["reached"], g["interrupted"], g["ended"]), (3, 1, 2, 0))
+        self.assertEqual((g["i_resaved"], g["i_other_card"], g["r_played_it"]), (1, 1, 1))
+        self.assertEqual((got["Lightning"]["started"], got["Lightning"]["ended"]), (1, 1))
+        self.assertNotIn("Zap", got)
+
+    def test_card_counts(self):
+        """Each battle counts how often each card of its deck was played, 0 for one never played."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        got = train_selfplay._card_counts(["Golem", "Lightning", "Tornado"], [(10, "Lightning", 6), (90, "Lightning", 6)])
+        self.assertEqual(got, {"Golem": 0, "Lightning": 2, "Tornado": 0})
+
+    def test_viewer_start_lines(self):
+        """Each training start logs its settings and CHANGES; the viewer marks, at that start's
+        first update, every setting that differs from the start before (not those with lines of
+        their own, not the run's name) and every change new since then."""
+        import json
+        import tempfile
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        rows = [{"start": 0, "settings": {"name": "x", "lr": 0.0003, "card_floor": 0.005}, "changes": {"a": "A"}},
+                {"it": 0, "episodes": 1, "steps": 10, "sps": 10},
+                {"start": 1, "settings": {"name": "y", "lr": 0.0001, "card_floor": 0.01, "new_flag": True},
+                 "changes": {"a": "A", "b": "B"}},
+                {"it": 1, "episodes": 1, "steps": 10, "sps": 10}]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            rs = viewer.RunStats(Path(tmp))
+            rs._read_log()
+        self.assertEqual([e["what"] for e in rs.events], ["--lr 0.0003 → 0.0001", "--new-flag off → on", "B"])
+        self.assertTrue(all(e["it"] == 1 for e in rs.events))
 
     def test_keep_milestones(self):
         """A stage pass in a run's log copies that snapshot to runs/snapshots once, with an index line."""

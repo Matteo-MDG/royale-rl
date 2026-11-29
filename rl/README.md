@@ -175,7 +175,9 @@ workers and iterations (`--help`). Each environment keeps one backend process.
   at run3 update ~2810: it had never played a Golem and rarely an X-Bow; the general save floor
   mostly brought saves to 9, the card floor's 0.5% hardly ever tried an 8-elixir card once it could,
   and the big-card damage reward had nothing to reward.
-* **X-Bow placement floor** (`--xbow-floor 0.3`, on with the big-card floors): when it could play
+* **X-Bow placement floor** (`--xbow-floor 0.3`; off by default since run3 update ~3650, when the
+  position features had taken it past 80% in range on its own; `xbow_in_range` is now measured
+  with the other placements, counting only enemy towers still standing): when it could play
   an X-Bow on a tile that reaches an enemy tower (within its 11.5-tile range plus the tower's
   radius: on the own half the two rows before the river), at least 30% of the chance of playing it
   goes to such tiles; above that wins decide where. Logged as `xbow_in_range`. Added at run3

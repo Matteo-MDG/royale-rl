@@ -242,6 +242,33 @@ class RunStats:
         # update logs: the card floor is on when cards_low is logged; the entropy floor's value)
         self.events: list[dict] = []
         self._set = {}
+        self._start_prev = None     # the last training start logged (its settings and changes)
+
+    # settings that get their own line from what each update logs (see _read_log), and ones that
+    # don't change training (the exam, recording for the viewer, speed and hardware): a start only
+    # marks the others. Lines are for changes to training, not to what is logged or shown
+    _OWN_LINES = {"card_floor", "card_coef", "ent", "ent_floor", "save_floor", "save_coef", "lam", "steps",
+                  "opponents", "big_damage", "big_from", "big_fade", "big_save_floor", "big_play_floor",
+                  "big_floor_coef", "xbow_floor", "xbow_coef"}
+    _NOT_TRAINING = {"name", "iterations", "watch", "smoke", "stall_timeout", "timing", "exam_workers", "exam_games",
+                     "device", "max_engines", "overlap", "tf32", "seed"}
+
+    def _started(self, d: dict):
+        """A training start (train_selfplay logs its settings and CHANGES): a line at its first
+        update for each setting that differs from the start before, and each change new since
+        then. (The first start logged has nothing to compare with.)"""
+        prev, self._start_prev = self._start_prev, d
+        if prev is None:
+            return
+        old, new = prev.get("settings") or {}, d.get("settings") or {}
+        for k in sorted(set(old) | set(new)):
+            if k in self._OWN_LINES or k in self._NOT_TRAINING or old.get(k) == new.get(k):
+                continue
+            show = lambda v: "off" if v is None or v is False else "on" if v is True else v   # noqa: E731
+            self.events.append({"it": d["start"], "what": f"--{k.replace('_', '-')} {show(old.get(k))} \u2192 {show(new.get(k))}"})
+        for cid, what in (d.get("changes") or {}).items():
+            if cid not in (prev.get("changes") or {}):
+                self.events.append({"it": d["start"], "what": what})
 
     def _read_log(self):
         path = self.folder / "log.jsonl"
@@ -266,6 +293,8 @@ class RunStats:
                     self.problems = (self.problems + [d | {"after_update": self.totals["updates"]}])[-5:]
                 elif "note" in d:           # a stage passed, and the like
                     self.notes = (self.notes + [d | {"after_update": self.totals["updates"]}])[-5:]
+                elif "settings" in d:       # a training start: what changed since the start before
+                    self._started(d)
                 continue
             t = self.totals
             t["updates"] += 1
