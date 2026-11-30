@@ -69,10 +69,11 @@
   .banner { font-weight: 700; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   label { display: flex; align-items: center; gap: 6px; }
   /* training panel (--run) */
-  .train { width: 700px; max-width: 100%; }
+  /* the graphs take what is left beside the battle (up to 700px), so on a smaller screen they stay beside it
+     with one column of graphs instead of dropping below */
+  .train { flex: 1 1 340px; min-width: 0; max-width: 700px; }
   /* the graphs of a section in two columns (one on a narrow screen) */
-  .train .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 20px; }
-  @media (max-width: 760px) { .train .grid2 { grid-template-columns: minmax(0, 1fr); } }
+  .train .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); column-gap: 20px; }
   .train h3 { margin: 16px 0 2px; padding: 4px 8px; font-size: 13px; font-weight: 800; text-transform: uppercase;
               letter-spacing: .08em; color: var(--ink); background: var(--blue-soft); border-left: 4px solid var(--blue);
               border-radius: 4px; }
@@ -199,6 +200,8 @@ function size() {
   const dpr = window.devicePixelRatio || 1;
   cv.width = W * S * dpr; cv.height = H * S * dpr;
   cv.style.width = W * S + "px"; cv.style.height = H * S + "px";
+  // the battle column as wide as the board needs (a smaller board on a shorter screen), 380-560px
+  $("main").style.width = Math.max(380, Math.min(560, W * S + 34)) + "px";
   $("timeline").style.width = W * S + "px";
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   readColors();
@@ -755,7 +758,8 @@ const METRICS = [
     {key: "vs_bot", optional: true, starts: "3", line: 0.75, label: "Bot check", avg: 1, fmt: v => pct(v), desc:
       "Stage 3: its wins in training battles against the rule-based bot (a fifth of the battles), the last 100 " +
       "updates, each of the 16 pairings counted equally as an exam scores them. A stage 3 exam passes only while " +
-      "this is at least 75%, so learning to beat itself doesn't cost what it learnt against the bot."},
+      "this is at least 75%, so learning to beat itself doesn't cost what it learnt against the bot. Pick a deck " +
+      "above to see its own 4 pairings (shown only: the 75% is on the total)."},
     {key: "exam_random", until: "0.5", exam: "random", decks: "mirror:Hog 2.6 Cycle", exact: true, label: "Exam vs random bot", fmt: v => pct(v), desc:
       "Stage 0.5's score: each saved AI plays the same 200 battles against the random bot (on 1 decision " +
       "in 5 it plays a random card on a random tile, otherwise it waits; a new AI wins about 60% against " +
@@ -1038,11 +1042,15 @@ function sparkLeave(cnv) {
 let trainBuilt = false;
 function buildTrain() {
   let html = `<div class="deckpick" id="deckPick" role="group" aria-label="Which deck the graphs show" hidden></div>`;
-  // the sections drawn from per-deck logs: Matchups above Learning, Cards played right below Battles, the rest before Speed
+  // the sections drawn from per-deck logs: Matchups above Battles, Cards played right below it (both above
+  // Learning), the rest before Speed. Battles is drawn right after Progress (METRICS keeps its own order)
   const dyn = (name, id, extra) => `<h3>${name}<span class="info" id="${id}Info" tabindex="0" aria-label="What this ` +
     `section shows" hidden>?</span>${extra || ""}</h3><div class="next" id="${id}Note"></div><div class="grid2" id="${id}Rows"></div>`;
-  for (const [gi, [group, ms, gdesc]] of METRICS.entries()) {
-    if (group === "Learning")                     // (Matchups right after Progress)
+  const order = [...METRICS.entries()];
+  const bi = order.findIndex(([, [g]]) => g === "Battles"), li = order.findIndex(([, [g]]) => g === "Learning");
+  if (bi > li && li >= 0) order.splice(li, 0, order.splice(bi, 1)[0]);
+  for (const [gi, [group, ms, gdesc]] of order) {
+    if (group === "Battles")                      // (Matchups right after Progress)
       html += dyn("Matchups", "pair", `<span class="h3sub" id="pairShare"></span>`);
     if (group === "Speed")
       html += dyn("Spells", "spell") + dyn("How battles end", "end");
@@ -1287,7 +1295,16 @@ function renderSpells(rows, deck, stageStarts, events) {
 // deck's 4 pairings, or all 16
 function renderMatchups(d, rows, deck, stageStarts, events) {
   rows_now = rows;
-  const marks = d.pair_marks || {}, last = rows[rows.length - 1], shares = (last && last.pair_weights) || null;
+  const marks = d.pair_marks || {}, last = rows[rows.length - 1];
+  // the shares of training battles by pairing: pair_weights once pairing shares run, until then from
+  // the AI's deck shares (deck_weights, the opponent's deck drawn evenly: a quarter each)
+  let shares = (last && last.pair_weights) || null;
+  if (!shares && last && last.deck_weights) {
+    const ds = Object.keys(last.deck_weights);
+    shares = {};
+    for (const x of ds) for (const y of ds) shares[`${x} vs ${y}`] = last.deck_weights[x] / ds.length;
+  }
+  const byPair = !!(last && last.pair_weights);
   const keys = Object.keys(marks).filter(k => !deck || k.startsWith(deck + " vs "));
   // the stage's opponent: the bot, or in stage 3 the frozen stage 2 winner (pair_stats are against it)
   const frozen = !!last && String(last.stage) === "3", foe = frozen ? "its frozen stage 2 self" : "the bot";
@@ -1297,7 +1314,7 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
       "the last 50 updates added up, the dashed line its mark. Under the name: the newest exam (about 12 battles a " +
       "pairing, so rough) and its wins against itself (both sides the AI). By this title: the share of the training " +
       "battles each pairing of the picked deck gets now (with all decks, each deck's pairings added up)." +
-      (shares ? "" : " Shares by pairing start once every pairing has 30 battles; until then by the AI's deck."),
+      (byPair ? "" : " Shares by pairing start once every pairing has 30 battles; until then by the AI's deck."),
     !keys.length);
   const snapOf = e => +((String(e.player).match(/snap_0*(\d+)/) || [])[1] || 0);
   const ex = d.exam.filter(e => e.by_matchup && Object.keys(e.by_matchup).some(k => k in marks) &&
@@ -1511,7 +1528,8 @@ async function pollStats(cached) {
         const nx = nextResult(m);
         if (nx) {
           note += ` ${e ? "Next" : "First"} result expected about ${clock(nx.at)}: ${nx.why}.`;
-          if (ex.length === 1) wait = "next ~" + clock(nx.at);  // one point is no line yet
+          // one point is no line yet (when the next comes is on the row below already)
+          if (ex.length === 1) wait = "1 exam so far";
         }
         // always on the row: when the next result comes (and how far the exam is)
         const nxEl = $("mn_" + m.key), x = d.exam_now;
@@ -1563,6 +1581,35 @@ async function pollStats(cached) {
         if (m.key === "ent_choice") goal = undefined;     // (the floor is on all decks' moves together: drawn there only)
         if (!s.ys.length) wait = "from the next update";
         else if (s.ys.length === 1 && perUpdate) wait = `next ~${clock(d.now + perUpdate)}`;
+        split = true;
+      } else if (deck && m.key === "vs_bot") {
+        // this deck's bot check: its 4 pairings against the bot (pair_bot), each counted equally, over
+        // the same window as the total (the last 250 updates of this stage). The 75% floor is on the
+        // total only, so no line here
+        const WIN = 250, xs = [], ys = [], tot = {}, q = [];
+        const pre = deck + " vs ";
+        let n = 0;
+        for (const r of rows) {
+          if (r.stage !== stage || (r.pair_bot === undefined && r.vs_bot === undefined)) continue;
+          const add = (row, sgn) => {
+            for (const [k, [w, c]] of Object.entries(row.pair_bot || {})) {
+              if (!k.startsWith(pre)) continue;
+              const x = tot[k] || (tot[k] = [0, 0]);
+              x[0] += sgn * w; x[1] += sgn * c; n += sgn * c;
+            }
+          };
+          q.push(r); add(r, 1);
+          while (q.length && q[0].it <= r.it - WIN) add(q.shift(), -1);
+          const ks = Object.keys(tot).filter(k => tot[k][1] > 0);
+          if (ks.length >= 4) { xs.push(r); ys.push(ks.reduce((a, k) => a + tot[k][0] / tot[k][1], 0) / ks.length); }
+        }
+        ser = {ys, xs};
+        v = ys.length ? ys[ys.length - 1] : null;
+        goal = undefined;
+        note = ` Showing ${deck} only: its 4 pairings against the bot, each counted equally, over the same last ` +
+          `${WIN} updates as the total` + (n ? ` (${n} battles now)` : "") + `. The 75% floor is on the total only ` +
+          `(all decks), so it has no line here: some decks' matchups against the bot are much harder than others'.`;
+        if (!ys.length) wait = "no battles yet";
         split = true;
       } else if (m.sum) {
         v = t[m.key] || 0;

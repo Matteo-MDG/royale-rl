@@ -217,6 +217,19 @@ def follow_run(rec: Recorder, folder: Path):
         time.sleep(0.25)
 
 
+# train_selfplay's --stages shorthands, by stage name
+_STAGE_SETS = {"with-1.5": ["0.5", "1", "1.5", "2"], "with-3": ["0.5", "1", "1.5", "2", "3"]}
+
+
+def _stages_line(a, b) -> str:
+    """A --stages change in words: the stages added (or dropped) by name."""
+    names = lambda v: _STAGE_SETS.get(str(v)) or [x.split("=", 1)[0].strip() for x in str(v).split(",")]  # noqa: E731
+    old, new = names(a), names(b)
+    added, gone = [x for x in new if x not in old], [x for x in old if x not in new]
+    parts = ([f"Stage {', '.join(added)} added to the curriculum"] if added else []) +             ([f"stage {', '.join(gone)} dropped"] if gone else [])
+    return "; ".join(parts) or "Stages changed (same names)"
+
+
 class RunStats:
     """A training run's numbers for the page (--run): its log (one line per update, read as it
     grows) and its exam results."""
@@ -269,8 +282,8 @@ class RunStats:
                "deck_min_share": lambda a, b: f"Each deck's smallest share of training battles {a:.0%} → {b:.0%}",
                "deck_exams": lambda a, b: f"Deck shares judged on the last {a} → {b} exams",
                # (the stages by name: a stage added at the end gets its own amber line when it begins)
-               "stages": lambda a, b: "Stages " + " → ".join(", ".join(x.split("=", 1)[0] for x in str(v).split(","))
-                                                              for v in (a, b))}
+               "stages": lambda a, b: _stages_line(a, b),
+               "pair_window": lambda a, b: f"Pairing shares and the bot check judged on the last {a} → {b} updates"}
     _NOT_TRAINING = {"name", "iterations", "watch", "smoke", "stall_timeout", "timing", "exam_workers", "exam_games",
                      "device", "max_engines", "overlap", "tf32", "seed",
                      "move_to",       # (a stage moved to by hand: the stage's own line marks it)
