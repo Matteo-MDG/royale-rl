@@ -943,6 +943,49 @@ class WithBackend(unittest.TestCase):
         self.assertEqual(max(w, key=w.get), "Hog 2.6 Cycle")
         self.assertEqual(sorted(w.values())[:3], [0.1, 0.1, 0.1])     # the others are at their own marks
 
+    def test_stage3_setup(self):
+        """Stage 3's pieces: a balanced exam gives every pairing the same games (6 a side of 192),
+        while the plain exam's draws stay as before; a .pt opponent is "frozen" and its moves come
+        from its network; the stage 2 winner is found in runs/snapshots/index.jsonl."""
+        import json
+        import random
+        import tempfile
+        import examples.train_selfplay as ts
+        from examples.train_selfplay import exam_draws, opp_kind, opp_text, stage_winner
+        from rl.decks import DeckStage
+        from rl.exam import BASE_SEED, draw_decks
+        D = ["Hog 2.6 Cycle", "Classic Log Bait", "Golem Beatdown", "X-Bow 3.0"]
+        spec = "archetypes:" + "|".join(D)
+        even = exam_draws(spec, 192, CardTable(), balanced=True)
+        self.assertEqual(len(even), 16)
+        self.assertEqual(set(even.values()), {12})
+        stage = DeckStage.parse(spec, CardTable())
+        for g in range(40):                     # the side is the examined player's
+            d = draw_decks(stage, g, g % 2, balanced=True)
+            k = (g // 2) % 16
+            self.assertEqual((d[g % 2].label, d[1 - g % 2].label), (D[k // 4], D[k % 4]))
+            plain = draw_decks(stage, g, g % 2)
+            old = stage.sample(random.Random(BASE_SEED + g), g % 2)
+            self.assertEqual([x.label for x in plain], [x.label for x in old])
+        self.assertEqual((opp_kind("runs/snapshots/x.pt"), opp_kind("random@0.2"), opp_kind("heuristic")),
+                         ("frozen", "random", "heuristic"))
+        self.assertEqual(opp_text("runs/snapshots/run3_stage2_passed_snap007050.pt"),
+                         "the frozen run3_stage2_passed_snap007050")
+        ts._W["rng"] = random.Random(1)
+        self.assertEqual(ts._pick_opponent([], {"a/b.pt": 1.0}), ("frozen", "a/b.pt"))
+        self.assertTrue((ts._ONE_HOT["frozen"] == ts._ONE_HOT["snapshot"]).all())
+        with tempfile.TemporaryDirectory() as tmp:
+            snaps = Path(tmp) / "snapshots"
+            snaps.mkdir()
+            (snaps / "run3_stage2_passed_snap007050.pt").write_bytes(b"")
+            (snaps / "index.jsonl").write_text(
+                json.dumps({"file": "run3_stage1_passed_snap000850.pt", "run": "run3", "passed": "1"}) + "\n" +
+                json.dumps({"file": "run3_stage2_passed_snap007050.pt", "run": "run3", "passed": "2"}) + "\n",
+                encoding="utf-8")
+            self.assertEqual(stage_winner(Path(tmp) / "run3", "2").name, "run3_stage2_passed_snap007050.pt")
+            with self.assertRaises(SystemExit):
+                stage_winner(Path(tmp) / "run3", "1")          # (listed, but the file isn't there)
+
     def test_self_odds(self):
         """Matchup odds from the AI against itself: both directions of a pairing count, a mirror is
         even, few battles stay near the guides' odds, many follow the battles; the marks built on

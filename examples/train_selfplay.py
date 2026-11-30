@@ -59,6 +59,19 @@ torch = None                # PyTorch, imported by main()
 _W = {}
 _ONE_HOT = {k: np.eye(len(OPP_KINDS), dtype=np.float32)[i] for i, k in enumerate(OPP_KINDS)}
 _ONE_HOT[None] = np.zeros(len(OPP_KINDS), np.float32)
+_ONE_HOT["frozen"] = _ONE_HOT["snapshot"]        # (a fixed saved AI: to the win prediction, a snapshot)
+
+
+def opp_kind(spec: str) -> str:
+    """How battles against an opponent spec are logged: "frozen" for a saved AI given by its path
+    (.pt: a stage's fixed opponent, e.g. stage 3's stage 2 winner), else its kind (random@0.2 ->
+    random)."""
+    return "frozen" if spec.endswith(".pt") else spec.split("@")[0]
+
+
+def opp_text(spec: str) -> str:
+    """An opponent spec in words: "the heuristic bot", "the frozen run3_stage2_passed_snap007050"."""
+    return f"the frozen {Path(spec).stem}" if spec.endswith(".pt") else f"the {spec} bot"
 
 
 # Changes to how training works that no setting shows (the network, the reward, the losses...):
@@ -83,19 +96,19 @@ CHANGES = {
     "matchup-marks":"Stage 2 pass marks by matchup: a mirror needs 85%, each pairing its odds plus the same skill edge (overall ~85%)",
     "deck-share-side":"Deck shares go to the AI's own deck when each side draws its own (stage 2); before, half went to the bot's",
     "deck-share-90":"Deck shares: by each deck's gap below the stage's 90% mark (was below 80%)",
+    "self-play-stage": "Stage 3 set up: 50% itself, 20% its frozen stage 2 winner, 20% the bot, 10% recent snapshots; balanced exams vs the frozen winner, bot check 75%",
 }
 
 
-def exam_draws(spec: str, games: int, cards) -> dict:
+def exam_draws(spec: str, games: int, cards, balanced: bool = False) -> dict:
     """How often the fixed exam of `games` battles draws each pairing (rl/exam.py _game)."""
-    import random as _random
     from collections import Counter
-    from rl.exam import BASE_SEED
+    from rl.exam import draw_decks
     stage = DeckStage.parse(spec, cards)
     drawn = Counter()
     for g in range(games):
         side = g % 2
-        d = stage.sample(_random.Random(BASE_SEED + g), side)
+        d = draw_decks(stage, g, side, balanced)
         drawn[(d[side].label, d[1 - side].label)] += 1
     return dict(drawn)
 
@@ -219,9 +232,9 @@ def add_end(to: dict, e: dict) -> None:
     """Adds one finished battle's ending (e["end"], TwoPlayerEnv.end_summary) to a deck's logged
     sums, to["ends"][won / lost / draw]: battles (n), how each ended (king / regulation / overtime
     / tiebreak), seconds, crowns taken and given up, elixir it and the opponent let run over. Only
-    battles against the stage's bot: against itself or a snapshot both sides are the AI."""
+    battles against a bot: against itself or a snapshot (frozen too) both sides are the AI."""
     en = e.get("end")
-    if not en or e.get("opp") in ("self", "snapshot"):
+    if not en or e.get("opp") in ("self", "snapshot", "frozen"):
         return
     res = to.setdefault("ends", {}).setdefault("draw" if e["draw"] else "won" if e["won"] else "lost", {})
     for k, v in (("n", 1), (en["how"], 1), ("secs", e["ticks"] * 0.05), ("crowns", en["crowns"][0]),
@@ -271,6 +284,8 @@ def _pick_opponent(league, mix):
     kind = rng.choices(list(mix), weights=list(mix.values()))[0]
     if kind == "snapshot" and league:
         return "snapshot", rng.choice(league)
+    if kind.endswith(".pt"):                    # a fixed saved AI (a stage's opponent): moves from its network
+        return "frozen", kind
     if kind == "heuristic":
         return "heuristic", HeuristicAgent(seed=rng.randrange(2 ** 31))
     if kind.startswith("random"):
@@ -351,7 +366,7 @@ def _rollout(args):
         s["obs"][me]["opp_kind"] = _ONE_HOT[s["opp_kind"]]
         s["obs"][op]["opp_kind"] = _ONE_HOT["self"] if s["opp_kind"] == "self" else _ONE_HOT[None]
         play = [t for t in (me, op) if acting[t] and (t == me or s["opp_kind"] == "self")]
-        snap = [op] if s["opp_kind"] == "snapshot" and acting[op] else []
+        snap = [op] if s["opp_kind"] in ("snapshot", "frozen") and acting[op] else []
         parts = [("play", [s["obs"][t] for t in play], [mask[t] for t in play])]
         if snap:
             parts.append((s["opp"], [s["obs"][op]], [mask[op]]))
@@ -1175,6 +1190,17 @@ def keep_milestones(run: Path) -> list:
     return made
 
 
+def stage_winner(run: Path, stage: str) -> Path:
+    """The kept copy of the snapshot of `run` that passed `stage` (keep_milestones), for an opponent
+    spec "winner@2": a stage's fixed opponent, the AI as it was when it passed stage 2."""
+    index = run.parent / "snapshots" / "index.jsonl"
+    rows = [json.loads(ln) for ln in index.read_text(encoding="utf-8").splitlines() if ln.strip()]         if index.exists() else []
+    for r in reversed(rows):
+        if r.get("run") == run.name and str(r.get("passed")) == stage and (index.parent / r["file"]).exists():
+            return index.parent / r["file"]
+    raise SystemExit(f"winner@{stage}: no kept snapshot of {run.name} that passed stage {stage} in {index}")
+
+
 def main(argv=None):
     global torch
     import torch as _torch
@@ -1283,6 +1309,14 @@ def main(argv=None):
     ap.add_argument("--deck-margin", type=float, default=0.08,
                     help="with --matchup-mirror: how far under its own mark a deck may score in a passing exam "
                          "(its ~50 battles of the 200 swing by about that much)")
+    ap.add_argument("--stage-opponents", default="3=stage:0.2,heuristic:0.2,self:0.5,snapshot:0.1",
+                    help="league mixes for chosen stages, NAME=kind:weight,...;NAME=... (as --opponents, which the "
+                         "other stages keep). Stage 3 (self-play): 20%% its stage 2 winner frozen ('stage'), 20%% the "
+                         "heuristic bot (so what beats it isn't forgotten), 50%% itself, 10%% its recent snapshots")
+    ap.add_argument("--bot-guard", type=float, default=0.75,
+                    help="in a stage whose opponent is a frozen AI (stage 3), an exam passes only while the AI also "
+                         "still beats the heuristic bot this often in its training battles (the last --pair-window "
+                         "updates, each pairing counted equally, as the exam scores; logged as vs_bot). 0 = off")
     ap.add_argument("--save-floors", default="",      # run3 4928-5104: Golem:0.06; off once idle (8.7%, ~1 Golem/battle)
                     help="save floors for chosen cards, CARD:FLOOR,... (see card_save_term): the smallest chance of "
                          "saving up for that card when it is in hand and not affordable. '' = none")
@@ -1441,15 +1475,19 @@ def main(argv=None):
     start = 0
     # the curriculum: [(name, opponent, pass score, decks)]; cur: the stage now and the first update in it
     stages = []
-    if a.stages == "with-1.5":
+    four = "Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0"
+    if a.stages in ("with-1.5", "with-3"):
         a.stages = ("0.5=random@0.2:0.95,1=heuristic:0.95,"
-                    "1.5=heuristic:0.9;mirror:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0,"
-                    "2=heuristic:0.9;archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0")
+                    f"1.5=heuristic:0.9;mirror:{four},"
+                    f"2=heuristic:0.9;archetypes:{four}"
+                    + (f",3=winner@2:0.65;archetypes:{four}" if a.stages == "with-3" else ""))
     for item in a.stages.split(","):
         name, rest = item.split("=", 1)
         rest, _, decks = rest.partition(";")
         opp, score = rest.split(":")
         decks = decks.strip() or a.decks
+        if opp.strip().startswith("winner@"):
+            opp = str(stage_winner(run, opp.strip().split("@", 1)[1]))
         DeckStage.parse(decks, CardTable())         # (fails early on a bad deck spec)
         stages.append((name.strip(), opp.strip(), float(score), decks))
     cur = {"stage": 0, "since": 0}
@@ -1533,21 +1571,30 @@ def main(argv=None):
                 cur = {"stage": names.index(a.move_to), "since": start}
     league = sorted(str(p) for p in run.glob("snap_*.pt"))[-20:]      # as while running: the last 20
 
+    per_stage = dict(part.split("=", 1) for part in a.stage_opponents.split(";") if part.strip())
+
+    # the mix in words, as given for the current stage (logged with each update)
+    mix_text = lambda: per_stage.get(stages[cur["stage"]][0], a.opponents)   # noqa: E731
+
     def mix_for(k):
-        """The league mix in stage k: 'stage' stands for that stage's opponent."""
+        """The league mix in stage k (--stage-opponents, else --opponents): 'stage' stands for that
+        stage's opponent."""
         m = {}
-        for kv in a.opponents.split(","):
+        for kv in per_stage.get(stages[k][0], a.opponents).split(","):
             kind, w = kv.split(":")
             kind = stages[k][1] if kind.strip() == "stage" else kind.strip()
             m[kind] = m.get(kind, 0.0) + float(w)
         return m
 
     mix = mix_for(cur["stage"])
-    print(f"stage {stages[cur['stage']][0]}: against the {stages[cur['stage']][1]} bot until a snapshot's exam "
+    print(f"stage {stages[cur['stage']][0]}: against {opp_text(stages[cur['stage']][1])} until a snapshot's exam "
           f"reaches {stages[cur['stage']][2]:.0%}; decks {stages[cur['stage']][3]}", flush=True)
     reward_kw = {"tower_damage": a.tower_damage}
     stage = DeckStage.parse(a.decks, CardTable())  # (also fails early on a bad --decks)
     decks_now = lambda: stages[cur["stage"]][3]   # noqa: E731 (the current stage's decks)
+    # a stage against a frozen AI (stage 3): its pass score is the mark for an even pairing (the
+    # matchup marks' mirror), its exam balanced (each pairing alike), and --bot-guard applies
+    frozen_now = lambda: stages[cur["stage"]][1].endswith(".pt")   # noqa: E731
 
     def big_weight(it):
         """The big-card damage reward's weight at update `it`: 0 before --big-from, then
@@ -1583,7 +1630,7 @@ def main(argv=None):
           f"{', collecting during updates' if a.overlap else ''}", flush=True)
     print("exploration bonus: " + ("off" if not a.ent else f"{a.ent} on the choice, always" if a.ent_floor is None
                                    else f"{a.ent}, only while choice entropy is below {a.ent_floor}"), flush=True)
-    print(f"credit horizon (lam) {a.lam}; battles {a.opponents}; card floor {a.card_floor or 'off'}; "
+    print(f"credit horizon (lam) {a.lam}; battles {mix_text()}; card floor {a.card_floor or 'off'}; "
           f"save floor {a.save_floor or 'off'}", flush=True)
     if a.big_floor_coef:
         print(f"big-card floors ({a.big_card_cost}+ elixir): save up for one at least {a.big_save_floor:.0%}, "
@@ -1618,7 +1665,7 @@ def main(argv=None):
                and moved_on[0] == "by hand"
                else f"the stage list changed (the run was in stage {moved_on[1]})" if isinstance(moved_on, tuple)
                else f"stage {moved_on} was passed before this stage was added")
-        note(f"{why}; stage {nxt[0]} begins: against the {nxt[1]} bot until an exam reaches {nxt[2]:.0%}, "
+        note(f"{why}; stage {nxt[0]} begins: against {opp_text(nxt[1])} until an exam reaches {nxt[2]:.0%}, "
              f"decks {nxt[3]}", stage=nxt[0], at_update=start)
 
     def check_stage(it):
@@ -1636,6 +1683,10 @@ def main(argv=None):
             if (res["opponent"] != opp or res.get("decks", decks) != decks or not m
                     or int(m.group(1)) - 1 < cur["since"] or res["score"] < need):
                 continue
+            if frozen_now() and a.bot_guard:
+                vb, _ = vs_bot_now()
+                if vb is None or vb < a.bot_guard:      # (still beating the bot: see --bot-guard)
+                    continue
             weakest = deck_scores(res.get("by_matchup"))
             if tg:
                 if any(weakest.get(d, 0.0) < t - a.deck_margin for d, t in tg[1].items()):
@@ -1647,16 +1698,17 @@ def main(argv=None):
                 cur["since"] = it + 1
                 mix = mix_for(cur["stage"])
                 pair_window.clear()                 # (the pairing scores start over with the stage)
+                bot_window.clear()
                 self_totals.clear()
                 self_version[0] += 1
                 nxt = stages[cur["stage"]]
-                note(f"stage {name} passed ({Path(res['player']).name}: {res['score']:.1%} against the {opp} bot); "
-                     f"stage {nxt[0]} begins: against the {nxt[1]} bot until an exam reaches {nxt[2]:.0%}"
+                note(f"stage {name} passed ({Path(res['player']).name}: {res['score']:.1%} against {opp_text(opp)}); "
+                     f"stage {nxt[0]} begins: against {opp_text(nxt[1])} until an exam reaches {nxt[2]:.0%}"
                      + (f", decks {nxt[3]}" if nxt[3] != decks else ""),
                      stage=nxt[0], passed=name, at_update=it)
             elif not cur.get("done"):
                 cur["done"] = True
-                note(f"stage {name} passed ({Path(res['player']).name}: {res['score']:.1%} against the {opp} bot): "
+                note(f"stage {name} passed ({Path(res['player']).name}: {res['score']:.1%} against {opp_text(opp)}): "
                      f"the last stage. Training goes on until stopped", passed=name, at_update=it)
             else:
                 continue
@@ -1688,7 +1740,8 @@ def main(argv=None):
             while not exam_stop.is_set():
                 try:
                     watch_run(run, exam_pipes, exam_stop, decks_now, a.exam_games, a.exam_workers, report=report,
-                              opponent=lambda: stages[cur["stage"]][1], since=lambda: cur["since"])
+                              opponent=lambda: stages[cur["stage"]][1], since=lambda: cur["since"],
+                              balanced=frozen_now)
                 except Exception as e:          # noqa: BLE001
                     # Ctrl+C reaches the exam's battle programs too: when training is stopping, a
                     # battle that died with it isn't a problem
@@ -1755,14 +1808,16 @@ def main(argv=None):
         spec = decks_now()
         if not a.matchup_mirror or not spec.startswith("archetypes:"):
             return None
-        if spec not in draws_cache:
-            draws_cache[spec] = exam_draws(spec, a.exam_games, CardTable())
-        key = (spec, self_version[0] if a.matchup_source == "self" else -1)
+        even = frozen_now()
+        mirror = stages[cur["stage"]][2] if even else a.matchup_mirror     # (against a frozen AI: the stage's mark)
+        if (spec, even) not in draws_cache:
+            draws_cache[(spec, even)] = exam_draws(spec, a.exam_games, CardTable(), even)
+        key = (spec, cur["stage"], self_version[0] if a.matchup_source == "self" else -1)
         if targets_state["key"] != key:
             labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
             odds = self_odds(self_totals, labels, a.matchup_prior) if a.matchup_source == "self" else None
-            targets_state.update(key=key, val=matchup_targets(spec, a.matchup_mirror, a.exam_games, None, odds,
-                                                             draws_cache[spec]))
+            targets_state.update(key=key, val=matchup_targets(spec, mirror, a.exam_games, None, odds,
+                                                             draws_cache[(spec, even)]))
         return targets_state["val"]
 
     def weights_now():
@@ -1807,6 +1862,37 @@ def main(argv=None):
                 continue
             if r.get("it", -1) >= cur["since"] and r.get("stage") == stages[cur["stage"]][0]:
                 pair_window.append(r["pair_stats"])
+
+    # in a stage against a frozen AI: the last --pair-window updates' battles against the heuristic
+    # bot, by pairing (logged as pair_bot), for --bot-guard
+    bot_window: deque = deque(maxlen=max(1, a.pair_window))
+    if (run / "log.jsonl").exists() and not a.smoke:
+        for ln in (run / "log.jsonl").read_text(encoding="utf-8").splitlines():
+            if '"pair_bot"' not in ln:
+                continue
+            try:
+                r = json.loads(ln)
+            except ValueError:
+                continue
+            if r.get("it", -1) >= cur["since"] and r.get("stage") == stages[cur["stage"]][0]:
+                bot_window.append(r["pair_bot"])
+
+    def vs_bot_now():
+        """-> (score, battles): its recent training battles against the heuristic bot (bot_window),
+        each pairing's win rate counted equally (as a balanced exam scores), or (None, battles) while
+        a pairing has none."""
+        tot = {}
+        for ps in bot_window:
+            for k, (w, n) in ps.items():
+                t = tot.setdefault(k, [0.0, 0])
+                t[0] += w
+                t[1] += n
+        labels = [x.strip() for x in decks_now().partition(":")[2].split("|") if x.strip()]
+        keys = [f"{x} vs {y}" for x in labels for y in labels] or list(tot)
+        n = sum(t[1] for t in tot.values())
+        if not keys or any(tot.get(k, [0, 0])[1] == 0 for k in keys):
+            return None, n
+        return sum(tot[k][0] / tot[k][1] for k in keys) / len(keys), n
 
     def pair_weights_now():
         """How often each pairing (AI's deck, opponent's deck) is drawn in training battles, by how
@@ -1883,7 +1969,7 @@ def main(argv=None):
                    "pg": round(pg, 4), "vf": round(vl, 4), "entropy": round(ent, 3),
                    "ent_choice": round(ent_choice, 3), "floor_on": round(floor_on, 3),
                    **({"save_floor": a.save_floor, "save_on": round(save_on, 3)} if a.save_floor and a.save_coef else {}),
-                   "lam": a.lam, "opponents": a.opponents, "save_kind": "card+bank9", "steps_per_worker": a.steps,
+                   "lam": a.lam, "opponents": mix_text(), "save_kind": "card+bank9", "steps_per_worker": a.steps,
                    "net": "tile-pos",               # the network's layout (the viewer marks a change)
                    **({"big_w": round(big_weight(it), 4)} if a.big_damage else {}),
                    **({"big_floors": f"save {a.big_save_floor} play {a.big_play_floor}",
@@ -1917,7 +2003,7 @@ def main(argv=None):
                                  f"trainer.pt still holds iteration {it - 1}")
             if eps:
                 row["ep_return"] = round(float(np.mean([e["ret"] for e in eps])), 3)
-                for kind in {k.split("@")[0] for k in mix}:      # (random@0.2 is logged as random)
+                for kind in {opp_kind(k) for k in mix}:      # (random@0.2 is logged as random, a .pt as frozen)
                     ks = [e for e in eps if e["opp"] == kind]
                     if ks:
                         row[f"win_vs_{kind}"] = round(float(np.mean([e["won"] + 0.5 * e["draw"] for e in ks])), 3)
@@ -1942,7 +2028,7 @@ def main(argv=None):
                     row["deck_stats"] = per
                 # by pairing, only the battles against the stage's bot: {"mine vs theirs": [wins
                 # (a draw counts half), battles]} (the pairing shares' scores)
-                bot = stages[cur["stage"]][1].split("@")[0]
+                bot = opp_kind(stages[cur["stage"]][1])
                 pairs = {}
                 for e in eps:
                     if e.get("deck") and e.get("opp_deck") and e["opp"] == bot:
@@ -1959,6 +2045,19 @@ def main(argv=None):
                 if pairs:
                     row["pair_stats"] = pairs
                     pair_window.append(pairs)
+                if frozen_now():                    # against a frozen AI: the bot battles too (--bot-guard)
+                    vb = {}
+                    for e in eps:
+                        if e.get("deck") and e.get("opp_deck") and e["opp"] == "heuristic":
+                            p = vb.setdefault(f"{e['deck']} vs {e['opp_deck']}", [0.0, 0])
+                            p[0] += e["won"] + 0.5 * e["draw"]
+                            p[1] += 1
+                    if vb:
+                        row["pair_bot"] = vb
+                        bot_window.append(vb)
+                    score, _ = vs_bot_now()
+                    if score is not None:
+                        row["vs_bot"] = round(score, 4)
                 # the same against itself (both sides the AI now: the matchups as it plays both
                 # decks; measured only)
                 own = {}

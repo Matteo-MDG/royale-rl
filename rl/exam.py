@@ -8,6 +8,10 @@ Players are given as specs: "heuristic", "random", or the path of a saved policy
 plays as it does in training: it samples its moves from its probabilities (it doesn't always take
 the single most likely one).
 
+A balanced exam (balanced=True, where each side draws its own deck: "archetypes:...") gives every
+pairing the same games instead of drawing the decks: game g plays pairing (g // 2) mod n*n, the
+examined player's deck first, on side g % 2 (192 games with 4 decks: 6 per pairing and side).
+
 The battles run in worker processes that never load PyTorch; a saved policy's moves are picked in
 the exam's own process, on the GPU when there is one (rl/infer.py).
 """
@@ -34,14 +38,25 @@ def load_agent(spec: str, cards, seed: int, client=None):
     return RemoteAgent(client, spec, greedy=False)
 
 
-def _init(player, opponent, decks, infer_conn=None):
+def draw_decks(stage, g: int, side: int, balanced: bool = False):
+    """Game g's decks (deck0, deck1), the examined player's at `side`: drawn from the game's seed,
+    or with `balanced` (a stage where each side draws its own deck) pairing (g // 2) mod n*n."""
+    if balanced and stage.decks and not stage.mirror and not stage.theirs:
+        n = len(stage.decks)
+        k = (g // 2) % (n * n)
+        mine, theirs = stage.decks[k // n], stage.decks[k % n]
+        return (mine, theirs) if side == 0 else (theirs, mine)
+    return stage.sample(random.Random(BASE_SEED + g), side)
+
+
+def _init(player, opponent, decks, infer_conn=None, balanced=False):
     from .cards import CardTable
     from .decks import DeckStage
     from .env import TwoPlayerEnv
     from .infer import PolicyClient
     cards = CardTable()
     _X.update(cards=cards, env=TwoPlayerEnv(cards), stage=DeckStage.parse(decks, cards),
-              player=player, opponent=opponent, agents={},
+              player=player, opponent=opponent, agents={}, balanced=balanced,
               client=PolicyClient(infer_conn) if infer_conn is not None else None)
 
 
@@ -61,7 +76,7 @@ def _game(g: int) -> dict:
     me = _agent(_X["player"], seed, "player")
     op = _agent(_X["opponent"], seed + 7, "opponent")
     side = g % 2
-    decks = _X["stage"].sample(random.Random(seed), side)     # (the examined player's deck at `side`)
+    decks = draw_decks(_X["stage"], g, side, _X["balanced"])     # (the examined player's deck at `side`)
     env = _X["env"]
     for attempt in range(3):                    # a battle whose backend died is played again
         w, _ = play_match(*((me, op) if side == 0 else (op, me)), env=env, decks=decks, seed=seed)
@@ -84,14 +99,14 @@ def wilson(k: float, n: int, z: float = 1.96) -> tuple[float, float]:
     return max(0.0, c - h), min(1.0, c + h)
 
 
-def _worker(conn, infer_conn, player, opponent, decks, games):
+def _worker(conn, infer_conn, player, opponent, decks, games, balanced=False):
     """An exam worker: play its share of the games, sending each result as it is done."""
     import signal
     # Ctrl+C reaches every process in the window: the exam (or the training run it belongs to)
     # stops its workers itself, so one dying on its own isn't taken for a failed exam
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
-        _init(player, opponent, decks, infer_conn)
+        _init(player, opponent, decks, infer_conn, balanced)
         for g in games:
             conn.send(("row", _game(g)))
         conn.send(("done", None))
@@ -140,12 +155,13 @@ def record(res: dict, run_dir):
 
 
 def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: int = 200, workers: int = 2,
-              opponent="heuristic", report=print, since=None):
+              opponent="heuristic", report=print, since=None, balanced=False):
     """Score every snapshot of a run as it appears, newest first (so the score shown is current;
     older ones are filled in afterwards), on a running policy server. Until `stop` is set.
     opponent / decks: a player spec / deck spec, or a function giving it (read before each exam:
     the curriculum moves on). since: a function giving the first update whose snapshots count
-    (older ones are skipped: the snapshots of an earlier stage)."""
+    (older ones are skipped: the snapshots of an earlier stage). balanced: a bool or a function
+    giving it (see the top)."""
     import re
     from pathlib import Path
     run = Path(run_dir)
@@ -154,6 +170,7 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
         opp = opponent() if callable(opponent) else opponent
         decks = deck_spec() if callable(deck_spec) else deck_spec
         first = since() if since else 0
+        even = balanced() if callable(balanced) else balanced
         done = scored(run, opp, decks)
 
         def update_of(p):
@@ -171,7 +188,7 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
                                          "done": n, "started": started})
         tell(0)
         try:
-            res = exam(str(todo[0]), opp, decks, games, workers, pipes=pipes, stop=stop, progress=tell)
+            res = exam(str(todo[0]), opp, decks, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=even)
         except ExamStopped:
             _progress(run, None)
             return
@@ -199,7 +216,7 @@ def _progress(run, state):
         pass
 
 
-def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, progress=None) -> list:
+def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, progress=None, balanced=False) -> list:
     """Play the games in `workers` processes. pipes: run on a policy server that is already
     running (the training run's), by adding the workers' pipes to this list it serves; otherwise
     the exam starts its own. stop: a threading.Event that calls the exam off (ExamStopped).
@@ -215,7 +232,7 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
         parent, child = ctx.Pipe()
         iparent, ichild = ctx.Pipe()
         share = list(range(k, games, workers))
-        p = ctx.Process(target=_worker, args=(child, ichild, player, opponent, decks, share), daemon=True)
+        p = ctx.Process(target=_worker, args=(child, ichild, player, opponent, decks, share, balanced), daemon=True)
         p.start()
         child.close()
         ichild.close()
@@ -277,10 +294,10 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
 
 
 def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 Cycle", games: int = 200,
-         workers: int = 4, pipes=None, stop=None, progress=None) -> dict:
+         workers: int = 4, pipes=None, stop=None, progress=None, balanced: bool = False) -> dict:
     """Score `player` against `opponent` over the fixed games. Draws count half. pipes / stop /
-    progress: see _run_games."""
-    rows = _run_games(player, opponent, decks, games, workers, pipes, stop, progress)
+    progress: see _run_games; balanced: see the top."""
+    rows = _run_games(player, opponent, decks, games, workers, pipes, stop, progress, balanced)
     wins = sum(r["won"] for r in rows)
     losses = sum(r["lost"] for r in rows)
     draws = games - wins - losses
@@ -291,6 +308,7 @@ def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 
         k = f"{r['deck']} vs {r['opp_deck']}"
         by_deck[k][0] += r["won"] + 0.5 * r["draw"]
         by_deck[k][1] += 1
-    return {"player": player, "opponent": opponent, "decks": decks, "games": games, "wins": wins, "losses": losses,
+    return ({"player": player, "opponent": opponent, "decks": decks, "games": games, "wins": wins, "losses": losses,
             "draws": draws, "score": round(score, 4), "ci95": [round(lo, 4), round(hi, 4)],
             "by_matchup": {k: round(v[0] / v[1], 3) for k, v in sorted(by_deck.items())}}
+            | ({"balanced": True} if balanced else {}))

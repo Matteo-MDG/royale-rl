@@ -267,7 +267,10 @@ class RunStats:
                                           ("squared" if a == 2 else f"to the power {a}") + " → " +
                                           ("in proportion to the gap" if b == 1 else f"to the power {b}"),
                "deck_min_share": lambda a, b: f"Each deck's smallest share of training battles {a:.0%} → {b:.0%}",
-               "deck_exams": lambda a, b: f"Deck shares judged on the last {a} → {b} exams"}
+               "deck_exams": lambda a, b: f"Deck shares judged on the last {a} → {b} exams",
+               # (the stages by name: a stage added at the end gets its own amber line when it begins)
+               "stages": lambda a, b: "Stages " + " → ".join(", ".join(x.split("=", 1)[0] for x in str(v).split(","))
+                                                              for v in (a, b))}
     _NOT_TRAINING = {"name", "iterations", "watch", "smoke", "stall_timeout", "timing", "exam_workers", "exam_games",
                      "device", "max_engines", "overlap", "tf32", "seed",
                      "move_to",       # (a stage moved to by hand: the stage's own line marks it)
