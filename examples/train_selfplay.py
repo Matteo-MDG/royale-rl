@@ -439,6 +439,8 @@ def _rollout(args):
                                      # how it ended (King Tower / crown lead at 3:00 / overtime / tiebreak),
                                      # the crowns, and the elixir each side let run over at a full bar
                                      "end": s["env"].end_summary(me),
+                                     # its defensive buildings: plays, and those with an enemy on its half
+                                     "buildings": s["env"].building_summary(me),
                                      "refused": len(b.refused)})
                 s.pop("carry", None)
                 if "writer" in s:
@@ -824,7 +826,16 @@ PLACES = {
     "hog_bridge": ("HogRider", "bridge"),
     "barrel_tower": ("GoblinBarrel", "tower"),    # within 1.5 tiles of an enemy princess tower's centre, 2 of the king's
     "xbow_in_range": ("Xbow", "xbow"),        # within its 11.5-tile range plus the tower's radius
+    # defensive buildings in the pulling spot: the middle of its own half (columns 6-11), 3-6 tiles
+    # before the river (rows 9-12), where a building pulls a Hog Rider or a Golem off its lane
+    # towards the King Tower so both towers can shoot it
+    "cannon_pull": ("Cannon", "pull"),
+    "tesla_pull": ("Tesla", "pull"),
+    "inferno_pull": ("InfernoTower", "pull"),
 }
+# defensive buildings whose plays are counted by what was on its half then (TwoPlayerEnv.
+# building_summary): logged <name>_answer, the share played with an enemy troop or building there
+BUILDINGS = {"cannon": "Cannon", "tesla": "Tesla", "inferno": "InfernoTower"}
 # the enemy towers in a player's own view, in the order of its observation's tower HP (scalars
 # 8-10: king, the princess tower at x 3500, the one at x 14500): (x, y, on-tower radius, radius)
 ENEMY_TOWERS = ((9000, 29000, 2000, 1400), (3500, 25500, 1500, 1000), (14500, 25500, 1500, 1000))
@@ -891,6 +902,8 @@ def place_tiles(kind: str, device):
         return torch.tensor([r < 5 for r, _ in rows_cols], device=device)
     if kind == "bridge":
         return torch.tensor([12 <= r <= 14 for r, _ in rows_cols], device=device)
+    if kind == "pull":
+        return torch.tensor([9 <= r <= 12 and 6 <= c <= 11 for r, c in rows_cols], device=device)
     reach = (lambda on, rad: on) if kind == "tower" else (lambda on, rad: 11500 + rad)    # (an X-Bow's range)
     return torch.tensor([[math.hypot(c * TILE + TILE // 2 - tx, r * TILE + TILE // 2 - ty) <= reach(on, rad)
                           for r, c in rows_cols] for tx, ty, on, rad in ENEMY_TOWERS], device=device)
@@ -1936,6 +1949,13 @@ def main(argv=None):
                         p = pairs.setdefault(f"{e['deck']} vs {e['opp_deck']}", [0.0, 0])
                         p[0] += e["won"] + 0.5 * e["draw"]
                         p[1] += 1
+                # its defensive buildings, all its battles: the share played with an enemy on its
+                # half (an answer) rather than ahead of time (BUILDINGS)
+                for name, card in BUILDINGS.items():
+                    n = sum((e.get("buildings") or {}).get(card, [0, 0])[0] for e in eps)
+                    if n:
+                        row[f"{name}_answer"] = round(sum((e.get("buildings") or {}).get(card, [0, 0])[1]
+                                                          for e in eps) / n, 4)
                 if pairs:
                     row["pair_stats"] = pairs
                     pair_window.append(pairs)

@@ -580,6 +580,7 @@ class _Base:
         # measured only: plays (all, and with no enemy on the player's half: _count_play) and the
         # elixir each player held, summed over ticks (_track_end), until the battle is decided
         self.play_count, self.calm_plays = [0, 0], [0, 0]
+        self.building_plays = [{}, {}]         # card -> [plays, with an enemy on its half] (building_summary)
         self._held = [0.0, 0.0]
         self._held_tick = self.battle.tick
 
@@ -695,12 +696,12 @@ class _Base:
                 self.save_tier[team] = SAVE_TIERS.get(self._slot_card(team, d[1]), 0)
         elif d != ("ability",):
             slot, x, y = d
-            self._count_play(team)
+            self._count_play(team, slot)
             self._play_now(team, slot, x, y)
             wait = 1                           # free to follow up (or wait) on the next tick
         self.busy[team] = b.tick + max(1, wait)
 
-    def _count_play(self, team):
+    def _count_play(self, team, slot=None):
         """Measured only: counts the player's plays before the battle is decided, and those made
         with no enemy troop or building on its half ("calm": nothing to answer, so the elixir goes
         to an attack or to a card placed ahead of time)."""
@@ -708,8 +709,21 @@ class _Base:
             return
         b, view = self.battle, self.enc.view_y
         self.play_count[team] += 1
-        if not any(u.team != team and not u.tower and view(team, u.y) < ARENA_H // 2 for u in b.units):
+        threat = any(u.team != team and not u.tower and view(team, u.y) < ARENA_H // 2 for u in b.units)
+        if not threat:
             self.calm_plays[team] += 1
+        card = self._slot_card(team, slot)
+        if card in self.BUILDING_CARDS:
+            c = self.building_plays[team].setdefault(card, [0, 0])
+            c[0] += 1
+            c[1] += int(threat)
+
+    BUILDING_CARDS = ("Cannon", "Tesla", "InfernoTower", "Bomb Tower", "BombTower", "Tombstone", "GoblinCage")
+
+    def building_summary(self, team) -> dict:
+        """{building card: [plays, plays with an enemy troop or building on its half]} this battle
+        (measured only, until the battle is decided)."""
+        return {c: list(v) for c, v in self.building_plays[team].items()}
 
     BIG_SAVE_COST = 5                      # the save-ups measured: for cards costing this much or more
 

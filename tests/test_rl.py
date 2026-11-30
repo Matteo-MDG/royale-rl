@@ -1053,6 +1053,15 @@ class WithBackend(unittest.TestCase):
         for t in (0, 1):
             self.assertEqual(env.end_summary(t)["falls"]["n"], b.crowns()[1 - t])
         self.assertEqual(res["fall_n"], 2 * end["falls"]["n"])
+        # defensive buildings: each play counted once, some with an enemy on its half
+        for t in (0, 1):
+            for card, (n, threat) in env.building_summary(t).items():
+                self.assertIn(card, env.BUILDING_CARDS)
+                self.assertTrue(0 <= threat <= n <= sum(1 for _, c, _ in b.played[t] if c == card) + 1)
+        import torch
+        import examples.train_selfplay as ts
+        ts.torch = torch                                                    # (main() imports it)
+        self.assertEqual(int(ts.place_tiles("pull", "cpu").sum()), 24)    # the pulling spot: 6 x 4 tiles
         # plays counted (all, and with no enemy on its half) and the elixir held, for both sides
         own, calm, opp, calm_opp = end["plays"]
         self.assertTrue(0 < calm < own <= len(b.played[0]) + 1 and 0 < calm_opp < opp <= len(b.played[1]) + 1)

@@ -87,6 +87,7 @@
   .train .note b { display: block; margin-bottom: 2px; }
   .train .problem .msg { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; word-break: break-word; }
   .metric[hidden] { display: none; }
+  .train .grid2[hidden], .train h3[hidden] { display: none; }
   /* which deck the Progress graphs show */
   .deckpick { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0 0; }
   .deckpick[hidden] { display: none; }
@@ -813,12 +814,13 @@ const METRICS = [
       "wake it: an enemy crossing onto its half or appearing there, damage to its towers, one of its units " +
       "dying. Not a card played on the far side or a card becoming affordable, so building up to a Golem is " +
       "one decision instead of dozens. (Until update ~1940: saves to 6, 8 or 10 that every event woke.)"},
-    {key: "xbow_in_range", optional: true, only: "X-Bow", label: "X-Bows aimed in range", avg: 20, fmt: v => pct(v), desc:
-      "When it could play an X-Bow where it reaches an enemy tower that still stands (its 11.5-tile range from the " +
-      "game data: the two rows before the river while both Princess Towers stand; after one falls, that lane no " +
-      "longer counts and spots in the opened side that reach the King Tower do), how much of that choice went " +
-      "there. Placing at random would give about 13% with all towers up. A floor kept this at 30% or more until " +
-      "update ~3650 (it had passed 80% on its own once it could see where tiles are); now only measured."},
+    {key: "refused", onlyIfAny: true, label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
+      "Plays the game rejected, all run. Must stay 0: anything else means the AI was offered a " +
+      "move the game doesn't allow."},
+    {key: "crashed", onlyIfAny: true, label: "Crashed battles", sum: true, fmt: v => v.toFixed(0), bad: v => v > 5, desc:
+      "Battles whose battle program died, all run. They are dropped (not counted as a win or loss)."},
+  ]],
+  ["Win conditions", [
     {key: "golem_back", optional: true, only: "Golem", label: "Golems placed at the back", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Golem at the back (the 5 rows behind and beside its King Tower, up to the Princess " +
       "Towers), how much of that choice went there: it walks slowly while support builds up behind it. Only " +
@@ -829,17 +831,38 @@ const METRICS = [
     {key: "hog_bridge", optional: true, only: "Hog", label: "Hog Riders placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Hog Rider, how much of that choice went to the 3 rows before the river, where it crosses " +
       "at once. Only measured: about 22% at random (a Hog Rider further back can still be right, e.g. with a slow push)."},
+    {key: "xbow_in_range", optional: true, only: "X-Bow", label: "X-Bows aimed in range", avg: 20, fmt: v => pct(v), desc:
+      "When it could play an X-Bow where it reaches an enemy tower that still stands (its 11.5-tile range from the " +
+      "game data: the two rows before the river while both Princess Towers stand; after one falls, that lane no " +
+      "longer counts and spots in the opened side that reach the King Tower do), how much of that choice went " +
+      "there. Placing at random would give about 13% with all towers up. A floor kept this at 30% or more until " +
+      "update ~3650 (it had passed 80% on its own once it could see where tiles are); now only measured."},
     {key: "barrel_tower", optional: true, only: "Log Bait", label: "Goblin Barrels on a tower", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Goblin Barrel, how much of that choice went onto an enemy tower (within 1.5 tiles of a " +
       "Princess Tower's centre, 2 of the King Tower's). About 5% at random (30 of the 576 tiles). It rose to ~30% by " +
       "update ~6200 on its own, fell to ~5% when the spell-aim floor came back at 6230 (healthy towers counted as " +
       "misses then). A temporary push held it at 30% or more from update ~6479; it reached 45-59% within ~40 updates and the push was switched off at ~6530."},
-    {key: "refused", onlyIfAny: true, label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
-      "Plays the game rejected, all run. Must stay 0: anything else means the AI was offered a " +
-      "move the game doesn't allow."},
-    {key: "crashed", onlyIfAny: true, label: "Crashed battles", sum: true, fmt: v => v.toFixed(0), bad: v => v > 5, desc:
-      "Battles whose battle program died, all run. They are dropped (not counted as a win or loss)."},
-  ]],
+  ], "Where it places each deck's win condition. Each graph is for one deck: pick a deck above to see only its " +
+     "graph. With all decks, every deck's are shown."],
+  ["Buildings", [
+    {key: "cannon_pull", optional: true, only: "Hog", label: "Cannons placed to pull", avg: 20, fmt: v => pct(v), desc:
+      "When it could play a Cannon, how much of that choice went to the pulling spot: the middle of its own half " +
+      "(columns 6-11), 3-6 tiles before the river, where a building drags a Hog Rider or a Golem off its lane " +
+      "towards the King Tower so both towers shoot it. Only measured: about 10% at random."},
+    {key: "cannon_answer", optional: true, only: "Hog", label: "Cannons played as an answer", avg: 20, fmt: v => pct(v), desc:
+      "Of the Cannons it played, how many it played with an enemy troop or building on its half (answering " +
+      "something), rather than ahead of time with nothing there. Only measured."},
+    {key: "tesla_pull", optional: true, only: "X-Bow", label: "Teslas placed to pull", avg: 20, fmt: v => pct(v), desc:
+      "The same for the Tesla: how much of its chance of playing one went to the pulling spot. About 10% at random."},
+    {key: "tesla_answer", optional: true, only: "X-Bow", label: "Teslas played as an answer", avg: 20, fmt: v => pct(v), desc:
+      "Of the Teslas it played, how many with an enemy troop or building on its half. Only measured."},
+    {key: "inferno_pull", optional: true, only: "Log Bait", label: "Inferno Towers placed to pull", avg: 20, fmt: v => pct(v), desc:
+      "The same for the Inferno Tower (Log Bait's answer to a Golem or a Hog Rider): how much of its chance of " +
+      "playing one went to the pulling spot. About 10% at random."},
+    {key: "inferno_answer", optional: true, only: "Log Bait", label: "Inferno Towers played as an answer", avg: 20, fmt: v => pct(v), desc:
+      "Of the Inferno Towers it played, how many with an enemy troop or building on its half. Only measured."},
+  ], "Where and when it plays its defensive buildings. Each graph is for one deck: pick a deck above to see " +
+     "only its graphs (Golem Beatdown has no building). With all decks, every deck's are shown."],
   ["Speed", [
     {key: "bph", label: "Battles per hour", avg: 20, fmt: v => Math.round(v).toLocaleString(), desc:
       "Finished battles per hour over all battles running at once (28 at a time, each taking about half a minute)."},
@@ -996,20 +1019,23 @@ function sparkLeave(cnv) {
 let trainBuilt = false;
 function buildTrain() {
   let html = `<div class="deckpick" id="deckPick" role="group" aria-label="Which deck the graphs show" hidden></div>`;
-  for (const [group, ms] of METRICS) {
-    html += `<h3>${group}</h3><div class="grid2">`;
+  // the sections drawn from per-deck logs: Matchups above Learning, Cards played right below Battles, the rest before Speed
+  const dyn = (name, id, extra) => `<h3>${name}<span class="info" id="${id}Info" tabindex="0" aria-label="What this ` +
+    `section shows" hidden>?</span>${extra || ""}</h3><div class="next" id="${id}Note"></div><div class="grid2" id="${id}Rows"></div>`;
+  for (const [gi, [group, ms, gdesc]] of METRICS.entries()) {
+    if (group === "Learning")                     // (Matchups right after Progress)
+      html += dyn("Matchups", "pair", `<span class="h3sub" id="pairShare"></span>`);
+    if (group === "Speed")
+      html += dyn("Spells", "spell") + dyn("How battles end", "end");
+    html += `<h3 id="grph_${gi}">${group}` + (gdesc ? `<span class="info" tabindex="0" aria-label="What this section shows" ` +
+      `data-tip="${esc(gdesc)}">?</span>` : "") + `</h3><div class="grid2" id="grp_${gi}">`;
     for (const m of ms) html += `<div class="metric"><span class="name">${m.label}<span class="info" id="md_${m.key}" ` +
       `tabindex="0" aria-label="What this means">?</span></span><span class="val" id="mv_${m.key}">–</span>` +
       `<canvas id="ms_${m.key}"></canvas>` + (m.exam ? `<span class="next" id="mn_${m.key}" hidden></span>` : "") + `</div>`;
     html += `</div>`;
+    if (group === "Battles") html += dyn("Cards played", "card");
   }
-  $("train").innerHTML = html.replace('<h3>Speed</h3>',
-    `<h3>Matchups<span class="info" id="pairInfo" tabindex="0" aria-label="What this section shows" hidden>?</span><span class="h3sub" id="pairShare"></span></h3><div class="next" id="pairNote"></div><div class="grid2" id="pairRows"></div>` +
-    `<h3>Cards played<span class="info" id="cardInfo" tabindex="0" aria-label="What this section shows" hidden>?</span></h3><div class="next" id="cardNote"></div><div class="grid2" id="cardRows"></div>` +
-    `<h3>Saving up for big cards<span class="info" id="saveInfo" tabindex="0" aria-label="What this section shows" hidden>?</span></h3><div class="next" id="saveNote"></div><div class="grid2" id="saveRows"></div>` +
-    `<h3>Spells<span class="info" id="spellInfo" tabindex="0" aria-label="What this section shows" hidden>?</span></h3><div class="next" id="spellNote"></div><div class="grid2" id="spellRows"></div>` +
-    `<h3>How battles end<span class="info" id="endInfo" tabindex="0" aria-label="What this section shows" hidden>?</span></h3><div class="next" id="endNote"></div><div class="grid2" id="endRows"></div>` +
-    `<h3>Speed</h3>`);
+  $("train").innerHTML = html;
   for (const c of document.querySelectorAll(".metric canvas")) {
     c.addEventListener("mousemove", e => sparkHover(c, e));
     c.addEventListener("mouseleave", () => sparkLeave(c));
@@ -1228,34 +1254,10 @@ function renderSpells(rows, deck, stageStarts, events) {
                   (k ? ` (${k} casts).` : ".") + " Higher is better: a spell is worth most on a group."},
       {label: `${n}: casts that reach nothing`, fmt: x => pct(x), get: g("empty", "casts"),
        desc: k => `Of its ${n} casts, how many had no enemy unit and no tower in their area: elixir thrown away` +
-                  (k ? ` (${k} casts).` : ".")},
-      {label: `${n}: its odds aimed at a target`, fmt: x => pct(x),
-       get: r => typeof r["aim_" + c] === "number" ? [r["aim_" + c], 1] : null,
-       desc: k => `When it could cast ${n} somewhere it would reach a target, how much of its chance of casting ` +
-                  `it went to such tiles (its own odds, from training; every deck with ${n} together). A target: ` +
-                  `an enemy troop or building, or a tower that is low (1,000 HP or less, the King's too). Tiles where ` +
-                  `all it would hit is a healthy tower are left out (neutral: neither aimed nor wasted; from update ` +
-                  `~6380, before they counted as missed). The spell-aim floor pushes this up to 80% or more: on from ` +
-                  `update ~4780, off from ~5159 (it slid to 50-67%), on again from ~6230.` +
-                  (k ? ` Over ${k} updates.` : "")},
-      {label: `${n}: casts that reach a tower`, fmt: x => pct(x), get: g("tower", "casts"),
-       desc: k => `Of its ${n} casts, how many reached an enemy tower (on their own, or along with units). Not pushed ` +
-                  `either way (from update ~6380): the spell-aim floor counts a tower as a target when it is low (1,000 ` +
-                  `HP or less) and leaves a healthy one out` +
                   (k ? ` (${k} casts).` : ".")});
+    // (also logged, no longer drawn: its odds aimed at a target (aim_<spell>) and casts reaching a tower)
   }
-  if (hasX) {
-    const ex = r => (deckB(r, deck) || {}).enemy_xbows;
-    items.push(
-      {label: "Enemy X-Bows: seconds each one stands", fmt: x => x.toFixed(1) + " s",
-       get: r => !r.deck_battles ? null : ex(r) ? [ex(r)[1], ex(r)[0]] : deckB(r, deck) ? [0, 0] : null,
-       desc: k => "How long the opponent's X-Bows stay up, on average: lower means it answers them faster. " +
-                  "An X-Bow lasts about 30 s on its own" + (k ? ` (${k} X-Bows).` : ".")},
-      {label: "Enemy X-Bows: destroyed within 25 s", fmt: x => pct(x),
-       get: r => !r.deck_battles ? null : ex(r) ? [ex(r)[2], ex(r)[0]] : deckB(r, deck) ? [0, 0] : null,
-       desc: k => "Of the opponent's X-Bows, how many it destroyed before they ran out on their own (within 25 s; " +
-                  "one still up when the battle ended doesn't count)" + (k ? ` (${k} X-Bows).` : ".")});
-  }
+  // (the opponent's X-Bows - how long they stand, how many fall early - are still logged, no longer drawn)
   dynRows("spellRows", "p", "spells|" + deck + "|" + spells.join("|") + (hasX ? "|x" : ""), items, stageStarts, events);
 }
 
@@ -1364,46 +1366,16 @@ function renderEnds(rows, deck, stageStarts, events) {
     {label: "Elixir the bot holds on average", fmt: x => x.toFixed(2), get: g(ALL, "held_opp"),
      desc: k => `The same for the bot in those battles. The bot only plays to answer a threat or at 8.5 elixir for a push` +
                 (k ? ` (${k} battles).` : ".")},
-    {label: "Elixir it holds in lost battles", fmt: x => x.toFixed(2), get: g(["lost"], "held"),
-     desc: k => `The elixir it held on average in the battles it lost ${who}` + (k ? ` (${k} lost battles).` : ".")},
-    {label: "Elixir it holds in won battles", fmt: x => x.toFixed(2), get: g(["won"], "held"),
-     desc: k => `The elixir it held on average in the battles it won ${who}` + (k ? ` (${k} won battles).` : ".")},
     {label: "Its plays with no enemy on its side", fmt: x => pct(x), get: ratio(ALL, "calm", "plays"),
      desc: k => `Of its plays ${who}, how many it made with no enemy troop or building on its half: nothing to answer, ` +
                 `so the elixir goes to an attack or a card placed ahead of time. High: it spends whenever it can` +
                 (k ? ` (${k} battles).` : ".")},
     {label: "The bot's plays with no enemy on its side", fmt: x => pct(x), get: ratio(ALL, "calm_opp", "plays_opp"),
      desc: k => `The same for the bot (its pushes at 8.5 elixir; it defends everything else)` + (k ? ` (${k} battles).` : ".")},
-    {label: "Crowns it takes in lost battles", fmt: x => x.toFixed(2), get: g(["lost"], "crowns"),
-     desc: k => `Towers it destroyed, per battle it lost ${who}. Near 0: it lost without breaking through; ` +
-                `1 or more: it took a tower and still lost more` + (k ? ` (${k} lost battles).` : ".")},
     {label: "Crowns it gives up in lost battles", fmt: x => x.toFixed(2), get: g(["lost"], "crowns_opp"),
-     desc: k => `Towers the bot destroyed, per battle it lost ${who} (3 = its King Tower fell)` + (k ? ` (${k} lost battles).` : ".")},
-    {label: "Crowns it gives up in won battles", fmt: x => x.toFixed(2), get: g(["won"], "crowns_opp"),
-     desc: k => `Towers the bot destroyed, per battle it won ${who}` + (k ? ` (${k} won battles).` : ".")},
-    {label: "Length of lost battles", fmt: x => x.toFixed(0) + " s", get: g(["lost"], "secs"),
-     desc: k => `How long the battles it lost ${who} lasted, on average (3:00 = 180 s, overtime ends at 300 s)` +
-                (k ? ` (${k} lost battles).` : ".")}];
-  // its own towers that fell (fall_*: summed over the falls, per result), and its state each time
-  const per = (res, key) => r => {
-    const a = sum(r, res, "fall_" + key), b = sum(r, res, "fall_n");
-    return a === null || b === null ? null : [a, b];
-  };
-  const F = "When one of its towers fell";
-  items.push(
-    {label: "Towers falling: elixir it had", fmt: x => x.toFixed(1), get: per(["lost"], "free"),
-     desc: k => `${F} in a battle it lost ${who}: the elixir it had free to spend at that moment, on average. ` +
-                `Low: it had spent it (on its own push or on defending); high: it had elixir and still lost the tower` +
-                (k ? ` (${k} towers).` : ".")},
-    {label: "Towers falling: it was at 2 elixir or less", fmt: x => pct(x), get: per(["lost"], "low"),
-     desc: k => `${F} in a battle it lost ${who}, how often it had 2 elixir or less: nothing left to defend with` +
-                (k ? ` (${k} towers).` : ".")});
-  // (also logged, no longer drawn: the bot's elixir then, what it spent in the 10 s before, whether
-  // it was saving up / for a win condition, and the same in won battles - fall_* in "ends")
-  for (const [res, word] of [["lost", "Losses"], ["won", "Wins"]])
-    for (const [key, name, text] of HOW)
-      items.push({label: `${word}: ${name}`, fmt: x => pct(x), get: g([res], key),
-                  desc: k => `Of the battles it ${res} ${who}, how many ${text}` + (k ? ` (${k} ${res} battles).` : ".")});
+     desc: k => `Towers the bot destroyed, per battle it lost ${who} (3 = its King Tower fell)` + (k ? ` (${k} lost battles).` : ".")}];
+  // (also logged, no longer drawn: elixir held in lost / won battles, crowns taken, crowns given up
+  // in won battles, lost battles' length, the tower-fall measures and how each result was decided)
   dynRows("endRows", "e", "ends|" + deck, has ? items : [], stageStarts, events);
 }
 
@@ -1606,7 +1578,8 @@ async function pollStats(cached) {
       else delete nameEl.dataset.tag;
       // a graph that belongs to stages the run has finished isn't shown (stage 0.5's random bot,
       // stage 1's Hog mirror exam once the run is past them)
-      el.closest(".metric").hidden = !!(m.until && stage && +stage > +m.until) ||
+      el.closest(".metric").hidden = other ||       // (another deck's card while a deck is picked)
+        !!(m.until && stage && +stage > +m.until) ||
         // nor another stage's exam: only the current stage's is in use (run3 spent a while in
         // stage 2 before moving back to 1.5, so stage 2's has old points)
         !!(m.exam && stage && STAGE_EXAM[stage] && STAGE_EXAM[stage] !== m.key) ||
@@ -1622,8 +1595,13 @@ async function pollStats(cached) {
       spark($("ms_" + m.key), {ys: ser.ys.slice(-300), xs, goal, fmt: m.fmt, what, wait, marks: stageMarks(xs, d.stage_starts, d.events),
                                line: goal !== undefined && lineName ? `${lineName} (dashed line): ${m.fmt(goal)}` : ""});
     }
+    // a section with no graph showing (e.g. Buildings with Golem Beatdown picked): its title goes too
+    METRICS.forEach((g, gi) => {
+      const box = $("grp_" + gi);
+      const any = [...box.querySelectorAll(".metric")].some(e => !e.hidden);
+      box.hidden = !any; $("grph_" + gi).hidden = !any;
+    });
     renderCards(rows, pick, d.stage_starts, d.events);
-    renderSaves(rows, pick, d.stage_starts, d.events);
     renderSpells(rows, pick, d.stage_starts, d.events);
     renderEnds(rows, pick, d.stage_starts, d.events);
     renderMatchups(d, rows, pick, d.stage_starts, d.events);
