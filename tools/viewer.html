@@ -50,7 +50,7 @@
   .card .c { color: var(--elixir); font-weight: 700; margin-right: 4px; }
   .card.next { border-style: dashed; }
   canvas { display: block; max-width: 100%; }
-  .hud { display: grid; grid-template-columns: 70px minmax(0, 1fr) 160px; align-items: center; gap: 10px; }
+  .hud { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; }
   .hud .time { text-align: right; white-space: nowrap; }
   .clock { font-variant-numeric: tabular-nums; font-size: 20px; font-weight: 700; }
   .rate { color: #c45cff; font-weight: 700; font-size: 13px; margin-right: 10px; }
@@ -66,7 +66,7 @@
   .log { font-size: 12px; max-height: 360px; overflow: auto; }
   .log div { padding: 2px 0; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .log .t0 { color: var(--blue); } .log .t1 { color: var(--red); }
-  .banner { font-weight: 700; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .banner { font-weight: 700; text-align: center; line-height: 1.25; overflow-wrap: anywhere; }
   label { display: flex; align-items: center; gap: 6px; }
   /* training panel (--run) */
   /* the graphs take what is left beside the battle (up to 700px), so on a smaller screen they stay beside it
@@ -752,7 +752,7 @@ const METRICS = [
       "Stage 3's score: each saved AI plays the same 192 battles against itself as it was when it passed stage 2 " +
       "(snapshot 7050, frozen: it never learns), each side with one of the 4 archetypes. Every pairing gets the " +
       "same 12 battles (6 a side), so a hopeless matchup can't weigh more than another. The pass marks allow for " +
-      "the matchup as in stage 2, sized so a mirror needs 65% (each pairing its odds as the AI plays the decks " +
+      "the matchup as in stage 2, sized so a mirror needs 70% (65% until update ~7470; each pairing its odds as the AI plays the decks " +
       "against itself, plus one skill edge); it passes at their average with each deck at its own mark less 8 " +
       "points, and only while it still beats the rule-based bot often enough (Bot check below)."},
     {key: "vs_bot", optional: true, starts: "3", line: 0.75, label: "Bot check", avg: 1, fmt: v => pct(v), desc:
@@ -921,7 +921,7 @@ const STAGE_TEXT = {
        "side drawing its own; done once a snapshot's exam reaches 90%",
   "3": "self-play: the same 4 archetypes, its battles 50% against itself, 20% against its stage 2 winner " +
        "(snapshot 7050, frozen), 20% the rule-based bot, 10% its recent snapshots; done once a snapshot beats the " +
-       "frozen stage 2 winner by the matchup marks (a mirror 65%) while still beating the bot 75%",
+       "frozen stage 2 winner by the matchup marks (a mirror 70%) while still beating the bot 75%",
 };
 // an exam result (or the exam in progress) belongs to graph m when its opponent and decks match
 // (a saved AI as the opponent, a .pt path: "frozen")

@@ -80,6 +80,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     "tile-pos": "Tiles get their own position features: the AI can learn where on the board to play",
+    "stage3-mark-70": "Stage 3 pass marks: a mirror needs 70% against the frozen stage 2 winner (was 65%; overall ~61% -> ~65%)",
     "save-wakes": "Save-ups are cut short only by threats to its towers (an enemy within tower range, tower damage)",
     "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
     "save-tiers": "Save-up tiers: win conditions (Golem, X-Bow) tower-range only; big spells (Rocket, Lightning) not for units dying; Inferno Tower and the rest as before",
@@ -1480,7 +1481,7 @@ def main(argv=None):
         a.stages = ("0.5=random@0.2:0.95,1=heuristic:0.95,"
                     f"1.5=heuristic:0.9;mirror:{four},"
                     f"2=heuristic:0.9;archetypes:{four}"
-                    + (f",3=winner@2:0.65;archetypes:{four}" if a.stages == "with-3" else ""))
+                    + (f",3=winner@2:0.7;archetypes:{four}" if a.stages == "with-3" else ""))
     for item in a.stages.split(","):
         name, rest = item.split("=", 1)
         rest, _, decks = rest.partition(";")
@@ -1500,9 +1501,11 @@ def main(argv=None):
         net.load_state_dict(st["net"])          # (adds the save-up rows to a network from before them)
         so = st["opt"]
         n_now = len(opt.state_dict()["param_groups"][0]["params"])
-        if len(so["param_groups"][0]["params"]) == n_now - 1:
-            # from before the tiles' position features (the last parameter): no history for it
-            so["param_groups"][0]["params"] = list(so["param_groups"][0]["params"]) + [n_now - 1]
+        n_was = len(so["param_groups"][0]["params"])
+        if n_was < n_now:
+            # parameters added at the end since (the tiles' position features; the unit attention's
+            # 6): no history for them
+            so["param_groups"][0]["params"] = list(so["param_groups"][0]["params"]) + list(range(n_was, n_now))
         opt.load_state_dict(so)
         # the tile head's first layer got the position features' inputs (the last columns): no
         # history for those either
@@ -1970,7 +1973,7 @@ def main(argv=None):
                    "ent_choice": round(ent_choice, 3), "floor_on": round(floor_on, 3),
                    **({"save_floor": a.save_floor, "save_on": round(save_on, 3)} if a.save_floor and a.save_coef else {}),
                    "lam": a.lam, "opponents": mix_text(), "save_kind": "card+bank9", "steps_per_worker": a.steps,
-                   "net": "tile-pos",               # the network's layout (the viewer marks a change)
+                   "net": "unit-attn",              # the network's layout (the viewer marks a change)
                    **({"big_w": round(big_weight(it), 4)} if a.big_damage else {}),
                    **({"big_floors": f"save {a.big_save_floor} play {a.big_play_floor}",
                        "big_save_low": round(big_save_low, 2), "big_play_low": round(big_play_low, 2)}

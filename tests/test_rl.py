@@ -165,7 +165,36 @@ class Encoding(unittest.TestCase):
             lc, _ = net2(obs, mask)
         self.assertFalse(torch.allclose(la, lc, atol=1e-3))
         self.assertGreater(sum(p.numel() for p in net2.tile_pos.parameters()), 0)
-        self.assertIs(list(net2.parameters())[-1], net2.tile_pos.pos)    # last: a saved optimizer lines up
+        # added parameters come last, in the order they were added (a saved optimizer lines up):
+        # the position features, then the unit attention's
+        ps = list(net2.parameters())
+        n_attn = len(list(net2.unit_attn.parameters()))
+        self.assertIs(ps[-1 - n_attn], net2.tile_pos.pos)
+        self.assertEqual([id(p) for p in ps[-n_attn:]], [id(p) for p in net2.unit_attn.parameters()])
+
+    def test_unit_attention_starts_as_nothing(self):
+        """A network saved before the unit attention loads with it and plays exactly as before
+        (its output layer starts at zero); a list with no units gives no NaN."""
+        import torch
+        from rl.env import Vocab
+        from rl.model import ClashNet, UnitAttn, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        x, mask = to_torch(enc.observe(b, 0)), torch.as_tensor(enc.action_mask(b, 0))[None]
+        torch.manual_seed(0)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        old = {k: v for k, v in net.state_dict().items() if not k.startswith("unit_attn.")}
+        net.load_state_dict(old)
+        with torch.no_grad():
+            net.unit_attn.norm.weight.normal_()                 # (its other parts may be anything)
+            la, va = net(x, mask)
+            real = net.unit_attn.forward
+            net.unit_attn.forward = lambda u, present: u
+            lb, vb = net(x, mask)
+            net.unit_attn.forward = real
+        self.assertTrue(torch.allclose(la, lb) and torch.allclose(va, vb))
+        m = UnitAttn()
+        torch.nn.init.normal_(m.out.weight)
+        self.assertFalse(bool(torch.isnan(m(torch.randn(2, 64, 64), torch.zeros(2, 64, dtype=torch.bool))).any()))
 
     def test_learning_by_deck(self):
         """An update also reports its learning numbers per deck (each decision tagged with its

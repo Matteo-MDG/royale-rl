@@ -412,8 +412,11 @@ class RunStats:
                     elif k == "save kind":
                         self.events.append({"it": d["it"], "what": "Save-ups now: for a card in hand or to 9 elixir; only threats wake them"})
                     elif k == "network":
-                        self.events.append({"it": d["it"], "what": "Tiles get their own position features: the AI can "
-                                                                   "learn where on the board to play"})
+                        what = {"tile-pos": "Tiles get their own position features: the AI can learn where on the "
+                                            "board to play",
+                                "unit-attn": "Units look at each other: an attention layer over the unit list "
+                                             "(starts with zero effect)"}.get(v, f"Network: {was} → {v}")
+                        self.events.append({"it": d["it"], "what": what})
                     elif k == "save-ups":
                         self.events.append({"it": d["it"], "what": "Save-up actions " + ("added" if v == "on" else "removed")})
                     else:

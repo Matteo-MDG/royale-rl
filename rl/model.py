@@ -1,7 +1,8 @@
 """Policy/value network for ClashEnv observations (PyTorch).
 
   grid (10x32x18) -> small CNN
-  units (64 x [embedding + UNIT_F features]) -> per-unit MLP -> mean+max pool
+  units (64 x [embedding + UNIT_F features]) -> per-unit MLP -> units look at each other
+       (UnitAttn: one attention layer) -> mean+max pool
   hand (5 card ids), own cycle (3), opp (8 card ids seen from the opponent) -> embeddings
   scalars
   -> trunk -> value, and a factorised policy:
@@ -46,6 +47,36 @@ class TilePos(nn.Module):
         self.pos = nn.Parameter(torch.zeros(POS_F, H, W))
 
 
+class UnitAttn(nn.Module):
+    """One attention layer over the unit list: each unit (and spell) looks at every other one
+    before they are pooled, so the network can relate them ("a Night Witch behind this Golem", "my
+    Valkyrie next to their Skeleton Army"); without it each unit was described alone and only an
+    average and a maximum of all of them got through. Residual, with the output layer starting at
+    zero: until training finds a use for it the network plays exactly as before (run3 stage 3,
+    update ~7470: added to a trained network without starting over)."""
+
+    HEADS = 4
+
+    def __init__(self, d: int = 64):
+        super().__init__()
+        self.norm = nn.LayerNorm(d)
+        self.qkv = nn.Linear(d, 3 * d)
+        self.out = nn.Linear(d, d)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, u: torch.Tensor, present: torch.Tensor) -> torch.Tensor:
+        """u [B, N, d] unit features, present [B, N] bool (the list's empty slots look at nothing
+        and nothing looks at them) -> [B, N, d]."""
+        B, N, d = u.shape
+        h = self.HEADS
+        q, k, v = self.qkv(self.norm(u)).view(B, N, 3, h, d // h).permute(2, 0, 3, 1, 4)    # each [B, h, N, d/h]
+        # (an added -1e9, not a True/False mask: a list with no units at all must not give NaN)
+        bias = (~present).to(q.dtype)[:, None, None, :] * -1e9
+        a = Fn.scaled_dot_product_attention(q, k, v, attn_mask=bias).transpose(1, 2).reshape(B, N, d)
+        return u + self.out(a)
+
+
 class ClashNet(nn.Module):
     def __init__(self, n_unit_types: int, n_cards: int, width: int = 256):
         super().__init__()
@@ -83,20 +114,29 @@ class ClashNet(nn.Module):
         # registered last, so the parameters before it keep their order (a saved optimizer's
         # state lines up; see upgrade_state_dict)
         self.tile_pos = TilePos()
+        self.unit_attn = UnitAttn(64)           # (registered last too, after tile_pos)
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         """Also loads a network saved with an older set of save-up actions (run3 before update
         ~1625: none; ~1625-1940: to 6, 8 and 10 elixir), its snapshots included: see
-        upgrade_state_dict. Everything else the network had learned stays as it was."""
-        return super().load_state_dict(upgrade_state_dict(state_dict), strict, assign)
+        upgrade_state_dict. Everything else the network had learned stays as it was. A network
+        from before the unit attention (UnitAttn) gets this network's own starting one, which
+        changes nothing (its output starts at zero)."""
+        sd = upgrade_state_dict(state_dict)
+        if not any(k.startswith("unit_attn.") for k in sd):
+            sd = dict(sd)
+            for k, v in self.unit_attn.state_dict().items():
+                sd["unit_attn." + k] = v.detach().clone()
+        return super().load_state_dict(sd, strict, assign)
 
     def forward(self, obs: dict, mask: torch.Tensor | None = None):
         """-> (flat logits [B, N_ACTIONS], value [B]). mask: [B, N_ACTIONS] bool legal actions."""
         f1 = self.conv1(obs["grid"])
         g = self.cnn(f1)
         e = torch.cat([self.unit_emb(obs["unit_ids"]), obs["units"]], -1)
-        u = self.unit_mlp(e)
-        present = (obs["unit_ids"] > 0).unsqueeze(-1).float()
+        is_unit = obs["unit_ids"] > 0
+        u = self.unit_attn(self.unit_mlp(e), is_unit)
+        present = is_unit.unsqueeze(-1).float()
         n = present.sum(1).clamp(min=1)
         u_mean = (u * present).sum(1) / n
         u_max = (u * present - (1 - present) * 1e4).max(1).values.clamp(min=0)
