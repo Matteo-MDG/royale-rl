@@ -283,6 +283,7 @@ class RunStats:
                "deck_exams": lambda a, b: f"Deck shares judged on the last {a} → {b} exams",
                # (the stages by name: a stage added at the end gets its own amber line when it begins)
                "stages": lambda a, b: _stages_line(a, b),
+               "lr": lambda a, b: f"Learning rate {a:g} → {b:g}" + (" (smaller, steadier steps)" if b < a else ""),
                "pair_window": lambda a, b: f"Pairing shares and the bot check judged on the last {a} → {b} updates"}
     _NOT_TRAINING = {"name", "iterations", "watch", "smoke", "stall_timeout", "timing", "exam_workers", "exam_games",
                      "device", "max_engines", "overlap", "tf32", "seed",
@@ -442,6 +443,16 @@ class RunStats:
                 out[k] = old
         return out
 
+    def version(self) -> str:
+        """Which state of the run's logs (log.jsonl, exam.jsonl) a snapshot shows: their sizes."""
+        out = []
+        for name in ("log.jsonl", "exam.jsonl"):
+            try:
+                out.append(str((self.folder / name).stat().st_size))
+            except OSError:
+                out.append("-")
+        return ":".join(out)
+
     def snapshot(self) -> dict:
         with self.lock:
             self._read_log()
@@ -486,7 +497,29 @@ class RunStats:
         return {f"{x} vs {y}": round(1 / (1 + math.exp(-(logit(MATCHUP_ODDS.get((x, y), 0.5)) + logit(mirror)))), 4)
                 for x in decks for y in decks}
 
-    EXAM_S = 1200                  # an exam's usual length (200 battles on 2 battle programs, measured)
+    EXAM_S = 1200                  # an exam's usual length when the run has none yet (200 battles on 2 battle programs)
+
+    def _usual_exam_s(self) -> float:
+        """How long this run's exams take now: the middle of its last 5 (exam.jsonl "seconds"), else
+        EXAM_S. (A fixed 20 min put the first estimate of a 12 min exam - 4 battle programs, stage 3 -
+        8 min too late, until the exam's own pace took over.) Re-read when the file grows."""
+        f = self.folder / "exam.jsonl"
+        try:
+            size = f.stat().st_size
+        except OSError:
+            return self.EXAM_S
+        if getattr(self, "_exam_s_cache", (None,))[0] != size:
+            took = []
+            for ln in f.read_text(encoding="utf-8").splitlines()[-5:]:
+                try:
+                    v = json.loads(ln).get("seconds")
+                except ValueError:
+                    continue
+                if isinstance(v, (int, float)) and v > 0:
+                    took.append(v)
+            took.sort()
+            self._exam_s_cache = (size, took[len(took) // 2] if took else self.EXAM_S)
+        return self._exam_s_cache[1]
 
     def _exam_now(self):
         """The exam in progress (rl/exam.py writes exam_now.json), with "eta": when its result
@@ -505,7 +538,7 @@ class RunStats:
         if done >= 10:
             s["eta"] = t0 + (now - t0) / done * games
         else:
-            s["eta"] = t0 + self.EXAM_S
+            s["eta"] = t0 + self._usual_exam_s()
         return s
 
 
@@ -535,7 +568,14 @@ def make_handler(rec: Recorder, a):
                 self._send(json.dumps({"names": NAMES, "cards": CARD_KEYS, "spells": SPELL_KEYS, "radius": RADIUS, "roll": ROLL, "life": LIFE,
                                        "buff_speed": BUFF_SPEED, "size": SIZE}).encode(), "application/json")
             elif u.path == "/stats":
-                body = json.dumps(stats.snapshot() if stats else {"run": None})
+                # the whole answer only when the run's logs have changed since the version the page
+                # has (?v=); otherwise just the exam's progress (the page asks every 5 s, training
+                # logs every ~20 s, and the whole answer is several MB)
+                ver = stats.version() if stats else None
+                if stats and q.get("v") == ver:
+                    body = json.dumps({"same": True, "exam_now": stats._exam_now(), "now": time.time()})
+                else:
+                    body = json.dumps((stats.snapshot() | {"version": ver}) if stats else {"run": None})
                 self._send(body.encode(), "application/json")
             elif u.path == "/index":
                 self._send(json.dumps(rec.index()).encode(), "application/json")

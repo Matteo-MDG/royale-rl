@@ -50,7 +50,10 @@
   .card .c { color: var(--elixir); font-weight: 700; margin-right: 4px; }
   .card.next { border-style: dashed; }
   canvas { display: block; max-width: 100%; }
-  .hud { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; }
+  /* one height whatever the status says (1 or 2 lines): the board's size is fitted to what is left
+     of the window, so a changing height here would resize - and blank - the board each time */
+  .hud { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px;
+         box-sizing: border-box; height: 58px; }
   .hud .time { text-align: right; white-space: nowrap; }
   .clock { font-variant-numeric: tabular-nums; font-size: 20px; font-weight: 700; }
   .rate { color: #c45cff; font-weight: 700; font-size: 13px; margin-right: 10px; }
@@ -63,10 +66,11 @@
   button:hover, select:hover { border-color: var(--muted); background: var(--hover); }
   select option { background: var(--panel); color: var(--ink); }
   input[type=checkbox], input[type=range] { accent-color: var(--blue); }
-  .log { font-size: 12px; max-height: 360px; overflow: auto; }
+  .log { font-size: 12px; overflow: hidden; }   /* (its height: fitLog, down to the battle column's bottom) */
   .log div { padding: 2px 0; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .log .t0 { color: var(--blue); } .log .t1 { color: var(--red); }
-  .banner { font-weight: 700; text-align: center; line-height: 1.25; overflow-wrap: anywhere; }
+  .banner { font-weight: 700; text-align: center; line-height: 1.25; overflow-wrap: anywhere; overflow: hidden; white-space: pre-line;
+            display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
   label { display: flex; align-items: center; gap: 6px; }
   /* training panel (--run) */
   /* the graphs take what is left beside the battle (up to 700px), so on a smaller screen they stay beside it
@@ -192,11 +196,27 @@ const readColors = () => { colors = {bg: css("--bg"), blue: css("--blue"), red: 
 
 // playback state: the recorded frames of one battle, a play head (in frames, fractional)
 const P = {game: null, info: null, frames: [], done: false, total: 0, head: 0, want: 0, speed: __SPEED__, paused: false,
-           endAt: 0, fetching: false};
+           endAt: 0, fetching: false, allPlays: [], playKeys: new Set()};
+// every play of the battle so far, from the frames loaded (each frame carries only its last 12:
+// rl/replay.py), for the Cards played list
+function addPlays(f) {
+  for (const pl of f.plays || []) {
+    const k = pl[0] + "|" + pl[1] + "|" + pl[2];
+    if (!P.playKeys.has(k)) { P.playKeys.add(k); P.allPlays.push(pl); }
+  }
+}
 
 function size() {
-  const avail = Math.max(300, window.innerHeight - 360);
-  S = Math.max(10, Math.min(24, Math.floor(Math.min(avail / H, (Math.min(window.innerWidth, 560) - 34) / W))));
+  // the board fills the window's height: what is left after the battle column's other parts (the
+  // two player panels, the score bar, the timeline), its gaps and the page's padding
+  const main = $("main"), others = [...main.children].filter(e => e !== cv);
+  const rest = others.reduce((h, e) => h + e.getBoundingClientRect().height, 0) + 10 * others.length + 32;
+  const avail = Math.max(300, window.innerHeight - rest);
+  const was = S;
+  // (in quarter pixels: whole ones left up to 31 px unused under the board)
+  S = Math.max(10, Math.min(30, Math.floor(4 * Math.min(avail / H, (Math.min(window.innerWidth, 560) - 34) / W)) / 4));
+  if (S === was && size.done) { fitLog(); return; }    // (nothing to redo: the panels' heights didn't move it)
+  size.done = true;
   const dpr = window.devicePixelRatio || 1;
   cv.width = W * S * dpr; cv.height = H * S * dpr;
   cv.style.width = W * S + "px"; cv.style.height = H * S + "px";
@@ -205,8 +225,23 @@ function size() {
   $("timeline").style.width = W * S + "px";
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   readColors();
+  fitLog();
+}
+// the Cards played list runs down to the bottom of the battle column beside it (when the two
+// columns sit side by side; stacked on a narrow screen it keeps a fixed height)
+function fitLog() {
+  const log = $("log"), main = $("main").getBoundingClientRect(), side = document.querySelector(".side").getBoundingClientRect();
+  const beside = side.top < main.bottom && side.left >= main.right - 1;
+  const pad = parseFloat(getComputedStyle(log.parentElement).paddingBottom) || 0;
+  log.style.height = beside ? Math.max(160, main.bottom - log.getBoundingClientRect().top - pad - 1) + "px" : "";
 }
 window.addEventListener("resize", size);
+// the player panels and score bar settle their heights once a battle loads: fit the board again then
+if (window.ResizeObserver) {
+  const ro = new ResizeObserver(() => size());
+  for (const id of ["p0", "p1"]) ro.observe($(id));
+  ro.observe(document.querySelector("#main .hud"));
+}
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", readColors);
 
 // team 0 at the bottom: board y grows upwards
@@ -216,23 +251,40 @@ const px = x => x / TILE * S, py = y => (H - y / TILE) * S;
 // outside the arena, from /layout (arena rows, 0 = the bottom player's back row)
 let EDGES = [];                 // [arena row, left, right]: that row is playable only between left and right
 fetch("/layout").then(r => r.json()).then(d => { EDGES = d.off; }).catch(() => {});
+// the empty arena (grass, river, bridges, the edges outside it): painted once into a picture of its
+// own and copied onto the board each drawing (painting its 576 tiles every time was more than half
+// of a drawing's work); painted again when the board's size, the colours or the edges change
+let boardPic = null;
 function board() {
-  ctx.fillStyle = colors.bg;
-  ctx.fillRect(0, 0, W * S, H * S);
-  for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
-    ctx.fillStyle = (r + c) % 2 ? colors.g1 : colors.g2;
-    ctx.fillRect(c * S, r * S, S, S);
+  const dpr = window.devicePixelRatio || 1;
+  const key = [S, dpr, colors.bg, colors.g1, colors.g2, colors.river, colors.bridge, EDGES.length].join("|");
+  if (!boardPic || boardPic.key !== key) {
+    const pic = document.createElement("canvas");
+    pic.width = cv.width; pic.height = cv.height;
+    const g = pic.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.fillStyle = colors.bg;
+    g.fillRect(0, 0, W * S, H * S);
+    for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
+      g.fillStyle = (r + c) % 2 ? colors.g1 : colors.g2;
+      g.fillRect(c * S, r * S, S, S);
+    }
+    g.fillStyle = colors.bg;                                 // outside the arena (canvas row = H-1-arena row)
+    for (const [row, left, right] of EDGES) {
+      const y = (H - 1 - row) * S;
+      g.fillRect(0, y, left * S, S);
+      g.fillRect(right * S, y, (W - right) * S, S);
+    }
+    g.fillStyle = colors.river;
+    g.fillRect(0, py(17000), W * S, 2 * S);
+    g.fillStyle = colors.bridge;
+    for (const c of [2, 13]) g.fillRect(c * S, py(17000) - 2, 3 * S, 2 * S + 4);
+    boardPic = {key, pic};
   }
-  ctx.fillStyle = colors.bg;                                 // outside the arena (canvas row = H-1-arena row)
-  for (const [row, left, right] of EDGES) {
-    const y = (H - 1 - row) * S;
-    ctx.fillRect(0, y, left * S, S);
-    ctx.fillRect(right * S, y, (W - right) * S, S);
-  }
-  ctx.fillStyle = colors.river;
-  ctx.fillRect(0, py(17000), W * S, 2 * S);
-  ctx.fillStyle = colors.bridge;
-  for (const c of [2, 13]) ctx.fillRect(c * S, py(17000) - 2, 3 * S, 2 * S + 4);
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(boardPic.pic, 0, 0);
+  ctx.restore();
 }
 
 
@@ -556,7 +608,11 @@ function hud(F) {
   if (F.over) st = F.winner === null ? "Draw" : (F.winner ? "Top wins" : "Bottom wins");
   else if (P.paused) st = "paused";
   else if (!P.done && P.head >= P.frames.length - 1) st = "buffering…";
-  setText("status", `${battleLabel(P.info, P.game)}${st ? " · " + st : ""}`);
+  // always two lines: the battle, then its update and state (so the text doesn't jump between one
+  // and two lines as it changes)
+  const lab = battleLabel(P.info, P.game), cut = lab.indexOf(" (");
+  const line2 = [cut >= 0 ? lab.slice(cut + 1) : "", st].filter(Boolean).join(" · ") || " ";
+  setText("status", `${cut >= 0 ? lab.slice(0, cut) : lab}\n${line2}`);
   setText("tick", `tick ${F.tick} · ${F.units.length} units`);
   setText("buffer", `recorded ${P.frames.length} ticks${P.done ? " (finished)" : ""}`);
 }
@@ -572,7 +628,13 @@ function panels(F) {
       <div class="row" style="margin-top:6px"><div class="bar"><i id="eb${t}" style="width:${e * 10}%"></i><b id="et${t}">${(Math.floor(e * 100) / 100).toFixed(2)}</b></div></div>
       <div class="hand">${cards}${next}</div>`;
   }
-  $("log").innerHTML = [...F.plays].reverse().map(([tk, t, card, cost]) =>
+  // the most recent plays, as many as the list's height holds (it runs down to the battle column's
+  // bottom: see fitLog)
+  // (a row's exact height, not offsetHeight's whole pixels: 21.6 counted as 22 lost a row; the last
+  // row's divider line may fall outside)
+  const log = $("log"), rowH = (log.firstElementChild && log.firstElementChild.getBoundingClientRect().height) || 21.6;
+  const fits = Math.max(1, Math.floor((log.clientHeight + 1) / rowH + 0.01));
+  log.innerHTML = P.allPlays.filter(pl => pl[0] <= F.tick).slice(-fits).reverse().map(([tk, t, card, cost]) =>
     `<div class="t${t}">${(tk * TICK_MS / 1000).toFixed(1)}s · ${t ? "Top" : "Bottom"} · ${esc(nameOf(card))} (${cost})</div>`).join("");
 }
 
@@ -599,7 +661,7 @@ setInterval(refreshList, 1000);
 const gameAfter = id => games.find(g => g.id > id) || null;
 
 function load(g) {
-  Object.assign(P, {game: g.id, info: g, frames: [], done: false, total: g.frames, head: 0, want: 0, endAt: 0,
+  Object.assign(P, {game: g.id, info: g, frames: [], allPlays: [], playKeys: new Set(), done: false, total: g.frames, head: 0, want: 0, endAt: 0,
                    pw: undefined, pt: undefined, ptHead: -1, grew: performance.now()});
   $("battle").value = String(g.id);
   lastShown = -1;
@@ -620,7 +682,7 @@ async function pull() {
       if (r.missing) P.game = null;
       else {
         if (r.frames.length) P.grew = performance.now();
-        for (const f of r.frames) P.frames.push(f); P.total = r.total; P.done = r.done && P.frames.length >= r.total;
+        for (const f of r.frames) { P.frames.push(f); addPlays(f); } P.total = r.total; P.done = r.done && P.frames.length >= r.total;
       }
     }
   } catch (e) { $("status").textContent = "disconnected"; }
@@ -645,8 +707,11 @@ function elixirBars(F, N, frac) {
     txt.textContent = e >= 10 ? "10.00" : (Math.floor(e * 100) / 100).toFixed(2);
   }
 }
+let drawKey = "";
 function frame(now) {
   requestAnimationFrame(frame);          // first, so one bad frame can't stop the loop
+  // at most ~60 drawings a second (a 144 Hz screen asks for more than twice that)
+  if (now - last < 15) return;
   const dt = Math.min(250, now - last); last = now;
   const n = P.frames.length;
   if (n) {
@@ -693,7 +758,11 @@ function frame(now) {
     if (!P.frames.length) { board(); return; }     // the next battle was just loaded
     P.head = Math.min(P.head, P.frames.length - 1);
     const i = Math.floor(P.head), F = P.frames[i];
-    draw(F, P.frames[i + 1], P.head - i, P.frames[Math.max(0, i - 3)], i);
+    // drawn again only when the picture can differ: the play head moved, or the board's size, the
+    // options or the names changed (paused, or waiting at the end for more frames, draws nothing)
+    const key = [P.game, P.head, S, $("names").checked, $("targets").checked, $("fx").checked,
+                 Object.keys(NAMES).length, colors.g1, cv.width].join("|");
+    if (key !== drawKey) { draw(F, P.frames[i + 1], P.head - i, P.frames[Math.max(0, i - 3)], i); drawKey = key; }
     if (i !== lastShown && now - lastPanel > 100) { panels(F); lastPanel = now; lastShown = i; }
     elixirBars(F, P.frames[i + 1], P.head - i);
     hud(F);
@@ -748,7 +817,14 @@ const METRICS = [
       "the AI should have over the bot, sized so a mirror needs 85%. So Golem vs Hog needs ~78%, Hog vs Golem " +
       "~90%. The exam passes at the average of all (~85%) with each deck at its own mark (pick one above) less 8 " +
       "points for its ~50 battles' luck. (Until update ~6040: 90% overall, 80% each deck.)"},
-    {key: "exam3", exam: "frozen", decks: "archetypes", starts: "3", label: "Exam vs its stage 2 self", fmt: v => pct(v), desc:
+    {key: "exam4", exam: "heuristic", decks: "archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0|LavaLoon",
+     starts: "4", label: "Exam vs heuristic, 8 decks", fmt: v => pct(v), desc:
+      "Stage 4's score: each saved AI plays the same 384 battles against the rule-based bot, each side with one of 8 " +
+      "archetypes - stage 2's four plus LavaLoon, Miner Poison Control, PEKKA Bridge Spam and Royal Giant Fisherman, " +
+      "whose cards are new to it. Every one of the 64 pairings gets 6 battles (3 a side), so each deck has 48, as in " +
+      "stage 3. The pass marks allow for the matchup as in stage 2 (a mirror 85%, each pairing its odds as the AI " +
+      "plays the decks against itself, plus one skill edge; each deck its own mark less 8 points)."},
+    {key: "exam3", exam: "frozen", vs: "stage2", decks: "archetypes", starts: "3", label: "Exam vs its stage 2 self", fmt: v => pct(v), desc:
       "Stage 3's score: each saved AI plays the same 192 battles against itself as it was when it passed stage 2 " +
       "(snapshot 7050, frozen: it never learns), each side with one of the 4 archetypes. Every pairing gets the " +
       "same 12 battles (6 a side), so a hopeless matchup can't weigh more than another. The pass marks allow for " +
@@ -773,7 +849,7 @@ const METRICS = [
     {key: "win_vs_heuristic", starts: "1", label: "Wins vs heuristic", avg: 20, fmt: v => pct(v), desc:
       "Training battles against the rule-based bot (stage 1): only a few per update and different " +
       "every time, so noisier than the exam."},
-    {key: "win_vs_frozen", starts: "3", label: "Wins vs its stage 2 self", avg: 20, fmt: v => pct(v), desc:
+    {key: "win_vs_frozen", starts: "3", until: "3", label: "Wins vs its stage 2 self", avg: 20, fmt: v => pct(v), desc:
       "Training battles against itself as it was when it passed stage 2 (snapshot 7050, frozen), a fifth of the " +
       "battles in stage 3: only a few per update and different every time, so noisier than the exam."},
     {key: "win_vs_self", label: "Wins vs itself", avg: 20, fmt: v => pct(v), desc:
@@ -802,19 +878,25 @@ const METRICS = [
       "rewarded any more: rewarding this one made run2 spam cheap cards on scattered tiles."},
     {key: "cards_low", optional: true, label: "Cards under the floor", avg: 10, fmt: v => v.toFixed(1), desc:
       "How many of its cards it plays less often than the card floor allows: when a card is in hand and " +
-      "playable, the AI must keep at least a 1% chance per decision of playing it. A card it went off early " +
+      "playable, the AI must keep at least the floor's chance per decision of playing it (the run's own value is " +
+      "below). A card it went off early " +
       "(its first random Fireballs wasted elixir, so it stopped trying them) gets pushed back up to that, so it " +
       "can still find out what the card is good for; above it, wins alone decide. Falling toward 0 means every " +
       "card is back in use at least now and then."},
     {key: "vf", label: "Value loss", avg: 10, fmt: v => v.toFixed(4), desc:
       "How wrong its guesses of who will win were. It learns from these guesses, so lower " +
       "(better predictions) helps the rest of the learning."},
+    // (the unit layer's two graphs - attn_top, attn_moved - were removed ~update 8320 once they had levelled
+    // off; training still logs both)
     {key: "kl0", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
       "How much one update changed its behaviour. Kept small on purpose: an update stops early " +
-      "above 0.03, so it can't throw away what it learned."},
+      "above 0.03, so it can't throw away what it learned. It follows the learning rate: about 0.010 at 1e-4 " +
+      "(until update 7717), about 0.004 at 5e-5 (since). Far below that (under ~0.001) the AI would barely be " +
+      "learning; near 0.03 the steps would be too big."},
     {key: "clip0", label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
       "Share of decisions where the update hit the PPO limit on how much one step may change. " +
-      "Up to ~20% is normal; much more means the updates are too big."},
+      "Up to ~20% is normal; much more means the updates are too big. It follows the learning rate too: " +
+      "about 11% at 1e-4 (until update 7717), about 4% at 5e-5 (since)."},
     {key: "pg", label: "Policy loss", avg: 10, fmt: v => sgn(v, 4), desc:
       "What each update steers by: moves that turned out better than the AI expected are made more " +
       "likely, worse ones less. Measured against its own expectation, so it always hovers around 0. " +
@@ -823,8 +905,14 @@ const METRICS = [
   ["Battles", [
     {key: "ep_s", label: "Battle length", avg: 20, fmt: v => mmss(v * 20), desc:
       "Game time per battle. Regulation is 3:00; level battles go to overtime, up to 5:00."},
-    {key: "plays", label: "Cards per battle", avg: 20, fmt: v => v.toFixed(0), desc:
+    {key: "plays", label: "Cards per battle", avg: 20, fmt: v => v.toFixed(1), desc:
       "Cards the learning AI plays in a battle."},
+    {key: "waits", optional: true, label: "Waits per battle", avg: 20, fmt: v => v.toFixed(1), desc:
+      "How often a battle it chose a normal wait: keep its elixir and decide again after 1 to 40 ticks " +
+      "(0.05-2 s), or sooner if something happens - a card played by either side, an enemy crossing onto its " +
+      "half, its towers hit, one of its units dying, a card in hand becoming affordable, 9 elixir. Together with " +
+      "save-ups and cards played, every choice it makes. (Logged from " +
+      "update ~8050 on.)"},
     {key: "saves", optional: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:
       "How often a battle it chose to save up instead of a normal wait: for a card in its hand it can't pay " +
       "for yet (until that card's cost is free), or to 9 elixir for a big push (not 10: a card takes its " +
@@ -892,7 +980,7 @@ const METRICS = [
 ];
 const pct = v => (100 * v).toFixed(1) + "%";
 // what each curriculum stage is (examples/train_selfplay.py --stages)
-const STAGE_EXAM = {"0.5": "exam_random", "1": "exam", "1.5": "exam15", "2": "exam2", "3": "exam3"};   // each stage's exam graph (--stages)
+const STAGE_EXAM = {"0.5": "exam_random", "1": "exam", "1.5": "exam15", "2": "exam2", "3": "exam3", "4": "exam4"};   // each stage's exam graph (--stages)
 const STAGE_LINE = "#e0a526";                   // the line on every graph where a stage began
 // the points of a graph where a stage began: [{i: its first point, stage}]. A point is an update's
 // row (.it) or an exam (its snapshot snap_N is saved after update N-1)
@@ -922,11 +1010,14 @@ const STAGE_TEXT = {
   "3": "self-play: the same 4 archetypes, its battles 50% against itself, 20% against its stage 2 winner " +
        "(snapshot 7050, frozen), 20% the rule-based bot, 10% its recent snapshots; done once a snapshot beats the " +
        "frozen stage 2 winner by the matchup marks (a mirror 70%) while still beating the bot 75%",
+  "4": "8 archetypes against the rule-based bot: stage 2's four plus LavaLoon, Miner Poison Control, PEKKA Bridge " +
+       "Spam and Royal Giant Fisherman (stage 3 moved on from by hand at ~58-62% against its stage 2 self); done once " +
+       "a snapshot's exam reaches the matchup marks (a mirror 85%)",
 };
 // an exam result (or the exam in progress) belongs to graph m when its opponent and decks match
 // (a saved AI as the opponent, a .pt path: "frozen")
 const oppKind = o => /\.pt$/.test(o || "") ? "frozen" : (o || "heuristic").split("@")[0];
-const examOf = (m, opponent, decks) => oppKind(opponent) === m.exam &&
+const examOf = (m, opponent, decks) => oppKind(opponent) === m.exam && (!m.vs || String(opponent || "").includes(m.vs)) &&
   (m.exact ? (decks || "mirror:Hog 2.6 Cycle") === m.decks : (decks || "mirror:Hog 2.6 Cycle").startsWith(m.decks || ""));
 const metricByKey = k => METRICS.flatMap(([, ms]) => ms).find(m => m.key === k);
 const sgn = (v, d) => (v > 0 ? "+" : "") + v.toFixed(d);
@@ -958,6 +1049,12 @@ function placeOf(x) {
 // a trend line. data: {ys, xs (the update of each point), goal, fmt, what}; cnv._hover: the
 // point under the mouse (marked, and its value shown in the tooltip)
 function spark(cnv, data) {
+  drawSpark(cnv, data);
+  // new points while the mouse rests on this graph: the hover box follows (it was filled in when the
+  // mouse moved, so it kept showing the point that was under it before, now one from the end)
+  if (data && cnv._hover !== undefined && cnv._ev) sparkHover(cnv, cnv._ev);
+}
+function drawSpark(cnv, data) {
   if (data) cnv._data = data;
   const d = cnv._data;
   const dpr = window.devicePixelRatio || 1, w = 96, h = 24;
@@ -993,6 +1090,7 @@ function spark(cnv, data) {
 }
 // hovering a trend line: the point under the mouse, its update and value
 function sparkHover(cnv, e) {
+  cnv._ev = {clientX: e.clientX, clientY: e.clientY};
   const d = cnv._data, tip = $("tip");
   if (!d || d.ys.length < 2) return;
   const r = cnv.getBoundingClientRect();
@@ -1152,7 +1250,7 @@ function deckSeries(rows, deck, opp, n) {
 }
 // the battle graphs by deck (training logs deck_battles: sums over each deck's battles): per battle,
 // except draws (per update, like the all-decks graph)
-const DECK_BATTLES = {ep_s: "battle", plays: "battle", saves: "battle", big_plays: "battle", big_dmg: "battle",
+const DECK_BATTLES = {ep_s: "battle", plays: "battle", saves: "battle", waits: "battle", big_plays: "battle", big_dmg: "battle",
                       draws: "update", refused: "total"};
 // the learning graphs by deck (training logs deck_learn: each averaged over that deck's moves)
 const DECK_LEARN = new Set(["ent_choice", "entropy", "vf", "kl0", "clip0", "pg"]);
@@ -1310,7 +1408,7 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
   const frozen = !!last && String(last.stage) === "3", foe = frozen ? "its frozen stage 2 self" : "the bot";
   const stageExam = last && metricByKey(STAGE_EXAM[last.stage]);
   sectionNote("pair", !keys.length ? "Only in a stage where each side draws its own deck (stage 2)."
-    : `Each pairing: the AI's deck vs ${frozen ? "its frozen stage 2 self's" : "the bot's"}. The line: its wins in training battles against ${foe}, each point ` +
+    : `Each pairing: the AI's deck vs ${frozen ? foe + "'s" : "the bot's"}. The line: its wins in training battles against ${foe}, each point ` +
       "the last 50 updates added up, the dashed line its mark. Under the name: the newest exam (about 12 battles a " +
       "pairing, so rough) and its wins against itself (both sides the AI). By this title: the share of the training " +
       "battles each pairing of the picked deck gets now (with all decks, each deck's pairings added up)." +
@@ -1333,7 +1431,7 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
                  `vs itself ${o && o[1] ? pct(o[0] / o[1]) + ` (${o[1]})` : "–"}`].join(" · ");
     const share = shares && shares[k] !== undefined ? ` It gets ${(shares[k] * 100).toFixed(1)}% of the training battles now.` : "";
     return {label: `${short(x)} vs ${short(y)}`, fmt: v => pct(v), goal: marks[k], window: 50, tag,
-            what: `Training wins vs ${frozen ? "its stage 2 self" : "the bot"} (last 50 updates) · `,
+            what: `Training wins vs ${frozen ? foe.replace("its frozen ", "its ") : "the bot"} (last 50 updates) · `,
             get: r => !("pair_stats" in r) ? null : (r.pair_stats[k] || [0, 0]),
             desc: n => `The AI with ${x} against ${foe} with ${y}: its wins in training battles against ${foe}, ` +
                        `the last 50 updates added up` + (n ? ` (${n} battles now)` : "") + `. It needs ${pct(marks[k])} ` +
@@ -1423,15 +1521,28 @@ const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600
   return h ? `${h} h ${m} min` : m ? `${m} min` : `${s} s`; };
 // the last /stats answer (a deck pick redraws from it), and whether a fetch is still out (the
 // 5 s timer skips a round instead of stacking requests while the server or the page is busy)
-let lastStats = null, fetching = false;
+// statsVer: the version of the run's logs that answer was (the server sends the whole thing, ~6 MB,
+// only when the logs have grown since: training updates every ~20 s, this asks every 5 s); with
+// nothing new only the exam's progress comes, and the page is redrawn with it at most every 30 s
+let lastStats = null, fetching = false, statsVer = null, lastRender = 0;
 async function pollStats(cached) {
   try {
     let d = cached;
     if (!d) {
       if (fetching) return;
       fetching = true;
-      try { d = lastStats = await fetch("/stats").then(r => r.json()); } finally { fetching = false; }
+      try {
+        const r = await fetch("/stats" + (statsVer && lastStats ? "?v=" + encodeURIComponent(statsVer) : "")).then(r => r.json());
+        if (r.same) {
+          Object.assign(lastStats, {exam_now: r.exam_now, now: r.now});
+          if (performance.now() - lastRender < 30000) return;
+          d = lastStats;
+        } else {
+          d = lastStats = r; statsVer = r.version || null;
+        }
+      } finally { fetching = false; }
     }
+    lastRender = performance.now();
     if (!d.run) return;                                   // the viewer's own battles: no run to show
     $("trainCol").hidden = false;
     if (!trainBuilt) buildTrain();
@@ -1497,7 +1608,7 @@ async function pollStats(cached) {
         const e = ex[ex.length - 1];
         v = e ? e.score : null;
         // the score its stage needs: the run's own (logged) while it is the current stage
-        goal = (STAGE_EXAM[stage] === m.key && last && last.pass_at) || {exam2: 0.9, exam3: 0.65}[m.key] || 0.95;
+        goal = (STAGE_EXAM[stage] === m.key && last && last.pass_at) || {exam2: 0.9, exam3: 0.645, exam4: 0.85}[m.key] || 0.95;
         lineName = "Pass mark";
         ser = {ys: ex.map(e => e.score), xs: ex};
         what = "Exam of ";                       // (placeOf names the snapshot)
@@ -1534,9 +1645,18 @@ async function pollStats(cached) {
         // always on the row: when the next result comes (and how far the exam is)
         const nxEl = $("mn_" + m.key), x = d.exam_now;
         nxEl.hidden = !nx;
-        if (nx) nxEl.textContent = `Next result ~${clock(nx.at)}` +
-          (x && !x.waiting && x.done !== undefined && examOf(m, x.opponent, x.decks)
-            ? ` · exam ${x.done}/${x.games} battles in` : "");
+        // which snapshot the running exam is of: an older one than the newest result is being filled
+        // in (it was skipped while exams were behind), so its result lands back in the line
+        const running = x && !x.waiting && x.done !== undefined && examOf(m, x.opponent, x.decks);
+        const sn = running ? snapOf(x) : 0, older = running && e && sn < snapOf(e);
+        if (nx) nxEl.textContent = running
+          ? `Snapshot ${sn}${older ? " (older)" : ""}: ${x.done}/${x.games} battles in · ` +
+            `result ~${clock(nx.at)}`
+          : `Next result ~${clock(nx.at)}`;
+        // ("older": one skipped while exams were behind, filled in now; its result goes back into the
+        // line at its own place, so the newest result shown doesn't change)
+        if (nx) nxEl.title = older ? "An older snapshot, skipped while exams were behind and filled in now: its " +
+          "result goes into the line at its own place, so the newest result shown doesn't change." : "";
         if (!e && m.starts && stage && +stage < +m.starts) wait = `from stage ${m.starts}`;
       } else if (deck && (m.key.startsWith("win_vs_") || m.key === "ep_return")) {
         // this deck's training battles, added up over the last 20 updates
@@ -1639,6 +1759,8 @@ async function pollStats(cached) {
       // deck is picked: still shown, tagged with its deck when another is picked
       const other = !!deck && !!m.only && !deck.toLowerCase().includes(m.only.toLowerCase());
       if (deck && m.only) split = true;
+      if (m.key === "cards_low" && last && typeof last.card_floor === "number")
+        note += ` The floor in this run: ${(last.card_floor * 100).toFixed(1).replace(/\.0$/, "")}% (--card-floor ${last.card_floor}).`;
       const shared = !!deck && !split;
       if (shared) note += " (One number for all decks: this one isn't split by deck.)";
       if (other) note += ` (Only the ${m.only} deck has this card, so this graph is that deck's, whichever deck is picked.)`;

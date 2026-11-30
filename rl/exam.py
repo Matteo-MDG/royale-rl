@@ -12,6 +12,13 @@ A balanced exam (balanced=True, where each side draws its own deck: "archetypes:
 pairing the same games instead of drawing the decks: game g plays pairing (g // 2) mod n*n, the
 examined player's deck first, on side g % 2 (192 games with 4 decks: 6 per pairing and side).
 
+A run's exams survive a restart (watch_run): each finished battle is written to
+runs/<name>/exam_partial/<snapshot>_<key>.jsonl as it ends, and an exam of the same snapshot
+against the same opponent, decks and games picks up where it left off - its battles are fixed
+(seed, decks, side), so the ones already played count just the same. The key includes a
+fingerprint of the code that decides how battles go (code_print); if that changed, the half-done
+exam is dropped and starts over.
+
 The battles run in worker processes that never load PyTorch; a saved policy's moves are picked in
 the exam's own process, on the GPU when there is one (rl/infer.py).
 """
@@ -47,6 +54,34 @@ def draw_decks(stage, g: int, side: int, balanced: bool = False):
         mine, theirs = stage.decks[k // n], stage.decks[k % n]
         return (mine, theirs) if side == 0 else (theirs, mine)
     return stage.sample(random.Random(BASE_SEED + g), side)
+
+
+# the code that decides how an exam battle goes: the game and its rules, what the players see, how
+# a policy picks its moves, the decks. A half-done exam is kept across a restart only while these
+# are unchanged (any edit counts, to be safe)
+CODE_FILES = ("engine.py", "env.py", "cards.py", "decks.py", "agents.py", "model.py", "infer.py", "exam.py")
+
+
+def code_print() -> str:
+    """A short fingerprint of CODE_FILES' contents."""
+    import hashlib
+    from pathlib import Path
+    h = hashlib.sha1()
+    here = Path(__file__).resolve().parent
+    for name in CODE_FILES:
+        f = here / name
+        h.update(name.encode() + (f.read_bytes() if f.exists() else b"-"))
+    return h.hexdigest()[:10]
+
+
+def partial_key(player: str, opponent: str, decks: str, games: int, balanced: bool) -> str:
+    """What a half-done exam must match to be picked up again: the same snapshot (by name),
+    opponent, decks, number of games and draw, and the same battle code (code_print)."""
+    import hashlib
+    import json
+    from pathlib import Path
+    what = json.dumps([Path(player).name, opponent, decks, games, bool(balanced), code_print()])
+    return hashlib.sha1(what.encode()).hexdigest()[:12]
 
 
 def _init(player, opponent, decks, infer_conn=None, balanced=False):
@@ -179,21 +214,32 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
 
         todo = [s for s in sorted(run.glob("snap_*.pt"), reverse=True)
                 if s.name not in done and update_of(s) >= first]
+        # half-done exams (from before a restart): a matching one goes first, the rest are stale
+        pdir = run / "exam_partial"
+        keep = {s.stem + "_" + partial_key(str(s), opp, decks, games, even) + ".jsonl": s for s in todo}
+        for f in (list(pdir.glob("*.jsonl")) if pdir.exists() else []):
+            if f.name not in keep:
+                f.unlink(missing_ok=True)
+        resumable = [keep[f.name] for f in (pdir.glob("*.jsonl") if pdir.exists() else []) if f.name in keep]
+        if resumable:
+            todo = [max(resumable, key=update_of)] + [s for s in todo if s not in resumable]
         if not todo:
             _progress(run, {"waiting": True, "opponent": opp, "decks": decks})    # for the next snapshot
             stop.wait(30)
             continue
-        started = time.time()
+        partial = pdir / (todo[0].stem + "_" + partial_key(str(todo[0]), opp, decks, games, even) + ".jsonl")
+        clock = {"started": time.time()}
         tell = lambda n: _progress(run, {"player": todo[0].name, "opponent": opp, "decks": decks, "games": games,  # noqa: E731
-                                         "done": n, "started": started})
-        tell(0)
+                                         "done": n, "started": clock["started"]})
         try:
-            res = exam(str(todo[0]), opp, decks, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=even)
+            res = exam(str(todo[0]), opp, decks, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=even,
+                       partial=partial, clock=clock)
         except ExamStopped:
             _progress(run, None)
             return
-        res["seconds"] = round(time.time() - started)       # how long it took (the viewer's estimates)
+        res["seconds"] = round(time.time() - clock["started"])   # how long it took, resumed or not (the viewer's estimates)
         record(res, run)
+        partial.unlink(missing_ok=True)
         report(res)
 
 
@@ -216,11 +262,15 @@ def _progress(run, state):
         pass
 
 
-def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, progress=None, balanced=False) -> list:
-    """Play the games in `workers` processes. pipes: run on a policy server that is already
-    running (the training run's), by adding the workers' pipes to this list it serves; otherwise
-    the exam starts its own. stop: a threading.Event that calls the exam off (ExamStopped).
-    progress: called with the number of games done after each one."""
+def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, progress=None, balanced=False,
+               on_row=None) -> list:
+    """Play the games (a count: games 0..games-1, or a list of game numbers) in `workers`
+    processes. pipes: run on a policy server that is already running (the training run's), by
+    adding the workers' pipes to this list it serves; otherwise the exam starts its own. stop: a
+    threading.Event that calls the exam off (ExamStopped). progress: called with the number of
+    games done after each one; on_row: with each game's result as it comes."""
+    numbers = list(range(games)) if isinstance(games, int) else list(games)
+    workers = max(1, min(workers, len(numbers)))
     from multiprocessing.connection import wait
     from .infer import raise_priority, worker_environment
     worker_environment()
@@ -231,7 +281,7 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
     for k in range(workers):
         parent, child = ctx.Pipe()
         iparent, ichild = ctx.Pipe()
-        share = list(range(k, games, workers))
+        share = numbers[k::workers]
         p = ctx.Process(target=_worker, args=(child, ichild, player, opponent, decks, share, balanced), daemon=True)
         p.start()
         child.close()
@@ -266,6 +316,8 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
                     kind, payload = "err", "its process ended"
                 if kind == "row":
                     rows.append(payload)
+                    if on_row is not None:
+                        on_row(payload)
                     if progress is not None:
                         progress(len(rows))
                 elif kind == "done":
@@ -294,10 +346,52 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
 
 
 def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 Cycle", games: int = 200,
-         workers: int = 4, pipes=None, stop=None, progress=None, balanced: bool = False) -> dict:
+         workers: int = 4, pipes=None, stop=None, progress=None, balanced: bool = False, partial=None,
+         clock=None) -> dict:
     """Score `player` against `opponent` over the fixed games. Draws count half. pipes / stop /
-    progress: see _run_games; balanced: see the top."""
-    rows = _run_games(player, opponent, decks, games, workers, pipes, stop, progress, balanced)
+    progress: see _run_games; balanced: see the top. partial: a file (see the top) the games are
+    written to as they end, and read back first: those already there aren't played again. clock:
+    {"started": time}, moved back by the time the earlier part took (so a resumed exam's pace and
+    duration are its whole own)."""
+    import json
+    rows, spent = [], 0.0
+    if partial is not None:
+        from pathlib import Path
+        partial = Path(partial)
+        if partial.exists():
+            seen = set()
+            text = partial.read_text(encoding="utf-8")
+            if text and not text.endswith("\n"):
+                with partial.open("a", encoding="utf-8") as f:
+                    f.write("\n")                   # (a line cut short: the next ones start on their own)
+            for ln in text.splitlines():
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue                        # (a line cut short when the run stopped)
+                if isinstance(r.get("game"), int) and 0 <= r["game"] < games and r["game"] not in seen:
+                    seen.add(r["game"])
+                    rows.append(r)
+                    spent = max(spent, float(r.get("elapsed", 0.0)))
+        partial.parent.mkdir(exist_ok=True)
+    if clock is not None:
+        clock["started"] -= spent
+    t0 = clock["started"] if clock is not None else time.time() - spent
+    have = {r["game"] for r in rows}
+    resumed = len(rows)
+
+    def keep(r):
+        if partial is not None:
+            with partial.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(r | {"elapsed": round(time.time() - t0, 1)}) + "\n")
+
+    if progress is not None:
+        progress(len(rows))
+    todo = [g for g in range(games) if g not in have]
+    if todo:
+        rows += _run_games(player, opponent, decks, todo, workers, pipes, stop,
+                           (lambda n: progress(resumed + n)) if progress is not None else None, balanced, keep)
+    rows = sorted(rows, key=lambda r: r["game"])
     wins = sum(r["won"] for r in rows)
     losses = sum(r["lost"] for r in rows)
     draws = games - wins - losses
@@ -311,4 +405,4 @@ def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 
     return ({"player": player, "opponent": opponent, "decks": decks, "games": games, "wins": wins, "losses": losses,
             "draws": draws, "score": round(score, 4), "ci95": [round(lo, 4), round(hi, 4)],
             "by_matchup": {k: round(v[0] / v[1], 3) for k, v in sorted(by_deck.items())}}
-            | ({"balanced": True} if balanced else {}))
+            | ({"balanced": True} if balanced else {}) | ({"resumed": resumed} if resumed else {}))

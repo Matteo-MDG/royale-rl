@@ -46,7 +46,7 @@ sys.path.insert(0, str(ROOT))
 from rl.agents import HeuristicAgent, RandomAgent  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.decks import DeckStage  # noqa: E402
-from rl.env import (N_ACTIONS, OBS_KEYS, OPP_KINDS, PLAY_BASE, SAVE_BASE, WAIT, RewardConfig,  # noqa: E402
+from rl.env import (ABILITY, N_ACTIONS, OBS_KEYS, OPP_KINDS, PLAY_BASE, SAVE_BASE, WAIT, RewardConfig,  # noqa: E402
                     TwoPlayerEnv, Vocab)
 from rl.infer import PolicyClient  # noqa: E402
 
@@ -80,6 +80,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     "tile-pos": "Tiles get their own position features: the AI can learn where on the board to play",
+    "stage-4": "Stage 4: 8 decks against the bot (4 new: LavaLoon, Miner Poison Control, PEKKA Bridge Spam, Royal Giant Fisherman); stage 3 moved on from by hand at ~58-62% vs its stage 2 self",
     "stage3-mark-70": "Stage 3 pass marks: a mirror needs 70% against the frozen stage 2 winner (was 65%; overall ~61% -> ~65%)",
     "save-wakes": "Save-ups are cut short only by threats to its towers (an enemy within tower range, tower damage)",
     "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
@@ -298,6 +299,7 @@ def _pick_opponent(league, mix):
 
 def _new_episode(s, league, mix):
     s.pop("saves", None)
+    s.pop("waits", None)
     s.pop("big", None)
     s["side"] = _W["rng"].randrange(2)
     s["obs"], s["info"] = s["env"].reset(seed=_W["rng"].randrange(2 ** 31),
@@ -399,6 +401,8 @@ def _rollout(args):
                     mine = (a, lp, v)
                     if SAVE_BASE <= a < PLAY_BASE:
                         s["saves"] = s.get("saves", 0) + 1          # (how often it saves up: logged)
+                    elif a < ABILITY:
+                        s["waits"] = s.get("waits", 0) + 1          # (and how often it just waits: logged)
             if snap:
                 moves[op] = rest[0][0][0]
             if s["opp_kind"] in ("heuristic", "random") and acting[op]:
@@ -442,7 +446,7 @@ def _rollout(args):
                     w = b.winner()
                     finished.append({"ret": s["ep_ret"], "won": w == me, "draw": w in (None, -1),
                                      "opp": s["opp_kind"], "ticks": b.tick, "plays": len(b.played[me]),
-                                     "saves": s.pop("saves", 0), "big": s.pop("big", 0.0),
+                                     "saves": s.pop("saves", 0), "waits": s.pop("waits", 0), "big": s.pop("big", 0.0),
                                      "big_plays": sum(1 for _, _, c in b.played[me] if (c or 0) >= 5),
                                      "deck": s["env"].decks[me].label or s["env"].decks[me].source,
                                      "opp_deck": s["env"].decks[1 - me].label or s["env"].decks[1 - me].source,
@@ -636,6 +640,31 @@ def gae(rew, val, done, last_val, t_ms, t_end, gamma, lam):
     return adv, adv + val
 
 
+def unit_attn_effect(net, obs, mask, n: int = 1024):
+    """How much the unit attention (rl.model.UnitAttn) changes its choices now, on n of the
+    batch's decisions: (the share of the move odds it moves, on average: half the summed
+    difference between the odds with and without it; the share of decisions whose most likely
+    move it changes). None for a network without it. Measured only."""
+    att = getattr(net, "unit_attn", None)
+    if att is None:
+        return None
+    from rl.model import masked_dist
+    idx = torch.randperm(len(mask), device=mask.device)[:n]
+    ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
+    ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
+    with torch.no_grad():
+        p1 = masked_dist(net(ob, mask[idx])[0], mask[idx]).probs
+        real = att.forward
+        att.forward = lambda u, present: u
+        try:
+            p0 = masked_dist(net(ob, mask[idx])[0], mask[idx]).probs
+        finally:
+            att.forward = real
+    moved = float(0.5 * (p1 - p0).abs().sum(-1).mean())
+    top = float((p1.argmax(-1) != p0.argmax(-1)).float().mean())
+    return moved, top
+
+
 def ppo_update(net, opt, segs, a, n_actions):
     """PPO epochs on the device the net is on (the whole batch is copied there once)."""
     from rl.model import masked_dist
@@ -718,6 +747,7 @@ def ppo_update(net, opt, segs, a, n_actions):
             if epoch > 0 and a.target_kl and stats[-1][3] > a.target_kl:
                 too_far = True              # the policy has moved far enough from the one that played
                 break
+    a._attn_effect = unit_attn_effect(net, obs, mask)
     # where it places some cards (PLACES): each averaged over the minibatches that had one
     pl = {}
     for st in stats:
@@ -1477,11 +1507,15 @@ def main(argv=None):
     # the curriculum: [(name, opponent, pass score, decks)]; cur: the stage now and the first update in it
     stages = []
     four = "Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0"
-    if a.stages in ("with-1.5", "with-3"):
+    # stage 4: 4 more archetypes, learnt against the bot first as stage 2 did (user 2026-11-30: stage 3's
+    # self-play had levelled off at ~58-62% against its stage 2 self, moved on by hand)
+    eight = four + "|LavaLoon|Miner Poison Control|PEKKA Bridge Spam|Royal Giant Fisherman"
+    if a.stages in ("with-1.5", "with-3", "with-4"):
         a.stages = ("0.5=random@0.2:0.95,1=heuristic:0.95,"
                     f"1.5=heuristic:0.9;mirror:{four},"
                     f"2=heuristic:0.9;archetypes:{four}"
-                    + (f",3=winner@2:0.7;archetypes:{four}" if a.stages == "with-3" else ""))
+                    + (f",3=winner@2:0.7;archetypes:{four}" if a.stages in ("with-3", "with-4") else "")
+                    + (f",4=heuristic:0.9;archetypes:{eight}" if a.stages == "with-4" else ""))
     for item in a.stages.split(","):
         name, rest = item.split("=", 1)
         rest, _, decks = rest.partition(";")
@@ -1507,6 +1541,8 @@ def main(argv=None):
             # 6): no history for them
             so["param_groups"][0]["params"] = list(so["param_groups"][0]["params"]) + list(range(n_was, n_now))
         opt.load_state_dict(so)
+        for g in opt.param_groups:
+            g["lr"] = a.lr          # (the saved state carries the old rate: --lr given now wins)
         # the tile head's first layer got the position features' inputs (the last columns): no
         # history for those either
         for p in net.parameters():
@@ -1598,6 +1634,16 @@ def main(argv=None):
     # a stage against a frozen AI (stage 3): its pass score is the mark for an even pairing (the
     # matchup marks' mirror), its exam balanced (each pairing alike), and --bot-guard applies
     frozen_now = lambda: stages[cur["stage"]][1].endswith(".pt")   # noqa: E731
+
+    def balanced_now():
+        """Whether this stage's exam gives every pairing the same games: in a stage where each side
+        draws its own deck, when the exam's games split evenly over the pairings and sides (192 with
+        4 decks, 384 with 8; stage 2's 200 drew them by seed, as before)."""
+        spec = decks_now()
+        if not spec.startswith("archetypes:"):
+            return False
+        n = len([x for x in spec.partition(":")[2].split("|") if x.strip()])
+        return a.exam_games % (2 * n * n) == 0
 
     def big_weight(it):
         """The big-card damage reward's weight at update `it`: 0 before --big-from, then
@@ -1702,7 +1748,8 @@ def main(argv=None):
                 mix = mix_for(cur["stage"])
                 pair_window.clear()                 # (the pairing scores start over with the stage)
                 bot_window.clear()
-                self_totals.clear()
+                if len(carried(cur["stage"])) == 1:     # (else the matchups as it plays them carry on)
+                    self_totals.clear()
                 self_version[0] += 1
                 nxt = stages[cur["stage"]]
                 note(f"stage {name} passed ({Path(res['player']).name}: {res['score']:.1%} against {opp_text(opp)}); "
@@ -1744,7 +1791,7 @@ def main(argv=None):
                 try:
                     watch_run(run, exam_pipes, exam_stop, decks_now, a.exam_games, a.exam_workers, report=report,
                               opponent=lambda: stages[cur["stage"]][1], since=lambda: cur["since"],
-                              balanced=frozen_now)
+                              balanced=balanced_now)
                 except Exception as e:          # noqa: BLE001
                     # Ctrl+C reaches the exam's battle programs too: when training is stopping, a
                     # battle that died with it isn't a problem
@@ -1781,7 +1828,19 @@ def main(argv=None):
         self_version[0] += 1
     # (only from the last roll back on: the battles before it were played by a network no longer
     # in use; run3: 6289-6620's, by the one the spell-aim floor had pushed forward)
-    self_from = cur["since"]
+    # a run of stages against frozen AIs with the same decks (3, 4...) measures the same matchups:
+    # the next one starts from the battles of the ones before (since the last roll back) instead of
+    # from the guides' odds
+    def carried(k):
+        """The stages whose battles against itself measure stage k's matchups too: from the first stage
+        against a frozen AI (stage 3) on, all of them (a pairing they share is the same matchup; one
+        only stage k has starts from the guides' odds)."""
+        first = next((i for i, st in enumerate(stages) if st[1].endswith(".pt")), None)
+        if first is None or k < first:
+            return {stages[k][0]}
+        return {stages[i][0] for i in range(first, k + 1)}
+    carry = carried(cur["stage"])
+    self_from = cur["since"] if len(carry) == 1 else 0
     if (run / "log.jsonl").exists() and not a.smoke:
         lines = (run / "log.jsonl").read_text(encoding="utf-8").splitlines()
         for ln in lines:
@@ -1799,7 +1858,7 @@ def main(argv=None):
                 r = json.loads(ln)
             except ValueError:
                 continue
-            if r.get("it", -1) >= self_from and r.get("stage") == stages[cur["stage"]][0]:
+            if r.get("it", -1) >= self_from and r.get("stage") in carry:
                 add_self(r["pair_self"])
     draws_cache: dict = {}
     targets_state = {"key": None, "val": None}
@@ -1811,8 +1870,8 @@ def main(argv=None):
         spec = decks_now()
         if not a.matchup_mirror or not spec.startswith("archetypes:"):
             return None
-        even = frozen_now()
-        mirror = stages[cur["stage"]][2] if even else a.matchup_mirror     # (against a frozen AI: the stage's mark)
+        even = balanced_now()
+        mirror = stages[cur["stage"]][2] if frozen_now() else a.matchup_mirror     # (against a frozen AI: the stage's mark)
         if (spec, even) not in draws_cache:
             draws_cache[(spec, even)] = exam_draws(spec, a.exam_games, CardTable(), even)
         key = (spec, cur["stage"], self_version[0] if a.matchup_source == "self" else -1)
@@ -1916,8 +1975,10 @@ def main(argv=None):
         keys = [f"{x} vs {y}" for x, y in tg[0]]
         if any(tot.get(k, [0, 0])[1] < a.pair_min_battles for k in keys):
             return None
+        # (the min and max shares are for 16 pairings; with more, scaled so the mins don't take it all)
+        f = 16 / len(keys)
         return pair_shares({k: (tot[k][0], tot[k][1], tg[0][tuple(k.split(" vs "))]) for k in keys},
-                           a.pair_min_share, a.pair_max_share, a.deck_focus, a.pair_teach)
+                           a.pair_min_share * min(1.0, f), a.pair_max_share * min(1.0, f), a.deck_focus, a.pair_teach)
 
     def deck_shares_now():
         """Each deck's share of training battles as drawn now: its pairings' shares added up when
@@ -1981,6 +2042,9 @@ def main(argv=None):
                    **({"xbow_floor": a.xbow_floor, "xbow_coef": a.xbow_coef}
                       if a.big_floor_coef and a.xbow_floor and xb_share >= 0 else {}),
                    **{k: round(v, 3) for k, v in places.items()},
+                   # how much the unit attention changes its choices (unit_attn_effect; measured only)
+                   **({"attn_moved": round(a._attn_effect[0], 5), "attn_top": round(a._attn_effect[1], 4)}
+                      if getattr(a, "_attn_effect", None) else {}),
                    **({"cards_low": round(cards_low, 2), "card_floor": a.card_floor} if a.card_floor and a.card_coef else {}),
                    "kl0": round(kl0, 5), "clip0": round(clip0, 4), "episodes": len(eps),
                    "stage": stages[cur["stage"]][0],
@@ -2015,6 +2079,7 @@ def main(argv=None):
                 row["ep_s"] = round(float(np.mean([e["ticks"] for e in eps])) * 0.05, 1)
                 row["plays"] = round(float(np.mean([e["plays"] for e in eps])), 1)
                 row["saves"] = round(float(np.mean([e.get("saves", 0) for e in eps])), 1)
+                row["waits"] = round(float(np.mean([e.get("waits", 0) for e in eps])), 1)
                 row["big_plays"] = round(float(np.mean([e.get("big_plays", 0) for e in eps])), 2)
                 row["big_dmg"] = round(float(np.mean([e.get("big", 0.0) for e in eps])), 4)
                 # the same by the learner's deck, so the viewer can show one deck: {deck: {opponent:
@@ -2080,12 +2145,13 @@ def main(argv=None):
                 bat = {}
                 for e in eps:
                     if e.get("deck"):
-                        b = bat.setdefault(e["deck"], {"n": 0, "ep_s": 0.0, "plays": 0, "saves": 0, "big_plays": 0,
+                        b = bat.setdefault(e["deck"], {"n": 0, "ep_s": 0.0, "plays": 0, "saves": 0, "waits": 0, "big_plays": 0,
                                                        "big_dmg": 0.0, "draws": 0, "refused": 0})
                         b["n"] += 1
                         b["ep_s"] = round(b["ep_s"] + e["ticks"] * 0.05, 1)
                         b["plays"] += e["plays"]
                         b["saves"] += e.get("saves", 0)
+                        b["waits"] += e.get("waits", 0)
                         b["big_plays"] += e.get("big_plays", 0)
                         b["big_dmg"] = round(b["big_dmg"] + e.get("big", 0.0), 5)
                         b["draws"] += int(e["draw"])

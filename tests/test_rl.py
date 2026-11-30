@@ -726,7 +726,7 @@ class Encoding(unittest.TestCase):
             (Path(tmp) / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
             rs = viewer.RunStats(Path(tmp))
             rs._read_log()
-        self.assertEqual([e["what"] for e in rs.events], ["--lr 0.0003 → 0.0001", "B"])
+        self.assertEqual([e["what"] for e in rs.events], ["Learning rate 0.0003 → 0.0001 (smaller, steadier steps)", "B"])
         self.assertTrue(all(e["it"] == 1 for e in rs.events))
 
     def test_keep_milestones(self):
@@ -764,6 +764,34 @@ class Encoding(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
 class WithBackend(unittest.TestCase):
+    def test_exam_resumes(self):
+        """An exam cut off part way picks up from its saved battles: only the missing ones are
+        played, and the result is the same as the exam played in one go (its battles are fixed);
+        a different battle-code fingerprint gives a different file, so a stale one isn't used."""
+        import json
+        import tempfile
+        from unittest import mock
+        import rl.exam as ex
+        spec = "archetypes:Hog 2.6 Cycle|Golem Beatdown"
+        whole = ex.exam("heuristic", "heuristic", spec, 4, 2, balanced=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            part = Path(tmp) / "exam_partial" / "snap_x.jsonl"
+            part.parent.mkdir()
+            first = ex._run_games("heuristic", "heuristic", spec, [0, 2], 2, balanced=True)
+            part.write_text("".join(json.dumps(r | {"elapsed": 30.0}) + "\n" for r in first) + '{"game": 1, "cut', encoding="utf-8")
+            played, clock = [], {"started": 1000.0}
+            real = ex._run_games
+            with mock.patch.object(ex, "_run_games", lambda *a, **k: played.extend(a[3]) or real(*a, **k)):
+                again = ex.exam("heuristic", "heuristic", spec, 4, 2, balanced=True, partial=part, clock=clock)
+            self.assertEqual(sorted(played), [1, 3])                       # only the missing battles
+            self.assertEqual(clock["started"], 970.0)                      # the earlier part's time counts
+            self.assertEqual(again.pop("resumed"), 2)
+            self.assertEqual(again, whole)
+            self.assertEqual(len(part.read_text(encoding="utf-8").splitlines()), 5)   # (the 2 new ones appended)
+        k1 = ex.partial_key("runs/x/snap_000100.pt", "heuristic", spec, 4, True)
+        with mock.patch.object(ex, "code_print", lambda: "changed"):
+            self.assertNotEqual(k1, ex.partial_key("runs/x/snap_000100.pt", "heuristic", spec, 4, True))
+
     def test_gymnasium_checker(self):
         from gymnasium.utils.env_checker import check_env
         from rl.env import ClashEnv
