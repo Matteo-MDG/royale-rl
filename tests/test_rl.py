@@ -596,6 +596,20 @@ class Encoding(unittest.TestCase):
         self.assertEqual(train_selfplay.spell_aim_term(probs.detach(), tower, hand_fb, mask, opts)[1], {})
         tower[:, 7, 25, 3] = 0.8                                   # 800 HP
         self.assertIn("aim_Fireball", train_selfplay.spell_aim_term(probs.detach(), tower, hand_fb, mask, opts)[1])
+        # a healthy tower beside a troop: tiles that would only hit the tower are left out of the
+        # share (neutral), so it reads the troop's tiles out of the tiles that aren't the tower's only
+        both = grid.clone()
+        both[:, 7, 5, 15] = 3.0                                    # a healthy tower far from the troop
+        _, s3 = train_selfplay.spell_aim_term(probs.detach(), both, hand_fb, mask, opts)
+        n_tower = sum(1 for r in range(H) for c in range(W) if (r - 5) ** 2 + (c - 15) ** 2 <= 9)
+        self.assertAlmostEqual(s3["aim_Fireball"], n_reach / (CELLS - n_tower), places=4)
+        # and the floor's push leaves a tower-only tile alone (no gradient toward or away from it)
+        lg = torch.zeros(B, N_ACTIONS, requires_grad=True)
+        pr = torch.softmax(lg.masked_fill(~mask, -1e9), -1)
+        loss3, _ = train_selfplay.spell_aim_term(pr, both, hand_fb, mask, opts)
+        loss3.backward()
+        self.assertLess(-lg.grad[0, PLAY_BASE + 5 * W + 15].item(), 1e-9 + abs(lg.grad[0, PLAY_BASE + 0].item()))
+        self.assertGreater(-lg.grad[0, PLAY_BASE + 20 * W + 5].item(), 0)
 
     def test_card_save_floor(self):
         """A save floor for one card (the Golem): its "save up for it" chance, when offered, is
@@ -636,7 +650,8 @@ class Encoding(unittest.TestCase):
     def test_viewer_start_lines(self):
         """Each training start logs its settings and CHANGES; the viewer marks, at that start's
         first update, every setting that differs from the start before (not those with lines of
-        their own, not the run's name) and every change new since then."""
+        their own, not the run's name, not one just added: its CHANGES entry is its line) and every
+        change new since then."""
         import json
         import tempfile
         sys.path.insert(0, str(ROOT / "tools"))
@@ -650,7 +665,7 @@ class Encoding(unittest.TestCase):
             (Path(tmp) / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
             rs = viewer.RunStats(Path(tmp))
             rs._read_log()
-        self.assertEqual([e["what"] for e in rs.events], ["--lr 0.0003 → 0.0001", "--new-flag off → on", "B"])
+        self.assertEqual([e["what"] for e in rs.events], ["--lr 0.0003 → 0.0001", "B"])
         self.assertTrue(all(e["it"] == 1 for e in rs.events))
 
     def test_keep_milestones(self):
@@ -914,6 +929,14 @@ class WithBackend(unittest.TestCase):
         st.weights = None
         self.assertEqual(plain, [tuple(d.label for d in st.sample(random.Random(s), s % 2)) for s in range(40)])
         self.assertTrue(any(a != b for a, b in plain))   # (each side its own deck)
+        # pairing weights: the pairing drawn is (learning side's deck, the other's), either team
+        by = {d.label: d for d in st.decks}
+        st.pair_weights = [(by["Hog 2.6 Cycle"], by["Golem Beatdown"], 1.0), (by["X-Bow 3.0"], by["Hog 2.6 Cycle"], 0.0)]
+        for side in (0, 1):
+            for s in range(20):
+                decks = st.sample(random.Random(s), side)
+                self.assertEqual((decks[side].label, decks[1 - side].label), ("Hog 2.6 Cycle", "Golem Beatdown"))
+        st.pair_weights = None
 
     def test_end_summary(self):
         """How a battle ended, and the elixir run over at a full bar: none before the bar is full,

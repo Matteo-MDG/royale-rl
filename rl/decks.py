@@ -182,6 +182,9 @@ class DeckStage:
     mirror: bool = False
     theirs: list[DeckEntry] = field(default_factory=list)      # "vs": the opponent's decks
     weights: list[float] | None = None     # how often each of `decks` is drawn (None: all alike)
+    # training only, "archetypes": how often each pairing is drawn, [(learning side's deck, the
+    # other's, weight)]; when set it replaces `weights`
+    pair_weights: list | None = None
 
     @classmethod
     def parse(cls, spec: str, data) -> "DeckStage":
@@ -209,6 +212,9 @@ class DeckStage:
         """(deck0, deck1); `side`: the learning side's team (only "vs" tells the sides apart)."""
         if not self.decks:
             return None
+        if self.pair_weights and not self.mirror and not self.theirs:
+            mine, other, _ = rng.choices(self.pair_weights, weights=[w for _, _, w in self.pair_weights])[0]
+            return (mine, other) if side == 0 else (other, mine)
         d0 = rng.choices(self.decks, weights=self.weights)[0] if self.weights else rng.choice(self.decks)
         if self.theirs:
             d1 = rng.choice(self.theirs)

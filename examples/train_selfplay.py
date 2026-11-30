@@ -74,7 +74,9 @@ CHANGES = {
     "spell-aim": "Spell-aim floor: at least half of each spell's chance on tiles where it reaches an enemy unit or tower",
     "spell-aim-targets": "Spell-aim targets: enemy troops and buildings, and a tower only when low (1,000 HP or less)",
     "golem-save": "Golem save floor: at least a 6% chance to save up for a Golem in hand",
-    "matchup-marks": "Stage 2 pass marks by matchup: a mirror needs 85%, each pairing its odds plus the same skill edge (overall ~85%)",
+    "spell-aim-towers-neutral": "Spell-aim floor: a cast that would only hit a healthy tower is neutral (it counted as a miss)",
+    "pair-shares": "Training battles drawn by pairing (AI's deck vs the opponent's), the furthest below their marks most, from recent bot battles",
+    "matchup-marks":"Stage 2 pass marks by matchup: a mirror needs 85%, each pairing its odds plus the same skill edge (overall ~85%)",
     "deck-share-side":"Deck shares go to the AI's own deck when each side draws its own (stage 2); before, half went to the bot's",
     "deck-share-90":"Deck shares: by each deck's gap below the stage's 90% mark (was below 80%)",
 }
@@ -243,6 +245,12 @@ def _rollout(args):
         # how often each deck is drawn for the learner's battles (deck_weights; None: all alike)
         w = more[2]
         _W["stage"].weights = [w.get(d.label, 0.0) for d in _W["stage"].decks] if w else None
+    if len(more) > 3:
+        # how often each pairing (learner's deck, opponent's) is drawn (pair_weights; None: by the
+        # deck weights above)
+        pw, by = more[3], {d.label: d for d in _W["stage"].decks}
+        _W["stage"].pair_weights = ([(by[k.split(" vs ")[0]], by[k.split(" vs ")[1]], v) for k, v in pw.items()
+                                     if k.split(" vs ")[0] in by and k.split(" vs ")[1] in by] if pw else None)
     if not _W.get("started"):
         # workers start their backend processes one after another, not all at the same moment
         time.sleep((_W["wid"] - 1) * 0.5)
@@ -346,6 +354,7 @@ def _rollout(args):
                                      "saves": s.pop("saves", 0), "big": s.pop("big", 0.0),
                                      "big_plays": sum(1 for _, _, c in b.played[me] if (c or 0) >= 5),
                                      "deck": s["env"].decks[me].label or s["env"].decks[me].source,
+                                     "opp_deck": s["env"].decks[1 - me].label or s["env"].decks[1 - me].source,
                                      # how often it played each card of its deck (0 for one it never did)
                                      "cards": _card_counts(s["env"].decks[me].cards, b.played[me]),
                                      # its save-ups for big cards: how they ended, what came next
@@ -667,10 +676,14 @@ def spell_aim_term(probs, grid, hand, mask, a):
     """The spell-aim floor as a loss term (multiplied by a.spell_aim_coef), and per spell the
     share logged: of the chance of casting that spell, how much goes to tiles from which its area
     reaches a target, averaged over the decisions where it could be cast and could reach one. A
-    target: an enemy troop or building (grid channels 4-6, their HP), or an enemy tower only when
-    it is low (channel 7, its HP: at most a.spell_aim_tower_hp). A healthy tower doesn't count:
-    chipping one is sometimes right (a win condition that won't get through), so the floor neither
-    pushes it nor counts it as aimed; with no target in reach at all the decision is left out. Each spell
+    target: an enemy troop or building (grid channels 4-6, their HP), or an enemy tower (King
+    included) only when it is low (channel 7, its HP: at most a.spell_aim_tower_hp). A healthy
+    tower is neutral: chipping one is sometimes right (a win condition that won't get through), so
+    tiles where all the spell would hit is a healthy tower are left out of the share altogether,
+    neither aimed nor wasted. (Until run3 ~6380 they counted as missed, which pushed spells off
+    towers and, through the tile scoring all cards share, Goblin Barrels too: on a tower 30% -> 8%
+    within 3 updates of the floor coming back at 6230.) With no target in reach at all the
+    decision is left out. Each spell
     below a.spell_aim_floor is pushed up in log terms; above it wins alone decide. run3 (update
     ~4740, measured where they land): The Log reached nothing on 44-54% of casts, Barbarian
     Barrel 59%, Rocket 66%; Tornado and Lightning ~15%."""
@@ -681,9 +694,10 @@ def spell_aim_term(probs, grid, hand, mask, a):
     from rl.env import CELLS, N_SLOTS, PLAY_BASE
     g = grid.float()
     troops = g[:, 4:7].sum(1, keepdim=True) > 0                                      # enemy troops / buildings
-    tower_hp = g[:, 7:8]
+    tower_hp = g[:, 7:8]                                                            # enemy towers, King included
     low_tower = (tower_hp > 0) & (tower_hp <= getattr(a, "spell_aim_tower_hp", 1000) / 1000.0)
     enemy = (troops | low_tower).float()                                            # [B, 1, H, W]
+    any_tower = (tower_hp > 0).float()
     legal = mask[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
     tiles = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
     ids = hand[:, :N_SLOTS].long()
@@ -693,11 +707,15 @@ def spell_aim_term(probs, grid, hand, mask, a):
         if not here.any():
             continue
         reach = (torch.nn.functional.conv2d(enemy, k, padding=R) > 0).flatten(1)     # [B, CELLS]
+        # tiles where all it would hit is a healthy tower: neutral, left out of the share
+        # altogether (a chip on a tower is neither aimed nor wasted: wins decide those)
+        on_tower = (torch.nn.functional.conv2d(any_tower, k, padding=R) > 0).flatten(1) & ~reach
         good = legal & reach[:, None, :]
+        counted = legal & ~on_tower[:, None, :]
         at = here & good.any(-1)
         if not at.any():
             continue
-        share = ((tiles * good).sum(-1) / (tiles.sum(-1) + 1e-12))[at].mean()
+        share = ((tiles * good).sum(-1) / ((tiles * counted).sum(-1) + 1e-12))[at].mean()
         shares["aim_" + name] = float(share.item())
         if a.spell_aim_coef and a.spell_aim_floor:
             loss = loss + torch.relu(math.log(a.spell_aim_floor) - torch.log(share + 1e-12))
@@ -1097,6 +1115,15 @@ def main(argv=None):
                          "Golem ~90%%), each deck needs its pairings' average less --deck-margin, the exam overall "
                          "the average of all (~85%%). Also the marks the deck shares are measured from. 0 = off "
                          "(the stage's own mark and --deck-pass)")
+    ap.add_argument("--pair-min-share", type=float, default=0.02,
+                    help="with --matchup-mirror: training battles are drawn by pairing (AI's deck, opponent's deck), "
+                         "each at least this share, the rest by how far the pairing's recent results against the "
+                         "stage's bot are below its own mark (see pair_weights_now). 0 = by the AI's deck only")
+    ap.add_argument("--pair-window", type=int, default=100,
+                    help="the updates whose battles against the bot score each pairing (~1 battle per pairing per update)")
+    ap.add_argument("--pair-min-battles", type=int, default=30,
+                    help="pairing shares start once every pairing has this many battles in the window (until then: "
+                         "the deck shares)")
     ap.add_argument("--deck-margin", type=float, default=0.08,
                     help="with --matchup-mirror: how far under its own mark a deck may score in a passing exam "
                          "(its ~50 battles of the 200 swing by about that much)")
@@ -1110,10 +1137,11 @@ def main(argv=None):
                          "update ~4780: only Rocket was below it; The Log sat at ~51% and still reached nothing "
                          "on half its casts. A tower is always reachable from somewhere, so the floor covers "
                          "every decision a spell can be cast)")
-    ap.add_argument("--spell-aim-coef", type=float, default=0.0,
+    ap.add_argument("--spell-aim-coef", type=float, default=0.01,
                     help="strength of the spell-aim floor's push (0 = off; the shares are logged either way). run3 "
-                         "from ~4780 to after the snap_5100 exam: 0.01; off once Fireball/Rocket/Lightning/Tornado held 97-98% on their own and "
-                         "The Log sat at ~73% however long it was pushed")
+                         "from ~4780 to after the snap_5100 exam: 0.01; off from ~5159 (Fireball/Rocket/Lightning/"
+                         "Tornado at 97-98% then), but without it they slid to 53-67% by ~6170 and Barbarian Barrel "
+                         "to 51%: on again (user OK)")
     ap.add_argument("--spell-aim-tower-hp", type=float, default=1000,
                     help="for the spell-aim floor, an enemy tower counts as a target only at this much HP or less "
                          "(about a third of a princess tower); otherwise only enemy troops and buildings do"),
@@ -1426,6 +1454,7 @@ def main(argv=None):
                 cur["stage"] += 1
                 cur["since"] = it + 1
                 mix = mix_for(cur["stage"])
+                pair_window.clear()                 # (the pairing scores start over with the stage)
                 nxt = stages[cur["stage"]]
                 note(f"stage {name} passed ({Path(res['player']).name}: {res['score']:.1%} against the {opp} bot); "
                      f"stage {nxt[0]} begins: against the {nxt[1]} bot until an exam reaches {nxt[2]:.0%}"
@@ -1525,12 +1554,66 @@ def main(argv=None):
         weights_cache.update(size=size, spec=spec, w=w)
         return w
 
+    # the last --pair-window updates' battles against the stage's bot, by pairing ("mine vs
+    # theirs": [wins, battles]), for the pairing shares; filled from the log on a resume
+    from collections import deque
+    pair_window: deque = deque(maxlen=max(1, a.pair_window))
+    if (run / "log.jsonl").exists() and not a.smoke:
+        for ln in (run / "log.jsonl").read_text(encoding="utf-8").splitlines():
+            if '"pair_stats"' not in ln:
+                continue
+            try:
+                r = json.loads(ln)
+            except ValueError:
+                continue
+            if r.get("it", -1) >= cur["since"] and r.get("stage") == stages[cur["stage"]][0]:
+                pair_window.append(r["pair_stats"])
+
+    def pair_weights_now():
+        """How often each pairing (AI's deck, opponent's deck) is drawn in training battles, by how
+        far its recent results against the stage's bot (the last --pair-window updates: ~100 a
+        pairing per 100 updates, where an exam has ~12) are below its own mark (matchup_targets):
+        --pair-min-share each, the rest by the gap (to the power --deck-focus). None until every
+        pairing has --pair-min-battles, without matchup marks, or when every pairing is at its mark:
+        the deck shares (weights_now) apply then."""
+        tg = targets_now()
+        if not tg or not a.pair_min_share:
+            return None
+        tot = {}
+        for ps in pair_window:
+            for k, (w, n) in ps.items():
+                t = tot.setdefault(k, [0.0, 0])
+                t[0] += w
+                t[1] += n
+        keys = [f"{x} vs {y}" for x, y in tg[0]]
+        if any(tot.get(k, [0, 0])[1] < a.pair_min_battles for k in keys):
+            return None
+        gap = {k: max(0.0, tg[0][tuple(k.split(" vs "))] - tot[k][0] / tot[k][1]) ** a.deck_focus for k in keys}
+        total = sum(gap.values())
+        if total <= 0:
+            return None
+        rest = max(0.0, 1.0 - a.pair_min_share * len(keys))
+        return {k: round(a.pair_min_share + rest * gap[k] / total, 4) for k in keys}
+
+    def deck_shares_now():
+        """Each deck's share of training battles as drawn now: its pairings' shares added up when
+        pairings are weighted, else weights_now(), else even (for the viewer's deck picker)."""
+        pw = pair_weights_now()
+        if pw:
+            out = {}
+            for k, v in pw.items():
+                d = k.split(" vs ")[0]
+                out[d] = round(out.get(d, 0.0) + v, 3)
+            return out
+        return weights_now() or even_shares()
+
     def collect(it):
         # the batch is played by a copy of the weights as they are now ("play"); latest.pt is the
         # same, for the viewer and the exam
         server.set_net("play", net.state_dict())
         save_atomic(cpu_state(), latest)
-        pool.submit((it, league, mix, a.steps, battles_done[0], decks_now(), big_weight(it), weights_now()))
+        pool.submit((it, league, mix, a.steps, battles_done[0], decks_now(), big_weight(it), weights_now(),
+                     pair_weights_now()))
         return True
 
     def batch(pending, it):
@@ -1586,8 +1669,10 @@ def main(argv=None):
                        "deck_marks": {d: round(t, 4) for d, t in targets_now()[1].items()}} if targets_now()
                       else {"pass_each": a.deck_pass} if a.deck_pass and "|" in stages[cur["stage"]][3] else {}),
                    # how often each deck was drawn for training battles (--deck-focus)
-                   # (even until the stage's first exam: logged too, so the viewer shows them)
-                   **({"deck_weights": weights_now() or even_shares()} if weights_now() or even_shares() else {})}
+                   # (even until the stage's first exam: logged too, so the viewer shows them;
+                   # with pairing shares, each deck's pairings added up)
+                   **({"deck_weights": deck_shares_now()} if deck_shares_now() else {}),
+                   **({"pair_weights": pair_weights_now()} if pair_weights_now() else {})}
             if deck_learn:
                 row["deck_learn"] = deck_learn      # the learning numbers above, by deck (ppo_update)
             t_prev = t2
@@ -1619,6 +1704,28 @@ def main(argv=None):
                         w[2] = round(w[2] + e["ret"], 3)
                 if per:
                     row["deck_stats"] = per
+                # by pairing, only the battles against the stage's bot: {"mine vs theirs": [wins
+                # (a draw counts half), battles]} (the pairing shares' scores)
+                bot = stages[cur["stage"]][1].split("@")[0]
+                pairs = {}
+                for e in eps:
+                    if e.get("deck") and e.get("opp_deck") and e["opp"] == bot:
+                        p = pairs.setdefault(f"{e['deck']} vs {e['opp_deck']}", [0.0, 0])
+                        p[0] += e["won"] + 0.5 * e["draw"]
+                        p[1] += 1
+                if pairs:
+                    row["pair_stats"] = pairs
+                    pair_window.append(pairs)
+                # the same against itself (both sides the AI now: the matchups as it plays both
+                # decks; measured only)
+                own = {}
+                for e in eps:
+                    if e.get("deck") and e.get("opp_deck") and e["opp"] == "self":
+                        p = own.setdefault(f"{e['deck']} vs {e['opp_deck']}", [0.0, 0])
+                        p[0] += e["won"] + 0.5 * e["draw"]
+                        p[1] += 1
+                if own:
+                    row["pair_self"] = own
                 # per deck, summed over its battles (the viewer divides): battles, seconds, cards
                 # played, save-ups, big cards played, big-card damage, draws, refused plays
                 bat = {}

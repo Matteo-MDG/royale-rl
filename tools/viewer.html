@@ -103,10 +103,13 @@
   .metric .next { grid-column: 1 / -1; font-size: 11.5px; color: var(--muted); }  /* an exam row: when the next result comes */
   .metric canvas { width: 96px; height: 24px; }
   /* what a graph means: a (?) to hover (or tab to) instead of a paragraph under each graph */
-  .metric .info { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px;
+  .metric .info, .train h3 .info { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px;
                   margin-left: 5px; border: 1px solid var(--muted); border-radius: 50%; color: var(--muted);
                   font-size: 10px; font-weight: 700; cursor: help; vertical-align: 1px; outline: none; }
-  .metric .info:hover, .metric .info:focus { color: var(--ink); border-color: var(--ink); }
+  .train h3 .info { text-transform: none; font-weight: 700; color: var(--ink); border-color: var(--ink); }
+  .metric .msub { font-weight: 600; color: var(--muted); margin-left: 4px; font-size: 11.5px; }
+  .train h3 .h3sub { text-transform: none; font-weight: 600; color: var(--ink); margin-left: 6px; }
+  .metric .info:hover, .metric .info:focus, .train h3 .info:hover, .train h3 .info:focus { color: var(--ink); border-color: var(--ink); }
   #tip.text { white-space: normal; width: max-content; max-width: 320px; line-height: 1.4; padding: 6px 9px; }
   .train .head { font-size: 12px; color: var(--muted); }
   .metric canvas { cursor: crosshair; }
@@ -754,6 +757,13 @@ const METRICS = [
     {key: "win_vs_heuristic", starts: "1", label: "Wins vs heuristic", avg: 20, fmt: v => pct(v), desc:
       "Training battles against the rule-based bot (stage 1): only a few per update and different " +
       "every time, so noisier than the exam."},
+    {key: "win_vs_self", label: "Wins vs itself", avg: 20, fmt: v => pct(v), desc:
+      "Battles against itself (both sides the AI as it is now). With all decks together it would be about 50% if " +
+      "both sides drew their decks alike; with the deck / pairing shares the learning side plays its weakest decks " +
+      "(and pairings) more often, so it reads lower. Pick a deck above: in stage 2, where each side " +
+      "draws its own deck, that deck's wins against itself show how it does against the other decks between equal " +
+      "players (as the AI plays them), the same measure as \"vs itself\" in Matchups, there per pairing. (In the " +
+      "mirror stages a deck always played itself: about 50% there too.)"},
     {key: "win_vs_snapshot", label: "Wins vs old selves", avg: 20, fmt: v => pct(v), desc:
       "Battles against earlier saved versions of itself. Above 50% means it beats its past self, " +
       "so it is still improving."},
@@ -889,9 +899,13 @@ function seriesOf(rows, key, n) {             // a running average over n update
 }
 // where a point is in the run, for the hover: training time (pauses don't count) and battles so far
 function placeOf(x) {
-  if (!x || x.at_s === undefined) return "";
+  if (!x) return "";
+  // which point: an exam's snapshot (snap_N), else the update
+  const snap = x.player !== undefined && (String(x.player).match(/snap_0*(\d+)/) || [])[1];
+  const which = snap ? `snapshot ${snap}` : x.it !== undefined ? `update ${x.it}` : "";
+  if (x.at_s === undefined) return which;
   const s = x.at_s, h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
-  return `${h ? h + " h " : ""}${m} min · ${x.at_battles.toLocaleString()} battles`;
+  return `${which ? which + " · " : ""}${h ? h + " h " : ""}${m} min · ${x.at_battles.toLocaleString()} battles`;
 }
 // a trend line. data: {ys, xs (the update of each point), goal, fmt, what}; cnv._hover: the
 // point under the mouse (marked, and its value shown in the tooltip)
@@ -988,10 +1002,11 @@ function buildTrain() {
     html += `</div>`;
   }
   $("train").innerHTML = html.replace('<h3>Speed</h3>',
-    `<h3>Cards played</h3><div class="next" id="cardNote"></div><div class="grid2" id="cardRows"></div>` +
-    `<h3>Saving up for big cards</h3><div class="next" id="saveNote"></div><div class="grid2" id="saveRows"></div>` +
-    `<h3>Spells</h3><div class="next" id="spellNote"></div><div class="grid2" id="spellRows"></div>` +
-    `<h3>How battles end</h3><div class="next" id="endNote"></div><div class="grid2" id="endRows"></div>` +
+    `<h3>Matchups<span class="info" id="pairInfo" tabindex="0" aria-label="What this section shows" hidden>?</span><span class="h3sub" id="pairShare"></span></h3><div class="next" id="pairNote"></div><div class="grid2" id="pairRows"></div>` +
+    `<h3>Cards played<span class="info" id="cardInfo" tabindex="0" aria-label="What this section shows" hidden>?</span></h3><div class="next" id="cardNote"></div><div class="grid2" id="cardRows"></div>` +
+    `<h3>Saving up for big cards<span class="info" id="saveInfo" tabindex="0" aria-label="What this section shows" hidden>?</span></h3><div class="next" id="saveNote"></div><div class="grid2" id="saveRows"></div>` +
+    `<h3>Spells<span class="info" id="spellInfo" tabindex="0" aria-label="What this section shows" hidden>?</span></h3><div class="next" id="spellNote"></div><div class="grid2" id="spellRows"></div>` +
+    `<h3>How battles end<span class="info" id="endInfo" tabindex="0" aria-label="What this section shows" hidden>?</span></h3><div class="next" id="endNote"></div><div class="grid2" id="endRows"></div>` +
     `<h3>Speed</h3>`);
   for (const c of document.querySelectorAll(".metric canvas")) {
     c.addEventListener("mousemove", e => sparkHover(c, e));
@@ -1014,10 +1029,14 @@ function buildTrain() {
 // window of updates (one update has only a few per deck); its learning numbers average its own
 // moves. The rest (speed, the update's own settings) stay one number, marked "all decks"
 let deckSel = (() => { try { return localStorage.getItem("deckSel") || ""; } catch (e) { return ""; } })();
-function deckPicker(decks, shares) {
+function deckPicker(decks, shares, pairs) {
   const box = $("deckPick"), sel = decks.includes(deckSel) ? deckSel : "";
   box.hidden = decks.length < 2;
-  const key = decks.join("|") + JSON.stringify(shares || {});
+  const key = decks.join("|") + JSON.stringify(shares || {}) + JSON.stringify(pairs || {});
+  // with pairing shares (training's pair_weights): each of a deck's pairings, for its tooltip
+  const pairsOf = k => !pairs ? "" : ". By opponent's deck: " + Object.entries(pairs)
+    .filter(([p]) => p.startsWith(k + " vs ")).map(([p, v]) => `${p.split(" vs ")[1]} ${(v * 100).toFixed(1)}%`).join(", ") +
+    " (the pairings furthest below their marks in recent battles against the bot get more)";
   if (box._key !== key) {
     box._key = key;
     // with --deck-focus, each deck's share of the training battles now (exams stay even)
@@ -1026,7 +1045,7 @@ function deckPicker(decks, shares) {
       ? "Every graph that can be split by deck, for " + esc(k) + " only" +
         (share(k) ? `. It gets ${Math.round(shares[k] * 100)}% of the training battles now: the decks furthest below ` +
                     "their mark on recent exams get more (exams stay even). The mark: in stage 2 each deck's own " +
-                    "(its matchups allowed for; see its exam graph), in stage 1.5 the stage's 90%" : "")
+                    "(its matchups allowed for; see its exam graph), in stage 1.5 the stage's 90%" + pairsOf(k) : "")
       : "All graphs for all decks together"}">${k ? esc(k) + share(k) : "All decks"}</button>`).join("");
     for (const b of box.querySelectorAll("button")) b.addEventListener("click", () => {
       deckSel = b.dataset.deck;
@@ -1089,7 +1108,8 @@ function dynRows(boxId, prefix, key, items, stageStarts, events) {
   const box = $(boxId);
   if (box._key !== key) {
     box._key = key;
-    box.innerHTML = items.map((it, i) => `<div class="metric"><span class="name">${esc(it.label)}<span class="info" ` +
+    box.innerHTML = items.map((it, i) => `<div class="metric"><span class="name">${esc(it.label)}` +
+      `<span class="msub" id="${prefix}u_${i}"></span><span class="info" ` +
       `id="${prefix}d_${i}" tabindex="0" aria-label="What this means">?</span></span><span class="val" id="${prefix}v_${i}">–</span>` +
       `<canvas id="${prefix}s_${i}"></canvas></div>`).join("");
     items.forEach((it, i) => {
@@ -1103,16 +1123,30 @@ function dynRows(boxId, prefix, key, items, stageStarts, events) {
     });
   }
   items.forEach((it, i) => {
-    const s = pooled(rows_now, it.get, 20);
+    // (optional: it.window updates per point instead of 20, it.goal a dashed line, it.tag the
+    // small text under the name)
+    const s = pooled(rows_now, it.get, it.window || 20);
     const v = s.ys.length ? s.ys[s.ys.length - 1] : null;
     $(prefix + "v_" + i).textContent = v === null ? "–" : it.fmt(v);
     $(prefix + "d_" + i)._desc = it.desc(s.count);
+    const nm = $(prefix + "d_" + i).parentElement;
+    if (it.tag) nm.dataset.tag = it.tag; else delete nm.dataset.tag;
+    $(prefix + "u_" + i).textContent = it.sub || "";          // (by the name: e.g. a pairing's share)
     const xs = s.xs.slice(-300);
-    spark($(prefix + "s_" + i), {ys: s.ys.slice(-300), xs, fmt: it.fmt, what: "", marks: stageMarks(xs, stageStarts, events),
+    spark($(prefix + "s_" + i), {ys: s.ys.slice(-300), xs, fmt: it.fmt, what: it.what || "", marks: stageMarks(xs, stageStarts, events),
+                                 goal: it.goal, line: it.goal !== undefined ? `Its mark (dashed line): ${it.fmt(it.goal)}` : "",
                                  wait: s.ys.length ? (s.ys.length < 2 ? "needs 2 updates" : "") : "none yet"});
   });
 }
 let rows_now = [];
+// a section's explanation: in the (?) by its title; shown as a line under the title only while the
+// section has nothing to show (pick a deck, nothing logged yet)
+function sectionNote(name, text, empty) {
+  const info = $(name + "Info");
+  info.dataset.tip = text;
+  info.hidden = !text;
+  $(name + "Note").textContent = empty ? text : "";
+}
 const deckB = (r, deck) => r.deck_battles && r.deck_battles[deck];
 
 // how often it plays each card of the picked deck: per battle, its battles in the last 20 updates
@@ -1120,8 +1154,10 @@ const deckB = (r, deck) => r.deck_battles && r.deck_battles[deck];
 function renderCards(rows, deck, stageStarts, events) {
   rows_now = rows;
   const cards = [...new Set(rows.filter(r => (deckB(r, deck) || {}).cards).flatMap(r => Object.keys(deckB(r, deck).cards)))];
-  $("cardNote").textContent = !deck ? "Pick a deck above to see how often it plays each of its cards."
-                                    : cards.length ? "" : "Counted from the next update on.";
+  sectionNote("card", !deck ? "Pick a deck above to see how often it plays each of its cards."
+                       : cards.length ? "How many times per battle it plays each card of the picked deck, each over the " +
+                                        "last 20 updates' battles."
+                       : "Counted from the next update on.", !deck || !cards.length);
   dynRows("cardRows", "c", "cards|" + deck + "|" + cards.join("|"), cards.map(c => ({
     label: nameOf(c), fmt: x => x.toFixed(2),
     get: r => !r.deck_battles ? null : (deckB(r, deck) || {}).cards ? [deckB(r, deck).cards[c] || 0, deckB(r, deck).n]
@@ -1137,10 +1173,10 @@ function renderSaves(rows, deck, stageStarts, events) {
   const saves = r => (deckB(r, deck) || {}).big_saves;
   // (in a fixed order: each update logs its cards in the order they came up, which changes)
   const cards = [...new Set(rows.filter(saves).flatMap(r => Object.keys(saves(r))))].sort();
-  $("saveNote").textContent = !deck ? "Pick a deck above to see how its save-ups for its big cards go."
+  sectionNote("save", !deck ? "Pick a deck above to see how its save-ups for its big cards go."
     : cards.length ? "Each over the last 20 updates' battles. A save-up is cut short by a threat: an enemy " +
                      "crossing onto its half, its tower taking damage, one of its units dying."
-    : "Counted from the next update on (only decks with a card costing 5+ elixir).";
+    : "Counted from the next update on (only decks with a card costing 5+ elixir).", !deck || !cards.length);
   const items = [];
   for (const c of cards) {
     const n = nameOf(c);
@@ -1172,10 +1208,10 @@ function renderSpells(rows, deck, stageStarts, events) {
   const sp = r => (deckB(r, deck) || {}).spells;
   const spells = [...new Set(rows.filter(sp).flatMap(r => Object.keys(sp(r))))].sort();     // (fixed order)
   const hasX = rows.some(r => (deckB(r, deck) || {}).enemy_xbows);
-  $("spellNote").textContent = !deck ? "Pick a deck above to see how well its spells are aimed."
+  sectionNote("spell", !deck ? "Pick a deck above to see how well its spells are aimed."
     : spells.length || hasX ? "Each over the last 20 updates' battles. What a spell's area holds where it lands " +
                               "(enemies it killed included; measured when cast until update ~4700)."
-    : "Counted from the next update on.";
+    : "Counted from the next update on.", !deck || !(spells.length || hasX));
   const items = [];
   for (const c of spells) {
     const n = nameOf(c);
@@ -1190,9 +1226,21 @@ function renderSpells(rows, deck, stageStarts, events) {
                   (k ? ` (${k} casts).` : ".") + " Higher is better: a spell is worth most on a group."},
       {label: `${n}: casts that reach nothing`, fmt: x => pct(x), get: g("empty", "casts"),
        desc: k => `Of its ${n} casts, how many had no enemy unit and no tower in their area: elixir thrown away` +
+                  (k ? ` (${k} casts).` : ".")},
+      {label: `${n}: its odds aimed at a target`, fmt: x => pct(x),
+       get: r => typeof r["aim_" + c] === "number" ? [r["aim_" + c], 1] : null,
+       desc: k => `When it could cast ${n} somewhere it would reach a target, how much of its chance of casting ` +
+                  `it went to such tiles (its own odds, from training; every deck with ${n} together). A target: ` +
+                  `an enemy troop or building, or a tower that is low (1,000 HP or less, the King's too). Tiles where ` +
+                  `all it would hit is a healthy tower are left out (neutral: neither aimed nor wasted; from update ` +
+                  `~6380, before they counted as missed). The spell-aim floor pushes this up to 80% or more: on from ` +
+                  `update ~4780, off from ~5159 (it slid to 50-67%), on again from ~6230.` +
+                  (k ? ` Over ${k} updates.` : "")},
+      {label: `${n}: casts that reach a tower`, fmt: x => pct(x), get: g("tower", "casts"),
+       desc: k => `Of its ${n} casts, how many reached an enemy tower (on their own, or along with units). Not pushed ` +
+                  `either way (from update ~6380): the spell-aim floor counts a tower as a target when it is low (1,000 ` +
+                  `HP or less) and leaves a healthy one out` +
                   (k ? ` (${k} casts).` : ".")});
-    // (casts reaching a tower and the odds aimed at a target, aim_<spell>, are still logged, no
-    // longer drawn: the second was the spell-aim floor's measure, off since update ~5159)
   }
   if (hasX) {
     const ex = r => (deckB(r, deck) || {}).enemy_xbows;
@@ -1207,6 +1255,62 @@ function renderSpells(rows, deck, stageStarts, events) {
                   "one still up when the battle ended doesn't count)" + (k ? ` (${k} X-Bows).` : ".")});
   }
   dynRows("spellRows", "p", "spells|" + deck + "|" + spells.join("|") + (hasX ? "|x" : ""), items, stageStarts, events);
+}
+
+// every pairing of the stage (the AI's deck vs the bot's), as graph rows like the other sections:
+// its wins in training battles against the bot (pair_stats), each point the last 50 updates added
+// up, with its pass mark (pair_marks) dashed; under the name, the newest exam's score, its wins
+// against itself (pair_self) and its share of the training battles now (pair_weights). The picked
+// deck's 4 pairings, or all 16
+function renderMatchups(d, rows, deck, stageStarts, events) {
+  rows_now = rows;
+  const marks = d.pair_marks || {}, last = rows[rows.length - 1], shares = (last && last.pair_weights) || null;
+  const keys = Object.keys(marks).filter(k => !deck || k.startsWith(deck + " vs "));
+  sectionNote("pair", !keys.length ? "Only in a stage where each side draws its own deck (stage 2)."
+    : "Each pairing: the AI's deck vs the bot's. The line: its wins in training battles against the bot, each point " +
+      "the last 50 updates added up, the dashed line its mark. Under the name: the newest exam (about 12 battles a " +
+      "pairing, so rough) and its wins against itself (both sides the AI). By this title: the share of the training " +
+      "battles each pairing of the picked deck gets now (with all decks, each deck's pairings added up)." +
+      (shares ? "" : " Shares by pairing start once every pairing has 30 battles; until then by the AI's deck."),
+    !keys.length);
+  const snapOf = e => +((String(e.player).match(/snap_0*(\d+)/) || [])[1] || 0);
+  const ex = d.exam.filter(e => e.by_matchup && Object.keys(e.by_matchup).some(k => k in marks))
+                   .sort((a, b) => snapOf(a) - snapOf(b));
+  const e = ex[ex.length - 1];
+  // wins against itself, the last 100 updates added up (a pairing plays itself ~1 in 3 updates)
+  const own = {};
+  for (const r of rows.slice(-100)) for (const [k, [w, n]] of Object.entries(r.pair_self || {})) {
+    const t = own[k] || (own[k] = [0, 0]); t[0] += w; t[1] += n;
+  }
+  const short = s => s.replace(" Cycle", "").replace("Classic ", "").replace(" Beatdown", "").replace(" 3.0", "");
+  const items = keys.map(k => {
+    const [x, y] = k.split(" vs "), o = own[k];
+    const tag = [`exam ${e && e.by_matchup[k] !== undefined ? pct(e.by_matchup[k]) : "–"}`,
+                 `vs itself ${o && o[1] ? pct(o[0] / o[1]) + ` (${o[1]})` : "–"}`].join(" · ");
+    const share = shares && shares[k] !== undefined ? ` It gets ${(shares[k] * 100).toFixed(1)}% of the training battles now.` : "";
+    return {label: `${short(x)} vs ${short(y)}`, fmt: v => pct(v), goal: marks[k], window: 50, tag,
+            what: "Training wins vs the bot (last 50 updates) · ",
+            get: r => !("pair_stats" in r) ? null : (r.pair_stats[k] || [0, 0]),
+            desc: n => `The AI with ${x} against the bot with ${y}: its wins in training battles against the bot, ` +
+                       `the last 50 updates added up` + (n ? ` (${n} battles now)` : "") + `. It needs ${pct(marks[k])} ` +
+                       `here: the odds between equal players (community guides) shifted by the skill edge it should have ` +
+                       `over the bot. Under the name: the newest exam's score for this pairing` +
+                       (e ? ` (snapshot ${snapOf(e)})` : "") + `, its wins against itself (both sides the AI, the last ` +
+                       `100 updates: how the decks match up as it plays them both)` +
+                       "." + share};
+  });
+  dynRows("pairRows", "q", "pairs|" + keys.join("|"), items, stageStarts, events);
+  // by the title, the share of the training battles: the picked deck's pairings (vs each of the
+  // bot's decks), or with all decks each deck's pairings added up
+  const pc = v => `${(v * 100).toFixed(1)}%`;
+  let head = "";
+  if (shares && deck) head = keys.map(k => `vs ${short(k.split(" vs ")[1])} ${pc(shares[k])}`).join(" · ");
+  else if (shares) {
+    const per = {};
+    for (const k of Object.keys(shares)) per[k.split(" vs ")[0]] = (per[k.split(" vs ")[0]] || 0) + shares[k];
+    head = Object.entries(per).map(([x, v]) => `${short(x)} ${pc(v)}`).join(" · ");
+  }
+  $("pairShare").textContent = head ? ` · battles: ${head}` : "";
 }
 
 // how the battles against the stage's bot end, for the picked deck or all of them together (training
@@ -1225,9 +1329,9 @@ function renderEnds(rows, deck, stageStarts, events) {
   };
   const has = rows.some(r => Object.entries(r.deck_battles || {}).some(([d, b]) => (!deck || d === deck) && b.ends));
   const who = deck ? `with ${deck}` : "with any deck";
-  $("endNote").textContent = has ? "Battles against the stage's bot only (not against itself or its old snapshots), " +
-                                   "each over the last 20 updates' battles."
-                                 : "Counted from the next update on.";
+  sectionNote("end", has ? "Battles against the stage's bot only (not against itself or its old snapshots), " +
+                            "each over the last 20 updates' battles."
+                          : "Counted from the next update on.", !has);
   const ALL = ["won", "lost", "draw"];
   const g = (res, key, per) => r => {
     if (LATER(key) && !logged(r, key)) return null;
@@ -1357,7 +1461,7 @@ async function pollStats(cached) {
     for (const e of d.exam) if (e.by_matchup && stageExam && examOf(stageExam, e.opponent, e.decks))
       for (const k of Object.keys(e.by_matchup)) decks.add(k.split(" vs ")[0]);
     for (const r of rows.slice(-50)) for (const k of Object.keys(r.deck_stats || r.deck_wins || {})) decks.add(k);
-    const pick = deckPicker([...decks].sort(), last && last.deck_weights);
+    const pick = deckPicker([...decks].sort(), last && last.deck_weights, last && last.pair_weights);
     for (const [group, ms] of METRICS) for (const m of ms) {
       let v, ser, goal = m.line, note = "", what = "", wait, lineName;
       const deck = pick;
@@ -1382,10 +1486,10 @@ async function pollStats(cached) {
         goal = (STAGE_EXAM[stage] === m.key && last && last.pass_at) || (m.key === "exam2" ? 0.9 : 0.95);
         lineName = "Pass mark";
         ser = {ys: ex.map(e => e.score), xs: ex};
-        what = "Snapshot saved after ";
+        what = "Exam of ";                       // (placeOf names the snapshot)
         note = " Each point is one exam of 200 battles, not averaged.";
         if (e) {
-          note += ` Latest: ${placeOf(e) ? "the snapshot saved after " + placeOf(e) : "update " + snapOf(e)}, ` +
+          note += ` Latest: ${placeOf(e) || "snapshot " + snapOf(e)}, ` +
             `${e.wins}/${e.games} won` + (e.ci95 ? ` (likely between ${pct(e.ci95[0])} and ${pct(e.ci95[1])})` : "") + ".";
         } else if (m.starts && stage && +stage < +m.starts) note += ` (None yet: these start in stage ${m.starts}.)`;
         if (deck) {
@@ -1520,6 +1624,7 @@ async function pollStats(cached) {
     renderSaves(rows, pick, d.stage_starts, d.events);
     renderSpells(rows, pick, d.stage_starts, d.events);
     renderEnds(rows, pick, d.stage_starts, d.events);
+    renderMatchups(d, rows, pick, d.stage_starts, d.events);
     // the stage it is in, and the last stage change
     $("trainStage").hidden = !stage;
     // one box for the stage: what it is, and when it began (the stage-change note) after which

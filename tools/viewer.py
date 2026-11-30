@@ -281,6 +281,9 @@ class RunStats:
         for k in sorted(set(old) | set(new)):
             if k in self._OWN_LINES or k in self._NOT_TRAINING or old.get(k) == new.get(k):
                 continue
+            if k not in old:
+                continue                    # a setting just added: its line is a CHANGES entry
+                                            # (else "--pair-window off -> 100" beside it)
             show = lambda v: "off" if v is None or v is False else "on" if v is True else v   # noqa: E731
             if k in self._LABELS:
                 if old.get(k) is None:
@@ -441,9 +444,25 @@ class RunStats:
             return {"run": self.folder.name, "rows": self.rows, "older": self._older(), "totals": self.totals, "exam": exam,
                     "stage_starts": self.stage_starts, "events": self.events,
                     "exam_now": self._exam_now(), "problems": self.problems, "notes": self.notes,
+                    "pair_marks": self._pair_marks(),
                     "started": started, "updated": updated, "now": time.time()}
 
-    EXAM_S = 1200                   # an exam's usual length (200 battles on 2 battle programs, measured)
+    def _pair_marks(self) -> dict:
+        """{"mine vs theirs": mark} for the current stage's pairings when it has matchup marks (the
+        newest row logs deck_marks; the run's --matchup-mirror from its last start): the same as
+        train_selfplay.matchup_targets, odds between equal players shifted by one skill edge."""
+        import math
+        from rl.decks import MATCHUP_ODDS
+        last = self.rows[-1] if self.rows else {}
+        mirror = ((self._start_prev or {}).get("settings") or {}).get("matchup_mirror")
+        decks = list(last.get("deck_marks") or {})
+        if not decks or not mirror:
+            return {}
+        logit = lambda p: math.log(p / (1 - p))           # noqa: E731
+        return {f"{x} vs {y}": round(1 / (1 + math.exp(-(logit(MATCHUP_ODDS.get((x, y), 0.5)) + logit(mirror)))), 4)
+                for x in decks for y in decks}
+
+    EXAM_S = 1200                  # an exam's usual length (200 battles on 2 battle programs, measured)
 
     def _exam_now(self):
         """The exam in progress (rl/exam.py writes exam_now.json), with "eta": when its result
