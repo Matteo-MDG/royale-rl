@@ -611,6 +611,38 @@ class Encoding(unittest.TestCase):
         self.assertLess(-lg.grad[0, PLAY_BASE + 5 * W + 15].item(), 1e-9 + abs(lg.grad[0, PLAY_BASE + 0].item()))
         self.assertGreater(-lg.grad[0, PLAY_BASE + 20 * W + 5].item(), 0)
 
+    def test_place_floor(self):
+        """The temporary placement floor (Goblin Barrels on a tower): below its floor, the chance
+        on the tower's tiles is pushed up; with the push at 0 (or over) nothing; and the push
+        fades to 0 after --place-floor-until."""
+        import types
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        from rl.env import Vocab
+        train_selfplay.torch = torch
+        vocab = Vocab(CARDS)
+        barrel = vocab.card_id["GoblinBarrel"]
+        places = {"barrel_tower": (barrel, train_selfplay.place_tiles("tower", "cpu"))}
+        B = 2
+        mask = torch.zeros(B, N_ACTIONS, dtype=torch.bool)
+        mask[:, 0] = True
+        mask[:, PLAY_BASE:PLAY_BASE + CELLS] = True
+        scalars = torch.ones(B, 40)                                # every enemy tower standing
+        hand = torch.tensor([[barrel, 0, 0, 0, 0]] * B)
+        logits = torch.zeros(B, N_ACTIONS, requires_grad=True)
+        probs = torch.softmax(logits.masked_fill(~mask, -1e9), -1)
+        opts = types.SimpleNamespace(places=places, place_floor_ids={"barrel_tower": 0.3}, place_coef_now=0.02)
+        loss = train_selfplay.place_floor_term(probs, hand, mask, opts, scalars)
+        self.assertGreater(loss.item(), 0)                         # ~5% by chance: below 30%
+        loss.backward()
+        on = places["barrel_tower"][1].any(0).nonzero()[0].item()
+        off = (~places["barrel_tower"][1].any(0)).nonzero()[0].item()
+        self.assertGreater(-logits.grad[0, PLAY_BASE + on].item(), 0)     # toward a tower tile
+        self.assertLess(-logits.grad[0, PLAY_BASE + off].item(), 0)      # away from the rest
+        opts.place_coef_now = 0.0
+        self.assertEqual(train_selfplay.place_floor_term(probs, hand, mask, opts, scalars).item(), 0.0)
+
     def test_card_save_floor(self):
         """A save floor for one card (the Golem): its "save up for it" chance, when offered, is
         pushed up below the floor and left alone above it; other cards aren't affected."""
@@ -910,6 +942,45 @@ class WithBackend(unittest.TestCase):
         w = deck_weights([{d: per_deck[d] for d in per_deck} | {"Hog 2.6 Cycle": 0.4}], list(per_deck), per_deck, 0.1, 1.0)
         self.assertEqual(max(w, key=w.get), "Hog 2.6 Cycle")
         self.assertEqual(sorted(w.values())[:3], [0.1, 0.1, 0.1])     # the others are at their own marks
+
+    def test_self_odds(self):
+        """Matchup odds from the AI against itself: both directions of a pairing count, a mirror is
+        even, few battles stay near the guides' odds, many follow the battles; the marks built on
+        them shift with them."""
+        from examples.train_selfplay import matchup_targets, self_odds
+        from rl.cards import CardTable
+        from rl.decks import MATCHUP_ODDS
+        D = ["Hog 2.6 Cycle", "Classic Log Bait", "Golem Beatdown", "X-Bow 3.0"]
+        none = self_odds({}, D, 20)
+        self.assertEqual(none[("Hog 2.6 Cycle", "Golem Beatdown")], MATCHUP_ODDS[("Hog 2.6 Cycle", "Golem Beatdown")])
+        self.assertEqual(none[("Golem Beatdown", "Golem Beatdown")], 0.5)
+        lots = self_odds({"Hog 2.6 Cycle vs Golem Beatdown": [0, 150], "Golem Beatdown vs Hog 2.6 Cycle": [50, 50]}, D, 20)
+        hg, gh = lots[("Hog 2.6 Cycle", "Golem Beatdown")], lots[("Golem Beatdown", "Hog 2.6 Cycle")]
+        self.assertLess(hg, 0.1)
+        self.assertAlmostEqual(hg + gh, 1.0, places=6)                 # the same battles seen from both sides
+        spec = "archetypes:" + "|".join(D)
+        before = matchup_targets(spec, 0.85, 200, CardTable())
+        after = matchup_targets(spec, 0.85, 200, CardTable(), lots)
+        self.assertLess(after[0][("Hog 2.6 Cycle", "Golem Beatdown")], before[0][("Hog 2.6 Cycle", "Golem Beatdown")] - 0.3)
+        self.assertAlmostEqual(after[0][("Hog 2.6 Cycle", "Hog 2.6 Cycle")], 0.85)
+
+    def test_pair_shares(self):
+        """Pairing shares: with teach, a pairing it almost never wins draws less than one it wins
+        sometimes at the same gap; every pairing between the min and max; the shares add to 1;
+        none when every pairing is at its mark."""
+        from examples.train_selfplay import pair_shares
+        pairs = {"hopeless": (1, 100, 0.9), "sometimes": (40, 100, 0.9), "fine": (90, 100, 0.85),
+                 **{f"p{i}": (80, 100, 0.85) for i in range(5)}}
+        s = pair_shares(pairs, 0.04, 0.5, 1.0, True)
+        self.assertGreater(s["sometimes"], 2 * s["hopeless"])
+        self.assertAlmostEqual(sum(s.values()), 1.0, places=3)
+        self.assertEqual(s["fine"], 0.04)
+        plain = pair_shares(pairs, 0.04, 0.5, 1.0, False)
+        self.assertGreater(plain["hopeless"], plain["sometimes"])           # by the gap alone: the other way
+        capped = pair_shares(pairs, 0.04, 0.15, 1.0, True)
+        self.assertTrue(all(0.04 - 1e-9 <= v <= 0.15 + 1e-9 for v in capped.values()))
+        self.assertAlmostEqual(sum(capped.values()), 1.0, places=3)
+        self.assertIsNone(pair_shares({"a": (9, 10, 0.8), "b": (10, 10, 0.8)}, 0.04, 0.15, 1.0, True))
 
     def test_deck_weights_go_to_the_learning_side(self):
         """In a stage where each side draws its own deck, the training weights pick the learning

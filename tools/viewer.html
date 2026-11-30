@@ -831,7 +831,9 @@ const METRICS = [
       "at once. Only measured: about 22% at random (a Hog Rider further back can still be right, e.g. with a slow push)."},
     {key: "barrel_tower", optional: true, only: "Log Bait", label: "Goblin Barrels on a tower", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Goblin Barrel, how much of that choice went onto an enemy tower (within 1.5 tiles of a " +
-      "Princess Tower's centre, 2 of the King Tower's). Only measured: about 5% at random (30 of the 576 tiles)."},
+      "Princess Tower's centre, 2 of the King Tower's). About 5% at random (30 of the 576 tiles). It rose to ~30% by " +
+      "update ~6200 on its own, fell to ~5% when the spell-aim floor came back at 6230 (healthy towers counted as " +
+      "misses then). A temporary push held it at 30% or more from update ~6479; it reached 45-59% within ~40 updates and the push was switched off at ~6530."},
     {key: "refused", onlyIfAny: true, label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
       "Plays the game rejected, all run. Must stay 0: anything else means the AI was offered a " +
       "move the game doesn't allow."},
@@ -1046,7 +1048,7 @@ function deckPicker(decks, shares, pairs) {
         (share(k) ? `. It gets ${Math.round(shares[k] * 100)}% of the training battles now: the decks furthest below ` +
                     "their mark on recent exams get more (exams stay even). The mark: in stage 2 each deck's own " +
                     "(its matchups allowed for; see its exam graph), in stage 1.5 the stage's 90%" + pairsOf(k) : "")
-      : "All graphs for all decks together"}">${k ? esc(k) + share(k) : "All decks"}</button>`).join("");
+      : "All graphs for all decks together"}">${k ? esc(k) : "All decks"}</button>`).join("");    // (the shares: by the Matchups title)
     for (const b of box.querySelectorAll("button")) b.addEventListener("click", () => {
       deckSel = b.dataset.deck;
       try { localStorage.setItem("deckSel", deckSel); } catch (e) { /* not kept: fine */ }
@@ -1310,7 +1312,7 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
     for (const k of Object.keys(shares)) per[k.split(" vs ")[0]] = (per[k.split(" vs ")[0]] || 0) + shares[k];
     head = Object.entries(per).map(([x, v]) => `${short(x)} ${pc(v)}`).join(" · ");
   }
-  $("pairShare").textContent = head ? ` · battles: ${head}` : "";
+  $("pairShare").textContent = head ? ` · ${head}` : "";
 }
 
 // how the battles against the stage's bot end, for the picked deck or all of them together (training

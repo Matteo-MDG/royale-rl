@@ -251,7 +251,9 @@ class RunStats:
                   "opponents", "big_damage", "big_from", "big_fade", "big_save_floor", "big_play_floor",
                   "big_floor_coef", "xbow_floor", "xbow_coef"}
     # settings with a line in words when they change (none when they first appear: CHANGES has that)
-    _LABELS = {"matchup_mirror": lambda a, b: (f"Matchup pass marks: a mirror needs {a:.0%} → {b:.0%}" if b
+    _LABELS = {"place_floors": lambda a, b: (f"Placement push on: {b}" if b else "Temporary push off: " +
+                                             str(a).replace("barrel_tower", "Goblin Barrels on a tower")),
+               "matchup_mirror": lambda a, b: (f"Matchup pass marks: a mirror needs {a:.0%} → {b:.0%}" if b
                                                else "Matchup pass marks off (90% overall, 80% each deck)"),
                "deck_margin": lambda a, b: f"Each deck may be {a:.0%} → {b:.0%} under its own mark",
                "deck_share_mark": lambda a, b: f"Deck shares measured from {a:.0%} → {b:.0%}" if b
@@ -268,7 +270,8 @@ class RunStats:
                "deck_exams": lambda a, b: f"Deck shares judged on the last {a} → {b} exams"}
     _NOT_TRAINING = {"name", "iterations", "watch", "smoke", "stall_timeout", "timing", "exam_workers", "exam_games",
                      "device", "max_engines", "overlap", "tf32", "seed",
-                     "move_to"}       # (a stage moved to by hand: the stage's own line marks it)
+                     "move_to",       # (a stage moved to by hand: the stage's own line marks it)
+                     "roll_back"}     # (a roll back: its CHANGES entry marks it, once)
 
     def _started(self, d: dict):
         """A training start (train_selfplay logs its settings and CHANGES): a line at its first
@@ -454,6 +457,8 @@ class RunStats:
         import math
         from rl.decks import MATCHUP_ODDS
         last = self.rows[-1] if self.rows else {}
+        if last.get("pair_marks"):                  # (training logs its own: they follow its odds)
+            return last["pair_marks"]
         mirror = ((self._start_prev or {}).get("settings") or {}).get("matchup_mirror")
         decks = list(last.get("deck_marks") or {})
         if not decks or not mirror:
