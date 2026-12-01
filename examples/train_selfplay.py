@@ -79,6 +79,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "pekka-save-tier": "Save-ups for P.E.K.K.A are cut short only by an enemy near a tower or tower damage, as for Golem and the other big tanks (2.9% of them reached 7 elixir before)",
     "self-odds-since-change": "Matchup marks: a pairing's battles against itself count only from the last change to either deck's list (Golem, LavaLoon, Royal Giant and WB Miner pairings from 8808)",
     "deck-classics": "Decks moved to the game's official Classic Decks lists: Golem Beatdown plays Zap (was Barbarian Barrel), LavaLoon Barbarians and Zap (were Guards and Arrows), Royal Giant Fisherman Heal Spirit and Skeleton Dragons (were Royal Ghost and Electro Spirit); WB Miner Poison takes the Knight version (Knight, Spear Goblins, Royal Delivery for Bomber, Electro Spirit, The Log)",
     "deck-variants": "Deck lists checked against played versions: Miner Poison Control -> WB Miner Poison (Wall Breakers, Bomb Tower, Bomber, Electro Spirit for Valkyrie, Inferno Tower, Skeletons, Ice Spirit); Royal Giant Fisherman plays Royal Ghost for Mother Witch",

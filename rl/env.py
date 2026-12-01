@@ -1192,8 +1192,12 @@ class ClashEnv(_Base, gym.Env):
 #    a tower or punish a push. Cheap win conditions (Hog Rider, Goblin Barrel, Miner...) need no
 #    tier: saving for them takes a couple of seconds. Defensive buildings stay 0: they must be down
 #    before a push arrives.
+# P.E.K.K.A (2026-12-01): no win condition, but a 7-elixir card bridge spam must save up for; under
+# tier 0 2.9% of its save-ups got there (its own Bandits / Ghosts dying woke them) against 19-30% for
+# the tier 1 cards. The same 64 battles (PEKKA Bridge Spam vs the bot's 8 decks) under tier 0 / 2 / 1:
+# 21 / 19 / 31 wins, towers lost 1.56 / 1.62 / 1.44 a battle.
 SAVE_TIERS = {**{c: 1 for c in ("Golem", "Xbow", "LavaHound", "ElectroGiant", "ThreeMusketeers", "Giant",
-                                "RoyalGiant", "GoblinGiant", "Balloon", "Mortar")},
+                                "RoyalGiant", "GoblinGiant", "Balloon", "Mortar", "Pekka")},
               **{c: 2 for c in ("Rocket", "Lightning", "Graveyard")}}
 
 

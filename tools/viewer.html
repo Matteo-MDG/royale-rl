@@ -1009,10 +1009,13 @@ const METRICS = [
       "Princess Tower's centre, 2 of the King Tower's). About 5% at random (30 of the 576 tiles). It rose to ~30% by " +
       "update ~6200 on its own, fell to ~5% when the spell-aim floor came back at 6230 (healthy towers counted as " +
       "misses then). A temporary push held it at 30% or more from update ~6479; it reached 45-59% within ~40 updates and the push was switched off at ~6530."},
-    {key: "lava_back", optional: true, only: "LavaLoon", label: "Lava Hounds placed at the back", avg: 20, fmt: v => pct(v), desc:
-      "When it could play a Lava Hound at the back (the 5 rows behind and beside its King Tower), how much of that " +
-      "choice went there: like a Golem, it flies slowly while the Balloon and the air troops gather behind it. Only " +
-      "measured: about 26% at random."},
+    {key: "lava_corner", optional: true, only: "LavaLoon", label: "Lava Hounds placed in a back corner", avg: 20, fmt: v => pct(v), desc:
+      "When it could play a Lava Hound in a back corner (the 5 back rows on the outer side of either Princess Tower, " +
+      "columns 1-5 or 14-18), how much of that choice went there: the usual spot, where it flies slowly up its lane " +
+      "while elixir builds for the Balloon and air troops behind it. Only measured: about 21% at random."},
+    {key: "lava_bridge", optional: true, only: "LavaLoon", label: "Lava Hounds placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+      "The same for the 3 rows before the river: a Lava Hound there reaches a tower sooner, usually with less behind " +
+      "it (or to tank for a push already on the board). Only measured: about 22% at random."},
     {key: "loon_bridge", optional: true, only: "LavaLoon", label: "Balloons placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Balloon, how much of that choice went to the 3 rows before the river, where it reaches a " +
       "tower soonest (alone, or just behind a Lava Hound). Only measured: about 22% at random."},
@@ -1460,10 +1463,14 @@ function renderSaves(rows, deck, stageStarts, events) {
 // how well the picked deck's spells are aimed (training logs deck_battles[deck].spells: at each
 // cast, the enemy units in its area and whether it reaches a tower) and, where the opponent has
 // X-Bows, how long they stand (deck_battles[deck].enemy_xbows: [count, seconds, fallen early])
-function renderSpells(rows, deck, stageStarts, events) {
+function renderSpells(rows, deck, stageStarts, events, deckCards) {
   rows_now = rows;
   const sp = r => (deckB(r, deck) || {}).spells;
-  const spells = [...new Set(rows.filter(sp).flatMap(r => Object.keys(sp(r))))].sort();     // (fixed order)
+  // the spells cast with this deck, only those in its list now (a spell swapped out - Golem's
+  // Barbarian Barrel, LavaLoon's Arrows - gets no graph), in a fixed order
+  const now = deckCards && deckCards[deck];
+  const spells = [...new Set(rows.filter(sp).flatMap(r => Object.keys(sp(r))))]
+    .filter(c => !now || now.includes(c)).sort();
   const hasX = rows.some(r => (deckB(r, deck) || {}).enemy_xbows);
   sectionNote("spell", !deck ? "Pick a deck above to see how well its spells are aimed."
     : spells.length || hasX ? "Each over the last 20 updates' battles. What a spell's area holds where it lands " +
@@ -1905,7 +1912,7 @@ async function pollStats(cached) {
       box.hidden = !any; $("grph_" + gi).hidden = !any;
     });
     renderCards(rows, pick, d.stage_starts, d.events, d.deck_cards);
-    renderSpells(rows, pick, d.stage_starts, d.events);
+    renderSpells(rows, pick, d.stage_starts, d.events, d.deck_cards);
     renderEnds(rows, pick, d.stage_starts, d.events);
     renderMatchups(d, rows, pick, d.stage_starts, d.events);
     // the stage it is in, and the last stage change
@@ -1920,7 +1927,15 @@ async function pollStats(cached) {
       const since = began ? `Began ${esc(began.time || "")} · ${(t.updates - began.after_update).toLocaleString()} updates ago` +
         (m && pass.passed !== stage ? `, after stage ${esc(pass.passed)} was passed by the snapshot from update ${+m[2]} (${esc(m[3])})` : "")
         : "";
+      // who it plays in training now: the newest update's mix (logged as "stage:0.7,self:0.2,..."),
+      // "stage" being the stage's own opponent
+      const WHO = {stage: stage === "0.5" ? "the random bot" : stage === "3" ? "its frozen stage 2 self" : "the rule-based bot",
+                   heuristic: "the rule-based bot", random: "the random bot", self: "itself as it is now",
+                   snapshot: "its older selves (one of its last 20 snapshots)", frozen: "a frozen earlier self"};
+      const mixNow = String((last && last.opponents) || "").split(",").map(x => x.split(":")).filter(x => x.length === 2 && +x[1] > 0)
+        .sort((a, b) => +b[1] - +a[1]).map(([k, w]) => `<b>${Math.round(+w * 100)}%</b> ${esc(WHO[k] || k)}`).join(" · ");
       $("trainStage").innerHTML = `<b>Stage ${esc(stage)}</b> · ${esc(STAGE_TEXT[stage] || "")}` +
+                                  (mixNow ? `<div class="since">Training battles now: ${mixNow}</div>` : "") +
                                   (since ? `<div class="since">${since}</div>` : "");
     }
     $("trainNote").hidden = true;         // (said in the stage box)
