@@ -877,8 +877,10 @@ const METRICS = [
      starts: "4", label: "Exam vs heuristic, 8 decks", fmt: v => pct(v), desc:
       "Stage 4's score: each saved AI plays the same 384 battles against the rule-based bot, each side with one of 8 " +
       "archetypes - stage 2's four plus LavaLoon, WB Miner Poison, PEKKA Bridge Spam and Royal Giant Fisherman, " +
-      "whose cards are new to it (until ~8700 the Miner deck was Miner Poison Control, and Royal Giant Fisherman had " +
-      "Mother Witch for Royal Ghost: both moved to the versions played most). Every one of the 64 pairings gets 6 battles (3 a side), so each deck has 48, as in " +
+      "whose cards are new to it. The lists were checked on 30 November: Miner Poison Control became WB Miner Poison " +
+      "at update 8732, and at the restart after that Golem Beatdown, LavaLoon and Royal Giant Fisherman took the " +
+      "game's official Classic Decks lists and WB Miner Poison its Knight version, so earlier exams played slightly " +
+      "different decks. Every one of the 64 pairings gets 6 battles (3 a side), so each deck has 48, as in " +
       "stage 3. The pass marks allow for the matchup as in stage 2 (a mirror 85%, each pairing its odds as the AI " +
       "plays the decks against itself, plus one skill edge; each deck its own mark less 8 points)."},
     {key: "exam3", exam: "frozen", vs: "stage2", decks: "archetypes", starts: "3", label: "Exam vs its stage 2 self", fmt: v => pct(v), desc:
@@ -1669,10 +1671,15 @@ async function pollStats(cached) {
                                         `, then its exam takes ${examMin}`};
     };
     // the decks of the current stage (from its exams and the training log), for the picker
+    // (the decks training draws now when the log says so - deck_weights - so a deck swapped out
+    // mid-stage, e.g. Miner Poison Control at ~8732, gets no tab)
     const decks = new Set(), stageExam = metricByKey(STAGE_EXAM[stage]);
-    for (const e of d.exam) if (e.by_matchup && stageExam && examOf(stageExam, e.opponent, e.decks))
-      for (const k of Object.keys(e.by_matchup)) decks.add(k.split(" vs ")[0]);
-    for (const r of rows.slice(-50)) for (const k of Object.keys(r.deck_stats || r.deck_wins || {})) decks.add(k);
+    if (last && last.deck_weights) for (const k of Object.keys(last.deck_weights)) decks.add(k);
+    else {
+      for (const e of d.exam) if (e.by_matchup && stageExam && examOf(stageExam, e.opponent, e.decks))
+        for (const k of Object.keys(e.by_matchup)) decks.add(k.split(" vs ")[0]);
+      for (const r of rows.slice(-50)) for (const k of Object.keys(r.deck_stats || r.deck_wins || {})) decks.add(k);
+    }
     const pick = deckPicker([...decks].sort(), last && last.deck_weights, last && last.pair_weights);
     for (const [group, ms] of METRICS) for (const m of ms) {
       let v, ser, goal = m.line, note = "", what = "", wait, lineName = m.line !== undefined ? "Needs" : undefined;

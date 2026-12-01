@@ -18,33 +18,37 @@ from pathlib import Path
 
 DECKS_DIR = Path(__file__).resolve().parent.parent / "data" / "decks"
 
-# Well-known archetypes (community staples; exact lists vary by season - edit freely). Checked
-# 2026-11-30 against played lists (RoyaleTracker / DeckShop deck pages, the Clash Royale wiki), with
-# evolutions and heroes as their base cards: WB Miner Poison (was Miner Poison Control with Inferno
-# Tower / Valkyrie), Royal Giant Fisherman (Royal Ghost, was Mother Witch), Goblin Giant Sparky,
-# Lumberloon Freeze, Electro Giant, Royal Hogs Recruits, Elixir Golem and Hog EQ moved to the
-# versions played most; the rest are their classic lists.
+# Well-known archetypes (community staples, written in display names). Checked 2026-11-30: where the game
+# featured the archetype as one of its official Classic Decks (the Clash Royale wiki's Category:Classic
+# Decks), that list - Hog 2.6, Log Bait (Spell Bait v2), Golem Beatdown (v3), LavaLoon (v2), PEKKA Bridge
+# Spam (PEKKA MA Bridge Spam), Royal Giant Fisherman (Royal Giant Fisher), Splashyard (Splash Yard), Mortar
+# Bait (Mortar Swarms), Giant Double Prince, Mega Knight Miner (Mega Goblins), Giant Sparky (Spark the Fire),
+# Three Musketeers, Goblin Giant Sparky (Spark the Goblin v2), Electro Giant (Electro Giant Drill), Royal
+# Hogs Recruits (Pigs on Parade v2), Hog EQ (Hog-Quake!). X-Bow 3.0 is the community list its name means
+# (the game's Ice Bow is another deck). With no classic version, played lists with evolutions and heroes as
+# their base cards: WB Miner Poison (DeckShop's Knight version, no champion), Lumberloon Freeze and Elixir
+# Golem (the versions played most on RoyaleTracker).
 ARCHETYPES = {
     "Hog 2.6 Cycle": ["Hog Rider", "Musketeer", "Ice Golem", "Ice Spirit", "Skeletons", "Cannon", "Fireball", "The Log"],
     "Classic Log Bait": ["Goblin Barrel", "Princess", "Goblin Gang", "Knight", "Inferno Tower", "Rocket", "The Log", "Ice Spirit"],
-    "Golem Beatdown": ["Golem", "Night Witch", "Baby Dragon", "Mega Minion", "Lumberjack", "Tornado", "Lightning", "Barbarian Barrel"],
+    "Golem Beatdown": ["Golem", "Night Witch", "Baby Dragon", "Mega Minion", "Lumberjack", "Tornado", "Lightning", "Zap"],
     "X-Bow 3.0": ["X-Bow", "Tesla", "Archers", "Knight", "Ice Spirit", "Skeletons", "Fireball", "The Log"],
-    "LavaLoon": ["Lava Hound", "Balloon", "Mega Minion", "Minions", "Guards", "Tombstone", "Arrows", "Fireball"],
-    "WB Miner Poison": ["Miner", "Wall Breakers", "Poison", "Bomb Tower", "Bomber", "Bats", "Electro Spirit", "The Log"],
+    "LavaLoon": ["Lava Hound", "Balloon", "Mega Minion", "Minions", "Barbarians", "Tombstone", "Zap", "Fireball"],
+    "WB Miner Poison": ["Miner", "Wall Breakers", "Knight", "Bats", "Spear Goblins", "Bomb Tower", "Poison", "Royal Delivery"],
     "PEKKA Bridge Spam": ["P.E.K.K.A", "Battle Ram", "Bandit", "Royal Ghost", "Electro Wizard", "Magic Archer", "Poison", "Zap"],
-    "Royal Giant Fisherman": ["Royal Giant", "Fisherman", "Hunter", "Royal Ghost", "Electro Spirit", "Skeletons", "Fireball", "The Log"],
-    "Splashyard": ["Graveyard", "Poison", "Baby Dragon", "Ice Wizard", "Tornado", "Valkyrie", "Tombstone", "Barbarian Barrel"],
-    "Mortar Bait": ["Mortar", "Miner", "Goblin Gang", "Skeleton Barrel", "Spear Goblins", "Bats", "Arrows", "The Log"],
-    "Giant Double Prince": ["Giant", "Prince", "Dark Prince", "Electro Wizard", "Mega Minion", "Ice Spirit", "Zap", "Fireball"],
-    "Mega Knight Miner": ["Mega Knight", "Miner", "Wall Breakers", "Bats", "Firecracker", "Spear Goblins", "Zap", "Fireball"],
-    "Giant Sparky": ["Giant", "Sparky", "Mini P.E.K.K.A", "Electro Wizard", "Mega Minion", "Goblin Gang", "Zap", "Rocket"],
-    "Three Musketeers": ["Three Musketeers", "Battle Ram", "Elixir Collector", "Ice Golem", "Bandit", "Royal Ghost", "Zap", "Fireball"],
-    "Goblin Giant Sparky": ["Goblin Giant", "Sparky", "Dark Prince", "Mini P.E.K.K.A", "Electro Wizard", "Knight", "Bats", "Rage"],
+    "Royal Giant Fisherman": ["Royal Giant", "Fisherman", "Hunter", "Heal Spirit", "Skeleton Dragons", "Skeletons", "Fireball", "The Log"],
+    "Splashyard": ["Graveyard", "Poison", "Baby Dragon", "Bowler", "Tornado", "Knight", "Electro Wizard", "Skeletons"],
+    "Mortar Bait": ["Mortar", "Miner", "Goblin Gang", "Spear Goblins", "Rascals", "Minion Horde", "Fireball", "The Log"],
+    "Giant Double Prince": ["Giant", "Prince", "Dark Prince", "Bats", "Spear Goblins", "Goblin Gang", "Zap", "Poison"],
+    "Mega Knight Miner": ["Mega Knight", "Miner", "Inferno Dragon", "Goblin Gang", "Spear Goblins", "Skeleton Barrel", "Bats", "Giant Snowball"],
+    "Giant Sparky": ["Giant", "Sparky", "Wizard", "Bats", "Spear Goblins", "Skeleton Army", "Zap", "Poison"],
+    "Three Musketeers": ["Three Musketeers", "Elixir Collector", "Battle Ram", "Ice Golem", "Miner", "Minion Horde", "Goblin Gang", "The Log"],
+    "Goblin Giant Sparky": ["Goblin Giant", "Sparky", "Dark Prince", "Electro Wizard", "Mega Minion", "Goblin Cage", "Giant Snowball", "Lightning"],
     "Lumberloon Freeze": ["Balloon", "Lumberjack", "Freeze", "Bowler", "Baby Dragon", "Tornado", "Inferno Dragon", "Barbarian Barrel"],
-    "Electro Giant": ["Electro Giant", "Bowler", "Baby Dragon", "Guards", "Goblin Hut", "Lightning", "Tornado", "Barbarian Barrel"],
-    "Royal Hogs Recruits": ["Royal Hogs", "Royal Recruits", "Flying Machine", "Zappies", "Goblin Cage", "Electro Spirit", "Arrows", "Barbarian Barrel"],
+    "Electro Giant": ["Electro Giant", "Goblin Drill", "Dark Prince", "Bomber", "Mother Witch", "Inferno Dragon", "Lightning", "Tornado"],
+    "Royal Hogs Recruits": ["Royal Hogs", "Royal Recruits", "Flying Machine", "Zappies", "Goblin Cage", "Mother Witch", "Barbarian Barrel", "Fireball"],
     "Elixir Golem": ["Elixir Golem", "Battle Healer", "Night Witch", "Electro Dragon", "Barbarians", "Arrows", "Heal Spirit", "Rage"],
-    "Hog EQ": ["Hog Rider", "Earthquake", "Valkyrie", "Firecracker", "Skeletons", "Ice Spirit", "The Log", "Tesla"],
+    "Hog EQ": ["Hog Rider", "Earthquake", "Valkyrie", "Archers", "Skeletons", "Inferno Tower", "Barbarian Barrel", "Giant Snowball"],
 }
 
 # How often the first deck beats the second between players of equal skill, from community matchup

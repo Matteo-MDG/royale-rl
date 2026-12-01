@@ -79,6 +79,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "deck-classics": "Decks moved to the game's official Classic Decks lists: Golem Beatdown plays Zap (was Barbarian Barrel), LavaLoon Barbarians and Zap (were Guards and Arrows), Royal Giant Fisherman Heal Spirit and Skeleton Dragons (were Royal Ghost and Electro Spirit); WB Miner Poison takes the Knight version (Knight, Spear Goblins, Royal Delivery for Bomber, Electro Spirit, The Log)",
     "deck-variants": "Deck lists checked against played versions: Miner Poison Control -> WB Miner Poison (Wall Breakers, Bomb Tower, Bomber, Electro Spirit for Valkyrie, Inferno Tower, Skeletons, Ice Spirit); Royal Giant Fisherman plays Royal Ghost for Mother Witch",
     "tile-pos": "Tiles get their own position features: the AI can learn where on the board to play",
     "stage-4": "Stage 4: 8 decks against the bot (4 new: LavaLoon, Miner Poison Control, PEKKA Bridge Spam, Royal Giant Fisherman); stage 3 moved on from by hand at ~58-62% vs its stage 2 self",
@@ -1521,7 +1522,9 @@ def main(argv=None):
     four = "Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0"
     # stage 4: 4 more archetypes, learnt against the bot first as stage 2 did (user 2026-11-30: stage 3's
     # self-play had levelled off at ~58-62% against its stage 2 self, moved on by hand)
-    # (2026-11-30, ~update 8700: Miner Poison Control swapped for the played WB Miner Poison, see rl/decks.py)
+    # (2026-11-30: Miner Poison Control swapped for WB Miner Poison at 8732; at the next start Golem Beatdown,
+    # LavaLoon and Royal Giant Fisherman took the game's Classic Decks lists and WB Miner Poison its Knight
+    # version - see rl/decks.py)
     eight = four + "|LavaLoon|WB Miner Poison|PEKKA Bridge Spam|Royal Giant Fisherman"
     if a.stages in ("with-1.5", "with-3", "with-4"):
         a.stages = ("0.5=random@0.2:0.95,1=heuristic:0.95,"
