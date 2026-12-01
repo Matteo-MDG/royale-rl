@@ -884,7 +884,9 @@ const METRICS = [
       "game's official Classic Decks lists and WB Miner Poison its Knight version, so earlier exams played slightly " +
       "different decks. Every one of the 64 pairings gets 6 battles (3 a side), so each deck has 48, as in " +
       "stage 3. The pass marks allow for the matchup as in stage 2 (a mirror 85%, each pairing its odds as the AI " +
-      "plays the decks against itself, plus one skill edge; each deck its own mark less 8 points)."},
+      "plays the decks against itself, plus one skill edge; each deck its own mark less 8 points). From update " +
+      "~9400 a deck may have reached its mark in any of the last 3 exams (8 decks rarely all have their good exam " +
+      "at once); the newest exam must still reach the overall mark."},
     {key: "exam3", exam: "frozen", vs: "stage2", decks: "archetypes", starts: "3", label: "Exam vs its stage 2 self", fmt: v => pct(v), desc:
       "Stage 3's score: each saved AI plays the same 192 battles against itself as it was when it passed stage 2 " +
       "(snapshot 7050, frozen: it never learns), each side with one of the 4 archetypes. Every pairing gets the " +

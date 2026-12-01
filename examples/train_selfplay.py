@@ -89,6 +89,7 @@ CHANGES = {
     "save-wakes": "Save-ups are cut short only by threats to its towers (an enemy within tower range, tower damage)",
     "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
     "save-tiers": "Save-up tiers: win conditions (Golem, X-Bow) tower-range only; big spells (Rocket, Lightning) not for units dying; Inferno Tower and the rest as before",
+    "pass-last-3": "Stage pass: each deck needs its mark in one of the last 3 exams (was: all in the same exam); the newest exam still needs the overall mark",
     "deck-focus": "Training battles weighted toward the decks furthest below 80% on recent exams (exams stay even)",
     "spell-aim": "Spell-aim floor: at least half of each spell's chance on tiles where it reaches an enemy unit or tower",
     "spell-aim-targets": "Spell-aim targets: enemy troops and buildings, and a tower only when low (1,000 HP or less)",
@@ -232,6 +233,14 @@ def deck_scores(by_matchup) -> dict:
     for k, v in (by_matchup or {}).items():
         out.setdefault(k.split(" vs ")[0], []).append(v)
     return {d: sum(v) / len(v) for d, v in out.items()}
+
+
+def decks_met(history: list, lines: dict) -> bool:
+    """Whether each deck reached its line ({deck: least score}) in at least one of `history`'s
+    exams ({deck: score} each): the per-deck part of a stage pass over the last --deck-pass-exams
+    exams, so several decks needn't all have their good exam at once (each has ~48 battles of an
+    exam: a swing of about 6 points)."""
+    return all(any(h.get(d, 0.0) >= t for h in history) for d, t in lines.items())
 
 
 def add_end(to: dict, e: dict) -> None:
@@ -1359,6 +1368,12 @@ def main(argv=None):
     ap.add_argument("--deck-margin", type=float, default=0.08,
                     help="with --matchup-mirror: how far under its own mark a deck may score in a passing exam "
                          "(its ~50 battles of the 200 swing by about that much)")
+    ap.add_argument("--deck-pass-exams", type=int, default=3,
+                    help="a stage passes when the newest exam reaches the overall mark and each deck reached its own "
+                         "mark in at least one of this stage's last N exams, that one included (1: all in the same "
+                         "exam, as until update ~9400). With 8 decks an AI truly at every goal had all eight above "
+                         "their marks in one exam about half the time (simulated 2026-12-01: passes 38%% -> 53%% of "
+                         "exams at goal, 2%% -> 3%% four points under; user OK)")
     ap.add_argument("--stage-opponents", default="3=stage:0.2,heuristic:0.2,self:0.5,snapshot:0.1",
                     help="league mixes for chosen stages, NAME=kind:weight,...;NAME=... (as --opponents, which the "
                          "other stages keep). Stage 3 (self-play): 20%% its stage 2 winner frozen ('stage'), 20%% the "
@@ -1739,10 +1754,27 @@ def main(argv=None):
         note(f"{why}; stage {nxt[0]} begins: against {opp_text(nxt[1])} until an exam reaches {nxt[2]:.0%}, "
              f"decks {nxt[3]}", stage=nxt[0], at_update=start)
 
+    def stage_exams(upto: int, opp: str, decks: str) -> dict:
+        """{snapshot number: {deck: score}} of this stage's exams so far (exam.jsonl: snapshots saved
+        in this stage, up to number `upto`, against its opponent on the lists trained with now)."""
+        from rl.decks import now_spec
+        f, out = run / "exam.jsonl", {}
+        for ln in f.read_text(encoding="utf-8").splitlines() if f.exists() else []:
+            try:
+                e = json.loads(ln)
+            except ValueError:
+                continue
+            m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
+            if (m and e.get("opponent") == opp and e.get("decks") in (decks, now_spec(decks)) and e.get("by_matchup")
+                    and cur["since"] <= int(m.group(1)) - 1 and int(m.group(1)) <= upto):
+                out[int(m.group(1))] = deck_scores(e["by_matchup"])
+        return out
+
     def check_stage(it):
         """Move on to the next stage once an exam of a snapshot from this stage passes: its
-        overall score reaches the stage's mark and, with several decks, each deck's reaches
-        --deck-pass (so a strong deck can't carry a weak one)."""
+        overall score reaches the stage's mark and, with several decks, each deck reached its own
+        mark (so a strong deck can't carry a weak one) in one of the stage's last
+        --deck-pass-exams exams up to that snapshot."""
         nonlocal mix
         while exam_results:
             res = exam_results.pop(0)
@@ -1762,10 +1794,12 @@ def main(argv=None):
                 if vb is None or vb < a.bot_guard:      # (still beating the bot: see --bot-guard)
                     continue
             weakest = deck_scores(res.get("by_matchup"))
+            hist = {**stage_exams(int(m.group(1)), opp, decks), int(m.group(1)): weakest}
+            recent = [hist[k] for k in sorted(hist)[-max(1, a.deck_pass_exams):]]
             if tg:
-                if any(weakest.get(d, 0.0) < t - a.deck_margin for d, t in tg[1].items()):
+                if not decks_met(recent, {d: t - a.deck_margin for d, t in tg[1].items()}):
                     continue
-            elif a.deck_pass and len(weakest) > 1 and min(weakest.values()) < a.deck_pass:
+            elif a.deck_pass and len(weakest) > 1 and not decks_met(recent, {d: a.deck_pass for d in weakest}):
                 continue
             if cur["stage"] + 1 < len(stages):
                 cur["stage"] += 1

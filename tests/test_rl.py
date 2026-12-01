@@ -89,6 +89,17 @@ class DeckEras(unittest.TestCase):
         self.assertNotIn("Miner Poison Control", ARCHETYPES)
 
 
+class StagePass(unittest.TestCase):
+    def test_each_deck_needs_its_mark_in_one_of_the_recent_exams(self):
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        lines = {"A": 0.7, "B": 0.5}
+        self.assertTrue(train_selfplay.decks_met([{"A": 0.75, "B": 0.4}, {"A": 0.6, "B": 0.5}], lines))   # each once
+        self.assertFalse(train_selfplay.decks_met([{"A": 0.75, "B": 0.4}, {"A": 0.8, "B": 0.49}], lines))  # B never
+        self.assertFalse(train_selfplay.decks_met([{"A": 0.75, "B": 0.4}], lines))      # (one exam: the old rule)
+        self.assertFalse(train_selfplay.decks_met([{"A": 0.9}], lines))                 # a deck without a score
+
+
 class Encoding(unittest.TestCase):
     def test_shapes(self):
         o = Encoder(CARDS).observe(FakeBattle(), 0)
