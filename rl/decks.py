@@ -22,7 +22,8 @@ DECKS_DIR = Path(__file__).resolve().parent.parent / "data" / "decks"
 # featured the archetype as one of its official Classic Decks (the Clash Royale wiki's Category:Classic
 # Decks), that list - Hog 2.6, Log Bait (Spell Bait v2), Golem Beatdown (v3), LavaLoon (v2), PEKKA Bridge
 # Spam (PEKKA MA Bridge Spam), Royal Giant Fisherman (Royal Giant Fisher), Splashyard (Splash Yard), Mortar
-# Bait (Mortar Swarms), Giant Double Prince, Mega Knight Miner (Mega Goblins), Giant Sparky (Spark the Fire),
+# Bait (Mortar Swarms), Giant Double Prince, Mega Knight Miner (Mega Goblins, with DeckShop's "Mega Knight
+# Miner Zap bait" Zap for Giant Snowball), Giant Sparky (Spark the Fire),
 # Three Musketeers, Goblin Giant Sparky (Spark the Goblin v2), Electro Giant (Electro Giant Drill), Royal
 # Hogs Recruits (Pigs on Parade v2), Hog EQ (Hog-Quake!). X-Bow 3.0 is the community list its name means
 # (the game's Ice Bow is another deck). With no classic version, played lists with evolutions and heroes as
@@ -40,7 +41,7 @@ ARCHETYPES = {
     "Splashyard": ["Graveyard", "Poison", "Baby Dragon", "Bowler", "Tornado", "Knight", "Electro Wizard", "Skeletons"],
     "Mortar Bait": ["Mortar", "Miner", "Goblin Gang", "Spear Goblins", "Rascals", "Minion Horde", "Fireball", "The Log"],
     "Giant Double Prince": ["Giant", "Prince", "Dark Prince", "Bats", "Spear Goblins", "Goblin Gang", "Zap", "Poison"],
-    "Mega Knight Miner": ["Mega Knight", "Miner", "Inferno Dragon", "Goblin Gang", "Spear Goblins", "Skeleton Barrel", "Bats", "Giant Snowball"],
+    "Mega Knight Miner": ["Mega Knight", "Miner", "Inferno Dragon", "Goblin Gang", "Spear Goblins", "Skeleton Barrel", "Bats", "Zap"],
     "Giant Sparky": ["Giant", "Sparky", "Wizard", "Bats", "Spear Goblins", "Skeleton Army", "Zap", "Poison"],
     "Three Musketeers": ["Three Musketeers", "Elixir Collector", "Battle Ram", "Ice Golem", "Miner", "Minion Horde", "Goblin Gang", "The Log"],
     "Goblin Giant Sparky": ["Goblin Giant", "Sparky", "Dark Prince", "Electro Wizard", "Mega Minion", "Goblin Cage", "Giant Snowball", "Lightning"],
@@ -50,6 +51,68 @@ ARCHETYPES = {
     "Elixir Golem": ["Elixir Golem", "Battle Healer", "Night Witch", "Electro Dragon", "Barbarians", "Arrows", "Heal Spirit", "Rage"],
     "Hog EQ": ["Hog Rider", "Earthquake", "Valkyrie", "Archers", "Skeletons", "Inferno Tower", "Barbarian Barrel", "Giant Snowball"],
 }
+
+# Earlier lists, so an exam can play a snapshot on the lists it trained with (era_spec): each
+# change as (the first update that trained on the new lists, {label: the list before it, by the
+# label it had then}, {old label: new label} renamed at it). Only stage 4's decks: the other
+# archetypes changed too on 30 November, but no stage had used them yet.
+DECK_CHANGES = [
+    (8732, {"Miner Poison Control": ["Miner", "Poison", "Valkyrie", "Inferno Tower", "Bats", "Skeletons", "Ice Spirit", "The Log"],
+            "Royal Giant Fisherman": ["Royal Giant", "Fisherman", "Hunter", "Electro Spirit", "Mother Witch", "Skeletons", "Fireball", "The Log"]},
+     {"Miner Poison Control": "WB Miner Poison"}),
+    (8808, {"WB Miner Poison": ["Miner", "Wall Breakers", "Poison", "Bomb Tower", "Bomber", "Bats", "Electro Spirit", "The Log"],
+            "Royal Giant Fisherman": ["Royal Giant", "Fisherman", "Hunter", "Royal Ghost", "Electro Spirit", "Skeletons", "Fireball", "The Log"],
+            "Golem Beatdown": ["Golem", "Night Witch", "Baby Dragon", "Mega Minion", "Lumberjack", "Tornado", "Lightning", "Barbarian Barrel"],
+            "LavaLoon": ["Lava Hound", "Balloon", "Mega Minion", "Minions", "Guards", "Tombstone", "Arrows", "Fireball"]},
+     {}),
+]
+
+
+def deck_era(update: int) -> int:
+    """The deck lists in use at `update`, named by the update they took effect (0: the first)."""
+    return max([0] + [u for u, _, _ in DECK_CHANGES if u <= update])
+
+
+def lists_at(era: int) -> dict:
+    """{label: cards} as they were in deck era `era` (deck_era)."""
+    out = dict(ARCHETYPES)
+    for u, before, renames in sorted(DECK_CHANGES, key=lambda c: -c[0]):
+        if era < u:
+            for new in renames.values():
+                out.pop(new, None)
+            out.update(before)
+    return out
+
+
+def era_spec(spec: str, update: int) -> str:
+    """A deck spec (mirror / archetypes / vs) as it was at `update`: labels renamed since then
+    given their old names, tagged with its deck era ("archetypes@8732:..."; DeckStage.parse plays
+    that era's lists). An exam's spec, recorded in exam.jsonl: a snapshot is examined on the lists
+    it was trained with. Other specs come back unchanged."""
+    kind, colon, rest = spec.partition(":")
+    kind = kind.split("@")[0]
+    if kind not in ("mirror", "archetypes", "vs"):
+        return spec
+    back = {}
+    for u, _, renames in sorted(DECK_CHANGES, key=lambda c: -c[0]):
+        if update < u:
+            for old, new in renames.items():
+                back[new] = old
+    names = "/".join("|".join(back.get(x.strip(), x.strip()) for x in side.split("|") if x.strip())
+                     for side in rest.split("/")) if rest else ""
+    return f"{kind}@{deck_era(update)}:{names}"
+
+
+def now_spec(spec: str) -> str:
+    """A deck spec tagged with the lists in use now (era_spec at the latest era)."""
+    return era_spec(spec, 1 << 40)
+
+
+def plain_spec(spec: str) -> str:
+    """A deck spec without its era tag ("archetypes@8732:A|B" -> "archetypes:A|B")."""
+    kind, colon, rest = spec.partition(":")
+    return kind.split("@")[0] + colon + rest
+
 
 # How often the first deck beats the second between players of equal skill, from community matchup
 # guides (2026-11-29: TrophyCoach on countering Hog cycle and X-Bow, GuildOrder's archetype chart,
@@ -198,6 +261,8 @@ class DeckStage:
     @classmethod
     def parse(cls, spec: str, data) -> "DeckStage":
         kind, _, rest = spec.partition(":")
+        kind, _, era = kind.partition("@")         # (an exam's era tag: that era's lists, see era_spec)
+        known = lists_at(int(era)) if era else ARCHETYPES
         if kind == "pool":
             return cls(spec)
         if kind not in ("mirror", "archetypes", "vs"):
@@ -205,10 +270,10 @@ class DeckStage:
 
         def entries(part):
             labels = [s.strip() for s in part.split("|") if s.strip()] or list(ARCHETYPES)
-            missing = [lb for lb in labels if lb not in ARCHETYPES]
+            missing = [lb for lb in labels if lb not in known]
             if missing:
-                raise DeckError(f"unknown archetypes {missing}; known: {sorted(ARCHETYPES)}")
-            return [DeckEntry(validate(data, to_internal(data, ARCHETYPES[lb])), "archetype", lb) for lb in labels]
+                raise DeckError(f"unknown archetypes {missing}; known: {sorted(known)}")
+            return [DeckEntry(validate(data, to_internal(data, known[lb])), "archetype", lb) for lb in labels]
 
         if kind == "vs":
             mine, slash, theirs = rest.partition("/")

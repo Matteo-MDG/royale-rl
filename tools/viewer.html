@@ -124,6 +124,8 @@
          background: var(--tip-bg); color: var(--tip-ink); border: 1px solid var(--tip-line); white-space: nowrap;
          box-shadow: 0 2px 8px rgba(0,0,0,.3); }
   #tip .where { font-size: 11px; opacity: .75; }
+  /* a line's note (a setting changed, a stage began): wrapped at a fixed width, however long */
+  #tip .mark { white-space: normal; width: max-content; max-width: 300px; line-height: 1.35; margin-top: 2px; }
   #tip .v { font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; }
 </style>
 </head>
@@ -1107,8 +1109,11 @@ const STAGE_TEXT = {
 // an exam result (or the exam in progress) belongs to graph m when its opponent and decks match
 // (a saved AI as the opponent, a .pt path: "frozen")
 const oppKind = o => /\.pt$/.test(o || "") ? "frozen" : (o || "heuristic").split("@")[0];
+// (an exam's deck spec may carry its deck era - "archetypes@8732:..." - the lists the snapshot trained
+// with, rl.decks.era_spec: the same exam either way here)
+const plainDecks = s => String(s || "mirror:Hog 2.6 Cycle").replace(/^(\w+)@\d+:/, "$1:");
 const examOf = (m, opponent, decks) => oppKind(opponent) === m.exam && (!m.vs || String(opponent || "").includes(m.vs)) &&
-  (m.exact ? (decks || "mirror:Hog 2.6 Cycle") === m.decks : (decks || "mirror:Hog 2.6 Cycle").startsWith(m.decks || ""));
+  (m.exact ? plainDecks(decks) === m.decks : plainDecks(decks).startsWith(m.decks || ""));
 const metricByKey = k => METRICS.flatMap(([, ms]) => ms).find(m => m.key === k);
 const sgn = (v, d) => (v > 0 ? "+" : "") + v.toFixed(d);
 
@@ -1194,12 +1199,12 @@ function sparkHover(cnv, e) {
   const near = (d.marks || []).filter(m => Math.abs(mx - lx(m.i)) <= 3)
     .sort((a, b) => (b.color === STAGE_LINE) - (a.color === STAGE_LINE));       // (a stage first)
   tip.innerHTML = `<div class="where">${esc(d.what + (where || "earlier"))}</div><div class="v">${esc(d.fmt(d.ys[k]))}</div>` +
-                  near.map(m => `<div class="where" style="color:${m.color};opacity:1">${esc(m.label)}</div>`).join("") +
+                  near.map(m => `<div class="where mark" style="color:${m.color};opacity:1">${esc(m.label)}</div>`).join("") +
                   (d.line ? `<div class="where">${esc(d.line)}</div>` : "");
   tip.classList.remove("text");
   tip.hidden = false;
-  tip.style.left = Math.min(window.innerWidth - tip.offsetWidth - 8, e.clientX + 12) + "px";
-  tip.style.top = (e.clientY - tip.offsetHeight - 8) + "px";
+  tip.style.left = Math.max(8, Math.min(window.innerWidth - tip.offsetWidth - 8, e.clientX + 12)) + "px";
+  tip.style.top = Math.max(8, e.clientY - tip.offsetHeight - 8) + "px";
 }
 // hovering a graph's (?): what it means, below the mark, kept inside the window
 function infoShow(el) {
@@ -1400,9 +1405,12 @@ const deckB = (r, deck) => r.deck_battles && r.deck_battles[deck];
 
 // how often it plays each card of the picked deck: per battle, its battles in the last 20 updates
 // added up (training logs deck_battles[deck].cards); with all decks, a note to pick one
-function renderCards(rows, deck, stageStarts, events) {
+function renderCards(rows, deck, stageStarts, events, deckCards) {
   rows_now = rows;
-  const cards = [...new Set(rows.filter(r => (deckB(r, deck) || {}).cards).flatMap(r => Object.keys(deckB(r, deck).cards)))];
+  // the deck's 8 cards now (the server reads rl/decks.py), so a card swapped out of its list gets no
+  // graph; for a deck it doesn't know, every card logged for it
+  const cards = deckCards && deckCards[deck] ? deckCards[deck]
+    : [...new Set(rows.filter(r => (deckB(r, deck) || {}).cards).flatMap(r => Object.keys(deckB(r, deck).cards)))];
   sectionNote("card", !deck ? "Pick a deck above to see how often it plays each of its cards."
                        : cards.length ? "How many times per battle it plays each card of the picked deck, each over the " +
                                         "last 20 updates' battles."
@@ -1696,7 +1704,16 @@ async function pollStats(cached) {
         // this opponent's exams, by snapshot (the exam scores the newest first, so the file isn't in order)
         const snapOf = e => +((String(e.player).match(/snap_0*(\d+)/) || [])[1] || 0);
         const mine = d.exam.filter(e => typeof e.score === "number" && examOf(m, e.opponent, e.decks));
-        const ex = [...mine].sort((a, b) => snapOf(a) - snapOf(b));
+        // one point per snapshot: its exam on the lists it trained with (the tag in its deck spec is
+        // that snapshot's deck era: deck_eras, rl.decks.DECK_CHANGES), else the one run last
+        const eraOf = u => Math.max(0, ...(d.deck_eras || []).filter(x => x <= u));
+        const tagOf = e => +((String(e.decks || "").match(/^\w+@(\d+):/) || [])[1] ?? -1);
+        const bySnap = new Map();
+        for (const e of mine) {
+          const k = snapOf(e), had = bySnap.get(k);
+          if (!had || tagOf(had) !== eraOf(k - 1) || tagOf(e) === eraOf(k - 1)) bySnap.set(k, e);
+        }
+        const ex = [...bySnap.values()].sort((a, b) => snapOf(a) - snapOf(b));
         // the newest snapshot's exam (not the last one run: with nothing new to score the exam
         // fills in older snapshots, which would otherwise show an old score here)
         const e = ex[ex.length - 1];
@@ -1887,7 +1904,7 @@ async function pollStats(cached) {
       const any = [...box.querySelectorAll(".metric")].some(e => !e.hidden);
       box.hidden = !any; $("grph_" + gi).hidden = !any;
     });
-    renderCards(rows, pick, d.stage_starts, d.events);
+    renderCards(rows, pick, d.stage_starts, d.events, d.deck_cards);
     renderSpells(rows, pick, d.stage_starts, d.events);
     renderEnds(rows, pick, d.stage_starts, d.events);
     renderMatchups(d, rows, pick, d.stage_starts, d.events);

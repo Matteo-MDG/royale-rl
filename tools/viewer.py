@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from rl.agents import HeuristicAgent, RandomAgent  # noqa: E402
-from rl.decks import ARCHETYPES, DeckEntry, to_internal, validate  # noqa: E402
+from rl.decks import ARCHETYPES, DECK_CHANGES, DeckEntry, to_internal, validate  # noqa: E402
 from rl.env import TICK_MS, TwoPlayerEnv, Vocab  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.replay import PlayLog, display_names, frame_of, result_of  # noqa: E402
@@ -44,6 +44,9 @@ from rl.replay import PlayLog, display_names, frame_of, result_of  # noqa: E402
 PAGE = Path(__file__).resolve().parent / "viewer.html"
 NAMES = display_names(CardTable())
 CARD_KEYS = CardTable().playable_cards()
+# each archetype's cards as the battles name them (internal names, in the deck's order), so the page's
+# Cards played lists a deck's current 8 and not a card it had before its list changed (read at start)
+DECK_CARDS = {label: validate(CardTable(), to_internal(CardTable(), names)) for label, names in ARCHETYPES.items()}
 SPELL_KEYS = [k for k in CARD_KEYS if CardTable().kind(k) == "spell"]
 _FX = json.loads((Path(__file__).resolve().parent / "effect_radius.json").read_text(encoding="utf-8"))
 RADIUS, ROLL, LIFE, BUFF_SPEED = _FX["radius"], _FX.get("roll", {}), _FX.get("life", {}), _FX.get("buff_speed", {})
@@ -492,7 +495,8 @@ class RunStats:
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
             return {"run": self.folder.name, "rows": self.rows, "older": self._older(), "totals": self.totals, "exam": exam,
-                    "stage_starts": self.stage_starts, "events": self._events(),
+                    "stage_starts": self.stage_starts, "events": self._events(), "deck_cards": DECK_CARDS,
+                    "deck_eras": [u for u, _, _ in DECK_CHANGES],
                     "exam_now": self._exam_now(), "problems": self.problems, "notes": self.notes,
                     "pair_marks": self._pair_marks(),
                     "started": started, "updated": updated, "now": time.time()}

@@ -79,6 +79,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "self-odds-since-change": "Matchup marks: a pairing's battles against itself count only from the last change to either deck's list (Golem, LavaLoon, Royal Giant and WB Miner pairings from 8808)",
     "deck-classics": "Decks moved to the game's official Classic Decks lists: Golem Beatdown plays Zap (was Barbarian Barrel), LavaLoon Barbarians and Zap (were Guards and Arrows), Royal Giant Fisherman Heal Spirit and Skeleton Dragons (were Royal Ghost and Electro Spirit); WB Miner Poison takes the Knight version (Knight, Spear Goblins, Royal Delivery for Bomber, Electro Spirit, The Log)",
     "deck-variants": "Deck lists checked against played versions: Miner Poison Control -> WB Miner Poison (Wall Breakers, Bomb Tower, Bomber, Electro Spirit for Valkyrie, Inferno Tower, Skeletons, Ice Spirit); Royal Giant Fisherman plays Royal Ghost for Mother Witch",
     "tile-pos": "Tiles get their own position features: the AI can learn where on the board to play",
@@ -875,7 +876,9 @@ PLACES = {
     "barrel_tower": ("GoblinBarrel", "tower"),    # within 1.5 tiles of an enemy princess tower's centre, 2 of the king's
     "xbow_in_range": ("Xbow", "xbow"),        # within its 11.5-tile range plus the tower's radius
     # stage 4's new decks (2026-11-30)
-    "lava_back": ("LavaHound", "back"),
+    "lava_corner": ("LavaHound", "corner"),   # a back corner: the 5 back rows behind a Princess Tower (it
+                                              # flies slowly, so it goes in the corner, not behind the king)
+    "lava_bridge": ("LavaHound", "bridge"),
     "loon_bridge": ("Balloon", "bridge"),
     "miner_tower": ("Miner", "near"),         # within a tile of an enemy tower's edge (it can't dig onto one)
     "wb_bridge": ("Wallbreakers", "bridge"),
@@ -958,6 +961,8 @@ def place_tiles(kind: str, device):
     rows_cols = [divmod(c, W) for c in range(CELLS)]
     if kind == "back":
         return torch.tensor([r < 5 for r, _ in rows_cols], device=device)
+    if kind == "corner":                        # the back rows on the outer side of each Princess Tower
+        return torch.tensor([r < 5 and (c <= 4 or c >= 13) for r, c in rows_cols], device=device)
     if kind == "bridge":
         return torch.tensor([12 <= r <= 14 for r, _ in rows_cols], device=device)
     if kind == "pull":
@@ -1745,7 +1750,10 @@ def main(argv=None):
             if tg:
                 need = tg[2]                          # (the matchup marks: see --matchup-mirror)
             m = re.search(r"snap_0*(\d+)", str(res["player"]))
-            if (res["opponent"] != opp or res.get("decks", decks) != decks or not m
+            # (only an exam on the lists trained with now: one of an older snapshot, on the lists
+            # of its time - rl.decks.era_spec - doesn't pass the stage: now_spec is the lists now)
+            from rl.decks import now_spec
+            if (res["opponent"] != opp or res.get("decks", decks) not in (decks, now_spec(decks)) or not m
                     or int(m.group(1)) - 1 < cur["since"] or res["score"] < need):
                 continue
             if frozen_now() and a.bot_guard:
@@ -1867,6 +1875,14 @@ def main(argv=None):
                     pass
         if roll_note[0]:
             self_from = max(self_from, start)
+        # a pairing counts its battles only from the last change to either deck's list (rl.decks.
+        # DECK_CHANGES: the battles before were played with other cards; user 2026-12-01)
+        from rl.decks import DECK_CHANGES
+        changed_at: dict = {}
+        for u, before, renames in DECK_CHANGES:
+            for lb in list(before) + list(renames.values()):
+                lb = renames.get(lb, lb)
+                changed_at[lb] = max(changed_at.get(lb, 0), u)
         for ln in lines:
             if '"pair_self"' not in ln:
                 continue
@@ -1875,7 +1891,8 @@ def main(argv=None):
             except ValueError:
                 continue
             if r.get("it", -1) >= self_from and r.get("stage") in carry:
-                add_self(r["pair_self"])
+                add_self({k: v for k, v in r["pair_self"].items()
+                          if r["it"] >= max(changed_at.get(x, 0) for x in k.split(" vs "))})
     draws_cache: dict = {}
     targets_state = {"key": None, "val": None}
 
@@ -1898,6 +1915,8 @@ def main(argv=None):
                                                              draws_cache[(spec, even)]))
         return targets_state["val"]
 
+    from rl.decks import now_spec
+
     def weights_now():
         """How often each of the current stage's decks is drawn in training battles (--deck-focus):
         from its recent exams, the further below --deck-pass a deck is, the more it plays. None
@@ -1907,7 +1926,7 @@ def main(argv=None):
             return None
         f = run / "exam.jsonl"
         size = f.stat().st_size if f.exists() else 0
-        if size == weights_cache["size"] and spec == weights_cache["spec"]:
+        if size == weights_cache["size"] and now_spec(spec) == weights_cache["spec"]:
             return weights_cache["w"]
         rows = []
         for ln in f.read_text(encoding="utf-8").splitlines() if size else []:
@@ -1916,14 +1935,15 @@ def main(argv=None):
             except ValueError:
                 continue
             m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
-            if m and e.get("decks") == spec and e.get("by_matchup") and int(m.group(1)) - 1 >= cur["since"]:
+            if (m and e.get("decks") in (spec, now_spec(spec)) and e.get("by_matchup")
+                    and int(m.group(1)) - 1 >= cur["since"]):
                 rows.append((int(m.group(1)), e["by_matchup"]))
         rows.sort()
         labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
         tg = targets_now()
         w = deck_weights([deck_scores(b) for _, b in rows[-a.deck_exams:]], labels,
                          a.deck_share_mark or (tg[1] if tg else stages[cur["stage"]][2]), a.deck_min_share, a.deck_focus)
-        weights_cache.update(size=size, spec=spec, w=w)
+        weights_cache.update(size=size, spec=now_spec(spec), w=w)
         return w
 
     # the last --pair-window updates' battles against the stage's bot, by pairing ("mine vs

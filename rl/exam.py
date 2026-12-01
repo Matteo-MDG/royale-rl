@@ -180,6 +180,20 @@ def scored(run_dir, opponent: str | None = None, decks: str | None = None) -> se
     return out
 
 
+def scored_specs(run_dir, opponent: str) -> dict:
+    """{snapshot file name: the deck specs it was examined with against `opponent`} (exam.jsonl)."""
+    import json
+    from pathlib import Path
+    log = Path(run_dir) / "exam.jsonl"
+    out: dict = {}
+    for ln in (log.read_text(encoding="utf-8").splitlines() if log.exists() else []):
+        if ln.strip():
+            e = json.loads(ln)
+            if e.get("opponent", "heuristic") == opponent:
+                out.setdefault(Path(e["player"]).name, set()).add(e.get("decks", "mirror:Hog 2.6 Cycle"))
+    return out
+
+
 def record(res: dict, run_dir):
     """Append an exam result to the run's exam.jsonl (what the viewer and tools/exam.py read)."""
     import json
@@ -196,9 +210,12 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
     opponent / decks: a player spec / deck spec, or a function giving it (read before each exam:
     the curriculum moves on). since: a function giving the first update whose snapshots count
     (older ones are skipped: the snapshots of an earlier stage). balanced: a bool or a function
-    giving it (see the top)."""
+    giving it (see the top). Each snapshot is examined on the deck lists it trained with
+    (rl.decks.era_spec: the spec as it was at its update, tagged with that deck era), so a change
+    to the lists doesn't send the older snapshots back for another exam."""
     import re
     from pathlib import Path
+    from .decks import era_spec
     run = Path(run_dir)
     deck_spec = decks
     while not stop.is_set():
@@ -206,17 +223,18 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
         decks = deck_spec() if callable(deck_spec) else deck_spec
         first = since() if since else 0
         even = balanced() if callable(balanced) else balanced
-        done = scored(run, opp, decks)
+        done = scored_specs(run, opp)
 
         def update_of(p):
             m = re.search(r"snap_0*(\d+)", p.name)
             return int(m.group(1)) - 1 if m else -1         # snap_N is saved after update N-1
 
+        spec_of = lambda s: era_spec(decks, update_of(s))   # noqa: E731 (its own era's lists)
         todo = [s for s in sorted(run.glob("snap_*.pt"), reverse=True)
-                if s.name not in done and update_of(s) >= first]
+                if spec_of(s) not in done.get(s.name, ()) and update_of(s) >= first]
         # half-done exams (from before a restart): a matching one goes first, the rest are stale
         pdir = run / "exam_partial"
-        keep = {s.stem + "_" + partial_key(str(s), opp, decks, games, even) + ".jsonl": s for s in todo}
+        keep = {s.stem + "_" + partial_key(str(s), opp, spec_of(s), games, even) + ".jsonl": s for s in todo}
         for f in (list(pdir.glob("*.jsonl")) if pdir.exists() else []):
             if f.name not in keep:
                 f.unlink(missing_ok=True)
@@ -227,12 +245,13 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
             _progress(run, {"waiting": True, "opponent": opp, "decks": decks})    # for the next snapshot
             stop.wait(30)
             continue
-        partial = pdir / (todo[0].stem + "_" + partial_key(str(todo[0]), opp, decks, games, even) + ".jsonl")
+        spec = spec_of(todo[0])
+        partial = pdir / (todo[0].stem + "_" + partial_key(str(todo[0]), opp, spec, games, even) + ".jsonl")
         clock = {"started": time.time()}
-        tell = lambda n: _progress(run, {"player": todo[0].name, "opponent": opp, "decks": decks, "games": games,  # noqa: E731
+        tell = lambda n: _progress(run, {"player": todo[0].name, "opponent": opp, "decks": spec, "games": games,  # noqa: E731
                                          "done": n, "started": clock["started"]})
         try:
-            res = exam(str(todo[0]), opp, decks, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=even,
+            res = exam(str(todo[0]), opp, spec, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=even,
                        partial=partial, clock=clock)
         except ExamStopped:
             _progress(run, None)

@@ -67,6 +67,28 @@ class FakeBattle:
         return self.players[team].cost[slot] <= self.players[team].elixir
 
 
+class DeckEras(unittest.TestCase):
+    def test_exam_spec_follows_the_snapshot_era(self):
+        """A snapshot is examined on the lists it trained with: the spec as at its update, tagged."""
+        from rl.cards import CardTable
+        from rl.decks import ARCHETYPES, DECK_CHANGES, DeckStage, era_spec, now_spec, plain_spec
+        spec = "archetypes:Golem Beatdown|WB Miner Poison"
+        first = min(u for u, _, _ in DECK_CHANGES)
+        old = era_spec(spec, first - 1)
+        self.assertTrue(old.startswith("archetypes@0:"))
+        self.assertIn("Miner Poison Control", old)                 # (renamed at 8732: its old name)
+        self.assertEqual(plain_spec(now_spec(spec)), spec)
+        self.assertEqual(era_spec("pool", 5), "pool")
+        cards = CardTable()
+        then = {d.label: d.cards for d in DeckStage.parse(old, cards).decks}
+        now = {d.label: d.cards for d in DeckStage.parse(now_spec(spec), cards).decks}
+        self.assertIn("BarbLog", then["Golem Beatdown"])            # (Barbarian Barrel before 8808)
+        self.assertIn("Zap", now["Golem Beatdown"])
+        self.assertIn("InfernoTower", then["Miner Poison Control"])
+        self.assertEqual(sorted(now), sorted(["Golem Beatdown", "WB Miner Poison"]))
+        self.assertNotIn("Miner Poison Control", ARCHETYPES)
+
+
 class Encoding(unittest.TestCase):
     def test_shapes(self):
         o = Encoder(CARDS).observe(FakeBattle(), 0)
