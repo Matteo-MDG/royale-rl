@@ -98,6 +98,7 @@
   .deckpick[hidden] { display: none; }
   .deckpick button { padding: 2px 9px; font-size: 12px; border-radius: 999px; color: var(--muted); }
   .deckpick button[aria-pressed="true"] { color: var(--ink); background: var(--blue-soft); border-color: var(--blue); }
+  .deckpick .dshare { font-size: 11px; opacity: .8; margin-left: 2px; }
   /* while a deck is picked: "all decks" on a graph that isn't split by deck, "X-Bow deck" on one card's graph */
   .metric .name[data-tag]::after { content: attr(data-tag); display: block; white-space: nowrap; font-weight: 400; font-size: 11px; color: var(--muted); }
   .metric { display: grid; grid-template-columns: minmax(0, 1fr) auto 96px; gap: 2px 8px; align-items: center;
@@ -295,7 +296,9 @@ let RADIUS = {};                // effect / projectile name -> radius in tiles (
 let ROLL = {};                  // rolling shot (Log, Barbarian Barrel) -> [half width, half depth] of its hit box, in tiles
 let LIFE = {};                  // area effect -> how long it lasts, ms (the game's data)
 let BUFF_SPEED = {};            // buff -> its speed change in % (-100 stopped, <0 slowed, >0 raged)
-const digStart = new Map();     // underground unit id -> where its trail starts (its first underground position)
+// underground unit id -> its path so far: {from, to, pts: [[frame, x, y]...]} over the frames it digs
+// (the engine routes it by the bridge on its side first, so the trail bends)
+const digPath = new Map();
 const since = new Map();        // "kind:id" -> the frame a unit started deploying / an area appeared
 let digGame = null;
 let SIZE = {radius: {}, tiles: {}, deploy: {}};   // unit name -> collision radius / building footprint in tiles, deploy time ms
@@ -367,6 +370,38 @@ function drawLabel(text, X, Y, size = 0.42, italic = false) {
 }
 
 const UNDERGROUND = 6;          // a unit's state while it digs (Miner, Goblin Drill)
+// a digger's route between two recorded positions (frames are 4-10 ticks apart, a Miner digs ~0.65
+// tiles a tick). The engine digs along the forward axis first and then at 45 degrees, and crosses the
+// river through the middle of a bridge (x 4.3 or 13.7 tiles, y 16): measured tick by tick, this
+// rebuilds its path to within ~0.6 tiles (a straight line between the recorded positions: up to
+// ~1.8). -> the points after a, ending at c (engine units)
+function digLeg(a, c) {
+  const out = [], via = [];
+  if ((a[1] - 16000) * (c[1] - 16000) < 0) {
+    const xc = a[0] + (16000 - a[1]) / (c[1] - a[1]) * (c[0] - a[0]);
+    via.push([Math.abs(xc - 4300) < Math.abs(xc - 13700) ? 4300 : 13700, 16000]);
+  }
+  let p = a;
+  for (const q of [...via, c]) {
+    const dx = q[0] - p[0], dy = q[1] - p[1];
+    out.push(Math.abs(dy) >= Math.abs(dx) ? [p[0], q[1] - Math.sign(dy) * Math.abs(dx)]
+                                          : [q[0] - Math.sign(dx) * Math.abs(dy), p[1]], q);
+    p = q;
+  }
+  return out;
+}
+// the point a share k (0-1) of the way along a path of points (it digs at a steady speed)
+function alongPath(pts, k) {
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) total += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  let left = k * total;
+  for (let i = 1; i < pts.length; i++) {
+    const L = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    if (left <= L && L > 0) { const t = left / L; return [pts[i - 1][0] + t * (pts[i][0] - pts[i - 1][0]), pts[i - 1][1] + t * (pts[i][1] - pts[i - 1][1])]; }
+    left -= L;
+  }
+  return pts[pts.length - 1];
+}
 function draw(F, N, frac, Pv, fi = 0) {
   board();
   if (!F) return;
@@ -382,7 +417,7 @@ function draw(F, N, frac, Pv, fi = 0) {
   };
   const byId = new Map(F.units.map(u => [u[0], u]));
   const {blue, red, ink} = colors;
-  if (digGame !== P.game) { digStart.clear(); since.clear(); digGame = P.game; }
+  if (digGame !== P.game) { digPath.clear(); since.clear(); digGame = P.game; }
   if ($("targets").checked) {
     ctx.globalAlpha = 0.55;
     for (const u of F.units) {
@@ -419,22 +454,43 @@ function draw(F, N, frac, Pv, fi = 0) {
   const order = [...F.units].sort((a, b) => (a[7] - b[7]) || (b[4] - a[4]));     // ground first, then air
   for (const u of order) {
     const [id, team, name, , , hp, mhp, air, bld, tower, state] = u;
-    const [x, y] = pos(u);
-    const col = team ? red : blue, X = px(x), Y = py(y);
+    let [x, y] = pos(u);
+    const col = team ? red : blue;
+    // a digger moves along its route to its next recorded position, not straight there
+    const nx = state === UNDERGROUND && nextPos.get(id);
+    let leg = null;
+    if (nx) { leg = [[u[3], u[4]], ...digLeg([u[3], u[4]], [nx[3], nx[4]])]; [x, y] = alongPath(leg, frac); }
+    const X = px(x), Y = py(y);
     if (state === UNDERGROUND) {
       // a Miner / Goblin Drill digging: what a player sees is the dirt trail, not the unit
-      let st = digStart.get(id);
-      if (!st) {
+      // its recorded positions while it digs (found once, then extended as frames arrive), the
+      // trail drawn through those up to this frame and on to where it is now
+      const at = k => P.frames[k] && P.frames[k].units.find(v => v[0] === id && v[10] === UNDERGROUND);
+      let dp = digPath.get(id);
+      if (!dp || fi < dp.from || (fi > dp.to && dp.open)) {
         let j = fi;
-        const has = k => P.frames[k] && P.frames[k].units.some(v => v[0] === id && v[10] === UNDERGROUND);
-        while (j > 0 && fi - j < 600 && has(j - 1)) j--;
-        const v = P.frames[j].units.find(v => v[0] === id) || u;
-        st = [v[3], v[4]];
-        digStart.set(id, st);
+        while (j > 0 && fi - j < 600 && at(j - 1)) j--;
+        let k = j;
+        while (k + 1 < P.frames.length && k - j < 600 && at(k + 1)) k++;
+        const pts = [];
+        for (let f = j; f <= k; f++) { const v = at(f); if (v) pts.push([f, v[3], v[4]]); }
+        dp = {from: j, to: k, open: k + 1 >= P.frames.length, pts};
+        digPath.set(id, dp);
       }
-      ctx.strokeStyle = "rgba(122,78,40,.75)"; ctx.lineWidth = Math.max(4, 0.45 * S); ctx.lineCap = "round";
+      ctx.strokeStyle = "rgba(122,78,40,.75)"; ctx.lineWidth = Math.max(4, 0.45 * S); ctx.lineCap = "round"; ctx.lineJoin = "round";
       ctx.setLineDash([Math.max(3, 0.3 * S), Math.max(2, 0.18 * S)]);
-      ctx.beginPath(); ctx.moveTo(px(st[0]), py(st[1])); ctx.lineTo(X, Y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(px(dp.pts[0][1]), py(dp.pts[0][2]));
+      for (let i = 1; i < dp.pts.length && dp.pts[i][0] <= fi; i++)
+        for (const [x0, y0] of digLeg([dp.pts[i - 1][1], dp.pts[i - 1][2]], [dp.pts[i][1], dp.pts[i][2]])) ctx.lineTo(px(x0), py(y0));
+      if (leg) {                                  // the part of the current leg dug so far
+        let left = frac * leg.slice(1).reduce((t, q, i) => t + Math.hypot(q[0] - leg[i][0], q[1] - leg[i][1]), 0);
+        for (let i = 1; i < leg.length; i++) {
+          const L = Math.hypot(leg[i][0] - leg[i - 1][0], leg[i][1] - leg[i - 1][1]);
+          if (left < L) break;
+          ctx.lineTo(px(leg[i][0]), py(leg[i][1])); left -= L;
+        }
+      }
+      ctx.lineTo(X, Y); ctx.stroke(); ctx.lineJoin = "miter";
       ctx.setLineDash([]); ctx.lineCap = "butt";
       ctx.fillStyle = "#7a4e28"; ctx.strokeStyle = col; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.ellipse(X, Y, 0.45 * S, 0.3 * S, 0, 0, 7); ctx.fill(); ctx.stroke();
@@ -820,8 +876,9 @@ const METRICS = [
     {key: "exam4", exam: "heuristic", decks: "archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0|LavaLoon",
      starts: "4", label: "Exam vs heuristic, 8 decks", fmt: v => pct(v), desc:
       "Stage 4's score: each saved AI plays the same 384 battles against the rule-based bot, each side with one of 8 " +
-      "archetypes - stage 2's four plus LavaLoon, Miner Poison Control, PEKKA Bridge Spam and Royal Giant Fisherman, " +
-      "whose cards are new to it. Every one of the 64 pairings gets 6 battles (3 a side), so each deck has 48, as in " +
+      "archetypes - stage 2's four plus LavaLoon, WB Miner Poison, PEKKA Bridge Spam and Royal Giant Fisherman, " +
+      "whose cards are new to it (until ~8700 the Miner deck was Miner Poison Control, and Royal Giant Fisherman had " +
+      "Mother Witch for Royal Ghost: both moved to the versions played most). Every one of the 64 pairings gets 6 battles (3 a side), so each deck has 48, as in " +
       "stage 3. The pass marks allow for the matchup as in stage 2 (a mirror 85%, each pairing its odds as the AI " +
       "plays the decks against itself, plus one skill edge; each deck its own mark less 8 points)."},
     {key: "exam3", exam: "frozen", vs: "stage2", decks: "archetypes", starts: "3", label: "Exam vs its stage 2 self", fmt: v => pct(v), desc:
@@ -831,7 +888,7 @@ const METRICS = [
       "the matchup as in stage 2, sized so a mirror needs 70% (65% until update ~7470; each pairing its odds as the AI plays the decks " +
       "against itself, plus one skill edge); it passes at their average with each deck at its own mark less 8 " +
       "points, and only while it still beats the rule-based bot often enough (Bot check below)."},
-    {key: "vs_bot", optional: true, starts: "3", line: 0.75, label: "Bot check", avg: 1, fmt: v => pct(v), desc:
+    {key: "vs_bot", optional: true, starts: "3", until: "3", line: 0.75, label: "Bot check", avg: 1, fmt: v => pct(v), desc:
       "Stage 3: its wins in training battles against the rule-based bot (a fifth of the battles), the last 100 " +
       "updates, each of the 16 pairings counted equally as an exam scores them. A stage 3 exam passes only while " +
       "this is at least 75%, so learning to beat itself doesn't cost what it learnt against the bot. Pick a deck " +
@@ -948,6 +1005,27 @@ const METRICS = [
       "Princess Tower's centre, 2 of the King Tower's). About 5% at random (30 of the 576 tiles). It rose to ~30% by " +
       "update ~6200 on its own, fell to ~5% when the spell-aim floor came back at 6230 (healthy towers counted as " +
       "misses then). A temporary push held it at 30% or more from update ~6479; it reached 45-59% within ~40 updates and the push was switched off at ~6530."},
+    {key: "lava_back", optional: true, only: "LavaLoon", label: "Lava Hounds placed at the back", avg: 20, fmt: v => pct(v), desc:
+      "When it could play a Lava Hound at the back (the 5 rows behind and beside its King Tower), how much of that " +
+      "choice went there: like a Golem, it flies slowly while the Balloon and the air troops gather behind it. Only " +
+      "measured: about 26% at random."},
+    {key: "loon_bridge", optional: true, only: "LavaLoon", label: "Balloons placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+      "When it could play a Balloon, how much of that choice went to the 3 rows before the river, where it reaches a " +
+      "tower soonest (alone, or just behind a Lava Hound). Only measured: about 22% at random."},
+    {key: "miner_tower", optional: true, only: "WB Miner", label: "Miners sent beside a tower", avg: 20, fmt: v => pct(v), desc:
+      "When it could play a Miner beside an enemy tower that still stands (within a tile of its edge: it can't dig " +
+      "onto the tower itself), how much of that choice went there - chip damage, or tanking for Wall Breakers. Only " +
+      "measured: about 9% at random (it can go almost anywhere). A Miner sent to defend or to clear a building is " +
+      "not counted here."},
+    {key: "wb_bridge", optional: true, only: "WB Miner", label: "Wall Breakers placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+      "When it could play Wall Breakers, how much of that choice went to the 3 rows before the river, where they " +
+      "run straight at a tower. Only measured: about 22% at random."},
+    {key: "ram_bridge", optional: true, only: "PEKKA", label: "Battle Rams placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+      "When it could play a Battle Ram, how much of that choice went to the 3 rows before the river: the usual " +
+      "bridge-spam punish. Only measured: about 22% at random."},
+    {key: "rg_bridge", optional: true, only: "Royal Giant", label: "Royal Giants placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+      "When it could play a Royal Giant, how much of that choice went to the 3 rows before the river, from where " +
+      "its range reaches a Princess Tower quickly. Only measured: about 22% at random."},
   ], "Where it places each deck's win condition. Each graph is for one deck: pick a deck above to see only its " +
      "graph. With all decks, every deck's are shown."],
   ["Buildings", [
@@ -967,8 +1045,18 @@ const METRICS = [
       "playing one went to the pulling spot. About 10% at random."},
     {key: "inferno_answer", optional: true, only: "Log Bait", label: "Inferno Towers played as an answer", avg: 20, fmt: v => pct(v), desc:
       "Of the Inferno Towers it played, how many with an enemy troop or building on its half. Only measured."},
+    {key: "tombstone_pull", optional: true, only: "LavaLoon", label: "Tombstones placed to pull", avg: 20, fmt: v => pct(v), desc:
+      "The same for LavaLoon's Tombstone: how much of its chance of playing one went to the pulling spot, where it " +
+      "and its skeletons draw a ground push off its lane. About 10% at random."},
+    {key: "tombstone_answer", optional: true, only: "LavaLoon", label: "Tombstones played as an answer", avg: 20, fmt: v => pct(v), desc:
+      "Of the Tombstones it played, how many with an enemy troop or building on its half. Only measured."},
+    {key: "bombtower_pull", optional: true, only: "WB Miner", label: "Bomb Towers placed to pull", avg: 20, fmt: v => pct(v), desc:
+      "The same for WB Miner Poison's Bomb Tower: how much of its chance of playing one went to the pulling spot. " +
+      "About 10% at random."},
+    {key: "bombtower_answer", optional: true, only: "WB Miner", label: "Bomb Towers played as an answer", avg: 20, fmt: v => pct(v), desc:
+      "Of the Bomb Towers it played, how many with an enemy troop or building on its half. Only measured."},
   ], "Where and when it plays its defensive buildings. Each graph is for one deck: pick a deck above to see " +
-     "only its graphs (Golem Beatdown has no building). With all decks, every deck's are shown."],
+     "only its graphs (Golem Beatdown, PEKKA Bridge Spam and Royal Giant Fisherman have none). With all decks, every deck's are shown."],
   ["Speed", [
     {key: "bph", label: "Battles per hour", avg: 20, fmt: v => Math.round(v).toLocaleString(), desc:
       "Finished battles per hour over all battles running at once (28 at a time, each taking about half a minute)."},
@@ -1010,7 +1098,7 @@ const STAGE_TEXT = {
   "3": "self-play: the same 4 archetypes, its battles 50% against itself, 20% against its stage 2 winner " +
        "(snapshot 7050, frozen), 20% the rule-based bot, 10% its recent snapshots; done once a snapshot beats the " +
        "frozen stage 2 winner by the matchup marks (a mirror 70%) while still beating the bot 75%",
-  "4": "8 archetypes against the rule-based bot: stage 2's four plus LavaLoon, Miner Poison Control, PEKKA Bridge " +
+  "4": "8 archetypes against the rule-based bot: stage 2's four plus LavaLoon, WB Miner Poison, PEKKA Bridge " +
        "Spam and Royal Giant Fisherman (stage 3 moved on from by hand at ~58-62% against its stage 2 self); done once " +
        "a snapshot's exam reaches the matchup marks (a mirror 85%)",
 };
@@ -1149,7 +1237,7 @@ function buildTrain() {
   if (bi > li && li >= 0) order.splice(li, 0, order.splice(bi, 1)[0]);
   for (const [gi, [group, ms, gdesc]] of order) {
     if (group === "Battles")                      // (Matchups right after Progress)
-      html += dyn("Matchups", "pair", `<span class="h3sub" id="pairShare"></span>`);
+      html += dyn("Matchups", "pair");
     if (group === "Speed")
       html += dyn("Spells", "spell") + dyn("How battles end", "end");
     html += `<h3 id="grph_${gi}">${group}` + (gdesc ? `<span class="info" tabindex="0" aria-label="What this section shows" ` +
@@ -1185,6 +1273,12 @@ let deckSel = (() => { try { return localStorage.getItem("deckSel") || ""; } cat
 function deckPicker(decks, shares, pairs) {
   const box = $("deckPick"), sel = decks.includes(deckSel) ? deckSel : "";
   box.hidden = decks.length < 2;
+  // each deck's share of the training battles now, on its button: its pairings added up once
+  // pairing shares run (pair_weights), until then the deck shares (deck_weights)
+  if (pairs) {
+    shares = {};
+    for (const [p, v] of Object.entries(pairs)) shares[p.split(" vs ")[0]] = (shares[p.split(" vs ")[0]] || 0) + v;
+  }
   const key = decks.join("|") + JSON.stringify(shares || {}) + JSON.stringify(pairs || {});
   // with pairing shares (training's pair_weights): each of a deck's pairings, for its tooltip
   const pairsOf = k => !pairs ? "" : ". By opponent's deck: " + Object.entries(pairs)
@@ -1193,13 +1287,13 @@ function deckPicker(decks, shares, pairs) {
   if (box._key !== key) {
     box._key = key;
     // with --deck-focus, each deck's share of the training battles now (exams stay even)
-    const share = k => shares && shares[k] !== undefined ? ` · ${Math.round(shares[k] * 100)}%` : "";
+    const share = k => shares && shares[k] !== undefined ? ` <span class="dshare">${(shares[k] * 100).toFixed(1)}%</span>` : "";
     box.innerHTML = ["", ...decks].map(k => `<button type="button" data-deck="${esc(k)}" data-tip="${k
       ? "Every graph that can be split by deck, for " + esc(k) + " only" +
-        (share(k) ? `. It gets ${Math.round(shares[k] * 100)}% of the training battles now: the decks furthest below ` +
-                    "their mark on recent exams get more (exams stay even). The mark: in stage 2 each deck's own " +
-                    "(its matchups allowed for; see its exam graph), in stage 1.5 the stage's 90%" + pairsOf(k) : "")
-      : "All graphs for all decks together"}">${k ? esc(k) : "All decks"}</button>`).join("");    // (the shares: by the Matchups title)
+        (share(k) ? `. The number: its share of the training battles now (${(shares[k] * 100).toFixed(1)}%). ` +
+                    (pairs ? "The pairings furthest below their marks in recent battles get more (exams stay even)" + pairsOf(k)
+                           : "Even until every pairing has enough battles; then the pairings furthest below their marks get more (exams stay even).") : "")
+      : "All graphs for all decks together"}">${k ? esc(k) + share(k) : "All decks"}</button>`).join("");
     for (const b of box.querySelectorAll("button")) b.addEventListener("click", () => {
       deckSel = b.dataset.deck;
       try { localStorage.setItem("deckSel", deckSel); } catch (e) { /* not kept: fine */ }
@@ -1403,16 +1497,19 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
     for (const x of ds) for (const y of ds) shares[`${x} vs ${y}`] = last.deck_weights[x] / ds.length;
   }
   const byPair = !!(last && last.pair_weights);
-  const keys = Object.keys(marks).filter(k => !deck || k.startsWith(deck + " vs "));
+  // only the picked deck's pairings (with 8 decks all of them would be 64 graphs): with all decks, a
+  // note to pick one (each deck's share of the training battles is on its button)
+  const all = Object.keys(marks);
+  const keys = deck ? all.filter(k => k.startsWith(deck + " vs ")) : [];
   // the stage's opponent: the bot, or in stage 3 the frozen stage 2 winner (pair_stats are against it)
   const frozen = !!last && String(last.stage) === "3", foe = frozen ? "its frozen stage 2 self" : "the bot";
   const stageExam = last && metricByKey(STAGE_EXAM[last.stage]);
-  sectionNote("pair", !keys.length ? "Only in a stage where each side draws its own deck (stage 2)."
+  sectionNote("pair", !all.length ? "Only in a stage where each side draws its own deck (stage 2)."
+    : !keys.length ? `Pick a deck above to see its ${new Set(all.map(k => k.split(" vs ")[1])).size} pairings.`
     : `Each pairing: the AI's deck vs ${frozen ? foe + "'s" : "the bot's"}. The line: its wins in training battles against ${foe}, each point ` +
-      "the last 50 updates added up, the dashed line its mark. Under the name: the newest exam (about 12 battles a " +
-      "pairing, so rough) and its wins against itself (both sides the AI). By this title: the share of the training " +
-      "battles each pairing of the picked deck gets now (with all decks, each deck's pairings added up)." +
-      (byPair ? "" : " Shares by pairing start once every pairing has 30 battles; until then by the AI's deck."),
+      "the last 50 updates added up, the dashed line its mark. Under the name: the pairing's share of the training " +
+      "battles now. Each pairing's (?) has its newest exam score and its wins against itself." +
+      (byPair ? "" : " Shares by pairing start once every pairing has 30 battles; until then even across the opponent's decks."),
     !keys.length);
   const snapOf = e => +((String(e.player).match(/snap_0*(\d+)/) || [])[1] || 0);
   const ex = d.exam.filter(e => e.by_matchup && Object.keys(e.by_matchup).some(k => k in marks) &&
@@ -1424,35 +1521,25 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
   for (const r of rows.slice(-100)) for (const [k, [w, n]] of Object.entries(r.pair_self || {})) {
     const t = own[k] || (own[k] = [0, 0]); t[0] += w; t[1] += n;
   }
-  const short = s => s.replace(" Cycle", "").replace("Classic ", "").replace(" Beatdown", "").replace(" 3.0", "");
   const items = keys.map(k => {
     const [x, y] = k.split(" vs "), o = own[k];
-    const tag = [`exam ${e && e.by_matchup[k] !== undefined ? pct(e.by_matchup[k]) : "–"}`,
-                 `vs itself ${o && o[1] ? pct(o[0] / o[1]) + ` (${o[1]})` : "–"}`].join(" · ");
+    // under the name only its share of the training battles; the newest exam and its wins against
+    // itself are in its (?) (an exam has only ~6 battles a pairing with 8 decks: too rough to show)
+    const tag = shares && shares[k] !== undefined ? `share ${(shares[k] * 100).toFixed(1)}%` : "";
+    const exam = e && e.by_matchup[k] !== undefined ? pct(e.by_matchup[k]) : "none yet";
+    const self = o && o[1] ? `${pct(o[0] / o[1])} of ${o[1]} battles` : "none yet";
     const share = shares && shares[k] !== undefined ? ` It gets ${(shares[k] * 100).toFixed(1)}% of the training battles now.` : "";
-    return {label: `${short(x)} vs ${short(y)}`, fmt: v => pct(v), goal: marks[k], window: 50, tag,
+    return {label: `vs ${y}`, fmt: v => pct(v), goal: marks[k], window: 50, tag,
             what: `Training wins vs ${frozen ? foe.replace("its frozen ", "its ") : "the bot"} (last 50 updates) · `,
             get: r => !("pair_stats" in r) ? null : (r.pair_stats[k] || [0, 0]),
             desc: n => `The AI with ${x} against ${foe} with ${y}: its wins in training battles against ${foe}, ` +
                        `the last 50 updates added up` + (n ? ` (${n} battles now)` : "") + `. It needs ${pct(marks[k])} ` +
                        `here: the odds between equal players (as it plays the decks against itself) shifted by the skill edge it ` +
-                       `should have over ${foe}. Under the name: the newest exam's score for this pairing` +
-                       (e ? ` (snapshot ${snapOf(e)})` : "") + `, its wins against itself (both sides the AI, the last ` +
-                       `100 updates: how the decks match up as it plays them both)` +
-                       "." + share};
+                       `should have over ${foe}. The newest exam's score for this pairing` +
+                       (e ? ` (snapshot ${snapOf(e)}, a handful of battles: rough)` : "") + `: ${exam}. Its wins against itself ` +
+                       `(both sides the AI, the last 100 updates: how the decks match up as it plays them both): ${self}.` + share};
   });
   dynRows("pairRows", "q", "pairs|" + keys.join("|"), items, stageStarts, events);
-  // by the title, the share of the training battles: the picked deck's pairings (vs each of the
-  // bot's decks), or with all decks each deck's pairings added up
-  const pc = v => `${(v * 100).toFixed(1)}%`;
-  let head = "";
-  if (shares && deck) head = keys.map(k => `vs ${short(k.split(" vs ")[1])} ${pc(shares[k])}`).join(" · ");
-  else if (shares) {
-    const per = {};
-    for (const k of Object.keys(shares)) per[k.split(" vs ")[0]] = (per[k.split(" vs ")[0]] || 0) + shares[k];
-    head = Object.entries(per).map(([x, v]) => `${short(x)} ${pc(v)}`).join(" · ");
-  }
-  $("pairShare").textContent = head ? ` · ${head}` : "";
 }
 
 // how the battles against the stage's bot end, for the picked deck or all of them together (training

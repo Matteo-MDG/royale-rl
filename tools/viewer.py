@@ -218,7 +218,8 @@ def follow_run(rec: Recorder, folder: Path):
 
 
 # train_selfplay's --stages shorthands, by stage name
-_STAGE_SETS = {"with-1.5": ["0.5", "1", "1.5", "2"], "with-3": ["0.5", "1", "1.5", "2", "3"]}
+_STAGE_SETS = {"with-1.5": ["0.5", "1", "1.5", "2"], "with-3": ["0.5", "1", "1.5", "2", "3"],
+               "with-4": ["0.5", "1", "1.5", "2", "3", "4"]}
 
 
 def _stages_line(a, b) -> str:
@@ -228,6 +229,12 @@ def _stages_line(a, b) -> str:
     added, gone = [x for x in new if x not in old], [x for x in old if x not in new]
     parts = ([f"Stage {', '.join(added)} added to the curriculum"] if added else []) +             ([f"stage {', '.join(gone)} dropped"] if gone else [])
     return "; ".join(parts) or "Stages changed (same names)"
+
+
+def _stages_added(a, b) -> list:
+    """The stages a --stages change added, by name."""
+    names = lambda v: _STAGE_SETS.get(str(v)) or [x.split("=", 1)[0].strip() for x in str(v).split(",")]  # noqa: E731
+    return [x for x in names(b) if x not in names(a)]
 
 
 class RunStats:
@@ -311,10 +318,20 @@ class RunStats:
                 what = self._LABELS[k](old.get(k), new.get(k))
             else:
                 what = f"--{k.replace('_', '-')} {show(old.get(k))} \u2192 {show(new.get(k))}"
-            self.events.append({"it": d["start"], "what": what})
+            ev = {"it": d["start"], "what": what}
+            if k == "stages":               # (left out if the stage it adds begins right there)
+                ev["added"] = _stages_added(old.get(k), new.get(k))
+            self.events.append(ev)
         for cid, what in (d.get("changes") or {}).items():
             if cid not in (prev.get("changes") or {}):
                 self.events.append({"it": d["start"], "what": what})
+
+    def _events(self) -> list:
+        """The setting lines, less a --stages change whose added stages all began within a few
+        updates of it (the stage's own "Stage N began here" line says it already)."""
+        began = lambda st, it: any(str(x["stage"]) == st and abs(x["it"] - it) <= 5 for x in self.stage_starts)  # noqa: E731
+        return [{"it": e["it"], "what": e["what"]} for e in self.events
+                if not (e.get("added") and "dropped" not in e["what"] and all(began(st, e["it"]) for st in e["added"]))]
 
     def _read_log(self):
         path = self.folder / "log.jsonl"
@@ -475,7 +492,7 @@ class RunStats:
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
             return {"run": self.folder.name, "rows": self.rows, "older": self._older(), "totals": self.totals, "exam": exam,
-                    "stage_starts": self.stage_starts, "events": self.events,
+                    "stage_starts": self.stage_starts, "events": self._events(),
                     "exam_now": self._exam_now(), "problems": self.problems, "notes": self.notes,
                     "pair_marks": self._pair_marks(),
                     "started": started, "updated": updated, "now": time.time()}

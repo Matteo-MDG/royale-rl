@@ -18,28 +18,33 @@ from pathlib import Path
 
 DECKS_DIR = Path(__file__).resolve().parent.parent / "data" / "decks"
 
-# Well-known archetypes (community staples; exact lists vary by season - edit freely).
+# Well-known archetypes (community staples; exact lists vary by season - edit freely). Checked
+# 2026-11-30 against played lists (RoyaleTracker / DeckShop deck pages, the Clash Royale wiki), with
+# evolutions and heroes as their base cards: WB Miner Poison (was Miner Poison Control with Inferno
+# Tower / Valkyrie), Royal Giant Fisherman (Royal Ghost, was Mother Witch), Goblin Giant Sparky,
+# Lumberloon Freeze, Electro Giant, Royal Hogs Recruits, Elixir Golem and Hog EQ moved to the
+# versions played most; the rest are their classic lists.
 ARCHETYPES = {
     "Hog 2.6 Cycle": ["Hog Rider", "Musketeer", "Ice Golem", "Ice Spirit", "Skeletons", "Cannon", "Fireball", "The Log"],
     "Classic Log Bait": ["Goblin Barrel", "Princess", "Goblin Gang", "Knight", "Inferno Tower", "Rocket", "The Log", "Ice Spirit"],
     "Golem Beatdown": ["Golem", "Night Witch", "Baby Dragon", "Mega Minion", "Lumberjack", "Tornado", "Lightning", "Barbarian Barrel"],
     "X-Bow 3.0": ["X-Bow", "Tesla", "Archers", "Knight", "Ice Spirit", "Skeletons", "Fireball", "The Log"],
     "LavaLoon": ["Lava Hound", "Balloon", "Mega Minion", "Minions", "Guards", "Tombstone", "Arrows", "Fireball"],
-    "Miner Poison Control": ["Miner", "Poison", "Valkyrie", "Inferno Tower", "Bats", "Skeletons", "Ice Spirit", "The Log"],
+    "WB Miner Poison": ["Miner", "Wall Breakers", "Poison", "Bomb Tower", "Bomber", "Bats", "Electro Spirit", "The Log"],
     "PEKKA Bridge Spam": ["P.E.K.K.A", "Battle Ram", "Bandit", "Royal Ghost", "Electro Wizard", "Magic Archer", "Poison", "Zap"],
-    "Royal Giant Fisherman": ["Royal Giant", "Fisherman", "Hunter", "Electro Spirit", "Mother Witch", "Skeletons", "Fireball", "The Log"],
+    "Royal Giant Fisherman": ["Royal Giant", "Fisherman", "Hunter", "Royal Ghost", "Electro Spirit", "Skeletons", "Fireball", "The Log"],
     "Splashyard": ["Graveyard", "Poison", "Baby Dragon", "Ice Wizard", "Tornado", "Valkyrie", "Tombstone", "Barbarian Barrel"],
     "Mortar Bait": ["Mortar", "Miner", "Goblin Gang", "Skeleton Barrel", "Spear Goblins", "Bats", "Arrows", "The Log"],
     "Giant Double Prince": ["Giant", "Prince", "Dark Prince", "Electro Wizard", "Mega Minion", "Ice Spirit", "Zap", "Fireball"],
     "Mega Knight Miner": ["Mega Knight", "Miner", "Wall Breakers", "Bats", "Firecracker", "Spear Goblins", "Zap", "Fireball"],
     "Giant Sparky": ["Giant", "Sparky", "Mini P.E.K.K.A", "Electro Wizard", "Mega Minion", "Goblin Gang", "Zap", "Rocket"],
     "Three Musketeers": ["Three Musketeers", "Battle Ram", "Elixir Collector", "Ice Golem", "Bandit", "Royal Ghost", "Zap", "Fireball"],
-    "Goblin Giant Sparky": ["Goblin Giant", "Sparky", "Dark Prince", "Mega Minion", "Electro Wizard", "Rage", "Zap", "Fireball"],
-    "Lumberloon Freeze": ["Balloon", "Lumberjack", "Freeze", "Bowler", "Electro Wizard", "Tornado", "Inferno Dragon", "Barbarian Barrel"],
-    "Electro Giant": ["Electro Giant", "Tornado", "Lightning", "Bowler", "Cannon Cart", "Dark Prince", "Electro Spirit", "Barbarian Barrel"],
-    "Royal Hogs Recruits": ["Royal Hogs", "Royal Recruits", "Flying Machine", "Zappies", "Goblin Cage", "Electro Spirit", "Arrows", "Fireball"],
-    "Elixir Golem": ["Elixir Golem", "Battle Healer", "Night Witch", "Electro Dragon", "Tornado", "Rage", "Barbarian Barrel", "Skeletons"],
-    "Hog EQ": ["Hog Rider", "Earthquake", "Valkyrie", "Musketeer", "Skeletons", "Ice Spirit", "The Log", "Fireball"],
+    "Goblin Giant Sparky": ["Goblin Giant", "Sparky", "Dark Prince", "Mini P.E.K.K.A", "Electro Wizard", "Knight", "Bats", "Rage"],
+    "Lumberloon Freeze": ["Balloon", "Lumberjack", "Freeze", "Bowler", "Baby Dragon", "Tornado", "Inferno Dragon", "Barbarian Barrel"],
+    "Electro Giant": ["Electro Giant", "Bowler", "Baby Dragon", "Guards", "Goblin Hut", "Lightning", "Tornado", "Barbarian Barrel"],
+    "Royal Hogs Recruits": ["Royal Hogs", "Royal Recruits", "Flying Machine", "Zappies", "Goblin Cage", "Electro Spirit", "Arrows", "Barbarian Barrel"],
+    "Elixir Golem": ["Elixir Golem", "Battle Healer", "Night Witch", "Electro Dragon", "Barbarians", "Arrows", "Heal Spirit", "Rage"],
+    "Hog EQ": ["Hog Rider", "Earthquake", "Valkyrie", "Firecracker", "Skeletons", "Ice Spirit", "The Log", "Tesla"],
 }
 
 # How often the first deck beats the second between players of equal skill, from community matchup

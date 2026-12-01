@@ -79,6 +79,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "deck-variants": "Deck lists checked against played versions: Miner Poison Control -> WB Miner Poison (Wall Breakers, Bomb Tower, Bomber, Electro Spirit for Valkyrie, Inferno Tower, Skeletons, Ice Spirit); Royal Giant Fisherman plays Royal Ghost for Mother Witch",
     "tile-pos": "Tiles get their own position features: the AI can learn where on the board to play",
     "stage-4": "Stage 4: 8 decks against the bot (4 new: LavaLoon, Miner Poison Control, PEKKA Bridge Spam, Royal Giant Fisherman); stage 3 moved on from by hand at ~58-62% vs its stage 2 self",
     "stage3-mark-70": "Stage 3 pass marks: a mirror needs 70% against the frozen stage 2 winner (was 65%; overall ~61% -> ~65%)",
@@ -872,16 +873,26 @@ PLACES = {
     "hog_bridge": ("HogRider", "bridge"),
     "barrel_tower": ("GoblinBarrel", "tower"),    # within 1.5 tiles of an enemy princess tower's centre, 2 of the king's
     "xbow_in_range": ("Xbow", "xbow"),        # within its 11.5-tile range plus the tower's radius
+    # stage 4's new decks (2026-11-30)
+    "lava_back": ("LavaHound", "back"),
+    "loon_bridge": ("Balloon", "bridge"),
+    "miner_tower": ("Miner", "near"),         # within a tile of an enemy tower's edge (it can't dig onto one)
+    "wb_bridge": ("Wallbreakers", "bridge"),
+    "ram_bridge": ("BattleRam", "bridge"),
+    "rg_bridge": ("RoyalGiant", "bridge"),
     # defensive buildings in the pulling spot: the middle of its own half (columns 6-11), 3-6 tiles
     # before the river (rows 9-12), where a building pulls a Hog Rider or a Golem off its lane
     # towards the King Tower so both towers can shoot it
     "cannon_pull": ("Cannon", "pull"),
     "tesla_pull": ("Tesla", "pull"),
     "inferno_pull": ("InfernoTower", "pull"),
+    "tombstone_pull": ("Tombstone", "pull"),
+    "bombtower_pull": ("BombTower", "pull"),
 }
 # defensive buildings whose plays are counted by what was on its half then (TwoPlayerEnv.
 # building_summary): logged <name>_answer, the share played with an enemy troop or building there
-BUILDINGS = {"cannon": "Cannon", "tesla": "Tesla", "inferno": "InfernoTower"}
+BUILDINGS = {"cannon": "Cannon", "tesla": "Tesla", "inferno": "InfernoTower", "tombstone": "Tombstone",
+             "bombtower": "BombTower"}
 # the enemy towers in a player's own view, in the order of its observation's tower HP (scalars
 # 8-10: king, the princess tower at x 3500, the one at x 14500): (x, y, on-tower radius, radius)
 ENEMY_TOWERS = ((9000, 29000, 2000, 1400), (3500, 25500, 1500, 1000), (14500, 25500, 1500, 1000))
@@ -950,7 +961,8 @@ def place_tiles(kind: str, device):
         return torch.tensor([12 <= r <= 14 for r, _ in rows_cols], device=device)
     if kind == "pull":
         return torch.tensor([9 <= r <= 12 and 6 <= c <= 11 for r, c in rows_cols], device=device)
-    reach = (lambda on, rad: on) if kind == "tower" else (lambda on, rad: 11500 + rad)    # (an X-Bow's range)
+    reach = ((lambda on, rad: on) if kind == "tower" else (lambda on, rad: on + 1000) if kind == "near"
+             else (lambda on, rad: 11500 + rad))                                         # (an X-Bow's range)
     return torch.tensor([[math.hypot(c * TILE + TILE // 2 - tx, r * TILE + TILE // 2 - ty) <= reach(on, rad)
                           for r, c in rows_cols] for tx, ty, on, rad in ENEMY_TOWERS], device=device)
 
@@ -1509,7 +1521,8 @@ def main(argv=None):
     four = "Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0"
     # stage 4: 4 more archetypes, learnt against the bot first as stage 2 did (user 2026-11-30: stage 3's
     # self-play had levelled off at ~58-62% against its stage 2 self, moved on by hand)
-    eight = four + "|LavaLoon|Miner Poison Control|PEKKA Bridge Spam|Royal Giant Fisherman"
+    # (2026-11-30, ~update 8700: Miner Poison Control swapped for the played WB Miner Poison, see rl/decks.py)
+    eight = four + "|LavaLoon|WB Miner Poison|PEKKA Bridge Spam|Royal Giant Fisherman"
     if a.stages in ("with-1.5", "with-3", "with-4"):
         a.stages = ("0.5=random@0.2:0.95,1=heuristic:0.95,"
                     f"1.5=heuristic:0.9;mirror:{four},"
