@@ -1032,6 +1032,14 @@ const METRICS = [
     {key: "ram_bridge", optional: true, only: "PEKKA", label: "Battle Rams placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Battle Ram, how much of that choice went to the 3 rows before the river: the usual " +
       "bridge-spam punish. Only measured: about 22% at random."},
+    {key: "pekka_defend", optional: true, only: "PEKKA", label: "P.E.K.K.As placed on an attacker", avg: 20, fmt: v => pct(v), desc:
+      "Of the P.E.K.K.As it played, the share placed within 5 tiles of an enemy troop on its own half: a " +
+      "P.E.K.K.A used to defend, as the deck is meant to play it. Counted from its training battles (about 7 " +
+      "P.E.K.K.As an update, so the line is an average of 20). Only measured: a 48-battle test at update ~9390 had 14%."},
+    {key: "pekka_calm", optional: true, only: "PEKKA", label: "P.E.K.K.As played with nothing to defend", avg: 20, fmt: v => pct(v), desc:
+      "Of the P.E.K.K.As it played, the share played with no enemy troop on its half at all: the start of a slow " +
+      "push, the way it plays a Golem. Only measured: a 48-battle test at update ~9390 had 71%. (The rest had an " +
+      "enemy on its half but were placed away from it.)"},
     {key: "rg_bridge", optional: true, only: "Royal Giant", label: "Royal Giants placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Royal Giant, how much of that choice went to the 3 rows before the river, from where " +
       "its range reaches a Princess Tower quickly. Only measured: about 22% at random."},

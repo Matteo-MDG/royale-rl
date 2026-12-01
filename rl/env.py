@@ -581,6 +581,7 @@ class _Base:
         # elixir each player held, summed over ticks (_track_end), until the battle is decided
         self.play_count, self.calm_plays = [0, 0], [0, 0]
         self.building_plays = [{}, {}]         # card -> [plays, with an enemy on its half] (building_summary)
+        self.role_plays = [{}, {}]             # card -> [plays, enemy troop on its half, placed on one] (role_summary)
         self._held = [0.0, 0.0]
         self._held_tick = self.battle.tick
 
@@ -696,12 +697,12 @@ class _Base:
                 self.save_tier[team] = SAVE_TIERS.get(self._slot_card(team, d[1]), 0)
         elif d != ("ability",):
             slot, x, y = d
-            self._count_play(team, slot)
+            self._count_play(team, slot, x, y)
             self._play_now(team, slot, x, y)
             wait = 1                           # free to follow up (or wait) on the next tick
         self.busy[team] = b.tick + max(1, wait)
 
-    def _count_play(self, team, slot=None):
+    def _count_play(self, team, slot=None, x=None, y=None):
         """Measured only: counts the player's plays before the battle is decided, and those made
         with no enemy troop or building on its half ("calm": nothing to answer, so the elixir goes
         to an attack or to a card placed ahead of time)."""
@@ -717,6 +718,23 @@ class _Base:
             c = self.building_plays[team].setdefault(card, [0, 0])
             c[0] += 1
             c[1] += int(threat)
+        if card in self.ROLE_CARDS and x is not None:
+            foes = [u for u in b.units if u.team != team and not u.tower and not u.building
+                    and view(team, u.y) < ARENA_H // 2]
+            c = self.role_plays[team].setdefault(card, [0, 0, 0])
+            c[0] += 1
+            c[1] += int(bool(foes))
+            c[2] += int(any(math.hypot(u.x - x, u.y - y) <= self.ON_ENEMY for u in foes))
+
+    # troops that can defend or lead a push, whose plays are counted by which they were (role_summary):
+    # P.E.K.K.A (2026-12-01: 71% of its plays with no enemy troop on its half, 14% placed on one)
+    ROLE_CARDS = ("Pekka",)
+    ON_ENEMY = 5 * TILE                    # "placed on" an enemy troop: within this of it
+
+    def role_summary(self, team) -> dict:
+        """{card of ROLE_CARDS: [plays, plays with an enemy troop on its half, plays placed within
+        ON_ENEMY of one]} this battle (measured only, until the battle is decided)."""
+        return {c: list(v) for c, v in self.role_plays[team].items()}
 
     BUILDING_CARDS = ("Cannon", "Tesla", "InfernoTower", "Bomb Tower", "BombTower", "Tombstone", "GoblinCage")
 

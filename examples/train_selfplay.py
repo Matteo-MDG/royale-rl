@@ -89,6 +89,7 @@ CHANGES = {
     "save-wakes": "Save-ups are cut short only by threats to its towers (an enemy within tower range, tower damage)",
     "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
     "save-tiers": "Save-up tiers: win conditions (Golem, X-Bow) tower-range only; big spells (Rocket, Lightning) not for units dying; Inferno Tower and the rest as before",
+    "pair-winnable": "Pairing shares: a pairing counts as at least as teachable as one won at a third of its mark, and the gap is squared: more battles for pairings far below a high mark (the bot's PEKKA Bridge Spam ~19% -> ~25% of bot battles), few for ones with a low mark",
     "pass-last-3": "Stage pass: each deck needs its mark in one of the last 3 exams (was: all in the same exam); the newest exam still needs the overall mark",
     "deck-focus": "Training battles weighted toward the decks furthest below 80% on recent exams (exams stay even)",
     "spell-aim": "Spell-aim floor: at least half of each spell's chance on tiles where it reaches an enemy unit or tower",
@@ -165,21 +166,26 @@ def matchup_targets(spec: str, mirror: float, games: int, cards, odds: dict | No
     return marks, per_deck, overall
 
 
-def pair_shares(pairs: dict, min_share: float, max_share: float, focus: float, teach: bool) -> dict | None:
+def pair_shares(pairs: dict, min_share: float, max_share: float, focus: float, teach: bool,
+                teach_floor: float = 0.0) -> dict | None:
     """{pairing: share of training battles} from {pairing: (wins, battles, mark)}. Each pairing's
     weight is its gap below its mark (to the power `focus`); with `teach`, times p * (1 - p), p its
     win rate (a little smoothed): with wins-only rewards a pairing it almost never wins (or always
     wins) teaches almost nothing, one it wins sometimes the most (run3 ~6325-6440: Hog vs Golem at
     ~1% drew ~20% of the battles while the pairings it gave up slid, the 16 pairings' average 70% ->
-    64%). Each gets min_share, the rest by weight, none above max_share (the excess goes to the
-    others by weight). None when no pairing is below its mark."""
+    64%). With `teach_floor`, p counts as at least that share of the pairing's mark: the mark says
+    how winnable the pairing is (as the AI plays both decks), so one far below a high mark is "not
+    learned yet" and keeps a share, one with a low mark stays low (2026-12-01: against the bot's
+    PEKKA Bridge Spam, Royal Giant at 7% with a 78% mark drew less than Golem at 47%). Each gets
+    min_share, the rest by weight, none above max_share (the excess goes to the others by weight).
+    None when no pairing is below its mark."""
     keys = list(pairs)
     weight = {}
     for k, (w, n, mark) in pairs.items():
         p = w / n if n else 0.0
         g = max(0.0, mark - p) ** focus
         if teach:
-            q = (w + 1) / (n + 2)
+            q = max((w + 1) / (n + 2), teach_floor * mark)
             g *= q * (1 - q)
         weight[k] = g
     if sum(weight.values()) <= 0:
@@ -474,6 +480,8 @@ def _rollout(args):
                                      "end": s["env"].end_summary(me),
                                      # its defensive buildings: plays, and those with an enemy on its half
                                      "buildings": s["env"].building_summary(me),
+                                     # its P.E.K.K.As: plays, with an enemy troop on its half, placed on one
+                                     "roles": s["env"].role_summary(me),
                                      "refused": len(b.refused)})
                 s.pop("carry", None)
                 if "writer" in s:
@@ -1353,6 +1361,13 @@ def main(argv=None):
                     help="1: a pairing's weight is also times p(1-p), p its recent win rate: the pairings it wins "
                          "sometimes teach most (wins-only rewards), ones it almost never or always wins little. 0 = by "
                          "the gap alone")
+    ap.add_argument("--pair-teach-floor", type=float, default=0.3333,
+                    help="with --pair-teach: a pairing's p counts as at least this share of its mark, so a pairing "
+                         "far below a high mark (winnable, not learned yet) keeps a share while one with a low mark "
+                         "stays low. 0 = off, as until update ~9500 (user OK 2026-12-01)")
+    ap.add_argument("--pair-focus", type=float, default=2.0,
+                    help="the pairing shares' weight is the gap below the mark to this power (1: in proportion, as "
+                         "until update ~9500, when it was --deck-focus; 2: the furthest behind pull harder)")
     ap.add_argument("--pair-window", type=int, default=100,
                     help="the updates whose battles against the bot score each pairing (~1 battle per pairing per update)")
     ap.add_argument("--pair-min-battles", type=int, default=30,
@@ -2049,7 +2064,8 @@ def main(argv=None):
         # (the min and max shares are for 16 pairings; with more, scaled so the mins don't take it all)
         f = 16 / len(keys)
         return pair_shares({k: (tot[k][0], tot[k][1], tg[0][tuple(k.split(" vs "))]) for k in keys},
-                           a.pair_min_share * min(1.0, f), a.pair_max_share * min(1.0, f), a.deck_focus, a.pair_teach)
+                           a.pair_min_share * min(1.0, f), a.pair_max_share * min(1.0, f), a.pair_focus, a.pair_teach,
+                           a.pair_teach_floor)
 
     def deck_shares_now():
         """Each deck's share of training battles as drawn now: its pairings' shares added up when
@@ -2181,6 +2197,13 @@ def main(argv=None):
                     if n:
                         row[f"{name}_answer"] = round(sum((e.get("buildings") or {}).get(card, [0, 0])[1]
                                                           for e in eps) / n, 4)
+                # its P.E.K.K.As, all its battles: the share placed on an enemy troop on its half (a
+                # defence) and the share played with none there (the start of a push)
+                pk = [sum((e.get("roles") or {}).get("Pekka", [0, 0, 0])[i] for e in eps) for i in range(3)]
+                if pk[0]:
+                    row["pekka_n"] = pk[0]
+                    row["pekka_defend"] = round(pk[2] / pk[0], 4)
+                    row["pekka_calm"] = round(1 - pk[1] / pk[0], 4)
                 if pairs:
                     row["pair_stats"] = pairs
                     pair_window.append(pairs)

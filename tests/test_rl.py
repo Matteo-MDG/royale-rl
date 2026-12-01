@@ -89,6 +89,31 @@ class DeckEras(unittest.TestCase):
         self.assertNotIn("Miner Poison Control", ARCHETYPES)
 
 
+class RolePlays(unittest.TestCase):
+    def test_pekka_plays_counted_by_what_was_on_its_half(self):
+        import types
+        from rl.engine import ARENA_H
+        from rl.env import TwoPlayerEnv
+        unit = lambda team, x, y, **kw: Unit(1, team, "Knight", x, y, 100, 100, **kw)   # noqa: E731
+        env = types.SimpleNamespace(_end=None, battle=types.SimpleNamespace(units=[]), play_count=[0, 0],
+                                    calm_plays=[0, 0], building_plays=[{}, {}], role_plays=[{}, {}],
+                                    enc=types.SimpleNamespace(view_y=lambda t, y: y if t == 0 else ARENA_H - y),
+                                    _slot_card=lambda t, s: "Pekka", BUILDING_CARDS=TwoPlayerEnv.BUILDING_CARDS,
+                                    ROLE_CARDS=TwoPlayerEnv.ROLE_CARDS, ON_ENEMY=TwoPlayerEnv.ON_ENEMY)
+        play = lambda team, x, y: TwoPlayerEnv._count_play(env, team, 0, x, y)           # noqa: E731
+        play(0, 9000, 2500)                                       # nothing on its half
+        env.battle.units = [unit(1, 9000, 20000), unit(1, 3500, 6500, tower=True), unit(0, 9000, 8000)]
+        play(0, 9000, 8000)                                       # an enemy on its own half, a tower, its own troop
+        self.assertEqual(TwoPlayerEnv.role_summary(env, 0), {"Pekka": [2, 0, 0]})
+        env.battle.units = [unit(1, 9000, 10000)]
+        play(0, 9000, 8000)                                       # placed on an attacker
+        play(0, 16000, 2000)                                      # an attacker there, placed far from it
+        self.assertEqual(TwoPlayerEnv.role_summary(env, 0), {"Pekka": [4, 2, 1]})
+        env.battle.units = [unit(0, 9000, 22000)]                 # the other side: its half is the far one
+        play(1, 9000, 24000)
+        self.assertEqual(TwoPlayerEnv.role_summary(env, 1), {"Pekka": [1, 1, 1]})
+
+
 class StagePass(unittest.TestCase):
     def test_each_deck_needs_its_mark_in_one_of_the_recent_exams(self):
         sys.path.insert(0, str(ROOT / "examples"))
@@ -1114,6 +1139,13 @@ class WithBackend(unittest.TestCase):
         self.assertTrue(all(0.04 - 1e-9 <= v <= 0.15 + 1e-9 for v in capped.values()))
         self.assertAlmostEqual(sum(capped.values()), 1.0, places=3)
         self.assertIsNone(pair_shares({"a": (9, 10, 0.8), "b": (10, 10, 0.8)}, 0.04, 0.15, 1.0, True))
+        # floored by the mark: a pairing far below a high mark draws more than before, and more than
+        # one it wins as rarely whose mark is low (a bad matchup)
+        pairs["bad"] = (1, 100, 0.3)
+        before, floored = pair_shares(pairs, 0.04, 0.5, 2.0, True), pair_shares(pairs, 0.04, 0.5, 2.0, True, 1 / 3)
+        self.assertGreater(floored["hopeless"], 2 * before["hopeless"])
+        self.assertGreater(floored["hopeless"], 2 * floored["bad"])
+        self.assertAlmostEqual(sum(floored.values()), 1.0, places=3)
 
     def test_deck_weights_go_to_the_learning_side(self):
         """In a stage where each side draws its own deck, the training weights pick the learning

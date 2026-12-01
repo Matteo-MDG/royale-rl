@@ -279,6 +279,9 @@ class RunStats:
                "matchup_mirror": lambda a, b: (f"Matchup pass marks: a mirror needs {a:.0%} → {b:.0%}" if b
                                                else "Matchup pass marks off (90% overall, 80% each deck)"),
                "deck_margin": lambda a, b: f"Each deck may be {a:.0%} → {b:.0%} under its own mark",
+               "pair_focus": lambda a, b: f"Pairing shares: by the gap to the power {a:g} → {b:g}",
+               "pair_teach_floor": lambda a, b: (f"Pairing shares: a pairing counts as won at least {a:.0%} → {b:.0%} of its mark"
+                                                 if b else "Pairing shares: the floor by the mark off"),
                "deck_pass_exams": lambda a, b: f"Each deck needs its mark in one of the last {a} → {b} exams",
                "deck_share_mark": lambda a, b: f"Deck shares measured from {a:.0%} → {b:.0%}" if b
                                                 else "Deck shares measured from the stage's pass mark",
