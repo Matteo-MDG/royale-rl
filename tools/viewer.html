@@ -884,9 +884,10 @@ const METRICS = [
       "game's official Classic Decks lists and WB Miner Poison its Knight version, so earlier exams played slightly " +
       "different decks. Every one of the 64 pairings gets 6 battles (3 a side), so each deck has 48, as in " +
       "stage 3. The pass marks allow for the matchup as in stage 2 (a mirror 85%, each pairing its odds as the AI " +
-      "plays the decks against itself, plus one skill edge; each deck its own mark less 8 points). From update " +
-      "~9400 a deck may have reached its mark in any of the last 3 exams (8 decks rarely all have their good exam " +
-      "at once); the newest exam must still reach the overall mark."},
+      "plays the decks against itself, plus one skill edge). It passes when its last 3 exams average the overall " +
+      "mark less 1.5 points and each deck reached its own mark less 4 points in one of them (from update ~9600; " +
+      "until ~9400 every deck at its mark less 8 in the same exam, then until ~9600 less 8 in any of the last 3, " +
+      "with the newest exam at the full overall mark)."},
     {key: "exam3", exam: "frozen", vs: "stage2", decks: "archetypes", starts: "3", label: "Exam vs its stage 2 self", fmt: v => pct(v), desc:
       "Stage 3's score: each saved AI plays the same 192 battles against itself as it was when it passed stage 2 " +
       "(snapshot 7050, frozen: it never learns), each side with one of the 4 archetypes. Every pairing gets the " +
@@ -1741,6 +1742,13 @@ async function pollStats(cached) {
         ser = {ys: ex.map(e => e.score), xs: ex};
         what = "Exam of ";                       // (placeOf names the snapshot)
         note = ` Each point is one exam of ${e && e.games || 200} battles, not averaged.`;
+        // the stage passes on its last few exams averaged (training logs how many: pass_over)
+        const over = STAGE_EXAM[stage] === m.key && last && last.pass_over > 1 ? last.pass_over : 0;
+        if (over && ex.length) {
+          const lastN = ex.slice(-over);
+          note += ` The stage passes on its last ${over} exams averaged: now ` +
+            `${pct(lastN.reduce((s, x) => s + x.score, 0) / lastN.length)} (the pass mark line).`;
+        }
         if (e) {
           note += ` Latest: ${placeOf(e) || "snapshot " + snapOf(e)}, ` +
             `${e.wins}/${e.games} won` + (e.ci95 ? ` (likely between ${pct(e.ci95[0])} and ${pct(e.ci95[1])})` : "") + ".";

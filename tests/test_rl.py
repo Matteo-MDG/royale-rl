@@ -124,6 +124,14 @@ class StagePass(unittest.TestCase):
         self.assertFalse(train_selfplay.decks_met([{"A": 0.75, "B": 0.4}], lines))      # (one exam: the old rule)
         self.assertFalse(train_selfplay.decks_met([{"A": 0.9}], lines))                 # a deck without a score
 
+    def test_overall_needs_the_recent_average(self):
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        self.assertTrue(train_selfplay.overall_met([0.78, 0.80, 0.79], 0.80, 0.015))   # 79.0 >= 78.5
+        self.assertFalse(train_selfplay.overall_met([0.70, 0.75, 0.86], 0.80, 0.015))  # one good exam isn't enough
+        self.assertTrue(train_selfplay.overall_met([0.80], 0.80, 0.0))
+        self.assertFalse(train_selfplay.overall_met([], 0.5, 0.015))
+
 
 class Encoding(unittest.TestCase):
     def test_shapes(self):

@@ -89,6 +89,7 @@ CHANGES = {
     "save-wakes": "Save-ups are cut short only by threats to its towers (an enemy within tower range, tower damage)",
     "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
     "save-tiers": "Save-up tiers: win conditions (Golem, X-Bow) tower-range only; big spells (Rocket, Lightning) not for units dying; Inferno Tower and the rest as before",
+    "pass-allowances": "Stage pass allowances: each deck its goal less 4 points (was 8) in one of the last 3 exams; overall, the last 3 exams averaged at the mark less 1.5 points (was the newest exam at the full mark)",
     "pair-winnable": "Pairing shares: a pairing counts as at least as teachable as one won at a third of its mark, and the gap is squared: more battles for pairings far below a high mark (the bot's PEKKA Bridge Spam ~19% -> ~25% of bot battles), few for ones with a low mark",
     "pass-last-3": "Stage pass: each deck needs its mark in one of the last 3 exams (was: all in the same exam); the newest exam still needs the overall mark",
     "deck-focus": "Training battles weighted toward the decks furthest below 80% on recent exams (exams stay even)",
@@ -239,6 +240,14 @@ def deck_scores(by_matchup) -> dict:
     for k, v in (by_matchup or {}).items():
         out.setdefault(k.split(" vs ")[0], []).append(v)
     return {d: sum(v) / len(v) for d, v in out.items()}
+
+
+def overall_met(scores: list, need: float, margin: float) -> bool:
+    """Whether the overall exam scores (`scores`: the stage's last --deck-pass-exams exams, newest
+    last) average at least `need` less `margin`: an average of 3 swings ~1.2 points against one
+    exam's ~2 (simulated 2026-12-01 at every goal: passes 46%% -> 83%%; 3 points under every goal
+    5%% -> 8%%; a single exam at -3 let 34%% through)."""
+    return bool(scores) and sum(scores) / len(scores) >= need - margin
 
 
 def decks_met(history: list, lines: dict) -> bool:
@@ -1380,12 +1389,18 @@ def main(argv=None):
     ap.add_argument("--matchup-prior", type=float, default=20,
                     help="with --matchup-source self: the guides' odds count as this many battles of a pairing, so "
                          "one with few battles against itself stays near them")
-    ap.add_argument("--deck-margin", type=float, default=0.08,
-                    help="with --matchup-mirror: how far under its own mark a deck may score in a passing exam "
-                         "(its ~50 battles of the 200 swing by about that much)")
+    ap.add_argument("--deck-margin", type=float, default=0.04,
+                    help="with --matchup-mirror: how far under its own mark a deck may score (in one of the last "
+                         "--deck-pass-exams exams) for a stage to pass. 0.08 until update ~9600; with three tries a "
+                         "deck 10 points under its goal cleared 8 points 79%% of the time, 4 points 43%%")
+    ap.add_argument("--overall-margin", type=float, default=0.015,
+                    help="a stage passes when the overall scores of its last --deck-pass-exams exams average at "
+                         "least the stage's mark less this (until update ~9600: the newest exam alone at the full "
+                         "mark, which an AI exactly at every goal reached about half the time; user OK 2026-12-01)")
     ap.add_argument("--deck-pass-exams", type=int, default=3,
-                    help="a stage passes when the newest exam reaches the overall mark and each deck reached its own "
-                         "mark in at least one of this stage's last N exams, that one included (1: all in the same "
+                    help="a stage passes when the overall scores of this stage's last N exams average its mark (see "
+                         "--overall-margin) and each deck reached its own "
+                         "mark in at least one of them, the newest included (1: all in the same "
                          "exam, as until update ~9400). With 8 decks an AI truly at every goal had all eight above "
                          "their marks in one exam about half the time (simulated 2026-12-01: passes 38%% -> 53%% of "
                          "exams at goal, 2%% -> 3%% four points under; user OK)")
@@ -1770,7 +1785,7 @@ def main(argv=None):
              f"decks {nxt[3]}", stage=nxt[0], at_update=start)
 
     def stage_exams(upto: int, opp: str, decks: str) -> dict:
-        """{snapshot number: {deck: score}} of this stage's exams so far (exam.jsonl: snapshots saved
+        """{snapshot number: (overall score, {deck: score})} of this stage's exams so far (exam.jsonl: snapshots saved
         in this stage, up to number `upto`, against its opponent on the lists trained with now)."""
         from rl.decks import now_spec
         f, out = run / "exam.jsonl", {}
@@ -1782,14 +1797,14 @@ def main(argv=None):
             m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
             if (m and e.get("opponent") == opp and e.get("decks") in (decks, now_spec(decks)) and e.get("by_matchup")
                     and cur["since"] <= int(m.group(1)) - 1 and int(m.group(1)) <= upto):
-                out[int(m.group(1))] = deck_scores(e["by_matchup"])
+                out[int(m.group(1))] = (e["score"], deck_scores(e["by_matchup"]))
         return out
 
     def check_stage(it):
-        """Move on to the next stage once an exam of a snapshot from this stage passes: its
-        overall score reaches the stage's mark and, with several decks, each deck reached its own
-        mark (so a strong deck can't carry a weak one) in one of the stage's last
-        --deck-pass-exams exams up to that snapshot."""
+        """Move on to the next stage once an exam of a snapshot from this stage passes: the stage's
+        last --deck-pass-exams exams up to that snapshot average its mark (less --overall-margin)
+        and, with several decks, each deck reached its own mark (less --deck-margin; so a strong
+        deck can't carry a weak one) in one of them."""
         nonlocal mix
         while exam_results:
             res = exam_results.pop(0)
@@ -1802,15 +1817,18 @@ def main(argv=None):
             # of its time - rl.decks.era_spec - doesn't pass the stage: now_spec is the lists now)
             from rl.decks import now_spec
             if (res["opponent"] != opp or res.get("decks", decks) not in (decks, now_spec(decks)) or not m
-                    or int(m.group(1)) - 1 < cur["since"] or res["score"] < need):
+                    or int(m.group(1)) - 1 < cur["since"]):
                 continue
             if frozen_now() and a.bot_guard:
                 vb, _ = vs_bot_now()
                 if vb is None or vb < a.bot_guard:      # (still beating the bot: see --bot-guard)
                     continue
             weakest = deck_scores(res.get("by_matchup"))
-            hist = {**stage_exams(int(m.group(1)), opp, decks), int(m.group(1)): weakest}
-            recent = [hist[k] for k in sorted(hist)[-max(1, a.deck_pass_exams):]]
+            hist = {**stage_exams(int(m.group(1)), opp, decks), int(m.group(1)): (res["score"], weakest)}
+            last_n = [hist[k] for k in sorted(hist)[-max(1, a.deck_pass_exams):]]
+            if not overall_met([s for s, _ in last_n], need, a.overall_margin):
+                continue
+            recent = [d for _, d in last_n]
             if tg:
                 if not decks_met(recent, {d: t - a.deck_margin for d, t in tg[1].items()}):
                     continue
@@ -2138,7 +2156,10 @@ def main(argv=None):
                    # the settings the viewer draws: the entropy floor (None: no floor) and the
                    # exam score this stage needs to pass
                    "ent_floor": a.ent_floor if a.ent else None,
-                   "pass_at": round(targets_now()[2], 4) if targets_now() else stages[cur["stage"]][2],
+                   # (what this stage's last pass_over exams must average: its mark less --overall-margin)
+                   "pass_at": round((targets_now()[2] if targets_now() else stages[cur["stage"]][2])
+                                    - a.overall_margin, 4),
+                   "pass_over": max(1, a.deck_pass_exams),
                    # the score each deck also needs, in a stage with several decks (with matchup
                    # marks: {deck: its own}, and each deck's own mark before the margin)
                    **({"pass_each": {d: round(t - a.deck_margin, 4) for d, t in targets_now()[1].items()},

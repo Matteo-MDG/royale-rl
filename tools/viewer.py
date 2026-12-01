@@ -282,6 +282,7 @@ class RunStats:
                "pair_focus": lambda a, b: f"Pairing shares: by the gap to the power {a:g} → {b:g}",
                "pair_teach_floor": lambda a, b: (f"Pairing shares: a pairing counts as won at least {a:.0%} → {b:.0%} of its mark"
                                                  if b else "Pairing shares: the floor by the mark off"),
+               "overall_margin": lambda a, b: f"The last exams' average may be {a:.1%} → {b:.1%} under the overall mark",
                "deck_pass_exams": lambda a, b: f"Each deck needs its mark in one of the last {a} → {b} exams",
                "deck_share_mark": lambda a, b: f"Deck shares measured from {a:.0%} → {b:.0%}" if b
                                                 else "Deck shares measured from the stage's pass mark",
