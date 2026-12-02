@@ -288,6 +288,8 @@ class RunStats:
                "overall_margin": lambda a, b: f"The last exams' average may be {a:.1%} → {b:.1%} under the overall mark",
                "tiles_lr_boost": lambda a, b: f"Units on tiles' learning rate boost {a:g}x → {b:g}x",
                "tiles_boost_until": lambda a, b: f"Units on tiles' boost lasts to update {a} → {b}",
+               "bot_mirror_weight": lambda a, b: (f"Marks allow for how well the bot plays each deck: {a:.0%} → {b:.0%} of the way"
+                                                  if b else "Marks: one skill edge for every deck again"),
                "deck_pass_exams": lambda a, b: f"Each deck needs its mark in one of the last {a} → {b} exams",
                "deck_share_mark": lambda a, b: f"Deck shares measured from {a:.0%} → {b:.0%}" if b
                                                 else "Deck shares measured from the stage's pass mark",

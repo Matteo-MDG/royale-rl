@@ -303,6 +303,10 @@ let BUFF_SPEED = {};            // buff -> its speed change in % (-100 stopped, 
 const digPath = new Map();
 const since = new Map();        // "kind:id" -> the frame a unit started deploying / an area appeared
 let digGame = null;
+// unit names seen flying in this battle (frames scanned once, as they arrive): one of them on the
+// ground now is a flier pulled down (Vines, the evolved Hunter's net, evolved Royal Hogs)
+const airNames = new Set();
+let airScan = 0;
 let SIZE = {radius: {}, tiles: {}, deploy: {}};   // unit name -> collision radius / building footprint in tiles, deploy time ms
 fetch("/names").then(r => r.json()).then(n => {
   NAMES = n.names; CARDS = new Set(n.cards); RADIUS = n.radius || {}; ROLL = n.roll || {}; SIZE = n.size || SIZE;
@@ -326,14 +330,22 @@ function timePie(X, Y, r, left, col) {
 }
 
 // what a buff does, by the game's data: "frozen" / "stunned" (stopped, Freeze vs a short stun),
-// "slowed", "raged", or null for the rest (invisibility, heals, marks...)
+// "slowed", "raged"; by its name: "poisoned" (in Poison: it slows a little too), "snared" (Vines, the
+// evolved Hunter's net: held and hurt), "cursed" (Mother Witch, Goblin Curse: dying spawns a unit for
+// the other side), "healing" (Heal Spirit, Battle Healer: a "+" rather than a ring); null for the rest
+// (invisibility has its own look)
 function buffKind(name) {
+  if (/^Poison/.test(name)) return "poisoned";
+  if (/Snare|bear_trap/i.test(name)) return "snared";
+  if (/Curse/i.test(name)) return "cursed";
+  if (/Heal/i.test(name)) return "healing";
   const s = BUFF_SPEED[name];
   if (s === undefined) return null;
   if (s <= -100) return /Freeze/.test(name) && !/Zap/.test(name) ? "frozen" : "stunned";
   return s < 0 ? "slowed" : s > 0 ? "raged" : null;
 }
-const BUFF_COL = {frozen: "#8fd8ff", stunned: "#ffe14d", slowed: "#4d8dff", raged: "#c45cff"};
+const BUFF_COL = {frozen: "#8fd8ff", stunned: "#ffe14d", slowed: "#4d8dff", raged: "#c45cff",
+                  poisoned: "#8be04e", snared: "#2fae5a", cursed: "#ff5fb8"};
 function nameOf(n) {
   if (!n) return n;
   if (NAMES[n]) return NAMES[n];
@@ -419,7 +431,8 @@ function draw(F, N, frac, Pv, fi = 0) {
   };
   const byId = new Map(F.units.map(u => [u[0], u]));
   const {blue, red, ink} = colors;
-  if (digGame !== P.game) { digPath.clear(); since.clear(); digGame = P.game; }
+  if (digGame !== P.game) { digPath.clear(); since.clear(); airNames.clear(); airScan = 0; digGame = P.game; }
+  for (; airScan < P.frames.length; airScan++) for (const v of P.frames[airScan].units) if (v[7]) airNames.add(v[2]);
   if ($("targets").checked) {
     ctx.globalAlpha = 0.55;
     for (const u of F.units) {
@@ -451,6 +464,17 @@ function draw(F, N, frac, Pv, fi = 0) {
     ctx.strokeStyle = "rgba(0,0,0,.7)"; ctx.lineWidth = 3;
     ctx.strokeText(labelOf(card), X, Y - (0.6 + 1.2 * k) * S); ctx.fillText(labelOf(card), X, Y - (0.6 + 1.2 * k) * S);
     ctx.globalAlpha = 1;
+  }
+  // the Fisherman's hook: a rope to what he reels in (he is in state 14, it in 12) or to the building
+  // he pulls himself to (state 13)
+  for (const u of F.units) {
+    if (u[10] !== 13 && u[10] !== 14) continue;
+    const t = byId.get(u[11]);
+    if (!t) continue;
+    const [x, y] = pos(u), [tx, ty] = pos(t);
+    ctx.strokeStyle = "#e3c08f"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(px(x), py(y)); ctx.lineTo(px(tx), py(ty)); ctx.stroke();
+    ctx.fillStyle = "#e3c08f"; ctx.beginPath(); ctx.arc(px(tx), py(ty), 3, 0, 7); ctx.fill();
   }
   const showNames = $("names").checked;
   const order = [...F.units].sort((a, b) => (a[7] - b[7]) || (b[4] - a[4]));     // ground first, then air
@@ -499,7 +523,10 @@ function draw(F, N, frac, Pv, fi = 0) {
       if (showNames) drawLabel(labelOf(name), X, Y + 0.3 * S + 11);
       continue;
     }
-    ctx.globalAlpha = state === 4 ? 0.45 : 1;
+    // invisible (Royal Ghost's cloak, an ability's or a mystery buff's: a buff named Invisibility...): see-through
+    const invisible = !!(u[12] && u[12][3].some(b => /Invisib/i.test(b[0])));
+    // (state 11: one of a group still waiting to come out, Spear Goblins, Bats...: faded like deploying)
+    ctx.globalAlpha = state === 4 || state === 11 ? 0.45 : invisible ? 0.3 : 1;
     let half;
     if (tower) {
       half = (Math.abs(x - 9000) < 600 ? 2 : 1.5) * S;
@@ -520,20 +547,47 @@ function draw(F, N, frac, Pv, fi = 0) {
     const st = u[12] || null;                                  // [tags, shield, shield max, [[buff, ms left]...]]
     const tags = st ? st[0] : "";
     ctx.globalAlpha = 1;
+    // invisible: a shimmering dashed outline over the see-through body (the dashes turn as the battle plays)
+    if (invisible) {
+      ctx.strokeStyle = "rgba(225,240,255,.95)"; ctx.lineWidth = 2; ctx.setLineDash([3, 4]);
+      ctx.lineDashOffset = -(fi % 28) / 2;
+      ctx.beginPath(); ctx.arc(X, Y, half + 2, 0, 7); ctx.stroke();
+      ctx.setLineDash([]); ctx.lineDashOffset = 0;
+    }
     // buffs: a coloured ring per kind (frozen, stunned, slowed, raged)
     if (st) {
-      const kinds = [...new Set(st[3].map(b => buffKind(b[0])).filter(Boolean))];
+      const all = st[3].map(b => buffKind(b[0])).filter(Boolean);
+      const kinds = [...new Set(all.filter(k => k !== "healing"))];
       kinds.forEach((k, i) => {
         ctx.strokeStyle = BUFF_COL[k]; ctx.lineWidth = 3;
         if (k === "stunned") ctx.setLineDash([3, 3]);
+        if (k === "poisoned") ctx.setLineDash([1, 3]);
+        if (k === "snared") ctx.lineWidth = 4;
         ctx.beginPath(); ctx.arc(X, Y, half + 3 + 4 * i, 0, 7); ctx.stroke(); ctx.setLineDash([]);
         if (k === "frozen") { ctx.fillStyle = "rgba(170,225,255,.45)"; ctx.beginPath(); ctx.arc(X, Y, half, 0, 7); ctx.fill(); }
       });
     }
-    if (tags.includes("c")) {                                 // charging (Prince, Battle Ram...): a streak behind it
+    // healing (Heal Spirit, Battle Healer): a green "+" by its top right
+    if (st && st[3].some(b => buffKind(b[0]) === "healing")) {
+      const c = Math.max(3, half * 0.45), hx = X + half * 0.8, hy = Y - half * 0.8;
+      ctx.strokeStyle = "rgba(0,0,0,.6)"; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(hx - c, hy); ctx.lineTo(hx + c, hy); ctx.moveTo(hx, hy - c); ctx.lineTo(hx, hy + c); ctx.stroke();
+      ctx.strokeStyle = "#5ff07a"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(hx - c, hy); ctx.lineTo(hx + c, hy); ctx.moveTo(hx, hy - c); ctx.lineTo(hx, hy + c); ctx.stroke();
+    }
+    // grounded: a flier on the ground (pulled down by Vines or a net): a green arrow pointing down above it
+    if (!air && !bld && !tower && airNames.has(name)) {
+      const a = Math.max(4, half * 0.6), ty = Y - half - 8;
+      ctx.fillStyle = "#2fae5a"; ctx.strokeStyle = "rgba(0,0,0,.6)"; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(X - a, ty - a); ctx.lineTo(X + a, ty - a); ctx.lineTo(X, ty); ctx.closePath(); ctx.fill(); ctx.stroke();
+    }
+    // charging (Prince, Battle Ram...): an orange streak behind it; dashing or jumping (Bandit,
+    // Mega Knight, Ram Rider: states 3 / 5): a cyan one
+    const dashing = state === 3 || state === 5;
+    if (tags.includes("c") || dashing) {
       const n = nextPos.get(id), dx = n ? n[3] - u[3] : 0, dy = n ? n[4] - u[4] : (team ? -1 : 1);
       const len = Math.hypot(dx, dy) || 1, ux = dx / len, uy = -dy / len;
-      ctx.strokeStyle = "#ff9d2e"; ctx.lineWidth = 3;
+      ctx.strokeStyle = dashing ? "#5ee3ff" : "#ff9d2e"; ctx.lineWidth = 3;
       for (const o of [-0.35, 0, 0.35]) {
         ctx.beginPath(); ctx.moveTo(X - ux * half + uy * o * half * 2, Y - uy * half - ux * o * half * 2);
         ctx.lineTo(X - ux * (half + 0.8 * S) + uy * o * half * 2, Y - uy * (half + 0.8 * S) - ux * o * half * 2); ctx.stroke();
@@ -1619,7 +1673,13 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
             desc: n => `The AI with ${x} against ${foe} with ${y}: its wins in training battles against ${foe}, ` +
                        `the last 50 updates added up` + (n ? ` (${n} battles now)` : "") + `. It needs ${pct(marks[k])} ` +
                        `here: the odds between equal players (as it plays the decks against itself) shifted by the skill edge it ` +
-                       `should have over ${foe}. The newest exam's score for this pairing` +
+                       `should have over ${foe}` +
+                       // (lowered where the bot plays this deck well: the AI's mirror results against it, logged)
+                       (last && last.bot_mirror && last.bot_mirror[y] !== undefined && last.bot_mirror[y] < 0.85
+                         ? ` - lowered, since the bot plays ${y} well: the AI wins only ${pct(last.bot_mirror[y])} of its mirror ` +
+                           `against it (an even matchup), so this edge comes ${Math.round(100 * (last.bot_mirror_weight || 0.5))}% of the way down to that`
+                         : "") +
+                       `. The newest exam's score for this pairing` +
                        (e ? ` (snapshot ${snapOf(e)}, a handful of battles: rough)` : "") + `: ${exam}. Its wins against itself ` +
                        `(both sides the AI, the last 100 updates: how the decks match up as it plays them both): ${self}.` + share};
   });

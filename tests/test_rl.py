@@ -1159,6 +1159,15 @@ class WithBackend(unittest.TestCase):
                                ("Hog 2.6 Cycle", "Classic Log Bait", "Golem Beatdown", "X-Bow 3.0")) / 4)
         self.assertTrue(min(per_deck.values()) < overall < max(per_deck.values()))
         self.assertIsNone(matchup_targets("mirror:Hog 2.6 Cycle|Golem Beatdown", 0.85, 200, CardTable()))
+        # the bot playing a deck well (an even mirror) lowers the marks against that deck, halfway; a deck it
+        # plays badly (a 98% mirror) never raises them
+        from examples.train_selfplay import bot_edges
+        edges = bot_edges({"Golem Beatdown": (50, 100), "Hog 2.6 Cycle": (98, 100)}, 0.85, 0.5)
+        lowered, _, overall2 = matchup_targets(spec, 0.85, 200, CardTable(), bot_edge=edges)
+        self.assertAlmostEqual(lowered[("Golem Beatdown", "Golem Beatdown")], 0.70, places=2)    # halfway in log-odds
+        self.assertAlmostEqual(lowered[("Hog 2.6 Cycle", "Hog 2.6 Cycle")], marks[("Hog 2.6 Cycle", "Hog 2.6 Cycle")])
+        self.assertLess(lowered[("Hog 2.6 Cycle", "Golem Beatdown")], marks[("Hog 2.6 Cycle", "Golem Beatdown")])
+        self.assertLess(overall2, overall)
         self.assertIsNone(matchup_targets(spec, 0, 200, CardTable()))
         w = deck_weights([{d: per_deck[d] for d in per_deck} | {"Hog 2.6 Cycle": 0.4}], list(per_deck), per_deck, 0.1, 1.0)
         self.assertEqual(max(w, key=w.get), "Hog 2.6 Cycle")

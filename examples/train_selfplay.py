@@ -89,6 +89,7 @@ CHANGES = {
     "save-wakes": "Save-ups are cut short only by threats to its towers (an enemy within tower range, tower damage)",
     "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
     "save-tiers": "Save-up tiers: win conditions (Golem, X-Bow) tower-range only; big spells (Rocket, Lightning) not for units dying; Inferno Tower and the rest as before",
+    "bot-mirror-marks": "Pass marks against each bot deck allow, halfway, for how well the bot plays it (the AI's mirror results against it): the column against the bot's PEKKA Bridge Spam came down most",
     "tiles-boost": "Units on tiles learns at 5x the learning rate until update 11000, then back to the rest's rate by 11300 (it was learning slowly from its switched-off start)",
     "unit-tiles": "Units on tiles: the part that picks a tile now sees which unit stands on and around each tile (its target, attack timing), not only HP totals; starts as no change",
     "pass-allowances": "Stage pass allowances: each deck its goal less 4 points (was 8) in one of the last 3 exams; overall, the last 3 exams averaged at the mark less 1.5 points (was the newest exam at the full mark)",
@@ -146,7 +147,7 @@ def self_odds(totals: dict, labels: list, prior: float) -> dict:
 
 
 def matchup_targets(spec: str, mirror: float, games: int, cards, odds: dict | None = None,
-                    drawn: dict | None = None) -> tuple | None:
+                    drawn: dict | None = None, bot_edge: dict | None = None) -> tuple | None:
     """Pass marks that allow for the matchup, for a stage where each side draws its own deck
     ("archetypes:..."; None for any other). Each pairing (AI's deck, bot's deck) gets the odds
     between equal players shifted by one fixed skill edge in log-odds (as in Elo, skill and
@@ -154,7 +155,9 @@ def matchup_targets(spec: str, mirror: float, games: int, cards, odds: dict | No
     AI plays the decks against itself), else the guides' (rl.decks.MATCHUP_ODDS, even when not
     listed). -> ({(mine, theirs): mark}, {deck: its pairings' marks averaged, as the exam's per-deck
     score averages its pairings}, the overall mark: the pairings' marks weighted by how often the
-    fixed exam of `games` battles draws each (`drawn`, exam_draws), as its score weights them)."""
+    fixed exam of `games` battles draws each (`drawn`, exam_draws), as its score weights them).
+    `bot_edge` ({bot's deck: log-odds edge}): the edge for the pairings against that deck instead
+    of the mirror's (bot_edges: lower where the bot plays the deck well; never higher)."""
     if not mirror or not spec.startswith("archetypes:"):
         return None
     from rl.decks import MATCHUP_ODDS
@@ -162,11 +165,26 @@ def matchup_targets(spec: str, mirror: float, games: int, cards, odds: dict | No
     edge = logit(mirror)
     labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
     src = odds if odds is not None else MATCHUP_ODDS
-    marks = {(x, y): 1 / (1 + math.exp(-(logit(src.get((x, y), 0.5)) + edge))) for x in labels for y in labels}
+    be = bot_edge or {}
+    marks = {(x, y): 1 / (1 + math.exp(-(logit(src.get((x, y), 0.5)) + min(edge, be.get(y, edge)))))
+             for x in labels for y in labels}
     per_deck = {x: sum(marks[(x, y)] for y in labels) / len(labels) for x in labels}
     drawn = drawn if drawn is not None else exam_draws(spec, games, cards)
     overall = sum(marks[k] * n for k, n in drawn.items()) / max(1, sum(drawn.values()))
     return marks, per_deck, overall
+
+
+def bot_edges(mirrors: dict, mirror: float, weight: float) -> dict:
+    """{bot's deck: log-odds skill edge for the pairings against it} from {deck: (wins, battles)}
+    in the mirror against the bot (the AI and the bot with the same deck: an even matchup, so the
+    result is the skill gap with that deck alone). The marks assume one edge for every deck
+    (`mirror`: 85%); where the bot plays a deck better than that (run3 ~11000: the AI won its
+    PEKKA Bridge Spam mirror 49%, the marks against that deck assumed 85%: Royal Giant needed 72%
+    and won 15%) the edge comes down `weight` of the way to the measured one (0.5: halfway - all
+    the way would make a mirror's mark its own result). Never above the mirror's edge."""
+    logit = lambda p: math.log(p / (1 - p))                   # noqa: E731
+    e = logit(mirror)
+    return {d: e + weight * min(0.0, logit((w + 1) / (n + 2)) - e) for d, (w, n) in mirrors.items()}
 
 
 def pair_shares(pairs: dict, min_share: float, max_share: float, focus: float, teach: bool,
@@ -1291,15 +1309,19 @@ def choice_entropy(probs):
 # ----------------------------------------------------------------------------- main
 def keep_awake() -> bool:
     """Ask Windows not to sleep while this process runs (SetThreadExecutionState with
-    ES_CONTINUOUS | ES_SYSTEM_REQUIRED, from the main thread, which lives as long as the run):
-    released by itself when training stops. The screen may still turn off. Changes no power
-    settings. (run3 2026-11-28: the PC slept and the run stalled.) True when Windows took it."""
+    ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED, from the main thread, which lives as
+    long as the run): released by itself when training stops. The screen stays on too: on a
+    Modern Standby laptop (S0 low power idle) standby begins when the screen turns off, whatever
+    the system-required request (run3 2026-12-01: the screen went off at 4:24 pm, training froze
+    ~4:52-5:07). Changes no power settings; a closed lid or the power button still sleeps.
+    (run3 2026-11-28: the PC slept and the run stalled.) True when Windows took it."""
     if sys.platform != "win32":
         return False
     try:
         import ctypes
-        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
-        return bool(ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED))
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x00000001, 0x00000002
+        return bool(ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+                                                                   | ES_DISPLAY_REQUIRED))
     except Exception:                       # noqa: BLE001 (only a convenience)
         return False
 
@@ -1480,6 +1502,11 @@ def main(argv=None):
                     help="the odds the matchup marks start from: 'self' - as the AI plays the decks against itself "
                          "this stage (self_odds; user OK ~6540, when its Hog deck had lost 49/49 to its own Golem "
                          "deck while the guides favour Hog), 'guides' - community guides (rl.decks.MATCHUP_ODDS)")
+    ap.add_argument("--bot-mirror-weight", type=float, default=0.5,
+                    help="with --matchup-mirror: the marks against each of the bot's decks allow for how well the "
+                         "bot plays it, measured by the AI's mirror results against it (bot_edges): its skill edge "
+                         "comes down this share of the way from the mirror's to the measured one, never up. 0 = off "
+                         "(one edge for every deck, as until update ~11000; user OK 2026-12-01)")
     ap.add_argument("--matchup-prior", type=float, default=20,
                     help="with --matchup-source self: the guides' odds count as this many battles of a pairing, so "
                          "one with few battles against itself stays near them")
@@ -1625,7 +1652,7 @@ def main(argv=None):
     # the settings as given (before the run adds its own working values to `a`), logged at start
     settings = {k: v for k, v in vars(a).items() if v is None or isinstance(v, (str, int, float, bool))}
     if not a.smoke and keep_awake():
-        print("keeping the PC awake while training runs (released when it stops)", flush=True)
+        print("keeping the PC and its screen awake while training runs (released when it stops)", flush=True)
     if a.smoke:
         a.workers, a.steps, a.iterations, a.minibatch, a.eval_every, a.eval_games, a.snapshot_every = 2, 64, 2, 64, 2, 2, 1
         a.envs_per_worker = min(a.envs_per_worker, 4)
@@ -2069,6 +2096,17 @@ def main(argv=None):
     draws_cache: dict = {}
     targets_state = {"key": None, "val": None}
 
+    def bot_mirrors(labels) -> dict:
+        """{deck: (wins, battles)} in the mirror against the stage's bot over the pairing window
+        (pair_window), for decks with at least --pair-min-battles there (bot_edges)."""
+        out = {}
+        for d in labels:
+            w = sum(ps.get(f"{d} vs {d}", [0, 0])[0] for ps in pair_window)
+            n = sum(ps.get(f"{d} vs {d}", [0, 0])[1] for ps in pair_window)
+            if n >= a.pair_min_battles:
+                out[d] = (round(w, 1), n)
+        return out
+
     def targets_now():
         """The current stage's matchup pass marks (matchup_targets), or None: from the odds the AI
         plays against itself (self_odds, --matchup-source self) or the guides'; recomputed when
@@ -2080,12 +2118,15 @@ def main(argv=None):
         mirror = stages[cur["stage"]][2] if frozen_now() else a.matchup_mirror     # (against a frozen AI: the stage's mark)
         if (spec, even) not in draws_cache:
             draws_cache[(spec, even)] = exam_draws(spec, a.exam_games, CardTable(), even)
-        key = (spec, cur["stage"], self_version[0] if a.matchup_source == "self" else -1)
+        labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
+        mirrors = bot_mirrors(labels) if a.bot_mirror_weight and not frozen_now() else {}
+        key = (spec, cur["stage"], self_version[0] if a.matchup_source == "self" else -1,
+               tuple(sorted(mirrors.items())))
         if targets_state["key"] != key:
-            labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
             odds = self_odds(self_totals, labels, a.matchup_prior) if a.matchup_source == "self" else None
+            edges = bot_edges(mirrors, mirror, a.bot_mirror_weight) if mirrors else None
             targets_state.update(key=key, val=matchup_targets(spec, mirror, a.exam_games, None, odds,
-                                                             draws_cache[(spec, even)]))
+                                                             draws_cache[(spec, even)], edges))
         return targets_state["val"]
 
     from rl.decks import now_spec
@@ -2280,7 +2321,11 @@ def main(argv=None):
                    # (even until the stage's first exam: logged too, so the viewer shows them;
                    # with pairing shares, each deck's pairings added up)
                    **({"deck_weights": deck_shares_now()} if deck_shares_now() else {}),
-                   **({"pair_weights": pair_weights_now()} if pair_weights_now() else {})}
+                   **({"pair_weights": pair_weights_now()} if pair_weights_now() else {}),
+                   # the AI's mirror results against the bot by deck, that its marks allow for (bot_edges)
+                   **({"bot_mirror": {d: round(w / n, 4) for d, (w, n) in bot_mirrors(list(targets_now()[1])).items()},
+                       "bot_mirror_weight": a.bot_mirror_weight}
+                      if a.bot_mirror_weight and targets_now() and not frozen_now() else {})}
             if deck_learn:
                 row["deck_learn"] = deck_learn      # the learning numbers above, by deck (ppo_update)
             t_prev = t2
