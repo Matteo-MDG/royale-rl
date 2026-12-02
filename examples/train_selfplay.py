@@ -89,6 +89,8 @@ CHANGES = {
     "save-wakes": "Save-ups are cut short only by threats to its towers (an enemy within tower range, tower damage)",
     "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
     "save-tiers": "Save-up tiers: win conditions (Golem, X-Bow) tower-range only; big spells (Rocket, Lightning) not for units dying; Inferno Tower and the rest as before",
+    "stage-5": "Stage 5: all 20 archetypes against the bot (stage 4 moved on from by hand: every deck at its line but PEKKA Bridge Spam ~69% of 80%), from stage 4's best snapshot 11550 (76.8%)",
+    "tile-pickers": "Tile pickers per kind of card (troops, buildings, spells), 64 tile numbers instead of 32, and each card's own tile map: all started so the AI plays as before",
     "bot-mirror-marks": "Pass marks against each bot deck allow, halfway, for how well the bot plays it (the AI's mirror results against it): the column against the bot's PEKKA Bridge Spam came down most",
     "tiles-boost": "Units on tiles learns at 5x the learning rate until update 11000, then back to the rest's rate by 11300 (it was learning slowly from its switched-off start)",
     "unit-tiles": "Units on tiles: the part that picks a tile now sees which unit stands on and around each tile (its target, attack timing), not only HP totals; starts as no change",
@@ -762,6 +764,14 @@ def input_use(net, obs, mask, n: int = 1024) -> dict:
                 out["use_unit_tiles"] = moved(run(ob))
             finally:
                 ut.forward = real
+        ct = getattr(net, "card_tile", None)                 # each card's own tile map
+        if ct is not None:
+            keep = ct.weight.data.clone()
+            ct.weight.data.zero_()
+            try:
+                out["use_card_tile"] = moved(run(ob))
+            finally:
+                ct.weight.data.copy_(keep)
         tp = getattr(net, "tile_pos", None)
         if tp is not None:
             keep = tp.pos.data.clone()
@@ -786,17 +796,16 @@ def tiles_boost(it: int, boost: float, until: int, taper: int) -> float:
     return float(boost - (boost - 1) * (it - until) / max(1, taper))
 
 
-def split_opt_state(so: dict, opt) -> dict:
-    """A saved optimizer state with one parameter group (all of the network) -> the groups `opt`
-    has now (the rest, then the units on tiles): the parameters keep their order, each group
-    gets the saved group's settings. A state that already has as many groups is left alone."""
+def split_opt_state(so: dict, opt, net) -> dict:
+    """A saved optimizer state with one parameter group (all of `net`, in its parameters' order) ->
+    the groups `opt` has now (the rest, then the units on tiles): each parameter keeps its own
+    history wherever its group puts it, each group gets the saved group's settings. A state that
+    already has as many groups is left alone."""
     if len(so["param_groups"]) != 1 or len(opt.param_groups) == 1:
         return so
-    allp, groups, i = list(so["param_groups"][0]["params"]), [], 0
-    for g in opt.param_groups:
-        n = len(g["params"])
-        groups.append({**so["param_groups"][0], "params": allp[i:i + n]})
-        i += n
+    allp = list(so["param_groups"][0]["params"])
+    at = {id(p): i for i, p in enumerate(net.parameters())}
+    groups = [{**so["param_groups"][0], "params": [allp[at[id(p)]] for p in g["params"]]} for g in opt.param_groups]
     return {**so, "param_groups": groups}
 
 
@@ -1710,12 +1719,17 @@ def main(argv=None):
     # LavaLoon and Royal Giant Fisherman took the game's Classic Decks lists and WB Miner Poison its Knight
     # version - see rl/decks.py)
     eight = four + "|LavaLoon|WB Miner Poison|PEKKA Bridge Spam|Royal Giant Fisherman"
-    if a.stages in ("with-1.5", "with-3", "with-4"):
+    # stage 5: all 20 archetypes against the bot (user 2026-12-02: straight to 20, then self-play;
+    # stage 4 moved on from by hand with PEKKA Bridge Spam stuck ~69% against its 80% line)
+    from rl.decks import ARCHETYPES
+    twenty = "|".join(ARCHETYPES)
+    if a.stages in ("with-1.5", "with-3", "with-4", "with-5"):
         a.stages = ("0.5=random@0.2:0.95,1=heuristic:0.95,"
                     f"1.5=heuristic:0.9;mirror:{four},"
                     f"2=heuristic:0.9;archetypes:{four}"
-                    + (f",3=winner@2:0.7;archetypes:{four}" if a.stages in ("with-3", "with-4") else "")
-                    + (f",4=heuristic:0.9;archetypes:{eight}" if a.stages == "with-4" else ""))
+                    + (f",3=winner@2:0.7;archetypes:{four}" if a.stages in ("with-3", "with-4", "with-5") else "")
+                    + (f",4=heuristic:0.9;archetypes:{eight}" if a.stages in ("with-4", "with-5") else "")
+                    + (f",5=heuristic:0.9;archetypes:{twenty}" if a.stages == "with-5" else ""))
     for item in a.stages.split(","):
         name, rest = item.split("=", 1)
         rest, _, decks = rest.partition(";")
@@ -1734,13 +1748,18 @@ def main(argv=None):
         st = torch.load(ckpt, map_location="cpu", weights_only=False)
         net.load_state_dict(st["net"])          # (adds the save-up rows to a network from before them)
         so = st["opt"]
+        if "cells.0.0.weight" not in st["net"]:
+            # saved before the tile pickers per kind (run3 ~11650): the parameters' layout changed,
+            # so their running averages can't be matched up - the optimizer starts fresh
+            print("network layout changed (tile pickers per kind): the optimizer's history starts fresh", flush=True)
+            so = opt.state_dict()
         n_now = sum(len(g["params"]) for g in opt.state_dict()["param_groups"])
         n_was = sum(len(g["params"]) for g in so["param_groups"])
         if n_was < n_now and len(so["param_groups"]) == 1:
             # parameters added at the end since (the tiles' position features; the unit attention's
             # 6; the units on tiles' 8): no history for them
             so["param_groups"][0]["params"] = list(so["param_groups"][0]["params"]) + list(range(n_was, n_now))
-        opt.load_state_dict(split_opt_state(so, opt))       # (one group before the units on tiles' own)
+        opt.load_state_dict(split_opt_state(so, opt, net))       # (one group before the units on tiles' own)
         set_lrs(st["iteration"] + 1)    # (the saved state carries the old rates: --lr given now wins)
         # the tile head's first layer got the position features' inputs (the last columns): no
         # history for those either

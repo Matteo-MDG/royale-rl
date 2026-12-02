@@ -132,7 +132,7 @@ class InputUse(unittest.TestCase):
         keep = net.tile_pos.pos.detach().clone()
         got = train_selfplay.input_use(net, obs, mask)
         self.assertEqual(set(got), {"use_board", "use_units", "use_cards", "use_opp_cards", "use_cycle", "use_numbers",
-                                    "use_tilepos", "use_unit_tiles", *train_selfplay.INPUT_NUMBERS})
+                                    "use_tilepos", "use_unit_tiles", "use_card_tile", *train_selfplay.INPUT_NUMBERS})
         self.assertEqual(got["use_unit_tiles"], 0.0)                         # (starts as no change)
         self.assertTrue(all(0.0 <= v <= 1.0 for v in got.values()))
         self.assertTrue(torch.equal(net.tile_pos.pos, keep))                 # (put back as it was)
@@ -158,7 +158,7 @@ class TilesBoost(unittest.TestCase):
         tiles = {id(p) for p in net.unit_tiles.parameters()}
         new = torch.optim.Adam([{"params": [p for p in net.parameters() if id(p) not in tiles]},
                                 {"params": [p for p in net.parameters() if id(p) in tiles]}], lr=1e-4)
-        new.load_state_dict(train_selfplay.split_opt_state(so, new))
+        new.load_state_dict(train_selfplay.split_opt_state(so, new, net))
         for p in net.parameters():                                     # every parameter keeps its own history
             self.assertTrue(torch.equal(new.state[p]["exp_avg"], old.state[p]["exp_avg"]))
         self.assertEqual([len(g["params"]) for g in new.param_groups],
@@ -268,12 +268,14 @@ class Encoding(unittest.TestCase):
         torch.manual_seed(1)
         net = ClashNet(len(vocab.units), len(vocab.cards))
         with torch.no_grad():
-            net.query.weight.normal_(0, 0.5)                 # (a fresh tile head is flat: give it a shape)
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)                     # (a fresh tile head is flat: give it a shape)
         old = {k: v for k, v in net.state_dict().items() if k != "tile_pos.pos"}
-        old["cell.0.weight"] = old["cell.0.weight"][:, :64]  # the layout before position features
+        for i in range(len(net.cells)):                      # the layout before position features
+            old[f"cells.{i}.0.weight"] = old[f"cells.{i}.0.weight"][:, :64]
         net2 = ClashNet(len(vocab.units), len(vocab.cards))
         net2.load_state_dict(old)
-        self.assertEqual(net2.state_dict()["cell.0.weight"].shape, net.state_dict()["cell.0.weight"].shape)
+        self.assertEqual(net2.state_dict()["cells.0.0.weight"].shape, net.state_dict()["cells.0.0.weight"].shape)
         with torch.no_grad():
             la, _ = net(obs, mask)
             lb, _ = net2(obs, mask)
@@ -283,8 +285,9 @@ class Encoding(unittest.TestCase):
         self.assertFalse(torch.allclose(la, lc, atol=1e-3))
         self.assertGreater(sum(p.numel() for p in net2.tile_pos.parameters()), 0)
         # added parameters come last, in the order they were added (a saved optimizer lines up):
-        # the position features, then the unit attention's, then the units on tiles'
-        ps = list(net2.parameters())
+        # the position features, then the unit attention's, then the units on tiles', then the cards' tile maps
+        self.assertIs(list(net2.parameters())[-1], net2.card_tile.weight)
+        ps = list(net2.parameters())[:-1]
         n_attn, n_ut = len(list(net2.unit_attn.parameters())), len(list(net2.unit_tiles.parameters()))
         self.assertIs(ps[-1 - n_attn - n_ut], net2.tile_pos.pos)
         self.assertEqual([id(p) for p in ps[-n_attn - n_ut:-n_ut]], [id(p) for p in net2.unit_attn.parameters()])
@@ -313,7 +316,8 @@ class Encoding(unittest.TestCase):
         obs, mask = to_torch(enc.observe(b, 0)), torch.as_tensor(enc.action_mask(b, 0))[None]
         net = ClashNet(len(vocab.units), len(vocab.cards))
         with torch.no_grad():
-            net.query.weight.normal_(0, 0.5)                 # (a fresh tile head is flat: give it a shape)
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)                     # (a fresh tile head is flat: give it a shape)
         old = {k: v for k, v in net.state_dict().items() if not k.startswith("unit_tiles.")}
         net2 = ClashNet(len(vocab.units), len(vocab.cards))
         net2.load_state_dict(old)
@@ -325,6 +329,40 @@ class Encoding(unittest.TestCase):
             lc, vc = net2(obs, mask)
         self.assertFalse(torch.allclose(la, lc, atol=1e-3))                               # the tiles' odds moved
         self.assertTrue(torch.allclose(va, vc, atol=1e-6))                                # (the win guess doesn't read it)
+
+    def test_tile_pickers_per_kind(self):
+        """Each card scores tiles with its own kind's picker (troop / building / spell, from the card
+        data) plus its own tile map: moving one kind's picker or one card's map moves only the hand
+        slots holding that kind or that card."""
+        import torch
+        from rl.env import Vocab
+        from rl.model import CELLS, KINDS, N_OTHER, N_SLOTS, ClashNet, card_kinds, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs, mask = to_torch(enc.observe(b, 0)), torch.as_tensor(enc.action_mask(b, 0))[None]
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        kinds = card_kinds(len(vocab.cards))
+        self.assertTrue(torch.equal(kinds, net.card_kind))
+        self.assertEqual([KINDS[int(kinds[vocab.card_id[c]])] for c in ("Knight", "Cannon", "Fireball", "Miner")],
+                         ["troop", "building", "spell", "troop"])
+        hand = obs["hand"][0, :N_SLOTS]
+        torch.manual_seed(3)
+        with torch.no_grad():
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)
+
+            def slots_moved(change):
+                """Which hand slots' play odds move when `change()` is applied."""
+                la, _ = net(obs, mask)
+                change()
+                lb, _ = net(obs, mask)
+                pa, pb = la[0, N_OTHER:].reshape(N_SLOTS, CELLS), lb[0, N_OTHER:].reshape(N_SLOTS, CELLS)
+                return [not torch.allclose(pa[i], pb[i], atol=1e-5) for i in range(N_SLOTS)]
+            for k in range(len(KINDS)):                       # one kind's picker: that kind's slots
+                self.assertEqual(slots_moved(lambda: net.queries[k].weight.normal_(0, 0.5)),
+                                 [int(kinds[int(c)]) == k for c in hand])
+            card = int(hand[0])                               # one card's map: that card's slots
+            self.assertEqual(slots_moved(lambda: net.card_tile.weight[card].normal_()),
+                             [int(c) == card for c in hand])
 
     def test_unit_attention_starts_as_nothing(self):
         """A network saved before the unit attention loads with it and plays exactly as before

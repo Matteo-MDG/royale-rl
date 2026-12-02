@@ -10,7 +10,9 @@
        tile:  for each hand slot, a map over the 32x18 board (per-cell features from the first
               conv layer, the trunk, the tile's own learned position features and the units
               standing on and around it (UnitTiles), scored against a query made from that
-              slot's card)
+              slot's card). One picker per kind of card - troops, buildings, spells (the card
+              data's own kind) - each with its own per-cell features and query, plus each
+              card's own learned preference for each tile (card_tile)
 
 The heads are composed into the flat action space of the env (N_ACTIONS logits):
   logit(play slot s on tile c) = type[s] + log_softmax over the legal tiles of s (tile[s])[c]
@@ -32,7 +34,9 @@ from .env import (CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, OBS_KEYS, OPP
 
 N_OTHER = PLAY_BASE                       # the waits, the ability, the save-ups
 N_TYPES = N_OTHER + N_SLOTS
-CELL_F = 32
+CELL_F = 64                               # per-tile numbers each card scores tiles by (32 until run3 ~11650)
+TILE_SCALE = 32 ** 0.5                    # the scores' scale from the 32 days, kept so the widening changes no play
+KINDS = ("troop", "building", "spell")    # one tile picker each (by the card data's "kind")
 POS_F = 8                                 # learned features per tile: where on the board it is
 
 
@@ -147,16 +151,27 @@ class ClashNet(nn.Module):
             self.pi_type.bias[SAVE_BASE:SAVE_BASE + len(SAVES)] = -3.0     # saving up: tried now and then
         # tile head
         self.cell_ctx = nn.Linear(width, 32)
-        self.cell = nn.Sequential(nn.Conv2d(32 + 32 + POS_F, 64, 1), nn.ReLU(), nn.Conv2d(64, CELL_F, 1))
-        self.query = nn.Linear(width + 16, CELL_F)
-        nn.init.zeros_(self.query.weight)       # tiles start uniform over the legal ones
-        nn.init.zeros_(self.query.bias)
+        # one picker per kind of card (KINDS): its own per-cell features and query. Until run3 ~11650
+        # one picker served every card, so a strong lesson for one kind moved the others too (the
+        # spell-aim floor, ~6230: Golems at the back 44% -> 6%). The kinds were copies of it then
+        self.cells = nn.ModuleList(nn.Sequential(nn.Conv2d(32 + 32 + POS_F, 64, 1), nn.ReLU(), nn.Conv2d(64, CELL_F, 1))
+                                   for _ in KINDS)
+        self.queries = nn.ModuleList(nn.Linear(width + 16, CELL_F) for _ in KINDS)
+        for q in self.queries:
+            nn.init.zeros_(q.weight)            # tiles start uniform over the legal ones
+            nn.init.zeros_(q.bias)
         self.pi = self.pi_type                  # (kept for code that reads the head)
         # registered last, so the parameters before it keep their order (a saved optimizer's
         # state lines up; see upgrade_state_dict)
         self.tile_pos = TilePos()
         self.unit_attn = UnitAttn(64)           # (registered last too, after tile_pos)
         self.unit_tiles = UnitTiles(64)         # (and after unit_attn)
+        # each card's own learned preference for each tile (in its player's own view), added to its
+        # tile scores: room of its own that no other card's lessons move. Starts at zero
+        self.card_tile = nn.Embedding(n_cards + 1, CELLS)
+        nn.init.zeros_(self.card_tile.weight)
+        # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
+        self.register_buffer("card_kind", card_kinds(n_cards))
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         """Also loads a network saved with an older set of save-up actions (run3 before update
@@ -164,13 +179,17 @@ class ClashNet(nn.Module):
         upgrade_state_dict. Everything else the network had learned stays as it was. A network
         from before the unit attention (UnitAttn) gets this network's own starting one, which
         changes nothing (its output starts at zero); the same for one from before the units on
-        tiles (UnitTiles)."""
+        tiles (UnitTiles), and for the per-card tile preferences (card_tile, zero) and the cards'
+        kinds (card_kind)."""
         sd = upgrade_state_dict(state_dict)
-        for name in ("unit_attn", "unit_tiles"):
+        for name in ("unit_attn", "unit_tiles", "card_tile"):
             if not any(k.startswith(name + ".") for k in sd):
                 sd = dict(sd)
                 for k, v in getattr(self, name).state_dict().items():
                     sd[name + "." + k] = v.detach().clone()
+        if "card_kind" not in sd:
+            sd = dict(sd)
+            sd["card_kind"] = self.card_kind.detach().clone()
         return super().load_state_dict(sd, strict, assign)
 
     def forward(self, obs: dict, mask: torch.Tensor | None = None):
@@ -191,11 +210,18 @@ class ClashNet(nn.Module):
         t = self.pi_type(x)                                                   # [B, N_TYPES]
         ctx = self.cell_ctx(x)[:, :, None, None].expand(-1, -1, H, W)
         pos = self.tile_pos.pos[None].expand(B, -1, -1, -1).to(f1.dtype)
-        cells = self.cell(torch.cat([f1, ctx, pos], 1))                       # [B, CELL_F, H, W]
-        cells = (cells + self.unit_tiles(u, is_unit, obs["units"][..., :2])).flatten(2)   # [B, CELL_F, CELLS]
+        cell_in = torch.cat([f1, ctx, pos], 1)
+        units_on = self.unit_tiles(u, is_unit, obs["units"][..., :2])         # [B, CELL_F, H, W] (shared)
         slot_in = torch.cat([x[:, None].expand(-1, N_SLOTS, -1), h[:, :N_SLOTS]], -1)        # [B, 4, width + 16]
-        q = self.query(slot_in)                                               # [B, 4, CELL_F]
-        tile = torch.einsum("bsf,bfc->bsc", q, cells) / CELL_F ** 0.5         # [B, 4, CELLS]
+        hand = obs["hand"][:, :N_SLOTS]
+        slot_kind = self.card_kind[hand]                                      # [B, 4]
+        tile = None
+        for k in range(len(KINDS)):                                           # each slot by its card's kind
+            cells = (self.cells[k](cell_in) + units_on).flatten(2)            # [B, CELL_F, CELLS]
+            tk = torch.einsum("bsf,bfc->bsc", self.queries[k](slot_in), cells)  # [B, 4, CELLS]
+            tk = tk * (slot_kind == k).unsqueeze(-1).to(tk.dtype)
+            tile = tk if tile is None else tile + tk
+        tile = tile / TILE_SCALE + self.card_tile(hand).to(tile.dtype)        # [B, 4, CELLS]
         if mask is not None:
             tm = mask[:, PLAY_BASE:].reshape(B, N_SLOTS, CELLS).to(tile.device)
             tile = tile.masked_fill(~tm, -1e9)
@@ -209,6 +235,25 @@ class ClashNet(nn.Module):
 
 
 OLD_SAVES = 3                              # the 6 / 8 / 10 elixir save-ups (run3 updates ~1625-1940)
+
+
+def card_kinds(n_cards: int) -> torch.Tensor:
+    """[n_cards + 1] long: each card id's KINDS index from the card data (rl.env.Vocab ids; the
+    padding id and anything unknown: 0, troop). Zeros when the card list doesn't match."""
+    out = torch.zeros(n_cards + 1, dtype=torch.long)
+    try:
+        from .cards import CardTable
+        from .env import Vocab
+        table = CardTable()
+        vocab = Vocab(table)
+        if len(vocab.cards) == n_cards + 1 or len(vocab.cards) == n_cards:
+            for name, i in vocab.card_id.items():
+                kind = (table.cards.get(name) or {}).get("kind")
+                if kind in KINDS and i <= n_cards:
+                    out[i] = KINDS.index(kind)
+    except Exception:                           # noqa: BLE001 (no card data: all troops)
+        pass
+    return out
 
 
 def upgrade_state_dict(sd: dict) -> dict:
@@ -243,13 +288,38 @@ def upgrade_state_dict(sd: dict) -> dict:
     # from before the tiles' position features: their weights in the tile head's first layer
     # are small random ones (the size of the others), the features zero - so the network plays as
     # before, and both can learn (zero weights on zero features would never move)
-    w = sd.get("cell.0.weight")
-    if w is not None and w.shape[1] == 64:
-        g = torch.Generator().manual_seed(0)
-        extra = torch.randn((w.shape[0], POS_F) + tuple(w.shape[2:]), generator=g) * float(w.float().std())
-        out["cell.0.weight"] = torch.cat([w, extra.to(w.dtype)], 1)
+    for key in ["cell.0.weight"] + [f"cells.{i}.0.weight" for i in range(len(KINDS))]:
+        w = sd.get(key)
+        if w is not None and w.shape[1] == 64:
+            g = torch.Generator().manual_seed(0)
+            extra = torch.randn((w.shape[0], POS_F) + tuple(w.shape[2:]), generator=g) * float(w.float().std())
+            out[key] = torch.cat([w, extra.to(w.dtype)], 1)
     if "tile_pos.pos" not in sd and "conv1.0.weight" in sd:
         out["tile_pos.pos"] = torch.zeros(POS_F, H, W)
+    # from before the tile pickers per kind and the 64 tile numbers (run3 ~11650): each kind's
+    # picker a copy of the one shared picker; the 32 new numbers: zero in the per-cell features
+    # (and in the units on tiles), small random in the queries - the scores don't change, and
+    # both can learn (zero on both sides would never move)
+    if "cell.2.weight" in out and "cells.0.2.weight" not in out:
+        g = torch.Generator().manual_seed(1)
+        def widen(t, rows, fill):
+            """t with its first dimension padded to `rows`: zeros, or random the size of t's values."""
+            if t.shape[0] >= rows:
+                return t
+            shape = (rows - t.shape[0],) + tuple(t.shape[1:])
+            add = (torch.randn(shape, generator=g) * float(t.float().std()) if fill == "random"
+                   else torch.zeros(shape)).to(t.dtype)
+            return torch.cat([t, add], 0)
+        cell = {k[len("cell."):]: out.pop(k) for k in [k for k in out if k.startswith("cell.")]}
+        query = {k[len("query."):]: out.pop(k) for k in [k for k in out if k.startswith("query.")]}
+        for i in range(len(KINDS)):
+            for k, v in cell.items():
+                out[f"cells.{i}.{k}"] = widen(v, CELL_F, "zero") if k.startswith("2.") else v.clone()
+            out[f"queries.{i}.weight"] = widen(query["weight"], CELL_F, "random")
+            out[f"queries.{i}.bias"] = widen(query["bias"], CELL_F, "zero")
+        for k in ("unit_tiles.net.4.weight", "unit_tiles.net.4.bias"):
+            if k in out:
+                out[k] = widen(out[k], CELL_F, "zero")
     return out
 
 

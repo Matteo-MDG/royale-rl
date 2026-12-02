@@ -222,7 +222,8 @@ def follow_run(rec: Recorder, folder: Path):
 
 # train_selfplay's --stages shorthands, by stage name
 _STAGE_SETS = {"with-1.5": ["0.5", "1", "1.5", "2"], "with-3": ["0.5", "1", "1.5", "2", "3"],
-               "with-4": ["0.5", "1", "1.5", "2", "3", "4"]}
+               "with-4": ["0.5", "1", "1.5", "2", "3", "4"],
+               "with-5": ["0.5", "1", "1.5", "2", "3", "4", "5"]}
 
 
 def _stages_line(a, b) -> str:

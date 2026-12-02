@@ -949,8 +949,14 @@ const METRICS = [
       "the AI should have over the bot, sized so a mirror needs 85%. So Golem vs Hog needs ~78%, Hog vs Golem " +
       "~90%. The exam passes at the average of all (~85%) with each deck at its own mark (pick one above) less 8 " +
       "points for its ~50 battles' luck. (Until update ~6040: 90% overall, 80% each deck.)"},
+    {key: "exam5", exam: "heuristic", decks: "archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0|LavaLoon",
+     n: 20, starts: "5", label: "Exam vs heuristic, 20 decks", fmt: v => pct(v), desc:
+      "Stage 5's score: each saved AI plays the same 800 battles against the rule-based bot, every pairing of the " +
+      "20 archetypes twice, once a side (40 battles a deck). The marks allow for the matchup (a mirror needs 85%, " +
+      "lowered where the bot plays a deck well). The stage passes when its last 3 exams average the pass mark (the " +
+      "dashed line; their average is under the name) and each deck reached its own mark, less 4 points, in one of them."},
     {key: "exam4", exam: "heuristic", decks: "archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0|LavaLoon",
-     starts: "4", label: "Exam vs heuristic, 8 decks", fmt: v => pct(v), desc:
+     n: 8, starts: "4", label: "Exam vs heuristic, 8 decks", fmt: v => pct(v), desc:
       "Stage 4's score: each saved AI plays the same 384 battles against the rule-based bot, every pairing of the " +
       "8 decks 6 times (48 battles a deck). The marks allow for the matchup (a mirror needs 85%). The stage passes " +
       "when its last 3 exams average the pass mark (the dashed line; their average is under the name) and each deck reached " +
@@ -1069,6 +1075,10 @@ const METRICS = [
     {key: "use_elixir", optional: true, label: "— its own elixir", avg: 20, fmt: v => pct(v), desc:
       "Part of the numbers: its own elixir. Low because the list of legal moves already rules out cards it " +
       "can't afford."},
+    {key: "use_card_tile", optional: true, label: "Cards' own tile maps", avg: 20, fmt: v => pct(v), desc:
+      "The same without each card's own tile map: a preference for each tile that only that card's own battles " +
+      "train, so no other card's lessons move it (Miner learning the enemy tower tiles leaves the other troops " +
+      "alone). Added at update ~11650 as no change (0%), with the tile pickers per kind of card."},
     {key: "use_tilepos", optional: true, label: "Tile positions", avg: 20, fmt: v => pct(v), desc:
       "The same without the tiles' own features, which let it tell tiles apart on empty ground (\"two rows " +
       "before the river\"): they only change where it places a card."},
@@ -1196,7 +1206,7 @@ const METRICS = [
 ];
 const pct = v => (100 * v).toFixed(1) + "%";
 // what each curriculum stage is (examples/train_selfplay.py --stages)
-const STAGE_EXAM = {"0.5": "exam_random", "1": "exam", "1.5": "exam15", "2": "exam2", "3": "exam3", "4": "exam4"};   // each stage's exam graph (--stages)
+const STAGE_EXAM = {"0.5": "exam_random", "1": "exam", "1.5": "exam15", "2": "exam2", "3": "exam3", "4": "exam4", "5": "exam5"};   // each stage's exam graph (--stages)
 const STAGE_LINE = "#e0a526";                   // the line on every graph where a stage began
 // the points of a graph where a stage began: [{i: its first point, stage}]. A point is an update's
 // row (.it) or an exam (its snapshot snap_N is saved after update N-1)
@@ -1229,6 +1239,8 @@ const STAGE_TEXT = {
   "4": "8 archetypes against the rule-based bot: stage 2's four plus LavaLoon, WB Miner Poison, PEKKA Bridge " +
        "Spam and Royal Giant Fisherman (stage 3 moved on from by hand at ~58-62% against its stage 2 self); done once " +
        "a snapshot's exam reaches the matchup marks (a mirror 85%)",
+  "5": "all 20 archetypes against the rule-based bot (stage 4 moved on from by hand with every deck at its line but " +
+       "PEKKA Bridge Spam; from its best snapshot, 11550); done once the last 3 exams reach the matchup marks",
 };
 // an exam result (or the exam in progress) belongs to graph m when its opponent and decks match
 // (a saved AI as the opponent, a .pt path: "frozen")
@@ -1237,7 +1249,9 @@ const oppKind = o => /\.pt$/.test(o || "") ? "frozen" : (o || "heuristic").split
 // with, rl.decks.era_spec: the same exam either way here)
 const plainDecks = s => String(s || "mirror:Hog 2.6 Cycle").replace(/^(\w+)@\d+:/, "$1:");
 const examOf = (m, opponent, decks) => oppKind(opponent) === m.exam && (!m.vs || String(opponent || "").includes(m.vs)) &&
-  (m.exact ? plainDecks(decks) === m.decks : plainDecks(decks).startsWith(m.decks || ""));
+  (m.exact ? plainDecks(decks) === m.decks : plainDecks(decks).startsWith(m.decks || "")) &&
+  // (stages 4 and 5 start with the same decks: told apart by how many)
+  (!m.n || plainDecks(decks).split(":").slice(1).join(":").split("|").filter(Boolean).length === m.n);
 const metricByKey = k => METRICS.flatMap(([, ms]) => ms).find(m => m.key === k);
 const sgn = (v, d) => (v > 0 ? "+" : "") + v.toFixed(d);
 
@@ -1853,7 +1867,7 @@ async function pollStats(cached) {
         const e = ex[ex.length - 1];
         v = e ? e.score : null;
         // the score its stage needs: the run's own (logged) while it is the current stage
-        goal = (STAGE_EXAM[stage] === m.key && last && last.pass_at) || {exam2: 0.9, exam3: 0.645, exam4: 0.85}[m.key] || 0.95;
+        goal = (STAGE_EXAM[stage] === m.key && last && last.pass_at) || {exam2: 0.9, exam3: 0.645, exam4: 0.85, exam5: 0.85}[m.key] || 0.95;
         lineName = "Pass mark";
         ser = {ys: ex.map(e => e.score), xs: ex};
         what = "Exam of ";                       // (placeOf names the snapshot)
