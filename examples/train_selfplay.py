@@ -89,6 +89,7 @@ CHANGES = {
     "save-wakes": "Save-ups are cut short only by threats to its towers (an enemy within tower range, tower damage)",
     "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
     "save-tiers": "Save-up tiers: win conditions (Golem, X-Bow) tower-range only; big spells (Rocket, Lightning) not for units dying; Inferno Tower and the rest as before",
+    "new-layer-boost": "Every layer added switched off learns at 5x for its first 1000 updates, then back to 1x over 300 (as the units on tiles did): the cards' own tile maps from 11694",
     "stage-5": "Stage 5: all 20 archetypes against the bot (stage 4 moved on from by hand: every deck at its line but PEKKA Bridge Spam ~69% of 80%), from stage 4's best snapshot 11550 (76.8%)",
     "tile-pickers": "Tile pickers per kind of card (troops, buildings, spells), 64 tile numbers instead of 32, and each card's own tile map: all started so the AI plays as before",
     "bot-mirror-marks": "Pass marks against each bot deck allow, halfway, for how well the bot plays it (the AI's mirror results against it): the column against the bot's PEKKA Bridge Spam came down most",
@@ -783,30 +784,64 @@ def input_use(net, obs, mask, n: int = 1024) -> dict:
     return out
 
 
-def tiles_boost(it: int, boost: float, until: int, taper: int) -> float:
-    """How many times the rest's learning rate the units-on-tiles layer (rl.model.UnitTiles) learns
-    at, at update `it`: `boost` until update `until`, then down in a straight line to 1 over `taper`
-    updates. A layer added switched off (its last layer at zero) gets almost no learning signal
-    into its earlier layers until that last one moves, and at the run's rate that took hundreds
-    of updates (run3: 0.2% of its move odds 500 updates after it went in at 9998)."""
-    if boost <= 1 or it >= until + taper:
+def layer_boost(it: int, born: int | None, boost: float, length: int, taper: int) -> float:
+    """How many times the rest's learning rate a layer added at update `born` (rl.model.ADDED_LAYERS)
+    learns at, at update `it`: `boost` for `length` updates, then down in a straight line to 1 over
+    `taper` updates; 1 for a layer the network was built with (born None). A layer added switched
+    off starts at zero and moves about one learning-rate step per optimizer step, and its earlier
+    parts get almost no signal until its last one moves: at the run's rate that took hundreds of
+    updates (run3: units on tiles at 0.2% of the move odds 500 updates after it went in at 9998;
+    5x from ~10520 got it going). Not for good: a big rate keeps a working layer jumpy."""
+    if born is None or boost <= 1:
+        return 1.0
+    until = born + length
+    if it >= until + taper:
         return 1.0
     if it < until:
         return float(boost)
     return float(boost - (boost - 1) * (it - until) / max(1, taper))
 
 
-def split_opt_state(so: dict, opt, net) -> dict:
-    """A saved optimizer state with one parameter group (all of `net`, in its parameters' order) ->
-    the groups `opt` has now (the rest, then the units on tiles): each parameter keeps its own
-    history wherever its group puts it, each group gets the saved group's settings. A state that
-    already has as many groups is left alone."""
-    if len(so["param_groups"]) != 1 or len(opt.param_groups) == 1:
-        return so
-    allp = list(so["param_groups"][0]["params"])
-    at = {id(p): i for i, p in enumerate(net.parameters())}
-    groups = [{**so["param_groups"][0], "params": [allp[at[id(p)]] for p in g["params"]]} for g in opt.param_groups]
-    return {**so, "param_groups": groups}
+def opt_layout(opt, net) -> list:
+    """Each of the optimizer's groups as its parameters' names (saved beside its state, so a later
+    start can match each parameter's history up however the groups change)."""
+    name = {id(p): n for n, p in net.named_parameters()}
+    return [[name[id(p)] for p in g["params"]] for g in opt.param_groups]
+
+
+def old_opt_layout(so: dict, net) -> list:
+    """opt_layout for a state saved without one: one group (the network in its parameters' order;
+    any added since came last), or two (the rest, then the units on tiles: run3 ~10520-11720)."""
+    names = [n for n, _ in net.named_parameters()]
+    sizes = [len(g["params"]) for g in so["param_groups"]]
+    if len(sizes) == 1:
+        return [names[:sizes[0]]]
+    rest = [n for n in names if not n.startswith("unit_tiles.")]
+    tiles = [n for n in names if n.startswith("unit_tiles.")]
+    if sizes != [len(rest), len(tiles)]:
+        raise ValueError(f"saved optimizer groups {sizes}: no known layout")
+    return [rest, tiles]
+
+
+def regroup_opt_state(so: dict, layout: list, opt, net) -> dict:
+    """A saved optimizer state (`so`, its groups holding the parameters `layout` names) -> one for
+    `opt`'s groups now: each parameter keeps its own history wherever its group puts it, one the
+    state didn't have starts with none, each group gets the saved first group's settings (the
+    learning rates are set afresh after: set_lrs)."""
+    ids = {n: i for g, names in zip(so["param_groups"], layout) for i, n in zip(g["params"], names)}
+    nxt = max([-1] + [i for g in so["param_groups"] for i in g["params"]]) + 1
+    groups, used = [], set()
+    for names in opt_layout(opt, net):
+        params = []
+        for n in names:
+            if n in ids:
+                params.append(ids[n])
+                used.add(ids[n])
+            else:
+                params.append(nxt)
+                nxt += 1
+        groups.append({**so["param_groups"][0], "params": params})
+    return {"state": {i: v for i, v in so["state"].items() if i in used}, "param_groups": groups}
 
 
 def ppo_update(net, opt, segs, a, n_actions):
@@ -1496,12 +1531,13 @@ def main(argv=None):
     ap.add_argument("--pair-focus", type=float, default=2.0,
                     help="the pairing shares' weight is the gap below the mark to this power (1: in proportion, as "
                          "until update ~9500, when it was --deck-focus; 2: the furthest behind pull harder)")
-    ap.add_argument("--tiles-lr-boost", type=float, default=5.0,
-                    help="the units-on-tiles layer (rl.model.UnitTiles) learns at this many times --lr until "
-                         "--tiles-boost-until, then back to 1x over --tiles-boost-taper updates (tiles_boost). 1 = off "
-                         "(user OK 2026-12-01, update ~10520: it had reached 0.2%% of the move odds in 500 updates)")
-    ap.add_argument("--tiles-boost-until", type=int, default=11000)
-    ap.add_argument("--tiles-boost-taper", type=int, default=300)
+    ap.add_argument("--new-layer-boost", type=float, default=5.0,
+                    help="a layer added to the trained network switched off (rl.model.ADDED_LAYERS) learns at this "
+                         "many times --lr for --new-layer-boost-for updates from when it went in, then back to 1x over "
+                         "--new-layer-taper updates (layer_boost). 1 = off. (User OK 2026-12-01 for the units on "
+                         "tiles, 2026-12-02 for every added layer)")
+    ap.add_argument("--new-layer-boost-for", type=int, default=1000)
+    ap.add_argument("--new-layer-taper", type=int, default=300)
     ap.add_argument("--pair-window", type=int, default=100,
                     help="the updates whose battles against the bot score each pairing (~1 battle per pairing per update)")
     ap.add_argument("--pair-min-battles", type=int, default=30,
@@ -1696,19 +1732,23 @@ def main(argv=None):
                          if n in a.places}                       # (--place-floors)
     a.place_coef_now = 0.0
     net = _make_net(vocab).to(a.device)
-    # two parameter groups: the network, and the units-on-tiles layer, which learns faster for a
-    # while (tiles_boost); it is registered last, so the groups keep the parameters' order
-    tile_ids = {id(p) for p in net.unit_tiles.parameters()} if hasattr(net, "unit_tiles") else set()
-    groups = [{"params": [p for p in net.parameters() if id(p) not in tile_ids]}]
-    if tile_ids:
-        groups.append({"params": [p for p in net.parameters() if id(p) in tile_ids]})
-    opt = torch.optim.Adam(groups, lr=a.lr)
+    # parameter groups: the network, then each layer that can be added switched off (ADDED_LAYERS),
+    # which learns faster for a while after it goes in (layer_boost)
+    from rl.model import ADDED_LAYERS
+    added = [n for n in ADDED_LAYERS if hasattr(net, n)]
+    in_added = {id(p) for n in added for p in getattr(net, n).parameters()}
+    opt = torch.optim.Adam([{"params": [p for p in net.parameters() if id(p) not in in_added]}] +
+                           [{"params": list(getattr(net, n).parameters())} for n in added], lr=a.lr)
+    layer_born = {}                     # {added layer: the update it went in at}
+
+    def boost_now(n, it):
+        return layer_boost(it, layer_born.get(n), a.new_layer_boost, a.new_layer_boost_for, a.new_layer_taper)
 
     def set_lrs(it):
-        """The rest at --lr, the units on tiles at --lr times tiles_boost(it)."""
+        """The rest at --lr, each added layer at --lr times its boost now (layer_boost)."""
         opt.param_groups[0]["lr"] = a.lr
-        for g in opt.param_groups[1:]:
-            g["lr"] = a.lr * tiles_boost(it, a.tiles_lr_boost, a.tiles_boost_until, a.tiles_boost_taper)
+        for n, g in zip(added, opt.param_groups[1:]):
+            g["lr"] = a.lr * boost_now(n, it)
     start = 0
     # the curriculum: [(name, opponent, pass score, decks)]; cur: the stage now and the first update in it
     stages = []
@@ -1747,19 +1787,20 @@ def main(argv=None):
     if ckpt.exists() and not a.smoke:
         st = torch.load(ckpt, map_location="cpu", weights_only=False)
         net.load_state_dict(st["net"])          # (adds the save-up rows to a network from before them)
-        so = st["opt"]
+        # when each added layer went in (saved since run3 ~11720; before: the units on tiles at
+        # ~10000, boosted to 11000, and the cards' tile maps at 11694); one this load adds: now
+        layer_born.update(st["layer_born"] if "layer_born" in st else
+                          {n: b for n, b in (("unit_tiles", 10000), ("card_tile", 11694))
+                           if any(k.startswith(n + ".") for k in st["net"])})
+        for n in getattr(net, "added_layers", []):
+            layer_born[n] = st["iteration"] + 1
+        so, layout = st["opt"], st.get("opt_layout")
         if "cells.0.0.weight" not in st["net"]:
             # saved before the tile pickers per kind (run3 ~11650): the parameters' layout changed,
             # so their running averages can't be matched up - the optimizer starts fresh
             print("network layout changed (tile pickers per kind): the optimizer's history starts fresh", flush=True)
-            so = opt.state_dict()
-        n_now = sum(len(g["params"]) for g in opt.state_dict()["param_groups"])
-        n_was = sum(len(g["params"]) for g in so["param_groups"])
-        if n_was < n_now and len(so["param_groups"]) == 1:
-            # parameters added at the end since (the tiles' position features; the unit attention's
-            # 6; the units on tiles' 8): no history for them
-            so["param_groups"][0]["params"] = list(so["param_groups"][0]["params"]) + list(range(n_was, n_now))
-        opt.load_state_dict(split_opt_state(so, opt, net))       # (one group before the units on tiles' own)
+            so, layout = opt.state_dict(), opt_layout(opt, net)
+        opt.load_state_dict(regroup_opt_state(so, layout or old_opt_layout(so, net), opt, net))
         set_lrs(st["iteration"] + 1)    # (the saved state carries the old rates: --lr given now wins)
         # the tile head's first layer got the position features' inputs (the last columns): no
         # history for those either
@@ -1788,6 +1829,8 @@ def main(argv=None):
             snap = torch.load(a.roll_back, map_location="cpu", weights_only=False)
             net.load_state_dict(snap["net"] if isinstance(snap, dict) and "net" in snap else snap)
             opt.state.clear()
+            for n in getattr(net, "added_layers", []):
+                layer_born[n] = start                   # (the snapshot is from before it: in afresh)
             rolled_back = a.roll_back
             roll_note[0] = a.roll_back
         cur = {"stage": min(st.get("stage", 0), len(stages) - 1), "since": st.get("stage_since", 0)}
@@ -2295,7 +2338,7 @@ def main(argv=None):
             if not segs:                        # (only if every worker's battles broke)
                 continue
             a.place_coef_now = place_coef(it)       # (the temporary placement floors' push now)
-            set_lrs(it)                             # (the units on tiles' boost, tapering: tiles_boost)
+            set_lrs(it)                             # (the added layers' boosts, tapering: layer_boost)
             (pg, vl, ent, kl0, clip0, ent_choice, floor_on, cards_low, save_on, big_save_low, big_play_low, xb_share, places), n, deck_learn = \
                 ppo_update(net, opt, segs, a, n_actions)
             t2 = time.time()
@@ -2321,8 +2364,9 @@ def main(argv=None):
                    **({"cards_low": round(cards_low, 2), "card_floor": a.card_floor} if a.card_floor and a.card_coef else {}),
                    "kl0": round(kl0, 5), "clip0": round(clip0, 4), "episodes": len(eps),
                    # the units on tiles' learning rate as a multiple of the rest's, and its schedule
-                   **({"tiles_lr_x": round(opt.param_groups[1]["lr"] / a.lr, 3), "tiles_boost_until": a.tiles_boost_until,
-                       "tiles_boost_taper": a.tiles_boost_taper} if len(opt.param_groups) > 1 else {}),
+                   **({"layer_lr_x": {n: round(boost_now(n, it), 3) for n in added if n in layer_born},
+                       "layer_boost_until": {n: layer_born[n] + a.new_layer_boost_for for n in added if n in layer_born},
+                       "layer_boost_taper": a.new_layer_taper} if layer_born else {}),
                    "stage": stages[cur["stage"]][0],
                    # the settings the viewer draws: the entropy floor (None: no floor) and the
                    # exam score this stage needs to pass
@@ -2482,7 +2526,8 @@ def main(argv=None):
                                env=eval_env, stage=stage)
                 row["eval_vs_heuristic"] = res["win_rate"]
             check_stage(it)
-            save_atomic({"net": cpu_state(), "opt": opt.state_dict(), "iteration": it,
+            save_atomic({"net": cpu_state(), "opt": opt.state_dict(), "opt_layout": opt_layout(opt, net),
+                         "layer_born": layer_born, "iteration": it,
                          "stage": cur["stage"], "stage_name": stages[cur["stage"]][0], "stage_since": cur["since"],
                          "rolled_back": rolled_back}, ckpt)
             print(json.dumps(row), flush=True)

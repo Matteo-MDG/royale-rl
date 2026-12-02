@@ -289,6 +289,8 @@ class RunStats:
                "overall_margin": lambda a, b: f"The last exams' average may be {a:.1%} → {b:.1%} under the overall mark",
                "tiles_lr_boost": lambda a, b: f"Units on tiles' learning rate boost {a:g}x → {b:g}x",
                "tiles_boost_until": lambda a, b: f"Units on tiles' boost lasts to update {a} → {b}",
+               "new_layer_boost": lambda a, b: f"Added layers' learning rate boost {a:g}x → {b:g}x",
+               "new_layer_boost_for": lambda a, b: f"Added layers' boost lasts {a} → {b} updates",
                "bot_mirror_weight": lambda a, b: (f"Marks allow for how well the bot plays each deck: {a:.0%} → {b:.0%} of the way"
                                                   if b else "Marks: one skill edge for every deck again"),
                "deck_pass_exams": lambda a, b: f"Each deck needs its mark in one of the last {a} → {b} exams",
@@ -327,8 +329,8 @@ class RunStats:
         for k in sorted(set(old) | set(new)):
             if k in self._OWN_LINES or k in self._NOT_TRAINING or old.get(k) == new.get(k):
                 continue
-            if k not in old:
-                continue                    # a setting just added: its line is a CHANGES entry
+            if k not in old or k not in new:
+                continue                    # a setting just added (or retired): its line is a CHANGES entry
                                             # (else "--pair-window off -> 100" beside it)
             show = lambda v: "off" if v is None or v is False else "on" if v is True else v   # noqa: E731
             if k in self._LABELS:

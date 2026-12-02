@@ -37,6 +37,10 @@ N_TYPES = N_OTHER + N_SLOTS
 CELL_F = 64                               # per-tile numbers each card scores tiles by (32 until run3 ~11650)
 TILE_SCALE = 32 ** 0.5                    # the scores' scale from the 32 days, kept so the widening changes no play
 KINDS = ("troop", "building", "spell")    # one tile picker each (by the card data's "kind")
+# layers added to a trained network switched off (their output starts at zero, so it plays as
+# before): a network saved before one loads with this network's own starting one, and training
+# boosts its learning rate for a while (train_selfplay layer_boost). In the order they came
+ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile")
 POS_F = 8                                 # learned features per tile: where on the board it is
 
 
@@ -182,8 +186,10 @@ class ClashNet(nn.Module):
         tiles (UnitTiles), and for the per-card tile preferences (card_tile, zero) and the cards'
         kinds (card_kind)."""
         sd = upgrade_state_dict(state_dict)
-        for name in ("unit_attn", "unit_tiles", "card_tile"):
+        self.added_layers = []                  # (the ADDED_LAYERS this load started switched off)
+        for name in ADDED_LAYERS:
             if not any(k.startswith(name + ".") for k in sd):
+                self.added_layers.append(name)
                 sd = dict(sd)
                 for k, v in getattr(self, name).state_dict().items():
                     sd[name + "." + k] = v.detach().clone()

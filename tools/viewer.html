@@ -2040,9 +2040,14 @@ async function pollStats(cached) {
           lrs.map((p, i) => `${lrOf(p.lr)} (updates ${p.from}–${i === lrs.length - 1 ? "now" : p.to}): ` +
                             `about ${val(p)}${i === lrs.length - 1 && p.n < 200 ? ` so far, ${p.n} updates` : ""}`).join("; ") + ".";
       }
-      // the units on tiles' own learning rate (training logs it: tiles_lr_x, and its schedule)
-      if (m.key === "use_unit_tiles" && last && last.tiles_lr_x !== undefined) {
-        const x = last.tiles_lr_x, u = last.tiles_boost_until, tp = last.tiles_boost_taper;
+      // an added layer's own learning rate (training logs it: layer_lr_x and its schedule; before
+      // ~11720 only the units on tiles', as tiles_lr_x)
+      const layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile"}[m.key];
+      const lx = layerOf && last && (last.layer_lr_x ? last.layer_lr_x[layerOf]
+                                     : layerOf === "unit_tiles" ? last.tiles_lr_x : undefined);
+      if (lx !== undefined) {
+        const x = lx, u = last.layer_boost_until ? last.layer_boost_until[layerOf] : last.tiles_boost_until,
+              tp = last.layer_boost_taper !== undefined ? last.layer_boost_taper : last.tiles_boost_taper;
         note += x > 1.0005
           ? ` Its learning rate is ${x.toFixed(x % 1 ? 2 : 0)}x the rest's now, to help it get going: ` +
             (last.it < u ? `until update ${u}, then back down to 1x by ${u + tp}.` : `coming back down, 1x by update ${u + tp}.`)

@@ -143,10 +143,11 @@ class TilesBoost(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "examples"))
         import torch
         import train_selfplay
-        b = train_selfplay.tiles_boost
-        self.assertEqual([b(10500, 5, 11000, 300), b(11000, 5, 11000, 300), b(11150, 5, 11000, 300),
-                          b(11300, 5, 11000, 300), b(12000, 5, 11000, 300), b(10500, 1, 11000, 300)],
-                         [5.0, 5.0, 3.0, 1.0, 1.0, 1.0])
+        b = train_selfplay.layer_boost
+        self.assertEqual([b(10500, 10000, 5, 1000, 300), b(11000, 10000, 5, 1000, 300), b(11150, 10000, 5, 1000, 300),
+                          b(11300, 10000, 5, 1000, 300), b(12000, 10000, 5, 1000, 300), b(10500, 10000, 1, 1000, 300),
+                          b(10500, None, 5, 1000, 300)],
+                         [5.0, 5.0, 3.0, 1.0, 1.0, 1.0, 1.0])
         from rl.env import Vocab
         from rl.model import ClashNet
         net = ClashNet(len(Vocab(CARDS).units), len(Vocab(CARDS).cards))
@@ -156,13 +157,31 @@ class TilesBoost(unittest.TestCase):
         old.step()
         so = old.state_dict()
         tiles = {id(p) for p in net.unit_tiles.parameters()}
-        new = torch.optim.Adam([{"params": [p for p in net.parameters() if id(p) not in tiles]},
+        two = torch.optim.Adam([{"params": [p for p in net.parameters() if id(p) not in tiles]},
                                 {"params": [p for p in net.parameters() if id(p) in tiles]}], lr=1e-4)
-        new.load_state_dict(train_selfplay.split_opt_state(so, new, net))
+        two.load_state_dict(train_selfplay.regroup_opt_state(so, train_selfplay.old_opt_layout(so, net), two, net))
         for p in net.parameters():                                     # every parameter keeps its own history
-            self.assertTrue(torch.equal(new.state[p]["exp_avg"], old.state[p]["exp_avg"]))
-        self.assertEqual([len(g["params"]) for g in new.param_groups],
+            self.assertTrue(torch.equal(two.state[p]["exp_avg"], old.state[p]["exp_avg"]))
+        self.assertEqual([len(g["params"]) for g in two.param_groups],
                          [len(list(net.parameters())) - len(tiles), len(tiles)])
+        # the two groups saved as run3 had them -> one per added layer; and back by the saved names
+        from rl.model import ADDED_LAYERS
+        so2 = two.state_dict()
+        ins = {id(p) for n in ADDED_LAYERS for p in getattr(net, n).parameters()}
+        per = torch.optim.Adam([{"params": [p for p in net.parameters() if id(p) not in ins]}] +
+                               [{"params": list(getattr(net, n).parameters())} for n in ADDED_LAYERS], lr=1e-4)
+        per.load_state_dict(train_selfplay.regroup_opt_state(so2, train_selfplay.old_opt_layout(so2, net), per, net))
+        self.assertEqual(len(per.param_groups), 1 + len(ADDED_LAYERS))
+        again = torch.optim.Adam(per.param_groups[:1] and [{"params": list(net.parameters())}], lr=1e-4)
+        again.load_state_dict(train_selfplay.regroup_opt_state(per.state_dict(), train_selfplay.opt_layout(per, net),
+                                                               again, net))
+        for p in net.parameters():
+            self.assertTrue(torch.equal(per.state[p]["exp_avg"], old.state[p]["exp_avg"]))
+            self.assertTrue(torch.equal(again.state[p]["exp_avg"], old.state[p]["exp_avg"]))
+        # a network loaded from before an added layer says which: its boost starts then
+        net2 = ClashNet(len(Vocab(CARDS).units), len(Vocab(CARDS).cards))
+        net2.load_state_dict({k: v for k, v in net.state_dict().items() if not k.startswith("card_tile.")})
+        self.assertEqual(net2.added_layers, ["card_tile"])
 
 
 class StagePass(unittest.TestCase):
