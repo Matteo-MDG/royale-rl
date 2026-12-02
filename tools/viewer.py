@@ -266,6 +266,9 @@ class RunStats:
         self.events: list[dict] = []
         self._set = {}
         self._start_prev = None     # the last training start logged (its settings and changes)
+        # each stretch of training at one learning rate (from the starts' settings), with its updates'
+        # update size (kl0) and clipped share (clip0) added up: [{"from", "to", "lr", "kl", "clip", "n"}]
+        self.lr_periods: list[dict] = []
 
     # settings that get their own line from what each update logs (see _read_log), and ones that
     # don't change training (the exam, recording for the viewer, speed and hardware): a start only
@@ -283,6 +286,8 @@ class RunStats:
                "pair_teach_floor": lambda a, b: (f"Pairing shares: a pairing counts as won at least {a:.0%} → {b:.0%} of its mark"
                                                  if b else "Pairing shares: the floor by the mark off"),
                "overall_margin": lambda a, b: f"The last exams' average may be {a:.1%} → {b:.1%} under the overall mark",
+               "tiles_lr_boost": lambda a, b: f"Units on tiles' learning rate boost {a:g}x → {b:g}x",
+               "tiles_boost_until": lambda a, b: f"Units on tiles' boost lasts to update {a} → {b}",
                "deck_pass_exams": lambda a, b: f"Each deck needs its mark in one of the last {a} → {b} exams",
                "deck_share_mark": lambda a, b: f"Deck shares measured from {a:.0%} → {b:.0%}" if b
                                                 else "Deck shares measured from the stage's pass mark",
@@ -298,7 +303,7 @@ class RunStats:
                "deck_exams": lambda a, b: f"Deck shares judged on the last {a} → {b} exams",
                # (the stages by name: a stage added at the end gets its own amber line when it begins)
                "stages": lambda a, b: _stages_line(a, b),
-               "lr": lambda a, b: f"Learning rate {a:g} → {b:g}" + (" (smaller, steadier steps)" if b < a else ""),
+               "lr": lambda a, b: f"Learning rate {a:g} → {b:g}" + (" (smaller, steadier steps)" if b < a else " (bigger steps)"),
                "pair_window": lambda a, b: f"Pairing shares and the bot check judged on the last {a} → {b} updates"}
     _NOT_TRAINING = {"name", "iterations", "watch", "smoke", "stall_timeout", "timing", "exam_workers", "exam_games",
                      "device", "max_engines", "overlap", "tf32", "seed",
@@ -310,6 +315,9 @@ class RunStats:
         update for each setting that differs from the start before, and each change new since
         then. (The first start logged has nothing to compare with.)"""
         prev, self._start_prev = self._start_prev, d
+        lr = (d.get("settings") or {}).get("lr")
+        if lr is not None and (not self.lr_periods or self.lr_periods[-1]["lr"] != lr):
+            self.lr_periods.append({"from": d["start"], "to": None, "lr": lr, "kl": 0.0, "clip": 0.0, "n": 0})
         if prev is None:
             return
         old, new = prev.get("settings") or {}, d.get("settings") or {}
@@ -367,6 +375,12 @@ class RunStats:
                 elif "settings" in d:       # a training start: what changed since the start before
                     self._started(d)
                 continue
+            if self.lr_periods and d.get("kl0") is not None and d.get("clip0") is not None:
+                p = self.lr_periods[-1]
+                p["kl"] += d["kl0"]
+                p["clip"] += d["clip0"]
+                p["n"] += 1
+                p["to"] = d["it"]
             t = self.totals
             t["updates"] += 1
             t["battles"] += d.get("episodes", 0) or 0
@@ -502,6 +516,10 @@ class RunStats:
             return {"run": self.folder.name, "rows": self.rows, "older": self._older(), "totals": self.totals, "exam": exam,
                     "stage_starts": self.stage_starts, "events": self._events(), "deck_cards": DECK_CARDS,
                     "deck_eras": [u for u, _, _ in DECK_CHANGES],
+                    # each learning rate's stretch and the average update size / clipped share it gave
+                    "lr_periods": [{"from": p["from"], "to": p["to"], "lr": p["lr"], "n": p["n"],
+                                    "kl": p["kl"] / p["n"] if p["n"] else None,
+                                    "clip": p["clip"] / p["n"] if p["n"] else None} for p in self.lr_periods],
                     "exam_now": self._exam_now(), "problems": self.problems, "notes": self.notes,
                     "pair_marks": self._pair_marks(),
                     "started": started, "updated": updated, "now": time.time()}

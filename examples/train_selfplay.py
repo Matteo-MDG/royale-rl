@@ -89,6 +89,7 @@ CHANGES = {
     "save-wakes": "Save-ups are cut short only by threats to its towers (an enemy within tower range, tower damage)",
     "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
     "save-tiers": "Save-up tiers: win conditions (Golem, X-Bow) tower-range only; big spells (Rocket, Lightning) not for units dying; Inferno Tower and the rest as before",
+    "tiles-boost": "Units on tiles learns at 5x the learning rate until update 11000, then back to the rest's rate by 11300 (it was learning slowly from its switched-off start)",
     "unit-tiles": "Units on tiles: the part that picks a tile now sees which unit stands on and around each tile (its target, attack timing), not only HP totals; starts as no change",
     "pass-allowances": "Stage pass allowances: each deck its goal less 4 points (was 8) in one of the last 3 exams; overall, the last 3 exams averaged at the mark less 1.5 points (was the newest exam at the full mark)",
     "pair-winnable": "Pairing shares: a pairing counts as at least as teachable as one won at a third of its mark, and the gap is squared: more battles for pairings far below a high mark (the bot's PEKKA Bridge Spam ~19% -> ~25% of bot battles), few for ones with a low mark",
@@ -752,6 +753,33 @@ def input_use(net, obs, mask, n: int = 1024) -> dict:
             finally:
                 tp.pos.data.copy_(keep)
     return out
+
+
+def tiles_boost(it: int, boost: float, until: int, taper: int) -> float:
+    """How many times the rest's learning rate the units-on-tiles layer (rl.model.UnitTiles) learns
+    at, at update `it`: `boost` until update `until`, then down in a straight line to 1 over `taper`
+    updates. A layer added switched off (its last layer at zero) gets almost no learning signal
+    into its earlier layers until that last one moves, and at the run's rate that took hundreds
+    of updates (run3: 0.2% of its move odds 500 updates after it went in at 9998)."""
+    if boost <= 1 or it >= until + taper:
+        return 1.0
+    if it < until:
+        return float(boost)
+    return float(boost - (boost - 1) * (it - until) / max(1, taper))
+
+
+def split_opt_state(so: dict, opt) -> dict:
+    """A saved optimizer state with one parameter group (all of the network) -> the groups `opt`
+    has now (the rest, then the units on tiles): the parameters keep their order, each group
+    gets the saved group's settings. A state that already has as many groups is left alone."""
+    if len(so["param_groups"]) != 1 or len(opt.param_groups) == 1:
+        return so
+    allp, groups, i = list(so["param_groups"][0]["params"]), [], 0
+    for g in opt.param_groups:
+        n = len(g["params"])
+        groups.append({**so["param_groups"][0], "params": allp[i:i + n]})
+        i += n
+    return {**so, "param_groups": groups}
 
 
 def ppo_update(net, opt, segs, a, n_actions):
@@ -1437,6 +1465,12 @@ def main(argv=None):
     ap.add_argument("--pair-focus", type=float, default=2.0,
                     help="the pairing shares' weight is the gap below the mark to this power (1: in proportion, as "
                          "until update ~9500, when it was --deck-focus; 2: the furthest behind pull harder)")
+    ap.add_argument("--tiles-lr-boost", type=float, default=5.0,
+                    help="the units-on-tiles layer (rl.model.UnitTiles) learns at this many times --lr until "
+                         "--tiles-boost-until, then back to 1x over --tiles-boost-taper updates (tiles_boost). 1 = off "
+                         "(user OK 2026-12-01, update ~10520: it had reached 0.2%% of the move odds in 500 updates)")
+    ap.add_argument("--tiles-boost-until", type=int, default=11000)
+    ap.add_argument("--tiles-boost-taper", type=int, default=300)
     ap.add_argument("--pair-window", type=int, default=100,
                     help="the updates whose battles against the bot score each pairing (~1 battle per pairing per update)")
     ap.add_argument("--pair-min-battles", type=int, default=30,
@@ -1626,7 +1660,19 @@ def main(argv=None):
                          if n in a.places}                       # (--place-floors)
     a.place_coef_now = 0.0
     net = _make_net(vocab).to(a.device)
-    opt = torch.optim.Adam(net.parameters(), lr=a.lr)
+    # two parameter groups: the network, and the units-on-tiles layer, which learns faster for a
+    # while (tiles_boost); it is registered last, so the groups keep the parameters' order
+    tile_ids = {id(p) for p in net.unit_tiles.parameters()} if hasattr(net, "unit_tiles") else set()
+    groups = [{"params": [p for p in net.parameters() if id(p) not in tile_ids]}]
+    if tile_ids:
+        groups.append({"params": [p for p in net.parameters() if id(p) in tile_ids]})
+    opt = torch.optim.Adam(groups, lr=a.lr)
+
+    def set_lrs(it):
+        """The rest at --lr, the units on tiles at --lr times tiles_boost(it)."""
+        opt.param_groups[0]["lr"] = a.lr
+        for g in opt.param_groups[1:]:
+            g["lr"] = a.lr * tiles_boost(it, a.tiles_lr_boost, a.tiles_boost_until, a.tiles_boost_taper)
     start = 0
     # the curriculum: [(name, opponent, pass score, decks)]; cur: the stage now and the first update in it
     stages = []
@@ -1661,15 +1707,14 @@ def main(argv=None):
         st = torch.load(ckpt, map_location="cpu", weights_only=False)
         net.load_state_dict(st["net"])          # (adds the save-up rows to a network from before them)
         so = st["opt"]
-        n_now = len(opt.state_dict()["param_groups"][0]["params"])
-        n_was = len(so["param_groups"][0]["params"])
-        if n_was < n_now:
+        n_now = sum(len(g["params"]) for g in opt.state_dict()["param_groups"])
+        n_was = sum(len(g["params"]) for g in so["param_groups"])
+        if n_was < n_now and len(so["param_groups"]) == 1:
             # parameters added at the end since (the tiles' position features; the unit attention's
             # 6; the units on tiles' 8): no history for them
             so["param_groups"][0]["params"] = list(so["param_groups"][0]["params"]) + list(range(n_was, n_now))
-        opt.load_state_dict(so)
-        for g in opt.param_groups:
-            g["lr"] = a.lr          # (the saved state carries the old rate: --lr given now wins)
+        opt.load_state_dict(split_opt_state(so, opt))       # (one group before the units on tiles' own)
+        set_lrs(st["iteration"] + 1)    # (the saved state carries the old rates: --lr given now wins)
         # the tile head's first layer got the position features' inputs (the last columns): no
         # history for those either
         for p in net.parameters():
@@ -2190,6 +2235,7 @@ def main(argv=None):
             if not segs:                        # (only if every worker's battles broke)
                 continue
             a.place_coef_now = place_coef(it)       # (the temporary placement floors' push now)
+            set_lrs(it)                             # (the units on tiles' boost, tapering: tiles_boost)
             (pg, vl, ent, kl0, clip0, ent_choice, floor_on, cards_low, save_on, big_save_low, big_play_low, xb_share, places), n, deck_learn = \
                 ppo_update(net, opt, segs, a, n_actions)
             t2 = time.time()
@@ -2214,6 +2260,9 @@ def main(argv=None):
                    **(getattr(a, "_input_use", None) or {}),
                    **({"cards_low": round(cards_low, 2), "card_floor": a.card_floor} if a.card_floor and a.card_coef else {}),
                    "kl0": round(kl0, 5), "clip0": round(clip0, 4), "episodes": len(eps),
+                   # the units on tiles' learning rate as a multiple of the rest's, and its schedule
+                   **({"tiles_lr_x": round(opt.param_groups[1]["lr"] / a.lr, 3), "tiles_boost_until": a.tiles_boost_until,
+                       "tiles_boost_taper": a.tiles_boost_taper} if len(opt.param_groups) > 1 else {}),
                    "stage": stages[cur["stage"]][0],
                    # the settings the viewer draws: the entropy floor (None: no floor) and the
                    # exam score this stage needs to pass

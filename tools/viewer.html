@@ -967,13 +967,13 @@ const METRICS = [
     // whose top move it changes, tracks it within a point and is logged only)
     {key: "kl0", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
       "How much one update changed its behaviour. Kept small on purpose: an update stops early " +
-      "above 0.03, so it can't throw away what it learned. It follows the learning rate: about 0.010 at 1e-4 " +
-      "(until update 7717), about 0.004 at 5e-5 (since). Far below that (under ~0.001) the AI would barely be " +
+      "above 0.03, so it can't throw away what it learned. It follows the learning rate (its level at each " +
+      "rate is below). Far below that (under ~0.001) the AI would barely be " +
       "learning; near 0.03 the steps would be too big."},
     {key: "clip0", label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
       "Share of decisions where the update hit the PPO limit on how much one step may change. " +
-      "Up to ~20% is normal; much more means the updates are too big. It follows the learning rate too: " +
-      "about 11% at 1e-4 (until update 7717), about 4% at 5e-5 (since)."},
+      "Up to ~20% is normal; much more means the updates are too big. It follows the learning rate too (its " +
+      "level at each rate is below)."},
     {key: "pg", label: "Policy loss", avg: 10, fmt: v => sgn(v, 4), desc:
       "What each update steers by: moves that turned out better than the AI expected are made more " +
       "likely, worse ones less. Measured against its own expectation, so it always hovers around 0. " +
@@ -1957,6 +1957,23 @@ async function pollStats(cached) {
       // deck is picked: still shown, tagged with its deck when another is picked
       const other = !!deck && !!m.only && !deck.toLowerCase().includes(m.only.toLowerCase());
       if (deck && m.only) split = true;
+      // the update size and clipped share at each learning rate the run has used (from its log)
+      if ((m.key === "kl0" || m.key === "clip0") && (d.lr_periods || []).length) {
+        const lrs = d.lr_periods.filter(p => p.n);
+        const val = p => m.key === "kl0" ? p.kl.toFixed(4) : pct(p.clip);
+        const lrOf = v => v.toExponential(0).replace("e-", "e-").replace(/e-0*/, "e-");
+        note += ` Learning rate now: ${lrOf(lrs[lrs.length - 1].lr)}. By learning rate: ` +
+          lrs.map((p, i) => `${lrOf(p.lr)} (updates ${p.from}–${i === lrs.length - 1 ? "now" : p.to}): ` +
+                            `about ${val(p)}${i === lrs.length - 1 && p.n < 200 ? ` so far, ${p.n} updates` : ""}`).join("; ") + ".";
+      }
+      // the units on tiles' own learning rate (training logs it: tiles_lr_x, and its schedule)
+      if (m.key === "use_unit_tiles" && last && last.tiles_lr_x !== undefined) {
+        const x = last.tiles_lr_x, u = last.tiles_boost_until, tp = last.tiles_boost_taper;
+        note += x > 1.0005
+          ? ` Its learning rate is ${x.toFixed(x % 1 ? 2 : 0)}x the rest's now, to help it get going: ` +
+            (last.it < u ? `until update ${u}, then back down to 1x by ${u + tp}.` : `coming back down, 1x by update ${u + tp}.`)
+          : " It learns at the same rate as the rest" + (u ? ` (it had a boost until update ${u + tp}).` : ".");
+      }
       if (m.key === "cards_low" && last && typeof last.card_floor === "number")
         note += ` The floor in this run: ${(last.card_floor * 100).toFixed(1).replace(/\.0$/, "")}% (--card-floor ${last.card_floor}).`;
       const shared = !!deck && !split;

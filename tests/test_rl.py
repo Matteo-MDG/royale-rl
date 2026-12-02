@@ -138,6 +138,33 @@ class InputUse(unittest.TestCase):
         self.assertTrue(torch.equal(net.tile_pos.pos, keep))                 # (put back as it was)
 
 
+class TilesBoost(unittest.TestCase):
+    def test_boost_tapers_back_and_old_optimizer_state_splits(self):
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay
+        b = train_selfplay.tiles_boost
+        self.assertEqual([b(10500, 5, 11000, 300), b(11000, 5, 11000, 300), b(11150, 5, 11000, 300),
+                          b(11300, 5, 11000, 300), b(12000, 5, 11000, 300), b(10500, 1, 11000, 300)],
+                         [5.0, 5.0, 3.0, 1.0, 1.0, 1.0])
+        from rl.env import Vocab
+        from rl.model import ClashNet
+        net = ClashNet(len(Vocab(CARDS).units), len(Vocab(CARDS).cards))
+        old = torch.optim.Adam(net.parameters(), lr=1e-4)              # (one group, as saved before)
+        for p in net.parameters():
+            p.grad = torch.ones_like(p)
+        old.step()
+        so = old.state_dict()
+        tiles = {id(p) for p in net.unit_tiles.parameters()}
+        new = torch.optim.Adam([{"params": [p for p in net.parameters() if id(p) not in tiles]},
+                                {"params": [p for p in net.parameters() if id(p) in tiles]}], lr=1e-4)
+        new.load_state_dict(train_selfplay.split_opt_state(so, new))
+        for p in net.parameters():                                     # every parameter keeps its own history
+            self.assertTrue(torch.equal(new.state[p]["exp_avg"], old.state[p]["exp_avg"]))
+        self.assertEqual([len(g["params"]) for g in new.param_groups],
+                         [len(list(net.parameters())) - len(tiles), len(tiles)])
+
+
 class StagePass(unittest.TestCase):
     def test_each_deck_needs_its_mark_in_one_of_the_recent_exams(self):
         sys.path.insert(0, str(ROOT / "examples"))
