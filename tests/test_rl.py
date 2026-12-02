@@ -213,6 +213,31 @@ class PairBlend(unittest.TestCase):
         self.assertEqual(train_selfplay.blend_pairs({"A vs X": (2.0, 10, 0.5)}, 0, 5), {"A vs X": (2.0, 10, 0.5)})
 
 
+class CardSums(unittest.TestCase):
+    def test_play_chance_by_deck_and_card(self):
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay
+        from rl.env import CELLS, N_SLOTS, PLAY_BASE
+        train_selfplay.torch = torch
+        B, n_ids = 3, 10
+        probs = torch.zeros(B, PLAY_BASE + N_SLOTS * CELLS)
+        mask = torch.zeros(B, PLAY_BASE + N_SLOTS * CELLS, dtype=torch.bool)
+        hand = torch.zeros(B, 5, dtype=torch.long)
+        hand[:, :4] = torch.tensor([[3, 4, 5, 6], [3, 4, 5, 6], [3, 7, 8, 9]])
+        for b, (slot, p) in enumerate([(0, 0.2), (0, 0.4), (0, 0.1)]):        # card 3 in slot 0 each time
+            probs[b, PLAY_BASE + slot * CELLS] = p
+            mask[b, PLAY_BASE + slot * CELLS] = True
+        mask[0, PLAY_BASE + 1 * CELLS + 5] = True                                # card 4 playable once, chance 0
+        did = torch.tensor([0, 0, 1])                                            # decisions 0, 1: deck 0; 2: deck 1
+        out = train_selfplay.card_sums(probs, hand, mask, did, n_ids, 2 * n_ids)
+        self.assertAlmostEqual(out[0, 3].item(), 0.6, places=5)                 # deck 0, card 3: 0.2 + 0.4
+        self.assertEqual(out[1, 3].item(), 2)
+        self.assertEqual((out[1, 4].item(), out[0, 4].item()), (1, 0))           # deck 0, card 4: once, never played
+        self.assertAlmostEqual(out[0, n_ids + 3].item(), 0.1, places=5)         # deck 1, card 3
+        self.assertEqual(out[1, n_ids + 7].item(), 0)                            # not playable: not counted
+
+
 class StagePass(unittest.TestCase):
     def test_each_deck_needs_its_mark_in_one_of_the_recent_exams(self):
         sys.path.insert(0, str(ROOT / "examples"))
@@ -470,6 +495,14 @@ class Encoding(unittest.TestCase):
         for d in by_deck.values():
             self.assertTrue(all(d[k] is not None and np.isfinite(d[k]) for k in ("ent_choice", "entropy", "vf", "pg", "kl0", "clip0")))
             self.assertGreaterEqual(d["clip0"], 0.0)
+        # with a card floor: each deck's own cards under it (here a floor of 100%: every card judged is under)
+        a.card_floor, a.card_names = 1.0, {i: c for c, i in vocab.card_id.items()}
+        segs = [seg(["Hog"] * 24), seg(["Golem"] * 4)]
+        _, _, by_deck = train_selfplay.ppo_update(net, opt, segs, a, N_ACTIONS)
+        hand = [vocab.cards[int(i)] for i in obs["hand"][:4] if int(i)]
+        self.assertEqual(by_deck["Golem"]["cards_low"], 0)                  # (4 decisions: too few to judge)
+        self.assertGreater(by_deck["Hog"]["cards_low"], 0)
+        self.assertTrue(set(by_deck["Hog"]["cards_low_names"]) <= set(hand))
 
     def test_save_actions(self):
         """Saving up for a slot is offered only for a card it can't pay for yet, the bank only
@@ -539,6 +572,36 @@ class Encoding(unittest.TestCase):
         self.assertLess(logits.grad[:, PLAY_BASE:PLAY_BASE + CELLS].sum().item(), 0)    # pushed up
         off, _ = train_selfplay.card_term(probs, hand, mask, types.SimpleNamespace(card_floor=0.0, card_coef=0.01))
         self.assertEqual(off.item(), 0.0)
+
+    def test_card_floor_by_deck(self):
+        """By deck, a card one deck neglects is pushed up on that deck's decisions even while another
+        deck plays it often enough to lift its average over both above the floor."""
+        import types
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        B = 50
+        logits = torch.zeros(B, N_ACTIONS)
+        mask = torch.zeros(B, N_ACTIONS, dtype=torch.bool)
+        mask[:, :PLAY_BASE - 1] = True
+        mask[:, PLAY_BASE:PLAY_BASE + 3 * CELLS] = True
+        logits[:25, PLAY_BASE:PLAY_BASE + CELLS] -= 12           # deck 0: slot 0's card nearly never played
+        logits[25:, PLAY_BASE:PLAY_BASE + CELLS] += 3            # deck 1: the same card played a lot
+        logits.requires_grad_(True)
+        probs = torch.softmax(logits.masked_fill(~mask, -1e9), -1)
+        hand = torch.tensor([[5, 6, 7, 8, 9]] * B)
+        did = torch.tensor([0] * 25 + [1] * 25)
+        both = types.SimpleNamespace(card_floor=0.01, card_coef=0.01, card_floor_by_deck=0)
+        _, low = train_selfplay.card_term(probs, hand, mask, both, did)
+        self.assertEqual(low, 0.0)                               # over both decks: above the floor
+        each = types.SimpleNamespace(card_floor=0.01, card_coef=0.01, card_floor_by_deck=1, card_floor_min=10)
+        loss, low = train_selfplay.card_term(probs, hand, mask, each, did)
+        loss.backward()
+        self.assertEqual(low, 1.0)
+        g = logits.grad[:, PLAY_BASE:PLAY_BASE + CELLS].sum(-1)
+        self.assertLess(g[:25].sum().item(), 0)                  # pushed up with deck 0
+        self.assertEqual(g[25:].abs().sum().item(), 0.0)         # deck 1 left alone
 
     def test_save_floor(self):
         """Saving up is pushed up when it is rare on decisions with a card it can't play yet, and

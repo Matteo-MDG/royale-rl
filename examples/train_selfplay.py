@@ -79,6 +79,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "card-floor-by-deck": "The card floor works per deck: each deck's cards are pushed up where that deck rarely plays them (until now each card was judged over every deck that has it together, so one deck could neglect a card the others played enough)",
     "pair-blend": "Training battles are drawn by pairing again (AI's deck vs the bot's deck, the ones furthest below their marks more): each pairing's recent results are blended with its deck's (15 battles' worth), so the shares start without waiting for all 400 pairings to have 30 battles each (in stage 5 they never did: median 15). Pairings count battles only since either deck's list last changed",
     "deck-share-scaled": "The minimum share of training battles each deck gets is scaled to the number of decks (0.1 is for 8: with 20 it took everything, so no deck got more for being behind; now 0.04 each, the other 20% to the decks furthest below their lines)",
     "decks-pre-evo": "8 deck lists moved to the versions played before evolutions existed (RoyaleAPI 2022-23): Hog EQ, Miner WB (was WB Miner Poison), Elixir Golem, Royal Giant Fisherman, Splashyard, Giant Sparky, Giant Double Prince, Mortar Bait",
@@ -929,6 +930,10 @@ def ppo_update(net, opt, segs, a, n_actions):
     sums_all = torch.zeros(5, K + 1, device=dev)     # entropy, choice entropy, value loss, policy loss, count
     sums_first = torch.zeros(3, K + 1, device=dev)   # (first pass) KL, clipped, count
     sums_place = torch.zeros(len(getattr(a, "places", None) or {}), 2, K + 1, device=dev)   # place_sums
+    # (first pass) each card's chance of being played by deck, on the decisions where it was in hand and
+    # playable: [play chance, decisions] x (deck, card id), for the cards under the floor by deck
+    n_ids = max(getattr(a, "card_names", None) or {0: None}) + 1
+    sums_card = torch.zeros(2, (K + 1) * n_ids, device=dev)
     stats = []
     too_far = False
     for epoch in range(a.epochs):
@@ -955,7 +960,7 @@ def ppo_update(net, opt, segs, a, n_actions):
             # almost no wins to learn from it took over (run2: 90 cheap cards a battle). And only
             # below a floor (see entropy_term)
             ent_loss, floor_on = entropy_term(ent_choice, a)
-            card_loss, cards_low = card_term(d.probs, ob["hand"], mask[idx], a)
+            card_loss, cards_low = card_term(d.probs, ob["hand"], mask[idx], a, did[idx])
             save_loss, save_on = save_term(d.probs, mask[idx], a)
             bigf_loss, big_save_low, big_play_low = big_floor_term(d.probs, ob["hand"], mask[idx], a)
             xb_loss, xb_share = xbow_floor_term(d.probs, ob["hand"], mask[idx], a)
@@ -979,6 +984,8 @@ def ppo_update(net, opt, segs, a, n_actions):
                 sums_all.index_add_(1, did[idx], torch.stack([ent_each, ch_each, vl_each, pg_each, one]))
                 if epoch == 0:
                     sums_first.index_add_(1, did[idx], torch.stack([kl_each, clip_each, one]))
+                    if a.card_floor:
+                        sums_card += card_sums(d.probs, ob["hand"], mask[idx], did[idx], n_ids, (K + 1) * n_ids)
                 sums_place += place_sums(d.probs, ob["hand"], mask[idx], a, ob["scalars"], did[idx], K + 1)
                 places = card_chances(d.probs, ob["hand"], mask[idx], a)
                 places.update(aims)
@@ -1016,8 +1023,35 @@ def ppo_update(net, opt, segs, a, n_actions):
         for i, dk in enumerate(decks):
             if sp[j, 1, i] >= 5 and dk in by_deck:
                 by_deck[dk].setdefault("places", {})[name] = round(float(sp[j, 0, i] / sp[j, 1, i]), 4)
+    # each deck's cards under the card floor: the ones played less often than the floor on the
+    # decisions where they were in hand and playable with that deck (20 decisions at least to judge)
+    if a.card_floor and getattr(a, "card_names", None):
+        sc = sums_card.cpu().numpy().reshape(2, K + 1, n_ids)
+        for i, dk in enumerate(decks):
+            if dk not in by_deck:
+                continue
+            low = sorted(a.card_names[c] for c in range(1, n_ids)
+                         if c in a.card_names and sc[1, i, c] >= 20 and sc[0, i, c] / sc[1, i, c] < a.card_floor)
+            by_deck[dk]["cards_low"] = len(low)
+            if low:
+                by_deck[dk]["cards_low_names"] = low
     return (mean[0], mean[1], mean[2], first[3], first[4], mean[5], mean[6], mean[7], mean[8], mean[9], mean[10],
             float(np.mean(xb)) if xb else -1.0, plc), n, by_deck
+
+
+def card_sums(probs, hand, mask, did, n_ids: int, size: int):
+    """[2, size]: each card's chance of being played added up, and its decisions, at (deck index x
+    n_ids + card id) (did: each decision's deck index), over the decisions where it was in hand and
+    playable (ready, affordable, with a legal tile)."""
+    from rl.env import CELLS, N_SLOTS, PLAY_BASE
+    share = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS).sum(-1)               # [B, 4]
+    legal = mask[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS).any(-1)                # [B, 4]
+    ids = torch.where(legal, hand[:, :N_SLOTS].long().clamp(0, n_ids - 1), torch.zeros_like(hand[:, :N_SLOTS].long()))
+    at = (did[:, None] * n_ids + ids).flatten()
+    out = share.new_zeros(2, size)
+    out[0].index_add_(0, at, (share * legal).flatten())
+    out[1].index_add_(0, at, legal.float().flatten())
+    return out
 
 
 def spell_kernels(vocab, device) -> dict:
@@ -1413,29 +1447,40 @@ def save_term(probs, mask, a):
     return gap, float(gap.item() > 0)
 
 
-def card_term(probs, hand, mask, a):
+def card_term(probs, hand, mask, a, did=None):
     """The card floor as a loss term (multiplied by a.card_coef), and how many cards were below it.
 
-    For each card in the minibatch: its average chance of being played on the decisions where it
+    For each card in the minibatch - with did (each decision's deck index) and a.card_floor_by_deck,
+    each card of each deck (user 2026-12-02: a card one deck neglects was not pushed while the other
+    decks with it played it enough) - its average chance of being played on the decisions where it
     was in hand and playable (ready, affordable, with a legal tile). A card below a.card_floor gets
     pushed up, in log terms (a card at 0.05% is as far below 1% as 1% is below 20%), until it is
     back at the floor; above it nothing happens and wins alone decide how often it is played. It
     keeps a card the AI went off early (its first random Fireballs wasted elixir, so it stopped
     trying them) in play now and then, so it can still find out what the card is good for. Cards
-    seen on fewer than 20 decisions in the minibatch aren't judged."""
+    seen on fewer than 20 decisions in the minibatch aren't judged (by deck: a.card_floor_min, 10:
+    a minibatch has ~50 decisions a deck with 20 decks)."""
     if not a.card_coef or not a.card_floor:
         return probs.new_zeros(()), 0.0
     from rl.env import CELLS, N_SLOTS, PLAY_BASE
     share = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS).sum(-1)               # [B, 4] chance per slot
     legal = mask[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS).any(-1)                # [B, 4] playable now
-    ids = torch.where(legal, hand[:, :N_SLOTS].long(), torch.zeros_like(hand[:, :N_SLOTS].long())).flatten()
+    ids = torch.where(legal, hand[:, :N_SLOTS].long(), torch.zeros_like(hand[:, :N_SLOTS].long()))
     n = int(ids.max().item()) + 1
-    tot = share.new_zeros(n).index_add(0, ids, (share * legal).flatten())
-    cnt = share.new_zeros(n).index_add(0, ids, legal.float().flatten())
-    judged = cnt[1:] >= 20                                                          # (id 0: no card / not playable)
+    by_deck = did is not None and getattr(a, "card_floor_by_deck", 0)
+    if by_deck:                                     # (deck, card) as one index: deck x n + card
+        k = int(did.max().item()) + 1
+        ids = torch.where(legal, did[:, None] * n + ids, torch.zeros_like(ids))
+    else:
+        k = 1
+    ids = ids.flatten()
+    tot = share.new_zeros(k * n).index_add(0, ids, (share * legal).flatten())
+    cnt = share.new_zeros(k * n).index_add(0, ids, legal.float().flatten())
+    real = torch.arange(k * n, device=ids.device) % n != 0                         # (card id 0: no card / not playable)
+    judged = real & (cnt >= (getattr(a, "card_floor_min", 10) if by_deck else 20))
     if not judged.any():
         return probs.new_zeros(()), 0.0
-    mean = tot[1:][judged] / cnt[1:][judged]
+    mean = tot[judged] / cnt[judged]
     gap = torch.relu(math.log(a.card_floor) - torch.log(mean + 1e-12))
     return gap.sum(), float((gap > 0).sum().item())
 
@@ -1595,6 +1640,13 @@ def main(argv=None):
                          "above it wins alone decide. Against cards the AI went off early and stopped trying "
                          "(run3: Fireball 0.1, Cannon 0.4, Golem 0.5 a battle). Off by default (0); 0.01 = 1%%")
     ap.add_argument("--card-coef", type=float, default=0.01, help="strength of the card floor's push")
+    ap.add_argument("--card-floor-by-deck", type=int, default=1,
+                    help="1: the card floor judges each card of each deck on that deck's decisions (a card one deck "
+                         "neglects is pushed up there; user 2026-12-02); 0: each card over all decks' decisions "
+                         "together, as until then")
+    ap.add_argument("--card-floor-min", type=int, default=10,
+                    help="by deck: a deck's card is judged on a minibatch where it was in hand and playable at "
+                         "least this many times (~50 decisions a deck in a minibatch of 1024 with 20 decks)")
     ap.add_argument("--save-floor", type=float, default=0.0,
                     help="the smallest chance of saving up on a decision where a card in hand can't be played "
                          "yet (see save_term); below it pushed back up, above it wins alone decide. 0 = off (the "
@@ -1845,6 +1897,7 @@ def main(argv=None):
     a.places = {name: (vocab.card_id[card], place_tiles(kind, a.device)) for name, (card, kind) in PLACES.items()
                 if card in vocab.card_id}
     a.chance_ids = {name: vocab.card_id[card] for name, card in CHANCES.items() if card in vocab.card_id}
+    a.card_names = {i: card for card, i in vocab.card_id.items()}     # (for the cards under the floor by deck)
     a.spell_kernels = spell_kernels(vocab, a.device)          # (the spell-aim floor, and its logged shares)
     a.card_save_ids = {vocab.card_id[c]: float(f) for c, f in (kv.split(":") for kv in a.save_floors.split(",") if kv)
                        if c in vocab.card_id}                   # (--save-floors)

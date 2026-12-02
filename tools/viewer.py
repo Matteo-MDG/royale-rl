@@ -45,8 +45,36 @@ PAGE = Path(__file__).resolve().parent / "viewer.html"
 NAMES = display_names(CardTable())
 CARD_KEYS = CardTable().playable_cards()
 # each archetype's cards as the battles name them (internal names, in the deck's order), so the page's
-# Cards played lists a deck's current 8 and not a card it had before its list changed (read at start)
-DECK_CARDS = {label: validate(CardTable(), to_internal(CardTable(), names)) for label, names in ARCHETYPES.items()}
+# card graphs follow a deck's current 8 and not a card it had before its list changed: re-read from
+# rl/decks.py whenever that file changes (until 2026-12-02 read once at start, so a viewer left running
+# through a deck change kept the old cards)
+_DECKS_PY = ROOT / "rl" / "decks.py"
+_decks = {"mtime": None, "lists": ARCHETYPES, "changes": DECK_CHANGES, "cards": {}}
+
+
+def decks_now() -> dict:
+    """{"lists": ARCHETYPES, "changes": DECK_CHANGES, "cards": {label: internal names}} as rl/decks.py
+    has them now (reloaded when the file's time changes; the last good one kept if it fails to load)."""
+    try:
+        m = _DECKS_PY.stat().st_mtime
+    except OSError:
+        m = _decks["mtime"]
+    if m != _decks["mtime"]:
+        try:
+            import importlib
+            import rl.decks as mod
+            if _decks["mtime"] is not None:
+                importlib.reload(mod)
+            ct = CardTable()
+            _decks.update(mtime=m, lists=dict(mod.ARCHETYPES), changes=list(mod.DECK_CHANGES),
+                          cards={lb: validate(ct, to_internal(ct, names)) for lb, names in mod.ARCHETYPES.items()})
+        except Exception as e:                  # (a half-saved file: keep the lists it had)
+            print(f"viewer: rl/decks.py not reloaded ({e})", flush=True)
+            _decks["mtime"] = m
+    return _decks
+
+
+decks_now()
 SPELL_KEYS = [k for k in CARD_KEYS if CardTable().kind(k) == "spell"]
 _FX = json.loads((Path(__file__).resolve().parent / "effect_radius.json").read_text(encoding="utf-8"))
 RADIUS, ROLL, LIFE, BUFF_SPEED = _FX["radius"], _FX.get("roll", {}), _FX.get("life", {}), _FX.get("buff_speed", {})
@@ -147,7 +175,7 @@ def battle_loop(rec: Recorder, a):
         cards = env.cards
         decks = None
         if a.deck0 or a.deck1:
-            pick = lambda lbl: (DeckEntry(validate(cards, to_internal(cards, ARCHETYPES[lbl])), "archetype", lbl)
+            pick = lambda lbl: (DeckEntry(validate(cards, to_internal(cards, decks_now()["lists"][lbl])), "archetype", lbl)
                                 if lbl else env.pool.sample(env.rng))
             decks = (pick(a.deck0), pick(a.deck1))
         agents = [make_agent(a.p0, env, rng.randrange(2 ** 31)), make_agent(a.p1, env, rng.randrange(2 ** 31))]
@@ -519,8 +547,8 @@ class RunStats:
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
             return {"run": self.folder.name, "rows": self.rows, "older": self._older(), "totals": self.totals, "exam": exam,
-                    "stage_starts": self.stage_starts, "events": self._events(), "deck_cards": DECK_CARDS,
-                    "deck_eras": [u for u, _, _ in DECK_CHANGES],
+                    "stage_starts": self.stage_starts, "events": self._events(), "deck_cards": decks_now()["cards"],
+                    "deck_eras": [u for u, _, _ in decks_now()["changes"]],
                     # each learning rate's stretch and the average update size / clipped share it gave
                     "lr_periods": [{"from": p["from"], "to": p["to"], "lr": p["lr"], "n": p["n"],
                                     "kl": p["kl"] / p["n"] if p["n"] else None,

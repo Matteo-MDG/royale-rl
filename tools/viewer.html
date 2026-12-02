@@ -1016,7 +1016,8 @@ const METRICS = [
     {key: "cards_low", optional: true, label: "Cards under the floor", avg: 10, fmt: v => v.toFixed(1), desc:
       "How many of its cards it plays less often than the card floor allows: when a card is in hand and " +
       "playable, the AI must keep at least the floor's chance per decision of playing it (the run's own value is " +
-      "below). A card it went off early " +
+      "below). From update ~12286 each deck's cards are judged on that deck's own decisions, so here a card counts " +
+      "once for each deck that plays it too rarely (pick a deck for its own). A card it went off early " +
       "(its first random Fireballs wasted elixir, so it stopped trying them) gets pushed back up to that, so it " +
       "can still find out what the card is good for; above it, wins alone decide. Falling toward 0 means every " +
       "card is back in use at least now and then."},
@@ -1116,124 +1117,124 @@ const METRICS = [
       "Battles whose battle program died, all run. They are dropped (not counted as a win or loss)."},
   ]],
   ["Win conditions", [
-    {key: "golem_back", optional: true, cardDecks: ["Golem Beatdown"], label: "Golems placed at the back", avg: 20, fmt: v => pct(v), desc:
+    {key: "golem_back", optional: true, card: "Golem", label: "Golems placed at the back", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Golem at the back (the 5 rows behind and beside its King Tower, up to the Princess " +
       "Towers), how much of that choice went there: it walks slowly while support builds up behind it. Only " +
       "measured, nothing pushes it: placing at random would give about 26% (62 of the 238 tiles a Golem can go on)."},
-    {key: "golem_bridge", optional: true, cardDecks: ["Golem Beatdown"], label: "Golems placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "golem_bridge", optional: true, card: "Golem", label: "Golems placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "The same for the 3 rows before the river: a Golem there reaches a tower sooner, with less support behind it. " +
       "Only measured: about 22% at random. The rest of its Golems go in between."},
-    {key: "hog_bridge", optional: true, cardDecks: ["Hog 2.6 Cycle", "Hog EQ"], label: "Hog Riders placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "hog_bridge", optional: true, card: "HogRider", label: "Hog Riders placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Hog Rider, how much of that choice went to the 3 rows before the river, where it crosses " +
       "at once. Only measured: about 22% at random (a Hog Rider further back can still be right, e.g. with a slow push)."},
-    {key: "xbow_in_range", optional: true, cardDecks: ["X-Bow 3.0"], label: "X-Bows aimed in range", avg: 20, fmt: v => pct(v), desc:
+    {key: "xbow_in_range", optional: true, card: "Xbow", label: "X-Bows aimed in range", avg: 20, fmt: v => pct(v), desc:
       "When it could play an X-Bow where it reaches an enemy tower that still stands (its 11.5-tile range from the " +
       "game data: the two rows before the river while both Princess Towers stand; after one falls, that lane no " +
       "longer counts and spots in the opened side that reach the King Tower do), how much of that choice went " +
       "there. Placing at random would give about 13% with all towers up. A floor kept this at 30% or more until " +
       "update ~3650 (it had passed 80% on its own once it could see where tiles are); now only measured."},
-    {key: "barrel_tower", optional: true, cardDecks: ["Classic Log Bait"], label: "Goblin Barrels on a tower", avg: 20, fmt: v => pct(v), desc:
+    {key: "barrel_tower", optional: true, card: "GoblinBarrel", label: "Goblin Barrels on a tower", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Goblin Barrel, how much of that choice went onto an enemy tower (within 1.5 tiles of a " +
       "Princess Tower's centre, 2 of the King Tower's). About 5% at random (30 of the 576 tiles). It rose to ~30% by " +
       "update ~6200 on its own, fell to ~5% when the spell-aim floor came back at 6230 (healthy towers counted as " +
       "misses then). A temporary push held it at 30% or more from update ~6479; it reached 45-59% within ~40 updates and the push was switched off at ~6530."},
-    {key: "lava_corner", optional: true, cardDecks: ["LavaLoon"], label: "Lava Hounds placed in a back corner", avg: 20, fmt: v => pct(v), desc:
+    {key: "lava_corner", optional: true, card: "LavaHound", label: "Lava Hounds placed in a back corner", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Lava Hound in a back corner (the 5 back rows on the outer side of either Princess Tower, " +
       "columns 1-5 or 14-18), how much of that choice went there: the usual spot, where it flies slowly up its lane " +
       "while elixir builds for the Balloon and air troops behind it. Only measured: about 21% at random."},
-    {key: "lava_bridge", optional: true, cardDecks: ["LavaLoon"], label: "Lava Hounds placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "lava_bridge", optional: true, card: "LavaHound", label: "Lava Hounds placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "The same for the 3 rows before the river: a Lava Hound there reaches a tower sooner, usually with less behind " +
       "it (or to tank for a push already on the board). Only measured: about 22% at random."},
-    {key: "loon_bridge", optional: true, cardDecks: ["LavaLoon", "Lumberloon Freeze"], label: "Balloons placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "loon_bridge", optional: true, card: "Balloon", label: "Balloons placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Balloon, how much of that choice went to the 3 rows before the river, where it reaches a " +
       "tower soonest (alone, or just behind a Lava Hound). Only measured: about 22% at random."},
-    {key: "miner_tower", optional: true, cardDecks: ["Miner WB", "Mega Knight Miner", "Three Musketeers", "Giant Double Prince"], label: "Miners sent beside a tower", avg: 20, fmt: v => pct(v), desc:
+    {key: "miner_tower", optional: true, card: "Miner", label: "Miners sent beside a tower", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Miner beside an enemy tower that still stands (within a tile of its edge: it can't dig " +
       "onto the tower itself), how much of that choice went there - chip damage, or tanking for Wall Breakers. Only " +
       "measured: about 9% at random (it can go almost anywhere). A Miner sent to defend or to clear a building is " +
       "not counted here."},
-    {key: "wb_bridge", optional: true, cardDecks: ["Miner WB"], label: "Wall Breakers placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "wb_bridge", optional: true, card: "Wallbreakers", label: "Wall Breakers placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play Wall Breakers, how much of that choice went to the 3 rows before the river, where they " +
       "run straight at a tower. Only measured: about 22% at random."},
-    {key: "ram_bridge", optional: true, cardDecks: ["PEKKA Bridge Spam", "Three Musketeers"], label: "Battle Rams placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "ram_bridge", optional: true, card: "BattleRam", label: "Battle Rams placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Battle Ram, how much of that choice went to the 3 rows before the river: the usual " +
       "bridge-spam punish. Only measured: about 22% at random."},
-    {key: "pekka_defend", optional: true, cardDecks: ["PEKKA Bridge Spam"], global: true, label: "P.E.K.K.As placed on an attacker", avg: 20, fmt: v => pct(v), desc:
+    {key: "pekka_defend", optional: true, card: "Pekka", global: true, label: "P.E.K.K.As placed on an attacker", avg: 20, fmt: v => pct(v), desc:
       "Of the P.E.K.K.As it played, the share placed within 5 tiles of an enemy troop on its own half: a " +
       "P.E.K.K.A used to defend, as the deck is meant to play it. Counted from its training battles (about 7 " +
       "P.E.K.K.As an update, so the line is an average of 20). Only measured: a 48-battle test at update ~9390 had 14%."},
-    {key: "pekka_calm", optional: true, cardDecks: ["PEKKA Bridge Spam"], global: true, label: "P.E.K.K.As played with nothing to defend", avg: 20, fmt: v => pct(v), desc:
+    {key: "pekka_calm", optional: true, card: "Pekka", global: true, label: "P.E.K.K.As played with nothing to defend", avg: 20, fmt: v => pct(v), desc:
       "Of the P.E.K.K.As it played, the share played with no enemy troop on its half at all: the start of a slow " +
       "push, the way it plays a Golem. Only measured: a 48-battle test at update ~9390 had 71%. (The rest had an " +
       "enemy on its half but were placed away from it.)"},
-    {key: "rg_bridge", optional: true, cardDecks: ["Royal Giant Fisherman"], label: "Royal Giants placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "rg_bridge", optional: true, card: "RoyalGiant", label: "Royal Giants placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Royal Giant, how much of that choice went to the 3 rows before the river, from where " +
       "its range reaches a Princess Tower quickly. Only measured: about 22% at random."},
-    {key: "gy_tower", optional: true, cardDecks: ["Splashyard"], label: "Graveyards on a tower", avg: 20, fmt: v => pct(v), desc:
+    {key: "gy_tower", optional: true, card: "Graveyard", label: "Graveyards on a tower", avg: 20, fmt: v => pct(v), desc:
       "When it could cast a Graveyard, how much of that choice went within 3 tiles of a standing enemy tower's " +
       "centre, where its 5-tile circle covers the tower and the skeletons land around it. Only measured: about 15% " +
       "at random (a spell can go on any of the 576 tiles)."},
-    {key: "mortar_in_range", optional: true, cardDecks: ["Mortar Bait"], label: "Mortars aimed in range", avg: 20, fmt: v => pct(v), desc:
+    {key: "mortar_in_range", optional: true, card: "Mortar", label: "Mortars aimed in range", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Mortar where it reaches a standing enemy tower (11.5 tiles, as the X-Bow), how much of " +
       "that choice went there: the siege play. Only measured: about 13% at random with all towers up (a Mortar " +
       "further back can be right on defence)."},
-    {key: "giant_bridge", optional: true, cardDecks: ["Giant Double Prince", "Giant Sparky"], label: "Giants placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "giant_bridge", optional: true, card: "Giant", label: "Giants placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Giant, how much of that choice went to the 3 rows before the river (a quick push; at " +
       "the back it walks while support builds up behind it). Only measured: about 22% at random."},
-    {key: "ggiant_bridge", optional: true, cardDecks: ["Goblin Giant Sparky"], label: "Goblin Giants placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "ggiant_bridge", optional: true, card: "GoblinGiant", label: "Goblin Giants placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "The same for the Goblin Giant. Only measured: about 22% at random."},
-    {key: "egiant_bridge", optional: true, cardDecks: ["Electro Giant"], label: "Electro Giants placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "egiant_bridge", optional: true, card: "ElectroGiant", label: "Electro Giants placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "The same for the Electro Giant. Only measured: about 22% at random."},
-    {key: "drill_tower", optional: true, cardDecks: ["Electro Giant"], label: "Goblin Drills beside a tower", avg: 20, fmt: v => pct(v), desc:
+    {key: "drill_tower", optional: true, card: "GoblinDrill", label: "Goblin Drills beside a tower", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Goblin Drill beside a standing enemy tower (within a tile of its edge), how much of that " +
       "choice went there, as the Miner's. Only measured: about 9% at random."},
-    {key: "egolem_bridge", optional: true, cardDecks: ["Elixir Golem"], label: "Elixir Golems placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "egolem_bridge", optional: true, card: "ElixirGolem", label: "Elixir Golems placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play an Elixir Golem, how much of that choice went to the 3 rows before the river. Only " +
       "measured: about 22% at random."},
-    {key: "hogs_bridge", optional: true, cardDecks: ["Royal Hogs Recruits"], label: "Royal Hogs placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "hogs_bridge", optional: true, card: "RoyalHogs", label: "Royal Hogs placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play Royal Hogs, how much of that choice went to the 3 rows before the river, where they cross " +
       "at once. Only measured: about 22% at random."},
-    {key: "musk_back", optional: true, cardDecks: ["Three Musketeers"], label: "Three Musketeers placed at the back", avg: 20, fmt: v => pct(v), desc:
+    {key: "musk_back", optional: true, card: "ThreeMusketeers", label: "Three Musketeers placed at the back", avg: 20, fmt: v => pct(v), desc:
       "When it could play the Three Musketeers, how much of that choice went to the 5 back rows: split behind its " +
       "towers, the slow push. Only measured: about 26% at random."},
-    {key: "skelbarrel_bridge", optional: true, cardDecks: ["Mega Knight Miner", "Mortar Bait"], label: "Skeleton Barrels placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "skelbarrel_bridge", optional: true, card: "SkeletonBalloon", label: "Skeleton Barrels placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Skeleton Barrel, how much of that choice went to the 3 rows before the river, where it " +
       "reaches a tower soonest. Only measured: about 22% at random."},
   ], "Where it places each deck's win condition, by deck: pick a deck above to see its graphs (not shown with " +
      "All decks). A card two decks share (Hog Rider, Miner, Balloon, Battle Ram, Giant) has its own line in each. " +
      "Measured by deck from update ~11720; before that one number over every deck that had the card."],
   ["Buildings", [
-    {key: "cannon_pull", optional: true, cardDecks: ["Hog 2.6 Cycle"], label: "Cannons placed to pull", avg: 20, fmt: v => pct(v), desc:
+    {key: "cannon_pull", optional: true, card: "Cannon", label: "Cannons placed to pull", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Cannon, how much of that choice went to the pulling spot: the middle of its own half " +
       "(columns 6-11), 3-6 tiles before the river, where a building drags a Hog Rider or a Golem off its lane " +
       "towards the King Tower so both towers shoot it. Only measured: about 10% at random."},
-    {key: "cannon_answer", optional: true, cardDecks: ["Hog 2.6 Cycle"], label: "Cannons played as an answer", avg: 20, fmt: v => pct(v), desc:
+    {key: "cannon_answer", optional: true, card: "Cannon", label: "Cannons played as an answer", avg: 20, fmt: v => pct(v), desc:
       "Of the Cannons it played, how many it played with an enemy troop or building on its half (answering " +
       "something), rather than ahead of time with nothing there. Only measured."},
-    {key: "tesla_pull", optional: true, cardDecks: ["X-Bow 3.0", "Hog EQ"], label: "Teslas placed to pull", avg: 20, fmt: v => pct(v), desc:
+    {key: "tesla_pull", optional: true, card: "Tesla", label: "Teslas placed to pull", avg: 20, fmt: v => pct(v), desc:
       "The same for the Tesla: how much of its chance of playing one went to the pulling spot. About 10% at random."},
-    {key: "tesla_answer", optional: true, cardDecks: ["X-Bow 3.0", "Hog EQ"], label: "Teslas played as an answer", avg: 20, fmt: v => pct(v), desc:
+    {key: "tesla_answer", optional: true, card: "Tesla", label: "Teslas played as an answer", avg: 20, fmt: v => pct(v), desc:
       "Of the Teslas it played, how many with an enemy troop or building on its half. Only measured."},
-    {key: "inferno_pull", optional: true, cardDecks: ["Classic Log Bait"], label: "Inferno Towers placed to pull", avg: 20, fmt: v => pct(v), desc:
-      "The same for the Inferno Tower (Log Bait's answer to a Golem or a Hog Rider): how much of its chance of " +
+    {key: "inferno_pull", optional: true, card: "InfernoTower", label: "Inferno Towers placed to pull", avg: 20, fmt: v => pct(v), desc:
+      "The same for the Inferno Tower (an answer to a Golem or a Hog Rider): how much of its chance of " +
       "playing one went to the pulling spot. About 10% at random."},
-    {key: "inferno_answer", optional: true, cardDecks: ["Classic Log Bait"], label: "Inferno Towers played as an answer", avg: 20, fmt: v => pct(v), desc:
+    {key: "inferno_answer", optional: true, card: "InfernoTower", label: "Inferno Towers played as an answer", avg: 20, fmt: v => pct(v), desc:
       "Of the Inferno Towers it played, how many with an enemy troop or building on its half. Only measured."},
-    {key: "tombstone_pull", optional: true, cardDecks: ["LavaLoon", "Splashyard"], label: "Tombstones placed to pull", avg: 20, fmt: v => pct(v), desc:
-      "The same for the Tombstone (LavaLoon's and Splashyard's): how much of its chance of playing one went to the pulling spot, where it " +
+    {key: "tombstone_pull", optional: true, card: "Tombstone", label: "Tombstones placed to pull", avg: 20, fmt: v => pct(v), desc:
+      "The same for the Tombstone: how much of its chance of playing one went to the pulling spot, where it " +
       "and its skeletons draw a ground push off its lane. About 10% at random."},
-    {key: "tombstone_answer", optional: true, cardDecks: ["LavaLoon", "Splashyard"], label: "Tombstones played as an answer", avg: 20, fmt: v => pct(v), desc:
+    {key: "tombstone_answer", optional: true, card: "Tombstone", label: "Tombstones played as an answer", avg: 20, fmt: v => pct(v), desc:
       "Of the Tombstones it played, how many with an enemy troop or building on its half. Only measured."},
-    {key: "bombtower_pull", optional: true, cardDecks: ["Miner WB"], label: "Bomb Towers placed to pull", avg: 20, fmt: v => pct(v), desc:
-      "The same for Miner WB's Bomb Tower: how much of its chance of playing one went to the pulling spot. " +
+    {key: "bombtower_pull", optional: true, card: "BombTower", label: "Bomb Towers placed to pull", avg: 20, fmt: v => pct(v), desc:
+      "The same for the Bomb Tower: how much of its chance of playing one went to the pulling spot. " +
       "About 10% at random."},
-    {key: "bombtower_answer", optional: true, cardDecks: ["Miner WB"], label: "Bomb Towers played as an answer", avg: 20, fmt: v => pct(v), desc:
+    {key: "bombtower_answer", optional: true, card: "BombTower", label: "Bomb Towers played as an answer", avg: 20, fmt: v => pct(v), desc:
       "Of the Bomb Towers it played, how many with an enemy troop or building on its half. Only measured."},
-    {key: "cage_pull", optional: true, cardDecks: ["Goblin Giant Sparky", "Royal Hogs Recruits"], label: "Goblin Cages placed to pull", avg: 20, fmt: v => pct(v), desc:
+    {key: "cage_pull", optional: true, card: "GoblinCage", label: "Goblin Cages placed to pull", avg: 20, fmt: v => pct(v), desc:
       "How much of its chance of playing a Goblin Cage went to the pulling spot. About 10% at random."},
-    {key: "cage_answer", optional: true, cardDecks: ["Goblin Giant Sparky", "Royal Hogs Recruits"], label: "Goblin Cages played as an answer", avg: 20, fmt: v => pct(v), desc:
+    {key: "cage_answer", optional: true, card: "GoblinCage", label: "Goblin Cages played as an answer", avg: 20, fmt: v => pct(v), desc:
       "Of the Goblin Cages it played, how many with an enemy troop or building on its half. Only measured."},
-    {key: "collector_back", optional: true, cardDecks: ["Three Musketeers"], label: "Elixir Collectors placed at the back", avg: 20, fmt: v => pct(v), desc:
+    {key: "collector_back", optional: true, card: "Elixir Collector", label: "Elixir Collectors placed at the back", avg: 20, fmt: v => pct(v), desc:
       "When it could play an Elixir Collector, how much of that choice went to the 5 back rows, behind its towers " +
       "where enemy troops and spells reach it last. Only measured."},
   ], "Where and when it plays its defensive buildings, by deck: pick a deck above to see its graphs (not shown " +
@@ -1552,7 +1553,8 @@ function deckSeries(rows, deck, opp, n) {
 const DECK_BATTLES = {ep_s: "battle", plays: "battle", saves: "battle", waits: "battle", big_plays: "battle", big_dmg: "battle",
                       draws: "update", refused: "total"};
 // the learning graphs by deck (training logs deck_learn: each averaged over that deck's moves)
-const DECK_LEARN = new Set(["ent_choice", "entropy", "vf", "kl0", "clip0", "pg"]);
+// (cards_low: the deck's own cards under the card floor, from ~12250)
+const DECK_LEARN = new Set(["ent_choice", "entropy", "vf", "kl0", "clip0", "pg", "cards_low"]);
 
 // rows of graphs made per deck (Cards played, Saving up for big cards): items [{label, desc(count),
 // get(row) -> [amount, count] | null, fmt}], each added up over the last 20 updates or more (pooled)
@@ -1900,6 +1902,10 @@ async function pollStats(cached) {
       for (const r of rows.slice(-50)) for (const k of Object.keys(r.deck_stats || r.deck_wins || {})) decks.add(k);
     }
     const pick = deckPicker([...decks].sort(), last && normShares(last.deck_weights), last && last.pair_weights);
+    // a win-condition / building graph's decks: the ones whose list has its card now (the server
+    // reads rl/decks.py, again whenever it changes), so a deck's graph follows a change to its list
+    for (const [, ms] of METRICS) for (const m of ms)
+      if (m.card) m.cardDecks = Object.keys(d.deck_cards || {}).filter(k => d.deck_cards[k].includes(m.card));
     for (const [group, ms] of METRICS) for (const m of ms) {
       let v, ser, goal = m.line, note = "", what = "", wait, lineName = m.line !== undefined ? "Needs" : undefined, tagText = "";
       const deck = pick;
@@ -2033,7 +2039,11 @@ async function pollStats(cached) {
         const lastN = (rows.slice().reverse().find(one) || {}).deck_learn;
         note = ` Showing ${deck} only: the average over its own moves in each update` +
           (lastN ? ` (${lastN[deck].n.toLocaleString()} in the newest)` : "") + `, then over the last ${n} updates${mins(n)}.` +
-          (m.key === "ent_choice" ? " The floor acts on all decks' moves together, so one deck can sit below it while the average is above." : "");
+          (m.key === "ent_choice" ? " The floor acts on all decks' moves together, so one deck can sit below it while the average is above." : "") +
+          (m.key === "cards_low" ? " Here: its own cards played less often than the floor on the decisions where each was in hand " +
+            "and playable with this deck" + (lastN && lastN[deck].cards_low_names ? ` (newest update: ${lastN[deck].cards_low_names.map(nameOf).join(", ")})` : "") +
+            ". The floor pushes each deck's cards on that deck's own decisions (from update ~12286; before, each card over " +
+            "every deck with it together)." : "");
         if (m.key === "ent_choice") goal = undefined;     // (the floor is on all decks' moves together: drawn there only)
         if (!s.ys.length) wait = "from the next update";
         else if (s.ys.length === 1 && perUpdate) wait = `next ~${clock(d.now + perUpdate)}`;
@@ -2142,8 +2152,9 @@ async function pollStats(cached) {
       }
       if (m.key === "cards_low" && last && typeof last.card_floor === "number")
         note += ` The floor in this run: ${(last.card_floor * 100).toFixed(1).replace(/\.0$/, "")}% (--card-floor ${last.card_floor}).`;
+      // (one number for all decks: shown on All decks only, not with a deck picked; user 2026-12-02)
       const shared = !!deck && !split;
-      if (shared) note += " (One number for all decks: this one isn't split by deck.)";
+      m._allOnly = shared;
       const el = $("mv_" + m.key), nameEl = el.closest(".metric").querySelector(".name");
       if (shared) nameEl.dataset.tag = "all decks";
       else if (tagText) nameEl.dataset.tag = tagText;
@@ -2151,6 +2162,7 @@ async function pollStats(cached) {
       // a graph that belongs to stages the run has finished isn't shown (stage 0.5's random bot,
       // stage 1's Hog mirror exam once the run is past them)
       el.closest(".metric").hidden = other ||       // (another deck's card while a deck is picked)
+        shared ||                                   // (one number for all decks: on All decks only)
         !!(m.until && stage && +stage > +m.until) ||
         // nor another stage's exam: only the current stage's is in use (run3 spent a while in
         // stage 2 before moving back to 1.5, so stage 2's has old points)
@@ -2175,11 +2187,12 @@ async function pollStats(cached) {
       "Buildings": d => d ? `${d} has no defensive building.`
                           : "Pick a deck above to see where and when it plays its defensive buildings.",
     };
-    METRICS.forEach(([group], gi) => {
+    METRICS.forEach(([group, ms], gi) => {
       const box = $("grp_" + gi);
       const any = [...box.querySelectorAll(".metric")].some(e => !e.hidden);
       box.hidden = !any;
       $("grpn_" + gi).textContent = any ? "" : STUB[group] ? STUB[group](pick)
+        : pick && ms.some(m => m._allOnly) ? "One number for all decks together: pick All decks above to see these."
         : pick ? `Nothing measured for ${pick} here yet.` : "Nothing measured yet.";
     });
     renderCards(rows, pick, d.stage_starts, d.events, d.deck_cards);
