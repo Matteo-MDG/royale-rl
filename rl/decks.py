@@ -29,27 +29,36 @@ DECKS_DIR = Path(__file__).resolve().parent.parent / "data" / "decks"
 # (the game's Ice Bow is another deck). With no classic version, played lists with evolutions and heroes as
 # their base cards: WB Miner Poison (DeckShop's Knight version, no champion), Lumberloon Freeze and Elixir
 # Golem (the versions played most on RoyaleTracker).
+# Checked again 2026-12-02 against what was played before evolutions existed (mid-2023), so no card is
+# one that only worked as its evolution or hero: RoyaleAPI's most-played decks by card (archive.org
+# copies, Sep 2022 - Mar 2023) and its December 2022 meta report. Eight lists matched no played
+# version and took the most-played one without a champion: Hog EQ (Hog Valk FC 2.8 Cycle, 23.7K
+# battles a week), WB Miner Magic Archer (WB Miner MA Valk, 17.8K; was WB Miner Poison), Elixir Golem
+# (EGolem EBarbs Double Dragon Rage, 19.6K; the 27.3K one has Mirror), Royal Giant Fisherman (RG FishBoy
+# Ghost 3.3 Cycle, 11.6K), Splashyard (GY IWiz BBD with Knight, a top ladder player's), Giant Sparky
+# (Giant Sparky Horde Bats, 4.5K), Giant Double Prince (Giant Double Prince EWiz MegaM, 4.6K), Mortar
+# Bait (Mortar SkeleBarrel Bait, 4.6K). The other 12 match a played list.
 ARCHETYPES = {
     "Hog 2.6 Cycle": ["Hog Rider", "Musketeer", "Ice Golem", "Ice Spirit", "Skeletons", "Cannon", "Fireball", "The Log"],
     "Classic Log Bait": ["Goblin Barrel", "Princess", "Goblin Gang", "Knight", "Inferno Tower", "Rocket", "The Log", "Ice Spirit"],
     "Golem Beatdown": ["Golem", "Night Witch", "Baby Dragon", "Mega Minion", "Lumberjack", "Tornado", "Lightning", "Zap"],
     "X-Bow 3.0": ["X-Bow", "Tesla", "Archers", "Knight", "Ice Spirit", "Skeletons", "Fireball", "The Log"],
     "LavaLoon": ["Lava Hound", "Balloon", "Mega Minion", "Minions", "Barbarians", "Tombstone", "Zap", "Fireball"],
-    "WB Miner Poison": ["Miner", "Wall Breakers", "Knight", "Bats", "Spear Goblins", "Bomb Tower", "Poison", "Royal Delivery"],
+    "WB Miner Magic Archer": ["Wall Breakers", "Miner", "Magic Archer", "Valkyrie", "Spear Goblins", "Bomb Tower", "Tornado", "The Log"],
     "PEKKA Bridge Spam": ["P.E.K.K.A", "Battle Ram", "Bandit", "Royal Ghost", "Electro Wizard", "Magic Archer", "Poison", "Zap"],
-    "Royal Giant Fisherman": ["Royal Giant", "Fisherman", "Hunter", "Heal Spirit", "Skeleton Dragons", "Skeletons", "Fireball", "The Log"],
-    "Splashyard": ["Graveyard", "Poison", "Baby Dragon", "Bowler", "Tornado", "Knight", "Electro Wizard", "Skeletons"],
-    "Mortar Bait": ["Mortar", "Miner", "Goblin Gang", "Spear Goblins", "Rascals", "Minion Horde", "Fireball", "The Log"],
-    "Giant Double Prince": ["Giant", "Prince", "Dark Prince", "Bats", "Spear Goblins", "Goblin Gang", "Zap", "Poison"],
+    "Royal Giant Fisherman": ["Royal Giant", "Fisherman", "Hunter", "Royal Ghost", "Electro Spirit", "Skeletons", "Lightning", "The Log"],
+    "Splashyard": ["Graveyard", "Poison", "Baby Dragon", "Ice Wizard", "Knight", "Tornado", "Barbarian Barrel", "Tombstone"],
+    "Mortar Bait": ["Mortar", "Skeleton Barrel", "Goblin Gang", "Spear Goblins", "Knight", "Musketeer", "Fireball", "The Log"],
+    "Giant Double Prince": ["Giant", "Prince", "Dark Prince", "Electro Wizard", "Mega Minion", "Miner", "Fireball", "Zap"],
     "Mega Knight Miner": ["Mega Knight", "Miner", "Inferno Dragon", "Goblin Gang", "Spear Goblins", "Skeleton Barrel", "Bats", "Zap"],
-    "Giant Sparky": ["Giant", "Sparky", "Wizard", "Bats", "Spear Goblins", "Skeleton Army", "Zap", "Poison"],
+    "Giant Sparky": ["Giant", "Sparky", "Mini P.E.K.K.A", "Minion Horde", "Bats", "Skeleton Army", "Arrows", "Zap"],
     "Three Musketeers": ["Three Musketeers", "Elixir Collector", "Battle Ram", "Ice Golem", "Miner", "Minion Horde", "Goblin Gang", "The Log"],
     "Goblin Giant Sparky": ["Goblin Giant", "Sparky", "Dark Prince", "Electro Wizard", "Mega Minion", "Goblin Cage", "Giant Snowball", "Lightning"],
     "Lumberloon Freeze": ["Balloon", "Lumberjack", "Freeze", "Bowler", "Baby Dragon", "Tornado", "Inferno Dragon", "Barbarian Barrel"],
     "Electro Giant": ["Electro Giant", "Goblin Drill", "Dark Prince", "Bomber", "Mother Witch", "Inferno Dragon", "Lightning", "Tornado"],
     "Royal Hogs Recruits": ["Royal Hogs", "Royal Recruits", "Flying Machine", "Zappies", "Goblin Cage", "Mother Witch", "Barbarian Barrel", "Fireball"],
-    "Elixir Golem": ["Elixir Golem", "Battle Healer", "Night Witch", "Electro Dragon", "Barbarians", "Arrows", "Heal Spirit", "Rage"],
-    "Hog EQ": ["Hog Rider", "Earthquake", "Valkyrie", "Archers", "Skeletons", "Inferno Tower", "Barbarian Barrel", "Giant Snowball"],
+    "Elixir Golem": ["Elixir Golem", "Battle Healer", "Electro Dragon", "Elite Barbarians", "Inferno Dragon", "Rage", "Arrows", "Zap"],
+    "Hog EQ": ["Hog Rider", "Earthquake", "Valkyrie", "Firecracker", "Skeletons", "Ice Spirit", "Tesla", "The Log"],
 }
 
 # Earlier lists, so an exam can play a snapshot on the lists it trained with (era_spec): each
@@ -65,6 +74,16 @@ DECK_CHANGES = [
             "Golem Beatdown": ["Golem", "Night Witch", "Baby Dragon", "Mega Minion", "Lumberjack", "Tornado", "Lightning", "Barbarian Barrel"],
             "LavaLoon": ["Lava Hound", "Balloon", "Mega Minion", "Minions", "Guards", "Tombstone", "Arrows", "Fireball"]},
      {}),
+    # stage 5: the lists played before evolutions (see ARCHETYPES)
+    (12081, {"WB Miner Poison": ["Miner", "Wall Breakers", "Knight", "Bats", "Spear Goblins", "Bomb Tower", "Poison", "Royal Delivery"],
+            "Royal Giant Fisherman": ["Royal Giant", "Fisherman", "Hunter", "Heal Spirit", "Skeleton Dragons", "Skeletons", "Fireball", "The Log"],
+            "Splashyard": ["Graveyard", "Poison", "Baby Dragon", "Bowler", "Tornado", "Knight", "Electro Wizard", "Skeletons"],
+            "Mortar Bait": ["Mortar", "Miner", "Goblin Gang", "Spear Goblins", "Rascals", "Minion Horde", "Fireball", "The Log"],
+            "Giant Double Prince": ["Giant", "Prince", "Dark Prince", "Bats", "Spear Goblins", "Goblin Gang", "Zap", "Poison"],
+            "Giant Sparky": ["Giant", "Sparky", "Wizard", "Bats", "Spear Goblins", "Skeleton Army", "Zap", "Poison"],
+            "Elixir Golem": ["Elixir Golem", "Battle Healer", "Night Witch", "Electro Dragon", "Barbarians", "Arrows", "Heal Spirit", "Rage"],
+            "Hog EQ": ["Hog Rider", "Earthquake", "Valkyrie", "Archers", "Skeletons", "Inferno Tower", "Barbarian Barrel", "Giant Snowball"]},
+     {"WB Miner Poison": "WB Miner Magic Archer"}),
 ]
 
 
@@ -93,13 +112,12 @@ def era_spec(spec: str, update: int) -> str:
     kind = kind.split("@")[0]
     if kind not in ("mirror", "archetypes", "vs"):
         return spec
-    back = {}
-    for u, _, renames in sorted(DECK_CHANGES, key=lambda c: -c[0]):
-        if update < u:
-            for old, new in renames.items():
-                back[new] = old
-    names = "/".join("|".join(back.get(x.strip(), x.strip()) for x in side.split("|") if x.strip())
-                     for side in rest.split("/")) if rest else ""
+    sides = [[x.strip() for x in side.split("|") if x.strip()] for side in rest.split("/")] if rest else []
+    for u, _, renames in sorted(DECK_CHANGES, key=lambda c: -c[0]):   # (newest first: a label renamed
+        if update < u:                                                # twice goes back one step at a time)
+            back = {new: old for old, new in renames.items()}
+            sides = [[back.get(x, x) for x in side] for side in sides]
+    names = "/".join("|".join(side) for side in sides)
     return f"{kind}@{deck_era(update)}:{names}"
 
 

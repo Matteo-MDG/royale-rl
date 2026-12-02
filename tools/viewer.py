@@ -527,6 +527,8 @@ class RunStats:
                                     "clip": p["clip"] / p["n"] if p["n"] else None} for p in self.lr_periods],
                     "exam_now": self._exam_now(), "problems": self.problems, "notes": self.notes,
                     "pair_marks": self._pair_marks(),
+                    # the updates training scores each pairing over (its --pair-window, from its last start)
+                    "pair_window": ((self._start_prev or {}).get("settings") or {}).get("pair_window"),
                     "started": started, "updated": updated, "now": time.time()}
 
     def _pair_marks(self) -> dict:

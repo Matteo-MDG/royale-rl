@@ -79,6 +79,8 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "deck-share-scaled": "The minimum share of training battles each deck gets is scaled to the number of decks (0.1 is for 8: with 20 it took everything, so no deck got more for being behind; now 0.04 each, the other 20% to the decks furthest below their lines)",
+    "decks-pre-evo": "8 deck lists moved to the versions played before evolutions existed (RoyaleAPI 2022-23): Hog EQ, WB Miner Magic Archer (was WB Miner Poison), Elixir Golem, Royal Giant Fisherman, Splashyard, Giant Sparky, Giant Double Prince, Mortar Bait",
     "recruits-save-tier": "Save-ups for Royal Recruits are cut short only by an enemy near a tower or tower damage, as for P.E.K.K.A (2.8% of them reached 7 elixir before; 60 test battles: 43 -> 49 wins)",
     "pekka-save-tier": "Save-ups for P.E.K.K.A are cut short only by an enemy near a tower or tower damage, as for Golem and the other big tanks (2.9% of them reached 7 elixir before)",
     "self-odds-since-change": "Matchup marks: a pairing's battles against itself count only from the last change to either deck's list (Golem, LavaLoon, Royal Giant and WB Miner pairings from 8808)",
@@ -254,6 +256,9 @@ def deck_weights(exams: list, decks: list, mark, min_share: float, focus: float)
     total = sum(gap.values())
     if total <= 0:
         return None
+    # (min_share is for 8 decks: with more, scaled so the minimums keep 80%% and the rest still goes to
+    # the decks behind - stage 5's 20 decks at 0.1 each took 200%%, every deck drawn alike; 2026-12-02)
+    min_share *= min(1.0, 8 / max(1, len(decks)))
     rest = max(0.0, 1.0 - min_share * len(decks))
     return {d: round(min_share + rest * gap[d] / total, 3) for d in decks}
 
@@ -779,6 +784,34 @@ def _input_use(net, obs, mask, n: int) -> dict:
                 out["use_unit_tiles"] = moved(run(ob))
             finally:
                 ut.forward = real
+        # the three tile-picker parts of ~11650 (with the cards' own tile maps below): the pickers by
+        # kind - every kind given the three pickers' average (they started as copies of one, so this
+        # is how far apart they have learnt) - and the 32 tile numbers added then (33-64: the
+        # queries' rows for them zeroed, so tiles are scored by the first 32 as before)
+        qs, cs = getattr(net, "queries", None), getattr(net, "cells", None)
+        if qs is not None and cs is not None and len(qs) > 1:
+            groups = [list(cs), list(qs)]
+            saved = [[{k: v.detach().clone() for k, v in mod.state_dict().items()} for mod in g] for g in groups]
+            try:
+                for g, sv in zip(groups, saved):
+                    mean = {k: sum(x[k] for x in sv) / len(sv) for k in sv[0]}
+                    for mod in g:                   # (not m: that is the mask)
+                        mod.load_state_dict(mean)
+                out["use_kind_pickers"] = moved(run(ob))
+            finally:
+                for g, sv in zip(groups, saved):
+                    for mod, x in zip(g, sv):
+                        mod.load_state_dict(x)
+            keep = [(q.weight.data.clone(), q.bias.data.clone()) for q in qs]
+            try:
+                for q in qs:
+                    q.weight.data[32:] = 0
+                    q.bias.data[32:] = 0
+                out["use_tile_numbers"] = moved(run(ob))
+            finally:
+                for q, (w, b) in zip(qs, keep):
+                    q.weight.data.copy_(w)
+                    q.bias.data.copy_(b)
         ct = getattr(net, "card_tile", None)                 # each card's own tile map
         if ct is not None:
             keep = ct.weight.data.clone()
@@ -1825,7 +1858,9 @@ def main(argv=None):
     # (2026-11-30: Miner Poison Control swapped for WB Miner Poison at 8732; at the next start Golem Beatdown,
     # LavaLoon and Royal Giant Fisherman took the game's Classic Decks lists and WB Miner Poison its Knight
     # version - see rl/decks.py)
-    eight = four + "|LavaLoon|WB Miner Poison|PEKKA Bridge Spam|Royal Giant Fisherman"
+    # (2026-12-02: WB Miner Poison renamed WB Miner Magic Archer with its pre-evolution list; era_spec gives its
+    # older names back for older snapshots)
+    eight = four + "|LavaLoon|WB Miner Magic Archer|PEKKA Bridge Spam|Royal Giant Fisherman"
     # stage 5: all 20 archetypes against the bot (user 2026-12-02: straight to 20, then self-play;
     # stage 4 moved on from by hand with PEKKA Bridge Spam stuck ~69% against its 80% line)
     from rl.decks import ARCHETYPES

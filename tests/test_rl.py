@@ -72,7 +72,7 @@ class DeckEras(unittest.TestCase):
         """A snapshot is examined on the lists it trained with: the spec as at its update, tagged."""
         from rl.cards import CardTable
         from rl.decks import ARCHETYPES, DECK_CHANGES, DeckStage, era_spec, now_spec, plain_spec
-        spec = "archetypes:Golem Beatdown|WB Miner Poison"
+        spec = "archetypes:Golem Beatdown|WB Miner Magic Archer"
         first = min(u for u, _, _ in DECK_CHANGES)
         old = era_spec(spec, first - 1)
         self.assertTrue(old.startswith("archetypes@0:"))
@@ -85,7 +85,14 @@ class DeckEras(unittest.TestCase):
         self.assertIn("BarbLog", then["Golem Beatdown"])            # (Barbarian Barrel before 8808)
         self.assertIn("Zap", now["Golem Beatdown"])
         self.assertIn("InfernoTower", then["Miner Poison Control"])
-        self.assertEqual(sorted(now), sorted(["Golem Beatdown", "WB Miner Poison"]))
+        self.assertEqual(sorted(now), sorted(["Golem Beatdown", "WB Miner Magic Archer"]))
+        # renamed twice (Miner Poison Control -> WB Miner Poison -> WB Miner Magic Archer, 2026-12-02):
+        # back one step at a time
+        mid = era_spec(spec, max(u for u, _, _ in DECK_CHANGES) - 1)
+        self.assertIn("WB Miner Poison", mid)
+        then2 = {d.label: d.cards for d in DeckStage.parse(mid, cards).decks}
+        self.assertIn("RoyalDelivery", then2["WB Miner Poison"])
+        self.assertIn("EliteArcher", now["WB Miner Magic Archer"])
         self.assertNotIn("Miner Poison Control", ARCHETYPES)
 
 
@@ -132,7 +139,8 @@ class InputUse(unittest.TestCase):
         keep = net.tile_pos.pos.detach().clone()
         got = train_selfplay.input_use(net, obs, mask)
         self.assertEqual(set(got), {"use_board", "use_units", "use_cards", "use_opp_cards", "use_cycle", "use_numbers",
-                                    "use_tilepos", "use_unit_tiles", "use_card_tile", *train_selfplay.INPUT_NUMBERS})
+                                    "use_tilepos", "use_unit_tiles", "use_card_tile", "use_kind_pickers", "use_tile_numbers",
+                                    *train_selfplay.INPUT_NUMBERS})
         self.assertEqual(got["use_unit_tiles"], 0.0)                         # (starts as no change)
         self.assertTrue(all(0.0 <= v <= 1.0 for v in got.values()))
         self.assertTrue(torch.equal(net.tile_pos.pos, keep))                 # (put back as it was)
