@@ -8,8 +8,9 @@
   -> trunk -> value, and a factorised policy:
        type:  each wait / ability / save-up / play hand slot 0..3
        tile:  for each hand slot, a map over the 32x18 board (per-cell features from the first
-              conv layer, the trunk and the tile's own learned position features, scored against
-              a query made from that slot's card)
+              conv layer, the trunk, the tile's own learned position features and the units
+              standing on and around it (UnitTiles), scored against a query made from that
+              slot's card)
 
 The heads are composed into the flat action space of the env (N_ACTIONS logits):
   logit(play slot s on tile c) = type[s] + log_softmax over the legal tiles of s (tile[s])[c]
@@ -77,6 +78,46 @@ class UnitAttn(nn.Module):
         return u + self.out(a)
 
 
+UNIT_TILE_F = 16                          # features of a unit put on its tile
+
+
+class UnitTiles(nn.Module):
+    """Each unit's features (after the attention) put on the tile it stands on, for the tile head:
+    which unit is where, what it targets, where it is in its attack. Until this the head saw, per
+    tile, only HP sums (the grid: own / enemy x ground / air / building / tower) and a summary of
+    the whole unit list that is the same for every tile - it knew "a Golem is walking at my left
+    tower" but not on which tile, and a Golem's tile looked like a P.E.K.K.A's (run3 ~9900: hiding
+    the grid moved 66% of its move odds, hiding the unit list 12%; P.E.K.K.As placed on an attacker
+    16%). Units sharing a tile add up; two 3x3 layers let a tile see the units up to two tiles
+    away. The last layer starts at zero: until training finds a use for it the network plays
+    exactly as before (added to a trained network at update ~10000, like UnitAttn)."""
+
+    def __init__(self, d: int = 64):
+        super().__init__()
+        self.proj = nn.Linear(d, UNIT_TILE_F)
+        self.net = nn.Sequential(nn.Conv2d(UNIT_TILE_F, 32, 3, padding=1), nn.ReLU(),
+                                 nn.Conv2d(32, 32, 3, padding=1), nn.ReLU(),
+                                 nn.Conv2d(32, CELL_F, 1))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def board(self, u: torch.Tensor, present: torch.Tensor, xy: torch.Tensor) -> torch.Tensor:
+        """u [B, N, d] unit features, present [B, N] bool, xy [B, N, 2] each unit's place as shares
+        of the board (x, y in the player's own view: the observation's first two unit features)
+        -> [B, UNIT_TILE_F, H, W]: each unit's projected features on its tile, summed per tile."""
+        B = u.shape[0]
+        p = self.proj(u) * present.unsqueeze(-1).to(u.dtype)
+        col = (xy[..., 0].float() * W + 1e-4).floor().clamp(0, W - 1).long()
+        row = (xy[..., 1].float() * H + 1e-4).floor().clamp(0, H - 1).long()
+        idx = (row * W + col).unsqueeze(-1).expand(-1, -1, p.shape[-1])
+        g = p.new_zeros(B, H * W, p.shape[-1]).scatter_add(1, idx, p)
+        return g.transpose(1, 2).reshape(B, -1, H, W)
+
+    def forward(self, u: torch.Tensor, present: torch.Tensor, xy: torch.Tensor) -> torch.Tensor:
+        """-> [B, CELL_F, H, W], added to the tile head's per-tile features."""
+        return self.net(self.board(u, present, xy))
+
+
 class ClashNet(nn.Module):
     def __init__(self, n_unit_types: int, n_cards: int, width: int = 256):
         super().__init__()
@@ -115,18 +156,21 @@ class ClashNet(nn.Module):
         # state lines up; see upgrade_state_dict)
         self.tile_pos = TilePos()
         self.unit_attn = UnitAttn(64)           # (registered last too, after tile_pos)
+        self.unit_tiles = UnitTiles(64)         # (and after unit_attn)
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         """Also loads a network saved with an older set of save-up actions (run3 before update
         ~1625: none; ~1625-1940: to 6, 8 and 10 elixir), its snapshots included: see
         upgrade_state_dict. Everything else the network had learned stays as it was. A network
         from before the unit attention (UnitAttn) gets this network's own starting one, which
-        changes nothing (its output starts at zero)."""
+        changes nothing (its output starts at zero); the same for one from before the units on
+        tiles (UnitTiles)."""
         sd = upgrade_state_dict(state_dict)
-        if not any(k.startswith("unit_attn.") for k in sd):
-            sd = dict(sd)
-            for k, v in self.unit_attn.state_dict().items():
-                sd["unit_attn." + k] = v.detach().clone()
+        for name in ("unit_attn", "unit_tiles"):
+            if not any(k.startswith(name + ".") for k in sd):
+                sd = dict(sd)
+                for k, v in getattr(self, name).state_dict().items():
+                    sd[name + "." + k] = v.detach().clone()
         return super().load_state_dict(sd, strict, assign)
 
     def forward(self, obs: dict, mask: torch.Tensor | None = None):
@@ -147,7 +191,8 @@ class ClashNet(nn.Module):
         t = self.pi_type(x)                                                   # [B, N_TYPES]
         ctx = self.cell_ctx(x)[:, :, None, None].expand(-1, -1, H, W)
         pos = self.tile_pos.pos[None].expand(B, -1, -1, -1).to(f1.dtype)
-        cells = self.cell(torch.cat([f1, ctx, pos], 1)).flatten(2)            # [B, CELL_F, CELLS]
+        cells = self.cell(torch.cat([f1, ctx, pos], 1))                       # [B, CELL_F, H, W]
+        cells = (cells + self.unit_tiles(u, is_unit, obs["units"][..., :2])).flatten(2)   # [B, CELL_F, CELLS]
         slot_in = torch.cat([x[:, None].expand(-1, N_SLOTS, -1), h[:, :N_SLOTS]], -1)        # [B, 4, width + 16]
         q = self.query(slot_in)                                               # [B, 4, CELL_F]
         tile = torch.einsum("bsf,bfc->bsc", q, cells) / CELL_F ** 0.5         # [B, 4, CELLS]

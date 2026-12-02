@@ -89,6 +89,7 @@ CHANGES = {
     "save-wakes": "Save-ups are cut short only by threats to its towers (an enemy within tower range, tower damage)",
     "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
     "save-tiers": "Save-up tiers: win conditions (Golem, X-Bow) tower-range only; big spells (Rocket, Lightning) not for units dying; Inferno Tower and the rest as before",
+    "unit-tiles": "Units on tiles: the part that picks a tile now sees which unit stands on and around each tile (its target, attack timing), not only HP totals; starts as no change",
     "pass-allowances": "Stage pass allowances: each deck its goal less 4 points (was 8) in one of the last 3 exams; overall, the last 3 exams averaged at the mark less 1.5 points (was the newest exam at the full mark)",
     "pair-winnable": "Pairing shares: a pairing counts as at least as teachable as one won at a third of its mark, and the gap is squared: more battles for pairings far below a high mark (the bot's PEKKA Bridge Spam ~19% -> ~25% of bot battles), few for ones with a low mark",
     "pass-last-3": "Stage pass: each deck needs its mark in one of the last 3 exams (was: all in the same exam); the newest exam still needs the overall mark",
@@ -695,6 +696,64 @@ def unit_attn_effect(net, obs, mask, n: int = 1024):
     return moved, top
 
 
+# the groups of numbers (rl.env observe: scalars) input_use measures one at a time
+INPUT_NUMBERS = {"use_towers": list(range(3, 13)),        # crowns, each tower's HP, the share standing
+                 "use_clock": [1, 2, 26],                 # time, overtime, plays allowed yet
+                 "use_hand_costs": list(range(13, 22)),   # its cards' costs, which are ready, the next card's cost
+                 "use_opp_elixir": [24, 25],              # the opponent's counted elixir, cards seen so far
+                 "use_elixir": [0]}                       # its own elixir
+
+
+def input_use(net, obs, mask, n: int = 1024) -> dict:
+    """How much the AI's choices depend on each part of what it sees, on n of the batch's
+    decisions: each part knocked out in turn (set to what it reads with nothing there) and the
+    share of the move odds that moves (half the summed difference), as unit_attn_effect does for
+    the attention. {use_board: the grid, use_units: the unit list, use_cards: the opponent's cards
+    seen and its own cycle (and each alone: use_opp_cards, use_cycle), use_numbers: the scalars (and
+    their groups: INPUT_NUMBERS), use_tilepos: the tiles' own features}. The
+    parts overlap (the board and the unit list show some of the same things), so they don't add
+    up to 100%. Measured only (2026-12-01, a 3,587-decision test: board 69%, cards seen 29%, own
+    cycle 20%, numbers 17%, units 12%, tile positions 11%, attention 4%)."""
+    from rl.model import masked_dist
+    idx = torch.randperm(len(mask), device=mask.device)[:n]
+    ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
+    ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
+    m = mask[idx]
+    zero = lambda k: torch.zeros_like(ob[k])                                     # noqa: E731
+    out = {}
+    with torch.no_grad():
+        run = lambda o: masked_dist(net(o, m)[0], m).probs                       # noqa: E731
+        p1 = run(ob)
+        moved = lambda p: round(float(0.5 * (p1 - p).abs().sum(-1).mean()), 5)  # noqa: E731
+        out["use_board"] = moved(run({**ob, "grid": zero("grid").contiguous(memory_format=torch.channels_last)}))
+        out["use_units"] = moved(run({**ob, "units": zero("units"), "unit_ids": zero("unit_ids")}))
+        out["use_cards"] = moved(run({**ob, "opp": zero("opp"), "cycle": zero("cycle")}))
+        out["use_opp_cards"] = moved(run({**ob, "opp": zero("opp")}))
+        out["use_cycle"] = moved(run({**ob, "cycle": zero("cycle")}))
+        out["use_numbers"] = moved(run({**ob, "scalars": zero("scalars")}))
+        for name, idx in INPUT_NUMBERS.items():
+            sc = ob["scalars"].clone()
+            sc[:, idx] = 0
+            out[name] = moved(run({**ob, "scalars": sc}))
+        ut = getattr(net, "unit_tiles", None)                # the units on tiles (part of the unit list)
+        if ut is not None:
+            real = ut.forward
+            ut.forward = lambda u, present, xy: 0.0
+            try:
+                out["use_unit_tiles"] = moved(run(ob))
+            finally:
+                ut.forward = real
+        tp = getattr(net, "tile_pos", None)
+        if tp is not None:
+            keep = tp.pos.data.clone()
+            tp.pos.data.zero_()
+            try:
+                out["use_tilepos"] = moved(run(ob))
+            finally:
+                tp.pos.data.copy_(keep)
+    return out
+
+
 def ppo_update(net, opt, segs, a, n_actions):
     """PPO epochs on the device the net is on (the whole batch is copied there once)."""
     from rl.model import masked_dist
@@ -778,6 +837,7 @@ def ppo_update(net, opt, segs, a, n_actions):
                 too_far = True              # the policy has moved far enough from the one that played
                 break
     a._attn_effect = unit_attn_effect(net, obs, mask)
+    a._input_use = input_use(net, obs, mask)
     # where it places some cards (PLACES): each averaged over the minibatches that had one
     pl = {}
     for st in stats:
@@ -1605,7 +1665,7 @@ def main(argv=None):
         n_was = len(so["param_groups"][0]["params"])
         if n_was < n_now:
             # parameters added at the end since (the tiles' position features; the unit attention's
-            # 6): no history for them
+            # 6; the units on tiles' 8): no history for them
             so["param_groups"][0]["params"] = list(so["param_groups"][0]["params"]) + list(range(n_was, n_now))
         opt.load_state_dict(so)
         for g in opt.param_groups:
@@ -2150,6 +2210,8 @@ def main(argv=None):
                    # how much the unit attention changes its choices (unit_attn_effect; measured only)
                    **({"attn_moved": round(a._attn_effect[0], 5), "attn_top": round(a._attn_effect[1], 4)}
                       if getattr(a, "_attn_effect", None) else {}),
+                   # how much it depends on each part of what it sees (input_use; measured only)
+                   **(getattr(a, "_input_use", None) or {}),
                    **({"cards_low": round(cards_low, 2), "card_floor": a.card_floor} if a.card_floor and a.card_coef else {}),
                    "kl0": round(kl0, 5), "clip0": round(clip0, 4), "episodes": len(eps),
                    "stage": stages[cur["stage"]][0],

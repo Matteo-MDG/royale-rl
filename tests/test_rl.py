@@ -114,6 +114,30 @@ class RolePlays(unittest.TestCase):
         self.assertEqual(TwoPlayerEnv.role_summary(env, 1), {"Pekka": [1, 1, 1]})
 
 
+class InputUse(unittest.TestCase):
+    def test_each_part_knocked_out_and_put_back(self):
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay
+        train_selfplay.torch = torch
+        from rl.env import Vocab
+        from rl.model import ClashNet, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs = to_torch([enc.observe(b, 0)] * 6)
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None].repeat(6, 1)
+        torch.manual_seed(0)
+        net = ClashNet(len(vocab.units), len(vocab.cards)).eval()
+        with torch.no_grad():
+            net.tile_pos.pos.normal_()
+        keep = net.tile_pos.pos.detach().clone()
+        got = train_selfplay.input_use(net, obs, mask)
+        self.assertEqual(set(got), {"use_board", "use_units", "use_cards", "use_opp_cards", "use_cycle", "use_numbers",
+                                    "use_tilepos", "use_unit_tiles", *train_selfplay.INPUT_NUMBERS})
+        self.assertEqual(got["use_unit_tiles"], 0.0)                         # (starts as no change)
+        self.assertTrue(all(0.0 <= v <= 1.0 for v in got.values()))
+        self.assertTrue(torch.equal(net.tile_pos.pos, keep))                 # (put back as it was)
+
+
 class StagePass(unittest.TestCase):
     def test_each_deck_needs_its_mark_in_one_of_the_recent_exams(self):
         sys.path.insert(0, str(ROOT / "examples"))
@@ -232,11 +256,48 @@ class Encoding(unittest.TestCase):
         self.assertFalse(torch.allclose(la, lc, atol=1e-3))
         self.assertGreater(sum(p.numel() for p in net2.tile_pos.parameters()), 0)
         # added parameters come last, in the order they were added (a saved optimizer lines up):
-        # the position features, then the unit attention's
+        # the position features, then the unit attention's, then the units on tiles'
         ps = list(net2.parameters())
-        n_attn = len(list(net2.unit_attn.parameters()))
-        self.assertIs(ps[-1 - n_attn], net2.tile_pos.pos)
-        self.assertEqual([id(p) for p in ps[-n_attn:]], [id(p) for p in net2.unit_attn.parameters()])
+        n_attn, n_ut = len(list(net2.unit_attn.parameters())), len(list(net2.unit_tiles.parameters()))
+        self.assertIs(ps[-1 - n_attn - n_ut], net2.tile_pos.pos)
+        self.assertEqual([id(p) for p in ps[-n_attn - n_ut:-n_ut]], [id(p) for p in net2.unit_attn.parameters()])
+        self.assertEqual([id(p) for p in ps[-n_ut:]], [id(p) for p in net2.unit_tiles.parameters()])
+
+    def test_units_on_tiles(self):
+        """Each unit's features land on its own tile (units sharing one add up, an empty slot adds
+        nothing). A network from before them loads and plays exactly as it did; once its last
+        layer moves, the tiles' odds change."""
+        import torch
+        from rl.env import H, W, Vocab
+        from rl.model import UNIT_TILE_F, ClashNet, UnitTiles, to_torch
+        torch.manual_seed(2)
+        m = UnitTiles(8)
+        u = torch.randn(1, 4, 8)
+        present = torch.tensor([[True, True, True, False]])
+        xy = torch.tensor([[[3.5 / W, 10.5 / H], [3.2 / W, 10.9 / H], [17.99 / W, 0.0], [5.5 / W, 5.5 / H]]])
+        with torch.no_grad():
+            g = m.board(u, present, xy)
+            p = m.proj(u)
+        self.assertEqual(tuple(g.shape), (1, UNIT_TILE_F, H, W))
+        self.assertTrue(torch.allclose(g[0, :, 10, 3], p[0, 0] + p[0, 1], atol=1e-6))     # two on one tile
+        self.assertTrue(torch.allclose(g[0, :, 0, 17], p[0, 2], atol=1e-6))
+        self.assertEqual(int((g.abs().sum(1) > 0).sum()), 2)                              # (the empty slot: nothing)
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs, mask = to_torch(enc.observe(b, 0)), torch.as_tensor(enc.action_mask(b, 0))[None]
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            net.query.weight.normal_(0, 0.5)                 # (a fresh tile head is flat: give it a shape)
+        old = {k: v for k, v in net.state_dict().items() if not k.startswith("unit_tiles.")}
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)
+        with torch.no_grad():
+            la, va = net(obs, mask)
+            lb, vb = net2(obs, mask)
+            self.assertTrue(torch.allclose(la, lb, atol=1e-5) and torch.allclose(va, vb, atol=1e-6))
+            net2.unit_tiles.net[-1].weight.normal_(0, 0.5)
+            lc, vc = net2(obs, mask)
+        self.assertFalse(torch.allclose(la, lc, atol=1e-3))                               # the tiles' odds moved
+        self.assertTrue(torch.allclose(va, vc, atol=1e-6))                                # (the win guess doesn't read it)
 
     def test_unit_attention_starts_as_nothing(self):
         """A network saved before the unit attention loads with it and plays exactly as before
@@ -650,6 +711,16 @@ class Encoding(unittest.TestCase):
         env._check_spells(before)
         self.assertEqual(env.spell_pending[0], [])
         self.assertEqual(env.spell_summary(0)["Fireball"], {"casts": 1, "units": 1, "empty": 0, "tower": 0})
+        # Royal Delivery: measured only once its Royal Recruit is out near where it was dropped
+        knight = Unit(id=5, team=1, name="Knight", x=4000, y=9000, hp=100, max_hp=100)
+        env.battle.units = [knight]
+        env._queue_spell(0, "RoyalDelivery", 4500, 9500)
+        env.battle.played[0].append((130, "RoyalDelivery", 3))
+        env._check_spells(({}, None, None, None))           # out of hand, the box still falling
+        self.assertEqual(len(env.spell_pending[0]), 1)
+        env.battle.units = [knight, Unit(id=6, team=0, name="DeliveryRecruit", x=4500, y=9500, hp=500, max_hp=500)]
+        env._check_spells(({}, None, None, None))
+        self.assertEqual(env.spell_summary(0)["RoyalDelivery"], {"casts": 1, "units": 1, "empty": 0, "tower": 0})
 
     def test_spell_aim_floor(self):
         """The spell-aim floor: the share of a spell's chance on tiles from which it reaches an

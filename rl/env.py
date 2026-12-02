@@ -789,14 +789,20 @@ class _Base:
     SPELL_AREA = {"Fireball": ("circle", 2.5), "Rocket": ("circle", 2.0), "Lightning": ("circle", 3.5),
                   "Tornado": ("circle", 5.5), "Zap": ("circle", 2.5), "Poison": ("circle", 3.5),
                   "Freeze": ("circle", 3.0), "Earthquake": ("circle", 3.5), "Snowball": ("circle", 2.5),
-                  "Arrows": ("circle", 4.0), "Log": ("roll", 1.95, 10.1), "BarbLog": ("roll", 1.3, 4.5)}
+                  "Arrows": ("circle", 4.0), "Log": ("roll", 1.95, 10.1), "BarbLog": ("roll", 1.3, 4.5),
+                  "RoyalDelivery": ("circle", 3.0)}
+    # spells that land later than their card goes out, shown by a unit they bring: Royal Delivery's box
+    # (not in the battle's units) hits its area when its Royal Recruit comes out, ~2 s after the play
+    SPELL_LANDS_WITH = {"RoyalDelivery": "DeliveryRecruit"}
     SPELL_KEYS = ("casts", "units", "empty", "tower")
 
     def _queue_spell(self, team, card, x, y):
         """A spell just cast: measured when it lands (_check_spells)."""
         if card in self.SPELL_AREA:
             n = sum(1 for _, c, _ in self.battle.played[team] if c == card)
-            self.spell_pending[team].append({"card": card, "x": x, "y": y, "t": self.battle.tick, "n": n})
+            lands = self.SPELL_LANDS_WITH.get(card)
+            had = {u.id for u in self.battle.units if u.team == team and u.name == lands} if lands else set()
+            self.spell_pending[team].append({"card": card, "x": x, "y": y, "t": self.battle.tick, "n": n, "had": had})
 
     def _spell_fx(self, team, p):
         """The projectile of a pending spell still flying from the king tower, if any."""
@@ -818,6 +824,10 @@ class _Base:
             keep = []
             for p in self.spell_pending[team]:
                 out = sum(1 for _, c, _ in b.played[team] if c == p["card"]) > p["n"]
+                lands = self.SPELL_LANDS_WITH.get(p["card"])
+                if lands and out:                  # (landed once a new unit it brings is out near its target)
+                    out = any(u.team == team and u.name == lands and u.id not in p["had"]
+                              and abs(u.x - p["x"]) <= 1500 and abs(u.y - p["y"]) <= 1500 for u in b.units)
                 if not out or self._spell_fx(team, p) is not None:
                     if b.tick - p["t"] <= 200:
                         keep.append(p)

@@ -146,7 +146,7 @@
     <div class="panel col">
       <div class="row">
         <button id="pause">Pause</button>
-        <button id="step" data-tip="one tick forward (pauses)">Step</button>
+        <button id="step" data-tip="one step forward (pauses). Keys: Space pauses / resumes, → one step forward, ← one step back">Step</button>
       </div>
       <label>Battle <select id="battle" style="flex:1;min-width:0"></select></label>
       <div class="row">
@@ -833,7 +833,27 @@ function frame(now) {
 
 const setPaused = v => { P.paused = v; $("pause").textContent = v ? "Resume" : "Pause"; lastShown = -1; };
 $("pause").onclick = () => setPaused(!P.paused);
-$("step").onclick = () => { setPaused(true); P.head = Math.min(P.frames.length - 1, Math.floor(P.head) + 1); };
+// one recorded step forward or back (by = 1 / -1), paused there
+const stepBy = by => {
+  if (!P.frames.length) return;
+  setPaused(true);
+  P.head = Math.max(0, Math.min(P.frames.length - 1, Math.floor(P.head) + by));
+  P.want = 0; P.endAt = 0;
+};
+$("step").onclick = () => stepBy(1);
+// keys: Space pauses / resumes, the left and right arrows step back / forward (not while typing
+// in a box or picking from a list, and not with Ctrl / Alt / Cmd held)
+window.addEventListener("keydown", e => {
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
+  const t = e.target, tag = t && t.tagName;
+  if (tag === "SELECT" || tag === "TEXTAREA" || (t && t.isContentEditable) ||
+      (tag === "INPUT" && !["range", "checkbox", "radio", "button"].includes(t.type))) return;
+  const act = {" ": () => setPaused(!P.paused), ArrowRight: () => stepBy(1), ArrowLeft: () => stepBy(-1)}[e.key];
+  if (!act) return;
+  e.preventDefault();                      // (no page scroll, no slider move, no button press as well)
+  if (tag === "BUTTON" || tag === "INPUT") t.blur();
+  act();
+});
 $("newest").onclick = () => { if (games.length) load(games[games.length - 1]); };
 $("nextb").onclick = () => { const g = gameAfter(P.game); if (g) load(g); };
 $("prevb").onclick = () => { const g = [...games].reverse().find(g => g.id < P.game); if (g) load(g); };
@@ -877,17 +897,10 @@ const METRICS = [
       "points for its ~50 battles' luck. (Until update ~6040: 90% overall, 80% each deck.)"},
     {key: "exam4", exam: "heuristic", decks: "archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0|LavaLoon",
      starts: "4", label: "Exam vs heuristic, 8 decks", fmt: v => pct(v), desc:
-      "Stage 4's score: each saved AI plays the same 384 battles against the rule-based bot, each side with one of 8 " +
-      "archetypes - stage 2's four plus LavaLoon, WB Miner Poison, PEKKA Bridge Spam and Royal Giant Fisherman, " +
-      "whose cards are new to it. The lists were checked on 30 November: Miner Poison Control became WB Miner Poison " +
-      "at update 8732, and at the restart after that Golem Beatdown, LavaLoon and Royal Giant Fisherman took the " +
-      "game's official Classic Decks lists and WB Miner Poison its Knight version, so earlier exams played slightly " +
-      "different decks. Every one of the 64 pairings gets 6 battles (3 a side), so each deck has 48, as in " +
-      "stage 3. The pass marks allow for the matchup as in stage 2 (a mirror 85%, each pairing its odds as the AI " +
-      "plays the decks against itself, plus one skill edge). It passes when its last 3 exams average the overall " +
-      "mark less 1.5 points and each deck reached its own mark less 4 points in one of them (from update ~9600; " +
-      "until ~9400 every deck at its mark less 8 in the same exam, then until ~9600 less 8 in any of the last 3, " +
-      "with the newest exam at the full overall mark)."},
+      "Stage 4's score: each saved AI plays the same 384 battles against the rule-based bot, every pairing of the " +
+      "8 decks 6 times (48 battles a deck). The marks allow for the matchup (a mirror needs 85%). The stage passes " +
+      "when its last 3 exams average the pass mark (the dashed line; their average is under the name) and each deck reached " +
+      "its own mark, less 4 points, in one of them."},
     {key: "exam3", exam: "frozen", vs: "stage2", decks: "archetypes", starts: "3", label: "Exam vs its stage 2 self", fmt: v => pct(v), desc:
       "Stage 3's score: each saved AI plays the same 192 battles against itself as it was when it passed stage 2 " +
       "(snapshot 7050, frozen: it never learns), each side with one of the 4 archetypes. Every pairing gets the " +
@@ -950,8 +963,8 @@ const METRICS = [
     {key: "vf", label: "Value loss", avg: 10, fmt: v => v.toFixed(4), desc:
       "How wrong its guesses of who will win were. It learns from these guesses, so lower " +
       "(better predictions) helps the rest of the learning."},
-    // (the unit layer's two graphs - attn_top, attn_moved - were removed ~update 8320 once they had levelled
-    // off; training still logs both)
+    // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions
+    // whose top move it changes, tracks it within a point and is logged only)
     {key: "kl0", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
       "How much one update changed its behaviour. Kept small on purpose: an update stops early " +
       "above 0.03, so it can't throw away what it learned. It follows the learning rate: about 0.010 at 1e-4 " +
@@ -966,6 +979,49 @@ const METRICS = [
       "likely, worse ones less. Measured against its own expectation, so it always hovers around 0. " +
       "Not a score: it doesn't go down as the AI gets better. Only a huge or non-number value would mean trouble."},
   ]],
+  ["Layers", [
+    {key: "use_board", optional: true, label: "Board picture", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without the board picture: where every unit, building and tower is, as a " +
+      "grid of tiles. Measured each update by hiding it on about 1,000 of its decisions: the share of its move " +
+      "odds that moves."},
+    {key: "use_units", optional: true, label: "Unit list", avg: 20, fmt: v => pct(v), desc:
+      "The same without the unit list: each unit's details (what it targets, its attack timing, how it moves, " +
+      "spells in flight and their areas). The board picture shows where the units are too, so this is what " +
+      "only the list adds."},
+    {key: "attn_moved", optional: true, label: "— unit relations", avg: 20, fmt: v => pct(v), desc:
+      "The same without the unit relation layer, the part of the unit list that relates units to each other " +
+      "(which troop is attacking which). Part of the unit list above, not on top of it."},
+    {key: "use_unit_tiles", optional: true, label: "\u2014 units on tiles", avg: 20, fmt: v => pct(v), desc:
+      "The same without the units on tiles: each unit's details put on the tile it stands on, so the part " +
+      "that picks a tile sees which unit is where and what it is doing. Added at update ~10000 as no change " +
+      "(0%): it rises as training finds a use for it. Part of the unit list."},
+    {key: "use_opp_cards", optional: true, label: "Opponent's cards seen", avg: 20, fmt: v => pct(v), desc:
+      "The same without the cards the opponent has played: their last four plays (the next one back in their " +
+      "hand) and the others seen, so which are in their hand now."},
+    {key: "use_cycle", optional: true, label: "Its own card cycle", avg: 20, fmt: v => pct(v), desc:
+      "The same without its own cycle: the cards it played last, which come back to its hand after the next " +
+      "one. Its own hand isn't hidden: it needs that to play."},
+    {key: "use_numbers", optional: true, label: "All the numbers", avg: 20, fmt: v => pct(v), desc:
+      "The same without every number at once: the five groups below, and how many units each side has."},
+    {key: "use_towers", optional: true, label: "— tower HP and crowns", avg: 20, fmt: v => pct(v), desc:
+      "Part of the numbers: the crowns, each tower's HP and how much of each side's towers stands."},
+    {key: "use_clock", optional: true, label: "— clock and overtime", avg: 20, fmt: v => pct(v), desc:
+      "Part of the numbers: how far into the battle it is, whether it is overtime, and whether plays are allowed yet."},
+    {key: "use_hand_costs", optional: true, label: "— hand costs and ready cards", avg: 20, fmt: v => pct(v), desc:
+      "Part of the numbers: what each card in its hand costs, which it can play now, and the next card's cost."},
+    {key: "use_opp_elixir", optional: true, label: "— opponent's counted elixir", avg: 20, fmt: v => pct(v), desc:
+      "Part of the numbers: the opponent's elixir as a player who counts their plays would know it, and how " +
+      "many of their cards it has seen."},
+    {key: "use_elixir", optional: true, label: "— its own elixir", avg: 20, fmt: v => pct(v), desc:
+      "Part of the numbers: its own elixir. Low because the list of legal moves already rules out cards it " +
+      "can't afford."},
+    {key: "use_tilepos", optional: true, label: "Tile positions", avg: 20, fmt: v => pct(v), desc:
+      "The same without the tiles' own features, which let it tell tiles apart on empty ground (\"two rows " +
+      "before the river\"): they only change where it places a card."},
+  ], "How much its choices depend on each part of what it sees: each hidden in turn, the share of its move " +
+     "odds that moves. The parts overlap (the board picture and the unit list show some of the same " +
+     "things), so they don't add up to 100%. A row starting with — is part of the nearest row above it without one. Measured from " +
+     "update ~9790 (the card and number rows split out from ~9810, unit relations since ~7500)."],
   ["Battles", [
     {key: "ep_s", label: "Battle length", avg: 20, fmt: v => mmss(v * 20), desc:
       "Game time per battle. Regulation is 3:00; level battles go to overtime, up to 5:00."},
@@ -1708,7 +1764,7 @@ async function pollStats(cached) {
     }
     const pick = deckPicker([...decks].sort(), last && last.deck_weights, last && last.pair_weights);
     for (const [group, ms] of METRICS) for (const m of ms) {
-      let v, ser, goal = m.line, note = "", what = "", wait, lineName = m.line !== undefined ? "Needs" : undefined;
+      let v, ser, goal = m.line, note = "", what = "", wait, lineName = m.line !== undefined ? "Needs" : undefined, tagText = "";
       const deck = pick;
       let split = false;                   // (a deck is picked and this graph shows it alone)
       if (m.key === "ent_choice") {
@@ -1742,12 +1798,13 @@ async function pollStats(cached) {
         ser = {ys: ex.map(e => e.score), xs: ex};
         what = "Exam of ";                       // (placeOf names the snapshot)
         note = ` Each point is one exam of ${e && e.games || 200} battles, not averaged.`;
-        // the stage passes on its last few exams averaged (training logs how many: pass_over)
+        // the stage passes on its last few exams (training logs how many: pass_over): overall, their
+        // average against the pass mark (under the name); with a deck picked, its best of them
         const over = STAGE_EXAM[stage] === m.key && last && last.pass_over > 1 ? last.pass_over : 0;
         if (over && ex.length) {
-          const lastN = ex.slice(-over);
-          note += ` The stage passes on its last ${over} exams averaged: now ` +
-            `${pct(lastN.reduce((s, x) => s + x.score, 0) / lastN.length)} (the pass mark line).`;
+          const lastN = ser.ys.slice(-over);
+          tagText = `last ${over} averaged: ${pct(lastN.reduce((s, y) => s + y, 0) / lastN.length)}`;
+          lineName = `Pass mark, for the last ${over} averaged`;
         }
         if (e) {
           note += ` Latest: ${placeOf(e) || "snapshot " + snapOf(e)}, ` +
@@ -1770,6 +1827,11 @@ async function pollStats(cached) {
           let each = (last && last.pass_each) || (/\||archetypes/.test(m.decks || "") ? 0.8 : null);
           if (each && typeof each === "object") each = each[deck];
           if (each) { goal = each; lineName = `${deck} needs`; }
+          // a deck needs its line in just one of the last few exams: its best of them, under the name
+          if (over && dx.length) {
+            tagText = `best of last ${over}: ${pct(Math.max(...ser.ys.slice(-over)))}`;
+            note += ` The stage needs this deck at the dashed line in any one of its last ${over} exams.`;
+          }
           split = true;
         }
         const nx = nextResult(m);
@@ -1903,6 +1965,7 @@ async function pollStats(cached) {
       const el = $("mv_" + m.key), nameEl = el.closest(".metric").querySelector(".name");
       if (shared) nameEl.dataset.tag = "all decks";
       else if (other) nameEl.dataset.tag = `${m.only} deck only`;
+      else if (tagText) nameEl.dataset.tag = tagText;
       else delete nameEl.dataset.tag;
       // a graph that belongs to stages the run has finished isn't shown (stage 0.5's random bot,
       // stage 1's Hog mirror exam once the run is past them)
