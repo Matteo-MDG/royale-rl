@@ -140,8 +140,9 @@ class InputUse(unittest.TestCase):
         got = train_selfplay.input_use(net, obs, mask)
         self.assertEqual(set(got), {"use_board", "use_units", "use_cards", "use_opp_cards", "use_cycle", "use_numbers",
                                     "use_tilepos", "use_unit_tiles", "use_card_tile", "use_kind_pickers",
-                                    *train_selfplay.INPUT_NUMBERS})
+                                    "use_history", *train_selfplay.INPUT_NUMBERS})
         self.assertEqual(got["use_unit_tiles"], 0.0)                         # (starts as no change)
+        self.assertEqual(got["use_history"], 0.0)                            # (the play history too)
         self.assertTrue(all(0.0 <= v <= 1.0 for v in got.values()))
         self.assertTrue(torch.equal(net.tile_pos.pos, keep))                 # (put back as it was)
 
@@ -268,6 +269,10 @@ class Encoding(unittest.TestCase):
         self.assertEqual(o["cycle"].shape, (3,))
         self.assertEqual(o["scalars"].shape, (N_SCALARS,))
         self.assertTrue((o["hand"][:4] > 0).all())
+        from rl.env import MAX_PLAYS, OBS_KEYS, PLAY_F
+        self.assertEqual((o["plays"].shape, o["play_ids"].shape), ((MAX_PLAYS, PLAY_F), (MAX_PLAYS,)))
+        self.assertFalse(o["plays"].any() or o["play_ids"].any())         # (no history given: no plays)
+        self.assertEqual(set(o), set(OBS_KEYS))
 
     def test_mirroring(self):
         b, enc = FakeBattle(), Encoder(CARDS)
@@ -359,8 +364,11 @@ class Encoding(unittest.TestCase):
         self.assertGreater(sum(p.numel() for p in net2.tile_pos.parameters()), 0)
         # added parameters come last, in the order they were added (a saved optimizer lines up):
         # the position features, then the unit attention's, then the units on tiles', then the cards' tile maps
-        self.assertIs(list(net2.parameters())[-1], net2.card_tile.weight)
-        ps = list(net2.parameters())[:-1]
+        # ... and then the play history's
+        n_hist = len(list(net2.play_hist.parameters()))
+        self.assertEqual([id(p) for p in list(net2.parameters())[-n_hist:]], [id(p) for p in net2.play_hist.parameters()])
+        self.assertIs(list(net2.parameters())[-1 - n_hist], net2.card_tile.weight)
+        ps = list(net2.parameters())[:-1 - n_hist]
         n_attn, n_ut = len(list(net2.unit_attn.parameters())), len(list(net2.unit_tiles.parameters()))
         self.assertIs(ps[-1 - n_attn - n_ut], net2.tile_pos.pos)
         self.assertEqual([id(p) for p in ps[-n_attn - n_ut:-n_ut]], [id(p) for p in net2.unit_attn.parameters()])
@@ -460,6 +468,162 @@ class Encoding(unittest.TestCase):
         m = UnitAttn()
         torch.nn.init.normal_(m.out.weight)
         self.assertFalse(bool(torch.isnan(m(torch.randn(2, 64, 64), torch.zeros(2, 64, dtype=torch.bool))).any()))
+
+    def test_play_history_as_each_player_saw_it(self):
+        """Both sides' plays with their place and age: its own from the moment it is sent, the
+        opponent's once the card is out, a digger's place only once it has come up; a play that is
+        refused or never lands is forgotten. The observation lists them newest first in the
+        player's own view."""
+        import types
+        from rl.engine import ARENA_H, ARENA_W, MIRROR
+        from rl.env import MAX_PLAYS, PLAY_EXPIRES, PlayHistory, Vocab
+        b = types.SimpleNamespace(tick=100, played=[[], []], refused=[], units=[])
+        h = PlayHistory(CARDS)
+        h.sent(b, 0, "Knight", "Knight", 9500, 8500)
+        h.update(b)
+        self.assertEqual(h.seen_by(0, 100), [(True, "Knight", 9500, 8500, 0, True)])    # its own: at once, on its way
+        self.assertEqual(h.seen_by(1, 100), [])                                           # the opponent: not yet
+        b.tick = 120
+        b.played[0].append((120, "Knight", 3))
+        h.update(b)
+        self.assertEqual(h.seen_by(0, 130), [(True, "Knight", 9500, 8500, 30, False)])
+        self.assertEqual(h.seen_by(1, 130), [(False, "Knight", 9500, 8500, 10, False)])  # (seen 10 ticks ago)
+        # a Miner: the opponent sees the card when it is out, where only when it has come up
+        h.sent(b, 1, "Miner", "Miner", 3500, 6500)
+        b.tick = 140
+        b.played[1].append((140, "Miner", 3))
+        b.units = [Unit(7, 1, "Miner", 9000, 25000, 1000, 1000, state=6)]
+        h.update(b)
+        self.assertEqual(h.seen_by(0, 140)[0], (False, "Miner", None, None, 0, False))
+        self.assertEqual(h.seen_by(1, 140)[0], (True, "Miner", 3500, 6500, 20, False))
+        b.tick, b.units = 170, [Unit(7, 1, "Miner", 3500, 6500, 1000, 1000, state=1)]
+        h.update(b)
+        self.assertEqual(h.seen_by(0, 170)[0], (False, "Miner", 3500, 6500, 30, False))
+        # a mirrored Miner shows where it is going (as on the board); the list has the card it plays as
+        h.sent(b, 1, MIRROR, "Miner", 14500, 6500)
+        b.tick = 190
+        b.played[1].append((190, MIRROR, 4))
+        b.units = [Unit(8, 1, "Miner", 9000, 25000, 1000, 1000, state=6)]
+        h.update(b)
+        self.assertEqual(h.seen_by(0, 190)[0], (False, "Miner", 14500, 6500, 0, False))
+        # refused at once, and one that never lands: both forgotten
+        h.sent(b, 0, "Cannon", "Cannon", 8500, 9500)
+        b.refused.append((190, 0, "Cannon", 3))
+        h.update(b)
+        self.assertEqual([r[1] for r in h.seen_by(0, 190)], ["Miner", "Miner", "Knight"])
+        h.sent(b, 0, "Fireball", "Fireball", 9500, 20500)
+        b.tick = 190 + PLAY_EXPIRES
+        h.update(b)
+        self.assertEqual(h.seen_by(0, b.tick)[0][1], "Fireball")
+        b.tick += 1
+        h.update(b)
+        self.assertEqual([r[1] for r in h.seen_by(0, b.tick)], ["Miner", "Miner", "Knight"])
+        # a play sent to the battle directly (not through the env): listed without a place
+        b.played[0].append((b.tick, "Archer", 3))
+        h.update(b)
+        self.assertEqual(h.seen_by(1, b.tick)[0], (False, "Archer", None, None, 0, False))
+        # the observation: newest first, each player's own view (rows mirrored for team 1, columns not)
+        enc, fb, vocab = Encoder(CARDS), FakeBattle(), Vocab(CARDS)
+        fb.tick = b.tick
+        o0, o1 = enc.observe(fb, 0, None, h), enc.observe(fb, 1, None, h)
+        n = len(h.seen_by(0, b.tick))
+        self.assertEqual(int(o0["plays"][:, 0].sum()), n)
+        self.assertEqual([int(i) for i in o0["play_ids"][:n]],
+                         [vocab.card_id[c] for c in ("Archer", "Miner", "Miner", "Knight")])
+        knight0, knight1 = o0["plays"][n - 1], o1["plays"][n - 1]
+        self.assertEqual((knight0[1], knight1[1], knight0[4], knight1[4]), (1.0, 0.0, 1.0, 1.0))     # whose, place known
+        self.assertAlmostEqual(float(knight0[2]), 9500 / ARENA_W, places=5)
+        self.assertAlmostEqual(float(knight1[2]), 9500 / ARENA_W, places=5)
+        self.assertAlmostEqual(float(knight0[3]), 8500 / ARENA_H, places=5)
+        self.assertAlmostEqual(float(knight1[3]), (ARENA_H - 8500) / ARENA_H, places=5)
+        self.assertEqual(float(o1["plays"][0, 4]), 0.0)                                   # the Archer: no place
+        self.assertTrue(0.0 < float(knight0[6]) < float(knight0[5]) <= 1.0)               # its age on both scales
+        for k in range(MAX_PLAYS + 5):                         # more plays than the list holds: the newest kept
+            h.sent(b, 0, "Knight", "Knight", 500 + 1000 * (k % 18), 8500)
+        o = enc.observe(fb, 0, None, h)
+        self.assertEqual(int(o["plays"][:, 0].sum()), MAX_PLAYS)
+        self.assertAlmostEqual(float(o["plays"][0, 2]), (500 + 1000 * ((MAX_PLAYS + 4) % 18)) / ARENA_W, places=5)
+
+    def test_play_history_starts_as_nothing(self):
+        """A network saved before the play history loads with it and plays exactly as before (its
+        last layer starts at zero) whatever the history holds; once that layer moves, the history
+        changes its choices and its win guess; no plays at all give no NaN."""
+        import types
+        import torch
+        from rl.env import PlayHistory, Vocab
+        from rl.model import ClashNet, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        h = PlayHistory(CARDS)
+        fake = types.SimpleNamespace(tick=60, played=[[], []], refused=[], units=[])
+        h.sent(fake, 0, "Knight", "Knight", 9500, 8500)
+        h.sent(fake, 1, "Fireball", "Fireball", 9500, 8500)
+        fake.played[1].append((80, "Fireball", 4))
+        fake.tick = 80
+        h.update(fake)
+        with_plays, without = to_torch(enc.observe(b, 0, None, h)), to_torch(enc.observe(b, 0))
+        self.assertEqual(int(with_plays["plays"][0, :, 0].sum()), 2)
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None]
+        torch.manual_seed(4)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)
+        old = {k: v for k, v in net.state_dict().items() if not k.startswith("play_hist.")}
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)
+        self.assertEqual(net2.added_layers, ["play_hist"])
+        with torch.no_grad():
+            la, va = net(with_plays, mask)
+            lb, vb = net2(with_plays, mask)
+            lc, vc = net2(without, mask)
+            self.assertTrue(torch.equal(la, lb) and torch.equal(va, vb))
+            self.assertTrue(torch.equal(la, lc) and torch.equal(va, vc))            # (the history: no effect yet)
+            net2.play_hist.out.weight.normal_(0, 0.05)
+            ld, vd = net2(with_plays, mask)
+            le, ve = net2(without, mask)
+        self.assertFalse(torch.allclose(ld, le, atol=1e-4) or torch.allclose(vd, ve, atol=1e-5))
+        self.assertTrue(torch.allclose(le, la, atol=1e-5))                           # no plays: still as before
+        self.assertFalse(bool(torch.isnan(ld).any() or torch.isnan(le).any()))
+        # an observation built without the history's parts plays as with an empty one
+        bare = {k: v for k, v in without.items() if k not in ("plays", "play_ids")}
+        with torch.no_grad():
+            lf, _ = net2(bare, mask)
+        self.assertTrue(torch.allclose(lf, le, atol=1e-6))
+
+    def test_saved_policy_weights_copied_once(self):
+        """A saved policy's weights go into the spare network (the one its graphs are recorded on)
+        only when the spare doesn't hold them already; new weights for it, or the same file loaded
+        afresh, are copied again."""
+        import tempfile
+        import torch
+        from rl.env import Vocab
+        from rl.infer import PolicyServer
+        from rl.model import ClashNet
+        vocab = Vocab(CARDS)
+        make = lambda: ClashNet(len(vocab.units), len(vocab.cards))                 # noqa: E731
+        server = PolicyServer(lambda: [], make)
+        server.spare = make().eval()
+        same = lambda a, b: all(torch.equal(x, y) for x, y in zip(a.state_dict().values(), b.state_dict().values()))  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for i in range(2):
+                torch.manual_seed(10 + i)
+                paths.append(str(Path(tmp) / f"snap{i}.pt"))
+                torch.save({"net": make().state_dict()}, paths[-1])
+            for key, copies in ((paths[0], 1), (paths[0], 1), (paths[1], 2), (paths[1], 2), (paths[0], 3)):
+                server._to_spare(key, server._net(key))
+                self.assertEqual(server.spare_copies, copies)
+                self.assertTrue(same(server.spare, server._net(key)))
+            torch.manual_seed(20)
+            server.set_net(paths[0], make().state_dict())                    # new weights under the same name
+            server._to_spare(paths[0], server._net(paths[0]))
+            self.assertEqual(server.spare_copies, 4)
+            self.assertTrue(same(server.spare, server._net(paths[0])))
+            server.nets.pop(paths[0])                                        # dropped and loaded afresh
+            server._to_spare(paths[0], server._net(paths[0]))
+            self.assertEqual(server.spare_copies, 5)
+            self.assertTrue(same(server.spare, server._net(paths[0])))
+        self.assertIsNone(server.own_stream())                               # (no GPU here: the default stream)
 
     def test_learning_by_deck(self):
         """An update also reports its learning numbers per deck (each decision tagged with its
@@ -1572,6 +1736,37 @@ class WithBackend(unittest.TestCase):
             obs, _, done, info = env.step([bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else WAIT for t in (0, 1)])
         self.assertEqual(unknown_at_start, 3)                   # nothing played yet: all three unknown
         self.assertGreater(checked, 50)
+        env.close()
+
+    def test_play_history_follows_the_battle(self):
+        """Every card the battle saw played is in the history, in order, with the tile it was sent
+        to; each player's observation lists what it has seen so far."""
+        from rl.agents import HeuristicAgent
+        from rl.env import MAX_PLAYS, TwoPlayerEnv
+        env = TwoPlayerEnv(seed=6)
+        obs, info = env.reset(seed=6)
+        b, bots, sent = env.battle, (HeuristicAgent(seed=1), HeuristicAgent(seed=2)), [[], []]
+        while not b.over and b.tick < 2400:
+            m = env.action_masks()
+            acts = [bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else WAIT for t in (0, 1)]
+            for t in (0, 1):
+                if info[t]["acting"] and acts[t] >= PLAY_BASE:
+                    slot, x, y = env.enc.decode(t, acts[t])
+                    sent[t].append((b.players[t].hand[slot], x, y))
+            obs, _, done, info = env.step(acts)
+            for t in (0, 1):
+                landed = [e for e in env.history.log if e[0] == t and e[5] is not None]
+                self.assertEqual([e[8] for e in landed], [c for _, c, _ in b.played[t]])
+                seen = env.history.seen_by(t, b.tick)
+                self.assertEqual(int(obs[t]["plays"][:, 0].sum()), min(MAX_PLAYS, len(seen)))
+                self.assertEqual(int((obs[t]["play_ids"] > 0).sum()), min(MAX_PLAYS, len(seen)))
+                ages = [r[4] for r in seen]
+                self.assertEqual(ages, sorted(ages))                    # newest first
+        self.assertEqual(b.refused, [])
+        for t in (0, 1):
+            landed = [(e[8], e[2], e[3]) for e in env.history.log if e[0] == t and e[5] is not None]
+            self.assertEqual(landed, sent[t][:len(landed)])
+        self.assertGreater(len(b.played[0]) + len(b.played[1]), 10)
         env.close()
 
     def test_masked_plays_are_taken(self):

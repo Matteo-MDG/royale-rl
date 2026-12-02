@@ -1062,6 +1062,11 @@ const METRICS = [
     {key: "use_cycle", optional: true, label: "Its own card cycle", avg: 20, fmt: v => pct(v), desc:
       "The same without its own cycle: the cards it played last, which come back to its hand after the next " +
       "one. Its own hand isn't hidden: it needs that to play."},
+    {key: "use_history", optional: true, label: "Play history", avg: 20, fmt: v => pct(v), desc:
+      "The same without the play history: the last 32 plays of both sides as it saw them (which card, whose, " +
+      "where, how long ago). Its own plays it knows as it makes them; the opponent's when the card comes out, " +
+      "and a Miner or Goblin Drill only shows where once it has come up. Added as no change (0%): it rises " +
+      "as training finds a use for it."},
     {key: "use_numbers", optional: true, label: "All the numbers", avg: 20, fmt: v => pct(v), desc:
       "The same without every number at once: the five groups below, and how many units each side has."},
     {key: "use_towers", optional: true, label: "— tower HP and crowns", avg: 20, fmt: v => pct(v), desc:
@@ -2139,7 +2144,7 @@ async function pollStats(cached) {
       }
       // an added layer's own learning rate (training logs it: layer_lr_x and its schedule; before
       // ~11720 only the units on tiles', as tiles_lr_x)
-      const layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile"}[m.key];
+      const layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile", use_history: "play_hist"}[m.key];
       const lx = layerOf && last && (last.layer_lr_x ? last.layer_lr_x[layerOf]
                                      : layerOf === "unit_tiles" ? last.tiles_lr_x : undefined);
       if (lx !== undefined) {

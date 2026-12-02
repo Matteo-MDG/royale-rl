@@ -20,10 +20,15 @@ by key: "play" (the policy collecting the current batch, set with set_net) or th
 policy (.pt, loaded on first use, a few kept). A worker may send several requests before reading
 the answers (they come back in order): it asks for one battle's moves and runs another meanwhile.
 
+The server's GPU work has its own stream (PolicyServer.own_stream): the main thread's learning
+step runs on the default one, and on a shared stream every answer waited behind whatever part of
+the learning step was queued ahead of it.
+
 This module imports PyTorch only inside PolicyServer, so workers can import it freely.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import threading
@@ -164,6 +169,12 @@ class PolicyServer(threading.Thread):
         # "play" / "spare" -> batch size -> a recorded CUDA graph (see _record_graphs)
         self.graphs: dict = {}
         self.spare = None           # the network saved policies are copied into for their graphs
+        # the saved policy whose weights the spare network holds now (its key and its network):
+        # copied again only when another one is asked for (see _to_spare)
+        self.spare_key, self.spare_holds = None, None
+        self.spare_copies = 0       # times a saved policy's weights were copied into the spare
+        self.stream = None          # the server's own GPU stream (see own_stream), None: the default one
+        self._stream_tried = False
         self.shared: dict = {}      # pipe -> (shared block, its views)
         self.lock = threading.Lock()
         self.stopping = False
@@ -180,22 +191,52 @@ class PolicyServer(threading.Thread):
             if net is None:
                 net = self.nets[key] = self.make_net().to(self.device).eval()
             net.load_state_dict(state_dict)
+            if net is self.spare_holds:
+                self.spare_key = self.spare_holds = None        # (the spare has its old weights)
             if key == "play" and "play" not in self.graphs and self._graphs_on():
                 try:
                     self.graphs["play"] = self._record_graphs(net)
                 except Exception as e:              # noqa: BLE001 (the plain way still works)
                     print(f"policy server: no CUDA graphs ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
                     self.graphs.pop("play", None)
+            self._settle()
         self.prepare()
 
     def _graphs_on(self) -> bool:
         return self.device.startswith("cuda") and not os.environ.get("CRNOGRAPH")
+
+    def _settle(self):
+        """Wait until the GPU work this thread has queued is done. The server's answers run on
+        their own stream, which doesn't wait for the caller's: weights copied here must be there
+        in full before the next answer reads them."""
+        if self.device.startswith("cuda"):
+            self.torch.cuda.current_stream(self.device).synchronize()
+
+    def own_stream(self):
+        """The server's own GPU stream, made once (None: its work runs on the default stream, as
+        it did until 2026-12-02). The main thread's learning step runs on the default stream; with
+        the server on it too, each answer queued behind the learning step's work (measured on
+        run3, 2026-12-02: battles played at about half speed while a learning step ran, the server
+        thread waiting for the GPU 63% of the time against 44% between steps, nobody holding
+        Python's lock). A recorded graph runs on whichever stream replays it. The stream asks for
+        the highest priority the GPU gives: the answers are small and every battle waits on them.
+        CRNOSTREAM=1 turns it off."""
+        if not self._stream_tried:
+            self._stream_tried = True
+            if self._graphs_on() and not os.environ.get("CRNOSTREAM"):
+                try:
+                    self.stream = self.torch.cuda.Stream(device=self.device, priority=-1)
+                except Exception as e:              # noqa: BLE001 (the default stream still works)
+                    print(f"policy server: no GPU stream of its own ({type(e).__name__}: {e})",
+                          file=sys.stderr, flush=True)
+        return self.stream
 
     def prepare(self):
         """Record the graphs of the spare network that saved policies (league snapshots, an
         examined policy) are copied into before each answer. Called before the workers ask: a
         graph is recorded while nothing else runs on the GPU."""
         with self.lock:
+            self.own_stream()
             if "spare" in self.graphs or not self._graphs_on():
                 return
             try:
@@ -205,6 +246,7 @@ class PolicyServer(threading.Thread):
                 print(f"policy server: no CUDA graphs for saved policies ({type(e).__name__}: {e})",
                       file=sys.stderr, flush=True)
                 self.graphs.pop("spare", None)
+            self._settle()
 
     # Batch sizes with a recorded graph of "play": a request batch is padded up to the next one.
     # Replaying a graph launches the whole network at once; run op by op, launching its ~50 GPU
@@ -215,11 +257,13 @@ class PolicyServer(threading.Thread):
         """-> batch size -> a recorded graph of `net` (forward pass and sampling)."""
         torch = self.torch
         graphs = {}
-        from .env import GRID_C, H, MAX_UNITS, N_ACTIONS, N_SCALARS, OPP_KINDS, UNIT_F, W
+        from .env import GRID_C, H, MAX_PLAYS, MAX_UNITS, N_ACTIONS, N_SCALARS, OPP_KINDS, PLAY_F, UNIT_F, W
         shapes = {"grid": ((GRID_C, H, W), torch.float32), "units": ((MAX_UNITS, UNIT_F), torch.float32),
                   "unit_ids": ((MAX_UNITS,), torch.int64), "hand": ((5,), torch.int64), "cycle": ((3,), torch.int64),
                   "opp": ((8,), torch.int64), "scalars": ((N_SCALARS,), torch.float32),
-                  "opp_kind": ((len(OPP_KINDS),), torch.float32)}
+                  "opp_kind": ((len(OPP_KINDS),), torch.float32),
+                  "plays": ((MAX_PLAYS, PLAY_F), torch.float32), "play_ids": ((MAX_PLAYS,), torch.int64)}
+        assert set(shapes) == set(OBS_KEYS), "a recorded graph needs the shape of every part of the observation"
         for P in self.BUCKETS:
             st = {k: torch.zeros((P, *s), dtype=d, device=self.device) for k, (s, d) in shapes.items()}
             st_m = torch.zeros((P, N_ACTIONS), dtype=torch.bool, device=self.device)
@@ -268,6 +312,37 @@ class PolicyServer(threading.Thread):
             a, lp, val = (x[:n].cpu() for x in gr["out"])
         return a.tolist(), lp.tolist(), val.tolist()
 
+    def _graph_moves(self, name, key, src, parts, n):
+        """_answer_graph on the server's own stream (own_stream), a saved policy's weights (`src`)
+        put into the spare network first. Everything here works on memory set aside before: the
+        stream takes no GPU memory of its own."""
+        with (self.torch.cuda.stream(self.stream) if self.stream is not None else contextlib.nullcontext()):
+            if src is not None:
+                self._to_spare(key, src)
+            return self._answer_graph(name, parts, n)
+
+    @staticmethod
+    def _weights(net) -> list:
+        """A network's weights as a list, in state_dict order (kept on the network: the tensors
+        stay the same ones when new weights are loaded into it)."""
+        w = net.__dict__.get("_weight_list")
+        if w is None:
+            w = net.__dict__["_weight_list"] = list(net.state_dict().values())
+        return w
+
+    def _to_spare(self, key: str, net):
+        """The saved policy's weights (`net`, from _net(key)) into the spare network the graphs
+        were recorded on, unless the spare holds them already. Until 2026-12-02 they were copied
+        before every answer: with one saved policy asked again and again (an exam: one snapshot
+        for 800 battles) that was the same ~60 tensors over and over, 15-28% of the server
+        thread's time on run3."""
+        if self.spare_holds is net and self.spare_key == key:
+            return
+        with self.torch.inference_mode():
+            self.torch._foreach_copy_(self._weights(self.spare), self._weights(net))
+        self.spare_key, self.spare_holds = key, net
+        self.spare_copies += 1
+
     def _net(self, key: str):
         net = self.nets.get(key)
         if net is None:
@@ -275,6 +350,7 @@ class PolicyServer(threading.Thread):
             net = self.make_net()
             net.load_state_dict(st["net"] if isinstance(st, dict) and "net" in st else st)
             net = net.to(self.device).eval()
+            self._settle()                          # (on the GPU in full before the server's stream reads it)
             self.nets[key] = net
             while len(self.nets) > self.CACHE:
                 old = next((k for k in self.nets if k != "play"), None)
@@ -314,12 +390,19 @@ class PolicyServer(threading.Thread):
         name = "play" if key == "play" else "spare"
         if not greedy and name in self.graphs and n_all <= self.BUCKETS[-1] and self._fits(name, parts):
             with self.lock:
-                if name == "spare":
-                    # the saved policy's weights into the spare network the graphs were recorded on
-                    src, dst = list(self._net(key).state_dict().values()), list(self.spare.state_dict().values())
-                    with torch.inference_mode():
-                        torch._foreach_copy_(dst, src)
-                a, lp, val = self._answer_graph(name, parts, n_all)
+                # (a saved policy is loaded on the default stream, like everything that takes GPU memory)
+                src = self._net(key) if name == "spare" else None
+                try:
+                    a, lp, val = self._graph_moves(name, key, src, parts, n_all)
+                except Exception as e:              # noqa: BLE001
+                    if self.stream is None:
+                        raise
+                    # its own stream failed: back to the default one for good, and this answer again
+                    print(f"policy server: its own GPU stream failed ({type(e).__name__}: {e}); "
+                          "using the default stream", file=sys.stderr, flush=True)
+                    self.stream = None
+                    self.spare_key = self.spare_holds = None
+                    a, lp, val = self._graph_moves(name, key, src, parts, n_all)
             out, j = [], 0
             for *_, n in parts:
                 out.append((a[j:j + n], lp[j:j + n], val[j:j + n]))
@@ -393,7 +476,8 @@ class PolicyServer(threading.Thread):
                         groups.setdefault((key, greedy), []).append((r, j, (views, slot, start, n)))
             answers = [[None] * len(msg) for _, msg in reqs]
             failed: dict = {}                       # request -> why one of its networks failed
-            for (key, greedy), items in groups.items():
+            # (the saved policy the spare network holds first: no copy for it, see _to_spare)
+            for (key, greedy), items in sorted(groups.items(), key=lambda g: g[0][0] != self.spare_key):
                 try:
                     res = self._answer(key, greedy, [it[2] for it in items])
                 except Exception as e:              # noqa: BLE001 (answered, so no worker is left waiting)
@@ -421,6 +505,8 @@ class PolicyServer(threading.Thread):
                     n = t["rounds"]
                     print(f"server: {t['requests'] / n:.1f} requests and {t['groups'] / n:.1f} networks per round; "
                           f"ms per round: read {1000 * t['read'] / n:.2f}, answer {1000 * t['answer'] / n:.2f}, "
-                          f"send {1000 * t['send'] / n:.2f}", file=sys.stderr, flush=True)
+                          f"send {1000 * t['send'] / n:.2f}; saved-policy weight copies {self.spare_copies}; "
+                          f"{'its own GPU stream' if self.stream is not None else 'the default GPU stream'}",
+                          file=sys.stderr, flush=True)
         for c in list(self.shared):
             self._forget(c)

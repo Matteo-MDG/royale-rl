@@ -5,6 +5,8 @@
        (UnitAttn: one attention layer) -> mean+max pool
   hand (5 card ids), own cycle (3), opp (8 card ids seen from the opponent) -> embeddings
   scalars
+  plays (32 x [card embedding + PLAY_F features]: the last plays of both sides) -> PlayHist,
+       added to the trunk's output
   -> trunk -> value, and a factorised policy:
        type:  each wait / ability / save-up / play hand slot 0..3
        tile:  for each hand slot, a map over the 32x18 board (per-cell features from the first
@@ -30,7 +32,7 @@ import torch.nn as nn
 import torch.nn.functional as Fn
 
 from .env import (CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, OBS_KEYS, OPP_KINDS, PLAY_BASE,  # noqa: F401
-                  SAVE_BASE, SAVES, UNIT_F, WAIT, W)
+                  PLAY_F, SAVE_BASE, SAVES, UNIT_F, WAIT, W)
 
 N_OTHER = PLAY_BASE                       # the waits, the ability, the save-ups
 N_TYPES = N_OTHER + N_SLOTS
@@ -40,7 +42,7 @@ KINDS = ("troop", "building", "spell")    # one tile picker each (by the card da
 # layers added to a trained network switched off (their output starts at zero, so it plays as
 # before): a network saved before one loads with this network's own starting one, and training
 # boosts its learning rate for a while (train_selfplay layer_boost). In the order they came
-ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile")
+ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist")
 POS_F = 8                                 # learned features per tile: where on the board it is
 
 
@@ -126,6 +128,44 @@ class UnitTiles(nn.Module):
         return self.net(self.board(u, present, xy))
 
 
+class PlayHist(nn.Module):
+    """The play history (obs "plays" / "play_ids": the last plays of both sides, newest first -
+    which card, whose, where, how long ago) summed up and added to the trunk's output, which the
+    value and both policy heads read. Until this the network saw of the past only which cards had
+    been played (its own last three, the opponent's cards in order), not where or when: it could
+    not learn "they answer my Hog Rider with a Cannon in the middle" or "they just spent 7 elixir
+    on the left". Each play is described by its card's embedding and its numbers, the plays look
+    at each other (one attention layer: a play and its answer), and they are pooled three ways:
+    their average, their maximum, and the ones the situation now asks for (a query made from the
+    trunk's output). The last layer starts at zero: until training finds a use for it the network
+    plays exactly as before (added to a trained network, run3 stage 5, like UnitAttn)."""
+
+    def __init__(self, width: int, d: int = 64):
+        super().__init__()
+        self.d = d
+        self.inp = nn.Sequential(nn.Linear(16 + PLAY_F, d), nn.ReLU(), nn.Linear(d, d), nn.ReLU())
+        self.attn = UnitAttn(d)
+        nn.init.xavier_uniform_(self.attn.out.weight)       # (only this module's last layer starts at zero)
+        self.query = nn.Linear(width, d)
+        self.out = nn.Linear(3 * d, width)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, x: torch.Tensor, cards: torch.Tensor, plays: torch.Tensor) -> torch.Tensor:
+        """x [B, width] the trunk's output, cards [B, N, 16] each play's card embedding, plays
+        [B, N, PLAY_F] (its first number: 1 for a play, 0 for an empty row) -> [B, width]."""
+        present = plays[..., 0] > 0                                          # [B, N]
+        p = present.unsqueeze(-1).to(x.dtype)
+        h = self.attn(self.inp(torch.cat([cards, plays.to(cards.dtype)], -1)), present)
+        any_play = (p.sum(1) > 0).to(x.dtype)                                # [B, 1]
+        mean = (h * p).sum(1) / p.sum(1).clamp(min=1)
+        top = (h * p - (1 - p) * 1e4).max(1).values * any_play
+        # (an added -1e9, as in UnitAttn: no plays at all must not give NaN)
+        score = torch.einsum("bd,bnd->bn", self.query(x), h) / self.d ** 0.5 + (~present).to(h.dtype) * -1e9
+        picked = torch.einsum("bn,bnd->bd", torch.softmax(score, -1) * p.squeeze(-1), h)
+        return self.out(torch.cat([mean, top, picked], -1))
+
+
 class ClashNet(nn.Module):
     def __init__(self, n_unit_types: int, n_cards: int, width: int = 256):
         super().__init__()
@@ -174,6 +214,7 @@ class ClashNet(nn.Module):
         # tile scores: room of its own that no other card's lessons move. Starts at zero
         self.card_tile = nn.Embedding(n_cards + 1, CELLS)
         nn.init.zeros_(self.card_tile.weight)
+        self.play_hist = PlayHist(width)        # (after card_tile: the newest addition last)
         # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
         self.register_buffer("card_kind", card_kinds(n_cards))
 
@@ -183,8 +224,8 @@ class ClashNet(nn.Module):
         upgrade_state_dict. Everything else the network had learned stays as it was. A network
         from before the unit attention (UnitAttn) gets this network's own starting one, which
         changes nothing (its output starts at zero); the same for one from before the units on
-        tiles (UnitTiles), and for the per-card tile preferences (card_tile, zero) and the cards'
-        kinds (card_kind)."""
+        tiles (UnitTiles), for the per-card tile preferences (card_tile, zero), the cards' kinds
+        (card_kind) and the play history (PlayHist)."""
         sd = upgrade_state_dict(state_dict)
         self.added_layers = []                  # (the ADDED_LAYERS this load started switched off)
         for name in ADDED_LAYERS:
@@ -211,6 +252,9 @@ class ClashNet(nn.Module):
         u_max = (u * present - (1 - present) * 1e4).max(1).values.clamp(min=0)
         h = self.card_emb(torch.cat([obs["hand"], obs["cycle"], obs["opp"]], 1))     # 5 + 3 + 8 cards
         x = self.trunk(torch.cat([g, u_mean, u_max, h.flatten(1), obs["scalars"]], -1))
+        past = obs.get("plays")                 # (an observation built without the history: as if no plays)
+        if past is not None:
+            x = x + self.play_hist(x, self.card_emb(obs["play_ids"]), past)
         B = x.shape[0]
 
         t = self.pi_type(x)                                                   # [B, N_TYPES]

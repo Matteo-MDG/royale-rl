@@ -79,6 +79,8 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "play-history": "Play history: the AI sees the last 32 plays of both sides (which card, whose, where, how long ago), as it saw them in the battle; starts as no change",
+    "server-stream": "Move-picking speed: the part that picks every battle's moves has its own lane on the graphics card (it queued behind the learning step, so battles played at about half speed while one ran), and a saved AI's weights are copied only when a different one is asked for",
     "card-floor-by-deck": "The card floor works per deck: each deck's cards are pushed up where that deck rarely plays them (until now each card was judged over every deck that has it together, so one deck could neglect a card the others played enough)",
     "pair-blend": "Training battles are drawn by pairing again (AI's deck vs the bot's deck, the ones furthest below their marks more): each pairing's recent results are blended with its deck's (15 battles' worth), so the shares start without waiting for all 400 pairings to have 30 battles each (in stage 5 they never did: median 15). Pairings count battles only since either deck's list last changed",
     "deck-share-scaled": "The minimum share of training battles each deck gets is scaled to the number of decks (0.1 is for 8: with 20 it took everything, so no deck got more for being behind; now 0.04 each, the other 20% to the decks furthest below their lines)",
@@ -762,8 +764,9 @@ def input_use(net, obs, mask, n: int = 512) -> dict:
     decisions: each part knocked out in turn (set to what it reads with nothing there) and the
     share of the move odds that moves (half the summed difference), as unit_attn_effect does for
     the attention. {use_board: the grid, use_units: the unit list, use_cards: the opponent's cards
-    seen and its own cycle (and each alone: use_opp_cards, use_cycle), use_numbers: the scalars (and
-    their groups: INPUT_NUMBERS), use_tilepos: the tiles' own features}. The
+    seen and its own cycle (and each alone: use_opp_cards, use_cycle), use_history: the play
+    history, use_numbers: the scalars (and their groups: INPUT_NUMBERS), use_tilepos: the tiles'
+    own features}. The
     parts overlap (the board and the unit list show some of the same things), so they don't add
     up to 100%. Measured only (2026-12-01, a 3,587-decision test: board 69%, cards seen 29%, own
     cycle 20%, numbers 17%, units 12%, tile positions 11%, attention 4%).
@@ -795,6 +798,8 @@ def _input_use(net, obs, mask, n: int) -> dict:
         out["use_cards"] = moved(run({**ob, "opp": zero("opp"), "cycle": zero("cycle")}))
         out["use_opp_cards"] = moved(run({**ob, "opp": zero("opp")}))
         out["use_cycle"] = moved(run({**ob, "cycle": zero("cycle")}))
+        if "plays" in ob:                                    # the play history (rl.model.PlayHist)
+            out["use_history"] = moved(run({**ob, "plays": zero("plays"), "play_ids": zero("play_ids")}))
         out["use_numbers"] = moved(run({**ob, "scalars": zero("scalars")}))
         for name, idx in INPUT_NUMBERS.items():
             sc = ob["scalars"].clone()

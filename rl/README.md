@@ -20,7 +20,20 @@
   `unit_ids` (a hashed id per unit name), `hand` (4 hand cards + the
   next one), `cycle` (3: its own cycle after the next card, from the cards it played last; unknown
   until it has played that many), `opp` (8: the opponent cards seen so far, see below), `scalars` (27: elixir, clock,
-  crowns, tower HP, hand costs and readiness, unit counts, the opponent's counted elixir).
+  crowns, tower HP, hand costs and readiness, unit counts, the opponent's counted elixir),
+  `plays` and `play_ids` (32 x 8 and 32: the play history, see below).
+* **Play history** (`PlayHistory` in env.py, `PlayHist` in model.py): the last 32 plays of both
+  sides, newest first, each with its card, whose it was, the tile it was played on (in the
+  player's own view), how long ago (on a 5 s and a 60 s scale) and, for its own, whether it is
+  still on its way. The battle keeps only card and tick per play, so the env notes the place when
+  it sends one. A player knows its own plays from the moment it sends them (one that is refused or
+  never lands is forgotten again) and the opponent's from when the card comes out, ~1 s after it
+  was sent, with its place, as the game shows it. Their Miner or Goblin Drill is listed at once but
+  without a place until it has come up (a mirrored one shows its target, as on the board). In the
+  network the plays are summed up and added to the trunk's output with a last layer that starts
+  at zero, so a network from before it loads and plays as it did (`ADDED_LAYERS`). Logged as
+  `use_history` (the share of its move odds that moves without it). Added 2026-12-02: until then
+  it saw of the past only which cards had been played, not where or when.
 * **Hidden as in the game:** an enemy travelling underground (Miner, Goblin Drill) shows where it
   is (its trail) and how it moves, not its target or HP. Its path is not a straight line: the
   engine routes it by the bridge on its side first (measured: up to ~4 tiles off the straight
@@ -112,6 +125,15 @@ workers and iterations (`--help`). Each environment keeps one backend process.
   Each worker asks for one battle's moves while it runs its other battle. Measured with 14
   workers: ~1,600-1,900 decisions/s (1,150-1,300 with each worker running the network on the
   CPU) and ~6 GB set aside instead of ~25 GB. The exam (`rl/exam.py`) works the same way.
+  The move-picking has its own GPU stream, at the highest priority the GPU gives
+  (`PolicyServer.own_stream`, since 2026-12-02; `CRNOSTREAM=1` puts it back on the default one).
+  The learning step runs on the default stream, and while both shared it every answer queued
+  behind the learning step's work: measured on run3, battles played at 47-53% of their speed
+  while a learning step ran (the next batch is played during it, `--overlap`), the server thread
+  waiting for the GPU 63% of the time against 44% between steps, with nobody holding Python's
+  lock 81% of the time. Not yet measured with the stream on. A saved policy's weights are copied
+  into the network its graphs were recorded on only when a different one is asked for (they were
+  copied before every answer: 15-28% of the server thread's time with an exam running).
 * **Stages** (`--stages`, default `0.5=random@0.2:0.95,1=heuristic:0.95,2=heuristic:0.9;archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0`,
   each `name=opponent:pass score[;decks]`; `vs:MINE/THEIRS` gives the learning side its own decks).
   `--stages with-1.5` (run3 uses it) adds stage 1.5 before stage 2: mirror battles of the 4
@@ -214,7 +236,7 @@ workers and iterations (`--help`). Each environment keeps one backend process.
   `runs/<name>/exam.jsonl` (what the viewer shows) and are printed as `{"exam": ...}` lines.
   Stopping training calls the exam in progress off; that snapshot is scored after a restart.
   `CRTIMING=1` prints where workers and the server spend their time; `CRNOGRAPH=1` turns the
-  graphs off.
+  graphs off, `CRNOSTREAM=1` the server's own GPU stream.
 
 * **Discount:** `--gamma` and `--lam` are per second of battle time (decisions are unevenly
   spaced: a wait of 2 s is discounted like eight 0.25 s steps). `--gamma` 0.996 halves every

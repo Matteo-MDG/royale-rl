@@ -27,6 +27,9 @@ Observation (dict):
                                 (in their hand); 0 = not seen yet
   scalars  float32 (S,)         elixir, clock, crowns, tower HP, hand costs/affordability and the
                                 opponent's counted elixir
+  plays    float32 (32, P)      the last plays of both sides as this player saw them, newest first
+                                (PlayHistory): whose, where (in its own view), how long ago
+  play_ids int64   (32,)        the card of each of those plays (0 = no play)
 
 Action (Discrete):
   i < len(WAITS)          wait WAITS[i] ticks, then decide again (sooner if something happens)
@@ -97,10 +100,16 @@ GRID_C = 10
 UNIT_F = 25
 N_SCALARS = 27
 N_UNIT_IDS = 1024
+# the play history (PlayHistory): the last MAX_PLAYS plays of both sides, PLAY_F numbers each.
+# A battle has ~25-35 plays a side, so 32 reach back a minute or two
+MAX_PLAYS = 32
+PLAY_F = 8
+PLAY_AGES = (100, 1200)                # a play's age on two scales (ticks: 5 s and 60 s), each capped at 1
+PLAY_EXPIRES = 60                      # ticks after which a play that never landed is forgotten
 # the observation's parts. "opp_kind" (which kind of opponent this battle is against, one-hot over
 # OPP_KINDS) is for training's win prediction only: the policy never reads it, a player wouldn't
 # know it. The env leaves it 0; the trainer fills it in for the learner's side
-OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars", "opp_kind")
+OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars", "opp_kind", "plays", "play_ids")
 OPP_KINDS = ("heuristic", "random", "self", "snapshot")
 
 
@@ -226,7 +235,9 @@ class Encoder:
                                         key=len, reverse=True))
         return self._spells
 
-    def observe(self, b: EngineBattle, team: int, view=None) -> dict:
+    def observe(self, b: EngineBattle, team: int, view=None, history=None) -> dict:
+        """view: the player's OpponentView, history: the battle's PlayHistory (without them the
+        parts they fill stay empty)."""
         grid = np.zeros((GRID_C, H, W), np.float32)
         units = np.zeros((MAX_UNITS, UNIT_F), np.float32)
         ids = np.zeros(MAX_UNITS, np.int64)
@@ -324,8 +335,19 @@ class Encoder:
             sc[24] = view.elixir / 10.0
             sc[25] = len(view.order) / 8.0
         sc[26] = float(b.tick >= b.FIRST_PLAY_TICK)
+        # the last plays of both sides as this player saw them, newest first (PlayHistory.seen_by)
+        plays = np.zeros((MAX_PLAYS, PLAY_F), np.float32)
+        play_ids = np.zeros(MAX_PLAYS, np.int64)
+        if history is not None:
+            for i, (mine, card, x, y, age, on_way) in enumerate(history.seen_by(team, b.tick)[:MAX_PLAYS]):
+                where = x is not None
+                plays[i] = [1.0, float(mine), x / ARENA_W if where else 0.0,
+                            self.view_y(team, y) / ARENA_H if where else 0.0, float(where),
+                            min(1.0, age / PLAY_AGES[0]), min(1.0, age / PLAY_AGES[1]), float(on_way)]
+                play_ids[i] = self.vocab.card_id.get(card, 0)
         return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "cycle": cycle, "opp": opp,
-                "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32)}
+                "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32),
+                "plays": plays, "play_ids": play_ids}
 
     # ------------------------------------------------------------------ actions
     def decode(self, team: int, action: int):
@@ -414,6 +436,8 @@ def observation_space(enc: Encoder) -> spaces.Dict:
         "opp": spaces.Box(0, len(enc.vocab.cards), (8,), np.int64),
         "scalars": spaces.Box(-np.inf, np.inf, (N_SCALARS,), np.float32),
         "opp_kind": spaces.Box(0, 1, (len(OPP_KINDS),), np.float32),
+        "plays": spaces.Box(0, 1, (MAX_PLAYS, PLAY_F), np.float32),
+        "play_ids": spaces.Box(0, len(enc.vocab.cards), (MAX_PLAYS,), np.int64),
     })
 
 
@@ -517,6 +541,72 @@ class OpponentView:
         return [recent[i] if i < len(recent) else None for i in range(8)]
 
 
+class PlayHistory:
+    """Every card played in a battle - by whom, where, when - and what each player has seen of it.
+    The battle itself keeps only the card and the tick (EngineBattle.played); the place is noted
+    here when the env sends the play. Nothing here is read from the other player's side:
+      * its own plays a player knows from the moment it sends them (one that never lands - refused,
+        or expired - is forgotten again);
+      * the opponent's it sees when the card comes out (lands, ~1 s after it was sent), with the
+        place it was played on, as the game shows it: a spell flying from their king tower shows
+        where it lands. A Miner or Goblin Drill travels underground first: the card is seen at
+        once but not where it is going, until it has come up (a mirrored one shows its target, as
+        its effect does in the game).
+    A play that didn't go through the env (sent to the battle directly) is listed without a place."""
+
+    def __init__(self, cards: CardTable | None = None):
+        self.table = cards
+        # [team, card it plays as, x, y, tick sent, tick landed or None, place hidden from the
+        #  opponent, seen underground, card in hand (Mirror for a mirrored card)]
+        self.log: list[list] = []
+        self._n, self._r = [0, 0], 0                 # the battle's played / refused entries read so far
+
+    def sent(self, b: EngineBattle, team: int, card: str, real: str | None, x: int, y: int):
+        """`team` just sent hand card `card` (playing as `real`: a Mirror's copy) to (x, y)."""
+        real = real or card
+        digs = bool(self.table is not None and self.table.transit(real) and self.table.kind(real) != "spell")
+        self.log.append([team, real, x, y, b.tick, None, digs and card != MIRROR, False, card])
+
+    def update(self, b: EngineBattle):
+        """After each run of the battle: which plays landed, which never will, which diggers came up."""
+        for t in (0, 1):
+            for tick, card, _ in b.played[t][self._n[t]:]:
+                e = next((e for e in self.log if e[0] == t and e[5] is None and e[8] == card), None)
+                if e is None:                           # (not sent through the env: no place known)
+                    e = [t, card, None, None, tick, None, False, False, card]
+                    self.log.append(e)
+                e[5] = tick
+            self._n[t] = len(b.played[t])
+        for tick, team, card, _ in getattr(b, "refused", [])[self._r:]:
+            e = next((e for e in self.log[::-1] if e[0] == team and e[5] is None and e[8] == card), None)
+            if e is not None:
+                self.log.remove(e)
+        self._r = len(getattr(b, "refused", []))
+        self.log = [e for e in self.log if e[5] is not None or b.tick - e[4] <= PLAY_EXPIRES]
+        under = None
+        for e in self.log:
+            if e[6] and e[5] is not None:
+                if under is None:
+                    under = [[u.name for u in b.units if u.team == t and u.state == UNDERGROUND] for t in (0, 1)]
+                if any(n.startswith(e[1]) for n in under[e[0]]):
+                    e[7] = True
+                elif e[7] or b.tick - e[5] > 150:       # (as OpponentView counts one arrived)
+                    e[6] = False
+
+    def seen_by(self, team: int, tick: int) -> list[tuple]:
+        """The plays `team` has seen, newest first: (its own?, card, x, y in arena coordinates
+        (None, None: place not known), ticks since it saw it, still on its way (its own, not
+        landed yet))."""
+        out = []
+        for t, card, x, y, sent, landed, hidden, _, _ in self.log[::-1]:
+            if t == team:
+                out.append((sent, True, card, x, y, tick - sent, landed is None))
+            elif landed is not None:
+                out.append((landed, False, card, None if hidden else x, None if hidden else y, tick - landed, False))
+        out.sort(key=lambda r: -r[0])                   # (stable: of two seen on one tick, the later sent first)
+        return [r[1:] for r in out]
+
+
 class _Base:
     def __init__(self, cards: CardTable | None = None, deck_pool: DeckPool | None = None, *,
                  level: int | None = None, reward: RewardConfig | None = None,
@@ -569,6 +659,7 @@ class _Base:
         self.save_to = [None, None]            # elixir a player is saving up to (a save action), else None
         self.save_tier = [0, 0]                # ...and how threats wake it (SAVE_TIERS: 0 the wide list)
         self.views = [OpponentView(t, self.battle, self.cards) for t in (0, 1)]
+        self.history = PlayHistory(self.cards)     # both sides' plays, as each player saw them
         # measured only (see end_summary): each bar at the start, whether overtime was reached, and
         # how and when the battle was decided
         self._elx0 = (self.battle.tick, [p.elixir for p in self.battle.players])
@@ -668,7 +759,7 @@ class _Base:
                 "plays": [self.play_count[team], self.calm_plays[team], self.play_count[1 - team], self.calm_plays[1 - team]]}
 
     def _obs(self, team):
-        return self.enc.observe(self.battle, team, self.views[team])
+        return self.enc.observe(self.battle, team, self.views[team], self.history)
 
     def _mask(self, team):
         return self.enc.action_mask(self.battle, team)
@@ -698,7 +789,10 @@ class _Base:
         elif d != ("ability",):
             slot, x, y = d
             self._count_play(team, slot, x, y)
-            self._play_now(team, slot, x, y)
+            card = self._slot_card(team, slot)
+            real = b.mirrored(team) if card == MIRROR else card
+            if self._play_now(team, slot, x, y):
+                self.history.sent(b, team, card, real, x, y)     # (the tile it picked, for both players' history)
             wait = 1                           # free to follow up (or wait) on the next tick
         self.busy[team] = b.tick + max(1, wait)
 
@@ -1035,6 +1129,7 @@ class _Base:
                 self._check_spells(before)
                 for t in (0, 1):
                     self.views[t].update(b, before[1][t], b.tick - t1, before[1][1 - t])
+                self.history.update(b)
                 woke = False
                 for t in (0, 1):
                     if waiting[t] and self.busy[t] > b.tick and self._woken(t, before):
@@ -1050,6 +1145,7 @@ class _Base:
             self._check_spells(before)
             for t in (0, 1):
                 self.views[t].update(b, before[1][t], b.tick - t1, before[1][1 - t])
+            self.history.update(b)
             if not self.wake_on_events:
                 continue
             woke = False
