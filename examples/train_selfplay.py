@@ -79,8 +79,9 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "pair-blend": "Training battles are drawn by pairing again (AI's deck vs the bot's deck, the ones furthest below their marks more): each pairing's recent results are blended with its deck's (15 battles' worth), so the shares start without waiting for all 400 pairings to have 30 battles each (in stage 5 they never did: median 15). Pairings count battles only since either deck's list last changed",
     "deck-share-scaled": "The minimum share of training battles each deck gets is scaled to the number of decks (0.1 is for 8: with 20 it took everything, so no deck got more for being behind; now 0.04 each, the other 20% to the decks furthest below their lines)",
-    "decks-pre-evo": "8 deck lists moved to the versions played before evolutions existed (RoyaleAPI 2022-23): Hog EQ, WB Miner Magic Archer (was WB Miner Poison), Elixir Golem, Royal Giant Fisherman, Splashyard, Giant Sparky, Giant Double Prince, Mortar Bait",
+    "decks-pre-evo": "8 deck lists moved to the versions played before evolutions existed (RoyaleAPI 2022-23): Hog EQ, Miner WB (was WB Miner Poison), Elixir Golem, Royal Giant Fisherman, Splashyard, Giant Sparky, Giant Double Prince, Mortar Bait",
     "recruits-save-tier": "Save-ups for Royal Recruits are cut short only by an enemy near a tower or tower damage, as for P.E.K.K.A (2.8% of them reached 7 elixir before; 60 test battles: 43 -> 49 wins)",
     "pekka-save-tier": "Save-ups for P.E.K.K.A are cut short only by an enemy near a tower or tower damage, as for Golem and the other big tanks (2.9% of them reached 7 elixir before)",
     "self-odds-since-change": "Matchup marks: a pairing's battles against itself count only from the last change to either deck's list (Golem, LavaLoon, Royal Giant and WB Miner pairings from 8808)",
@@ -237,6 +238,29 @@ def pair_shares(pairs: dict, min_share: float, max_share: float, focus: float, t
         for k in keys:
             share[k] += rest / len(keys)
     return {k: round(v, 4) for k, v in share.items()}
+
+
+def blend_pairs(pairs: dict, prior: float, min_battles: int) -> dict | None:
+    """{pairing: (wins, battles, mark)} -> the same with each pairing's results blended with `prior`
+    battles' worth of its deck's average gap below the marks (its deck: the AI's, the first in
+    "mine vs theirs", against every opponent; battles weighted): a pairing with no battles counts as
+    its mark less its deck's gap, one with many as its own results. None while a deck has fewer
+    than `min_battles` in all. prior 0: as they are, None while a pairing has fewer than min_battles."""
+    if not prior:
+        return None if any(n < min_battles for _, n, _ in pairs.values()) else dict(pairs)
+    deck = {}
+    for k, (w, n, mark) in pairs.items():
+        d = deck.setdefault(k.split(" vs ")[0], [0.0, 0])
+        d[0] += n * mark - w                               # (its gap below the marks, in battles)
+        d[1] += n
+    if any(n < min_battles for _, n in deck.values()):
+        return None
+    out = {}
+    for k, (w, n, mark) in pairs.items():
+        g, m = deck[k.split(" vs ")[0]]
+        p = min(1.0, max(0.0, (w + prior * (mark - g / m)) / (n + prior)))
+        out[k] = (p * (n + prior), n + prior, mark)
+    return out
 
 
 def deck_weights(exams: list, decks: list, mark, min_share: float, focus: float) -> dict | None:
@@ -784,10 +808,9 @@ def _input_use(net, obs, mask, n: int) -> dict:
                 out["use_unit_tiles"] = moved(run(ob))
             finally:
                 ut.forward = real
-        # the three tile-picker parts of ~11650 (with the cards' own tile maps below): the pickers by
-        # kind - every kind given the three pickers' average (they started as copies of one, so this
-        # is how far apart they have learnt) - and the 32 tile numbers added then (33-64: the
-        # queries' rows for them zeroed, so tiles are scored by the first 32 as before)
+        # the tile pickers by kind of ~11650 (with the cards' own tile maps below): every kind given
+        # the three pickers' average (they started as copies of one, so this is how far apart they
+        # have learnt)
         qs, cs = getattr(net, "queries", None), getattr(net, "cells", None)
         if qs is not None and cs is not None and len(qs) > 1:
             groups = [list(cs), list(qs)]
@@ -802,16 +825,6 @@ def _input_use(net, obs, mask, n: int) -> dict:
                 for g, sv in zip(groups, saved):
                     for mod, x in zip(g, sv):
                         mod.load_state_dict(x)
-            keep = [(q.weight.data.clone(), q.bias.data.clone()) for q in qs]
-            try:
-                for q in qs:
-                    q.weight.data[32:] = 0
-                    q.bias.data[32:] = 0
-                out["use_tile_numbers"] = moved(run(ob))
-            finally:
-                for q, (w, b) in zip(qs, keep):
-                    q.weight.data.copy_(w)
-                    q.bias.data.copy_(b)
         ct = getattr(net, "card_tile", None)                 # each card's own tile map
         if ct is not None:
             keep = ct.weight.data.clone()
@@ -1640,8 +1653,15 @@ def main(argv=None):
     ap.add_argument("--new-layer-taper", type=int, default=300)
     ap.add_argument("--pair-window", type=int, default=100,
                     help="the updates whose battles against the bot score each pairing (~1 battle per pairing per update)")
+    ap.add_argument("--pair-prior", type=float, default=15.0,
+                    help="pairing shares: each pairing's results in the window blended with this many battles' worth of "
+                         "its deck's (the AI's deck against every opponent) average gap below the marks, so a pairing with "
+                         "few battles leans on its deck (with 400 pairings in stage 5, ~15 battles each in the window). 0 = "
+                         "its own battles only, shares waiting until every pairing has --pair-min-battles (as until "
+                         "2026-12-02)")
     ap.add_argument("--pair-min-battles", type=int, default=30,
-                    help="pairing shares start once every pairing has this many battles in the window (until then: "
+                    help="pairing shares start once every deck (with --pair-prior 0: every pairing) has this many "
+                         "battles in the window (until then: "
                          "the deck shares)")
     ap.add_argument("--matchup-source", default="self", choices=("self", "guides"),
                     help="the odds the matchup marks start from: 'self' - as the AI plays the decks against itself "
@@ -1858,9 +1878,9 @@ def main(argv=None):
     # (2026-11-30: Miner Poison Control swapped for WB Miner Poison at 8732; at the next start Golem Beatdown,
     # LavaLoon and Royal Giant Fisherman took the game's Classic Decks lists and WB Miner Poison its Knight
     # version - see rl/decks.py)
-    # (2026-12-02: WB Miner Poison renamed WB Miner Magic Archer with its pre-evolution list; era_spec gives its
+    # (2026-12-02: WB Miner Poison renamed Miner WB with its pre-evolution list; era_spec gives its
     # older names back for older snapshots)
-    eight = four + "|LavaLoon|WB Miner Magic Archer|PEKKA Bridge Spam|Royal Giant Fisherman"
+    eight = four + "|LavaLoon|Miner WB|PEKKA Bridge Spam|Royal Giant Fisherman"
     # stage 5: all 20 archetypes against the bot (user 2026-12-02: straight to 20, then self-play;
     # stage 4 moved on from by hand with PEKKA Bridge Spam stuck ~69% against its 80% line)
     from rl.decks import ARCHETYPES
@@ -2328,6 +2348,13 @@ def main(argv=None):
     # theirs": [wins, battles]), for the pairing shares; filled from the log on a resume
     from collections import deque
     pair_window: deque = deque(maxlen=max(1, a.pair_window))
+    # (a pairing's battles count only from the last change to either deck's list: rl.decks.DECK_CHANGES)
+    from rl.decks import DECK_CHANGES as _changes
+    list_from: dict = {}
+    for u, before, renames in _changes:
+        for lb in list(before) + list(renames.values()):
+            lb = renames.get(lb, lb)
+            list_from[lb] = max(list_from.get(lb, 0), u)
     if (run / "log.jsonl").exists() and not a.smoke:
         for ln in (run / "log.jsonl").read_text(encoding="utf-8").splitlines():
             if '"pair_stats"' not in ln:
@@ -2337,7 +2364,8 @@ def main(argv=None):
             except ValueError:
                 continue
             if r.get("it", -1) >= cur["since"] and r.get("stage") == stages[cur["stage"]][0]:
-                pair_window.append(r["pair_stats"])
+                pair_window.append({k: v for k, v in r["pair_stats"].items()
+                                    if r["it"] >= max(list_from.get(x, 0) for x in k.split(" vs "))})
 
     # in a stage against a frozen AI: the last --pair-window updates' battles against the heuristic
     # bot, by pairing (logged as pair_bot), for --bot-guard
@@ -2372,11 +2400,14 @@ def main(argv=None):
 
     def pair_weights_now():
         """How often each pairing (AI's deck, opponent's deck) is drawn in training battles, by how
-        far its recent results against the stage's bot (the last --pair-window updates: ~100 a
-        pairing per 100 updates, where an exam has ~12) are below its own mark (matchup_targets):
-        --pair-min-share each, the rest by the gap (to the power --deck-focus). None until every
-        pairing has --pair-min-battles, without matchup marks, or when every pairing is at its mark:
-        the deck shares (weights_now) apply then."""
+        far its recent results against the stage's bot (the last --pair-window updates) are below
+        its own mark (matchup_targets): --pair-min-share each, the rest by the gap (to the power
+        --pair-focus). A pairing's results are blended with --pair-prior battles' worth of its deck's
+        average gap (the AI's deck against every opponent), so one with few battles leans on its
+        deck (stage 5: 400 pairings, ~15 battles each in the window; until 2026-12-02 the shares
+        waited for every pairing to have --pair-min-battles and never started). None until every deck
+        has --pair-min-battles (--pair-prior 0: every pairing), without matchup marks, or when every
+        pairing is at its mark: the deck shares (weights_now) apply then."""
         tg = targets_now()
         if not tg or not a.pair_min_share:
             return None
@@ -2387,11 +2418,13 @@ def main(argv=None):
                 t[0] += w
                 t[1] += n
         keys = [f"{x} vs {y}" for x, y in tg[0]]
-        if any(tot.get(k, [0, 0])[1] < a.pair_min_battles for k in keys):
+        pairs = blend_pairs({k: (*tot.get(k, (0.0, 0)), tg[0][tuple(k.split(" vs "))]) for k in keys},
+                            a.pair_prior, a.pair_min_battles)
+        if pairs is None:
             return None
         # (the min and max shares are for 16 pairings; with more, scaled so the mins don't take it all)
         f = 16 / len(keys)
-        return pair_shares({k: (tot[k][0], tot[k][1], tg[0][tuple(k.split(" vs "))]) for k in keys},
+        return pair_shares(pairs,
                            a.pair_min_share * min(1.0, f), a.pair_max_share * min(1.0, f), a.pair_focus, a.pair_teach,
                            a.pair_teach_floor)
 

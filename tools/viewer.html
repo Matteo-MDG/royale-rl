@@ -1079,11 +1079,7 @@ const METRICS = [
       "The same with troops, buildings and spells all given one tile picker (the three pickers' average) " +
       "instead of their own. The three started at update ~11650 as copies of the one shared picker, so this " +
       "is how far apart they have learnt: a lesson for one kind no longer moves the others. Measured from " +
-      "update ~12081 (the first of the three tile-picker parts of ~11650, with the two below)."},
-    {key: "use_tile_numbers", optional: true, label: "More numbers per tile", avg: 20, fmt: v => pct(v), desc:
-      "The same without the 32 numbers added to each tile at ~11650 (64 instead of 32: more room to tell " +
-      "tiles apart for each card). They started at zero, so 0% means no use found for them yet. Measured " +
-      "from update ~12081."},
+      "update ~12081."},
     {key: "use_card_tile", optional: true, label: "Cards' own tile maps", avg: 20, fmt: v => pct(v), desc:
       "The same without each card's own tile map: a preference for each tile that only that card's own battles " +
       "train, so no other card's lessons move it (Miner learning the enemy tower tiles leaves the other troops " +
@@ -1151,12 +1147,12 @@ const METRICS = [
     {key: "loon_bridge", optional: true, cardDecks: ["LavaLoon", "Lumberloon Freeze"], label: "Balloons placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Balloon, how much of that choice went to the 3 rows before the river, where it reaches a " +
       "tower soonest (alone, or just behind a Lava Hound). Only measured: about 22% at random."},
-    {key: "miner_tower", optional: true, cardDecks: ["WB Miner Magic Archer", "Mega Knight Miner", "Three Musketeers", "Giant Double Prince"], label: "Miners sent beside a tower", avg: 20, fmt: v => pct(v), desc:
+    {key: "miner_tower", optional: true, cardDecks: ["Miner WB", "Mega Knight Miner", "Three Musketeers", "Giant Double Prince"], label: "Miners sent beside a tower", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Miner beside an enemy tower that still stands (within a tile of its edge: it can't dig " +
       "onto the tower itself), how much of that choice went there - chip damage, or tanking for Wall Breakers. Only " +
       "measured: about 9% at random (it can go almost anywhere). A Miner sent to defend or to clear a building is " +
       "not counted here."},
-    {key: "wb_bridge", optional: true, cardDecks: ["WB Miner Magic Archer"], label: "Wall Breakers placed at the bridge", avg: 20, fmt: v => pct(v), desc:
+    {key: "wb_bridge", optional: true, cardDecks: ["Miner WB"], label: "Wall Breakers placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play Wall Breakers, how much of that choice went to the 3 rows before the river, where they " +
       "run straight at a tower. Only measured: about 22% at random."},
     {key: "ram_bridge", optional: true, cardDecks: ["PEKKA Bridge Spam", "Three Musketeers"], label: "Battle Rams placed at the bridge", avg: 20, fmt: v => pct(v), desc:
@@ -1228,10 +1224,10 @@ const METRICS = [
       "and its skeletons draw a ground push off its lane. About 10% at random."},
     {key: "tombstone_answer", optional: true, cardDecks: ["LavaLoon", "Splashyard"], label: "Tombstones played as an answer", avg: 20, fmt: v => pct(v), desc:
       "Of the Tombstones it played, how many with an enemy troop or building on its half. Only measured."},
-    {key: "bombtower_pull", optional: true, cardDecks: ["WB Miner Magic Archer"], label: "Bomb Towers placed to pull", avg: 20, fmt: v => pct(v), desc:
-      "The same for WB Miner Magic Archer's Bomb Tower: how much of its chance of playing one went to the pulling spot. " +
+    {key: "bombtower_pull", optional: true, cardDecks: ["Miner WB"], label: "Bomb Towers placed to pull", avg: 20, fmt: v => pct(v), desc:
+      "The same for Miner WB's Bomb Tower: how much of its chance of playing one went to the pulling spot. " +
       "About 10% at random."},
-    {key: "bombtower_answer", optional: true, cardDecks: ["WB Miner Magic Archer"], label: "Bomb Towers played as an answer", avg: 20, fmt: v => pct(v), desc:
+    {key: "bombtower_answer", optional: true, cardDecks: ["Miner WB"], label: "Bomb Towers played as an answer", avg: 20, fmt: v => pct(v), desc:
       "Of the Bomb Towers it played, how many with an enemy troop or building on its half. Only measured."},
     {key: "cage_pull", optional: true, cardDecks: ["Goblin Giant Sparky", "Royal Hogs Recruits"], label: "Goblin Cages placed to pull", avg: 20, fmt: v => pct(v), desc:
       "How much of its chance of playing a Goblin Cage went to the pulling spot. About 10% at random."},
@@ -1492,7 +1488,7 @@ function deckPicker(decks, shares, pairs) {
       ? "Every graph that can be split by deck, for " + esc(k) + " only" +
         (share(k) ? `. The number: its share of the training battles now (${(shares[k] * 100).toFixed(1)}%). ` +
                     (pairs ? "The pairings furthest below their marks in recent battles get more (exams stay even)" + pairsOf(k)
-                           : "Even until every pairing has enough battles; then the pairings furthest below their marks get more (exams stay even).") : "")
+                           : "By its recent exams until every deck has enough battles against the bot; then by pairing, the furthest below their marks getting more (exams stay even).") : "")
       : "All graphs for all decks together"}">${k ? esc(k) + share(k) : "All decks"}</button>`).join("");
     for (const b of box.querySelectorAll("button")) b.addEventListener("click", () => {
       deckSel = b.dataset.deck;
@@ -1727,7 +1723,7 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
     : `Each pairing: the AI's deck vs ${frozen ? foe + "'s" : "the bot's"}. The line: its wins in training battles against ${foe}, each point ` +
       `the last ${PW} updates added up (the window training scores each pairing over), the dashed line its mark. Under the name: the pairing's share of the training ` +
       "battles now. Each pairing's (?) has its newest exam score and its wins against itself." +
-      (byPair ? "" : " Shares by pairing start once every pairing has 30 battles; until then even across the opponent's decks."),
+      (byPair ? "" : " Shares by pairing start once every deck has 30 battles in the window (each pairing's results blended with its deck's, 15 battles' worth, so one with few battles leans on its deck); until then by deck, even across the opponent's decks."),
     !keys.length);
   const snapOf = e => +((String(e.player).match(/snap_0*(\d+)/) || [])[1] || 0);
   const ex = d.exam.filter(e => e.by_matchup && Object.keys(e.by_matchup).some(k => k in marks) &&

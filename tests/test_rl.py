@@ -72,7 +72,7 @@ class DeckEras(unittest.TestCase):
         """A snapshot is examined on the lists it trained with: the spec as at its update, tagged."""
         from rl.cards import CardTable
         from rl.decks import ARCHETYPES, DECK_CHANGES, DeckStage, era_spec, now_spec, plain_spec
-        spec = "archetypes:Golem Beatdown|WB Miner Magic Archer"
+        spec = "archetypes:Golem Beatdown|Miner WB"
         first = min(u for u, _, _ in DECK_CHANGES)
         old = era_spec(spec, first - 1)
         self.assertTrue(old.startswith("archetypes@0:"))
@@ -85,14 +85,14 @@ class DeckEras(unittest.TestCase):
         self.assertIn("BarbLog", then["Golem Beatdown"])            # (Barbarian Barrel before 8808)
         self.assertIn("Zap", now["Golem Beatdown"])
         self.assertIn("InfernoTower", then["Miner Poison Control"])
-        self.assertEqual(sorted(now), sorted(["Golem Beatdown", "WB Miner Magic Archer"]))
-        # renamed twice (Miner Poison Control -> WB Miner Poison -> WB Miner Magic Archer, 2026-12-02):
+        self.assertEqual(sorted(now), sorted(["Golem Beatdown", "Miner WB"]))
+        # renamed twice (Miner Poison Control -> WB Miner Poison -> Miner WB, 2026-12-02):
         # back one step at a time
         mid = era_spec(spec, max(u for u, _, _ in DECK_CHANGES) - 1)
         self.assertIn("WB Miner Poison", mid)
         then2 = {d.label: d.cards for d in DeckStage.parse(mid, cards).decks}
         self.assertIn("RoyalDelivery", then2["WB Miner Poison"])
-        self.assertIn("EliteArcher", now["WB Miner Magic Archer"])
+        self.assertIn("EliteArcher", now["Miner WB"])
         self.assertNotIn("Miner Poison Control", ARCHETYPES)
 
 
@@ -139,7 +139,7 @@ class InputUse(unittest.TestCase):
         keep = net.tile_pos.pos.detach().clone()
         got = train_selfplay.input_use(net, obs, mask)
         self.assertEqual(set(got), {"use_board", "use_units", "use_cards", "use_opp_cards", "use_cycle", "use_numbers",
-                                    "use_tilepos", "use_unit_tiles", "use_card_tile", "use_kind_pickers", "use_tile_numbers",
+                                    "use_tilepos", "use_unit_tiles", "use_card_tile", "use_kind_pickers",
                                     *train_selfplay.INPUT_NUMBERS})
         self.assertEqual(got["use_unit_tiles"], 0.0)                         # (starts as no change)
         self.assertTrue(all(0.0 <= v <= 1.0 for v in got.values()))
@@ -190,6 +190,27 @@ class TilesBoost(unittest.TestCase):
         net2 = ClashNet(len(Vocab(CARDS).units), len(Vocab(CARDS).cards))
         net2.load_state_dict({k: v for k, v in net.state_dict().items() if not k.startswith("card_tile.")})
         self.assertEqual(net2.added_layers, ["card_tile"])
+
+
+class PairBlend(unittest.TestCase):
+    def test_few_battles_lean_on_the_deck(self):
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        # deck A: 20 battles at its marks' average less 0.3 in all; A vs Z has none
+        pairs = {"A vs X": (2.0, 10, 0.5), "A vs Y": (4.0, 10, 0.7), "A vs Z": (0.0, 0, 0.8),
+                 "B vs X": (30.0, 40, 0.75)}
+        out = train_selfplay.blend_pairs(pairs, 10, 5)
+        g = ((10 * 0.5 - 2) + (10 * 0.7 - 4)) / 20                       # 0.3
+        w, n, mark = out["A vs Z"]
+        self.assertEqual((n, mark), (10, 0.8))
+        self.assertAlmostEqual(w / n, 0.8 - g)                             # its mark less its deck's gap
+        w, n, _ = out["A vs X"]                                            # half its own, half its deck's
+        self.assertAlmostEqual(w / n, (2 + 10 * (0.5 - g)) / 20)
+        w, n, _ = out["B vs X"]                                            # B at its mark: unchanged
+        self.assertAlmostEqual(w / n, 0.75)
+        self.assertIsNone(train_selfplay.blend_pairs(pairs, 10, 25))      # a deck under min battles
+        self.assertIsNone(train_selfplay.blend_pairs(pairs, 0, 5))        # prior 0: a pairing has none
+        self.assertEqual(train_selfplay.blend_pairs({"A vs X": (2.0, 10, 0.5)}, 0, 5), {"A vs X": (2.0, 10, 0.5)})
 
 
 class StagePass(unittest.TestCase):

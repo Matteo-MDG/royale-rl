@@ -33,7 +33,7 @@ DECKS_DIR = Path(__file__).resolve().parent.parent / "data" / "decks"
 # one that only worked as its evolution or hero: RoyaleAPI's most-played decks by card (archive.org
 # copies, Sep 2022 - Mar 2023) and its December 2022 meta report. Eight lists matched no played
 # version and took the most-played one without a champion: Hog EQ (Hog Valk FC 2.8 Cycle, 23.7K
-# battles a week), WB Miner Magic Archer (WB Miner MA Valk, 17.8K; was WB Miner Poison), Elixir Golem
+# battles a week), Miner WB (WB Miner MA Valk, 17.8K; was WB Miner Poison), Elixir Golem
 # (EGolem EBarbs Double Dragon Rage, 19.6K; the 27.3K one has Mirror), Royal Giant Fisherman (RG FishBoy
 # Ghost 3.3 Cycle, 11.6K), Splashyard (GY IWiz BBD with Knight, a top ladder player's), Giant Sparky
 # (Giant Sparky Horde Bats, 4.5K), Giant Double Prince (Giant Double Prince EWiz MegaM, 4.6K), Mortar
@@ -44,7 +44,7 @@ ARCHETYPES = {
     "Golem Beatdown": ["Golem", "Night Witch", "Baby Dragon", "Mega Minion", "Lumberjack", "Tornado", "Lightning", "Zap"],
     "X-Bow 3.0": ["X-Bow", "Tesla", "Archers", "Knight", "Ice Spirit", "Skeletons", "Fireball", "The Log"],
     "LavaLoon": ["Lava Hound", "Balloon", "Mega Minion", "Minions", "Barbarians", "Tombstone", "Zap", "Fireball"],
-    "WB Miner Magic Archer": ["Wall Breakers", "Miner", "Magic Archer", "Valkyrie", "Spear Goblins", "Bomb Tower", "Tornado", "The Log"],
+    "Miner WB": ["Wall Breakers", "Miner", "Magic Archer", "Valkyrie", "Spear Goblins", "Bomb Tower", "Tornado", "The Log"],
     "PEKKA Bridge Spam": ["P.E.K.K.A", "Battle Ram", "Bandit", "Royal Ghost", "Electro Wizard", "Magic Archer", "Poison", "Zap"],
     "Royal Giant Fisherman": ["Royal Giant", "Fisherman", "Hunter", "Royal Ghost", "Electro Spirit", "Skeletons", "Lightning", "The Log"],
     "Splashyard": ["Graveyard", "Poison", "Baby Dragon", "Ice Wizard", "Knight", "Tornado", "Barbarian Barrel", "Tombstone"],
@@ -83,7 +83,7 @@ DECK_CHANGES = [
             "Giant Sparky": ["Giant", "Sparky", "Wizard", "Bats", "Spear Goblins", "Skeleton Army", "Zap", "Poison"],
             "Elixir Golem": ["Elixir Golem", "Battle Healer", "Night Witch", "Electro Dragon", "Barbarians", "Arrows", "Heal Spirit", "Rage"],
             "Hog EQ": ["Hog Rider", "Earthquake", "Valkyrie", "Archers", "Skeletons", "Inferno Tower", "Barbarian Barrel", "Giant Snowball"]},
-     {"WB Miner Poison": "WB Miner Magic Archer"}),
+     {"WB Miner Poison": "Miner WB"}),
 ]
 
 
