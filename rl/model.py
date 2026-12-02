@@ -214,19 +214,32 @@ class ClashNet(nn.Module):
         B = x.shape[0]
 
         t = self.pi_type(x)                                                   # [B, N_TYPES]
-        ctx = self.cell_ctx(x)[:, :, None, None].expand(-1, -1, H, W)
-        pos = self.tile_pos.pos[None].expand(B, -1, -1, -1).to(f1.dtype)
-        cell_in = torch.cat([f1, ctx, pos], 1)
-        units_on = self.unit_tiles(u, is_unit, obs["units"][..., :2])         # [B, CELL_F, H, W] (shared)
+        ctx = self.cell_ctx(x)                                                # [B, 32]
+        pos = self.tile_pos.pos[None].to(f1.dtype)                            # [1, POS_F, H, W]
+        units_on = self.unit_tiles(u, is_unit, obs["units"][..., :2]).flatten(2)   # [B, CELL_F, CELLS] (shared)
         slot_in = torch.cat([x[:, None].expand(-1, N_SLOTS, -1), h[:, :N_SLOTS]], -1)        # [B, 4, width + 16]
         hand = obs["hand"][:, :N_SLOTS]
         slot_kind = self.card_kind[hand]                                      # [B, 4]
+        # Each slot's tile scores: its kind's query . (cells_k(f1, ctx, pos) + units on the tile),
+        # cells_k a 1x1 conv, ReLU, 1x1 conv. Worked out in a cheaper order with the same result:
+        # the first conv split by input (the context is one vector a battle and the positions one
+        # map for all, so only f1 is done per tile), and the query taken back through the second
+        # conv instead of the second conv run on every tile (run3 ~11720: 3 pickers done the plain
+        # way made training ~2x slower)
+        q_sel = None
         tile = None
         for k in range(len(KINDS)):                                           # each slot by its card's kind
-            cells = (self.cells[k](cell_in) + units_on).flatten(2)            # [B, CELL_F, CELLS]
-            tk = torch.einsum("bsf,bfc->bsc", self.queries[k](slot_in), cells)  # [B, 4, CELLS]
-            tk = tk * (slot_kind == k).unsqueeze(-1).to(tk.dtype)
+            c1, c2 = self.cells[k][0], self.cells[k][2]
+            w1 = c1.weight
+            pre = (Fn.conv2d(f1, w1[:, :32]) + Fn.conv2d(pos, w1[:, 64:])
+                   + Fn.linear(ctx, w1[:, 32:64, 0, 0], c1.bias)[:, :, None, None])
+            hid = torch.relu(pre).flatten(2)                                  # [B, 64, CELLS]
+            on = (slot_kind == k).unsqueeze(-1)                               # [B, 4, 1]
+            q = self.queries[k](slot_in) * on.to(slot_in.dtype)               # [B, 4, CELL_F] (other kinds' slots: 0)
+            tk = torch.einsum("bsh,bhc->bsc", q @ c2.weight[:, :, 0, 0].to(q.dtype), hid) + (q @ c2.bias.to(q.dtype))[..., None]
             tile = tk if tile is None else tile + tk
+            q_sel = q if q_sel is None else q_sel + q
+        tile = tile + torch.einsum("bsf,bfc->bsc", q_sel, units_on)           # (the units on tiles: one map for all kinds)
         tile = tile / TILE_SCALE + self.card_tile(hand).to(tile.dtype)        # [B, 4, CELLS]
         if mask is not None:
             tm = mask[:, PLAY_BASE:].reshape(B, N_SLOTS, CELLS).to(tile.device)

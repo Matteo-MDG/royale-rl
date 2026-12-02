@@ -79,6 +79,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "recruits-save-tier": "Save-ups for Royal Recruits are cut short only by an enemy near a tower or tower damage, as for P.E.K.K.A (2.8% of them reached 7 elixir before; 60 test battles: 43 -> 49 wins)",
     "pekka-save-tier": "Save-ups for P.E.K.K.A are cut short only by an enemy near a tower or tower damage, as for Golem and the other big tanks (2.9% of them reached 7 elixir before)",
     "self-odds-since-change": "Matchup marks: a pairing's battles against itself count only from the last change to either deck's list (Golem, LavaLoon, Royal Giant and WB Miner pairings from 8808)",
     "deck-classics": "Decks moved to the game's official Classic Decks lists: Golem Beatdown plays Zap (was Barbarian Barrel), LavaLoon Barbarians and Zap (were Guards and Arrows), Royal Giant Fisherman Heal Spirit and Skeleton Dragons (were Royal Ghost and Electro Spirit); WB Miner Poison takes the Knight version (Knight, Spear Goblins, Royal Delivery for Bomber, Electro Spirit, The Log)",
@@ -726,7 +727,7 @@ INPUT_NUMBERS = {"use_towers": list(range(3, 13)),        # crowns, each tower's
                  "use_elixir": [0]}                       # its own elixir
 
 
-def input_use(net, obs, mask, n: int = 1024) -> dict:
+def input_use(net, obs, mask, n: int = 512) -> dict:
     """How much the AI's choices depend on each part of what it sees, on n of the batch's
     decisions: each part knocked out in turn (set to what it reads with nothing there) and the
     share of the move odds that moves (half the summed difference), as unit_attn_effect does for
@@ -735,7 +736,19 @@ def input_use(net, obs, mask, n: int = 1024) -> dict:
     their groups: INPUT_NUMBERS), use_tilepos: the tiles' own features}. The
     parts overlap (the board and the unit list show some of the same things), so they don't add
     up to 100%. Measured only (2026-12-01, a 3,587-decision test: board 69%, cards seen 29%, own
-    cycle 20%, numbers 17%, units 12%, tile positions 11%, attention 4%)."""
+    cycle 20%, numbers 17%, units 12%, tile positions 11%, attention 4%).
+    Its ~16 full-precision passes took ~6.8 s of a ~11 s update on 1024 decisions (2026-12-02), so
+    it runs on 512 (the viewer averages 20 updates anyway) with TF32 on while it runs: the same
+    numbers to ~0.0002 in half the time (bf16 is no good here: it moves them by up to 0.5)."""
+    tf32 = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+    try:
+        return _input_use(net, obs, mask, n)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = tf32
+
+
+def _input_use(net, obs, mask, n: int) -> dict:
     from rl.model import masked_dist
     idx = torch.randperm(len(mask), device=mask.device)[:n]
     ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
@@ -760,7 +773,8 @@ def input_use(net, obs, mask, n: int = 1024) -> dict:
         ut = getattr(net, "unit_tiles", None)                # the units on tiles (part of the unit list)
         if ut is not None:
             real = ut.forward
-            ut.forward = lambda u, present, xy: 0.0
+            from rl.env import H as _H, W as _W
+            ut.forward = lambda u, present, xy: torch.zeros(u.shape[0], ut.net[-1].out_channels, _H, _W, dtype=u.dtype, device=u.device)
             try:
                 out["use_unit_tiles"] = moved(run(ob))
             finally:
@@ -868,6 +882,7 @@ def ppo_update(net, opt, segs, a, n_actions):
                                            else np.full(len(s["act"]), K) for s in segs]).astype(np.int64), device=dev)
     sums_all = torch.zeros(5, K + 1, device=dev)     # entropy, choice entropy, value loss, policy loss, count
     sums_first = torch.zeros(3, K + 1, device=dev)   # (first pass) KL, clipped, count
+    sums_place = torch.zeros(len(getattr(a, "places", None) or {}), 2, K + 1, device=dev)   # place_sums
     stats = []
     too_far = False
     for epoch in range(a.epochs):
@@ -918,8 +933,8 @@ def ppo_update(net, opt, segs, a, n_actions):
                 sums_all.index_add_(1, did[idx], torch.stack([ent_each, ch_each, vl_each, pg_each, one]))
                 if epoch == 0:
                     sums_first.index_add_(1, did[idx], torch.stack([kl_each, clip_each, one]))
-                places = place_shares(d.probs, ob["hand"], mask[idx], a, ob["scalars"])
-                places.update(card_chances(d.probs, ob["hand"], mask[idx], a))
+                sums_place += place_sums(d.probs, ob["hand"], mask[idx], a, ob["scalars"], did[idx], K + 1)
+                places = card_chances(d.probs, ob["hand"], mask[idx], a)
                 places.update(aims)
             stats.append((pg.item(), vl.item(), ent.item(), kl.item(), clipped.item(), ent_choice.item(), floor_on,
                           cards_low, save_on, big_save_low, big_play_low, xb_share, places))
@@ -946,8 +961,17 @@ def ppo_update(net, opt, segs, a, n_actions):
                     "kl0": round(float(sf[0, i] / sf[2, i]), 5) if sf[2, i] else None,
                     "clip0": round(float(sf[1, i] / sf[2, i]), 4) if sf[2, i] else None, "n": int(sf[2, i])}
                for i, dk in enumerate(decks) if sa[4, i]}
+    # where it places each PLACES card: over all decks (logged as before), and by deck (deck_places)
+    sp = sums_place.cpu().numpy()
+    plc = {k: float(np.mean(v)) for k, v in pl.items()}
+    for j, name in enumerate(getattr(a, "places", None) or {}):
+        if sp[j, 1].sum():
+            plc[name] = float(sp[j, 0].sum() / sp[j, 1].sum())
+        for i, dk in enumerate(decks):
+            if sp[j, 1, i] >= 5 and dk in by_deck:
+                by_deck[dk].setdefault("places", {})[name] = round(float(sp[j, 0, i] / sp[j, 1, i]), 4)
     return (mean[0], mean[1], mean[2], first[3], first[4], mean[5], mean[6], mean[7], mean[8], mean[9], mean[10],
-            float(np.mean(xb)) if xb else -1.0, {k: float(np.mean(v)) for k, v in pl.items()}), n, by_deck
+            float(np.mean(xb)) if xb else -1.0, plc), n, by_deck
 
 
 def spell_kernels(vocab, device) -> dict:
@@ -1069,11 +1093,25 @@ PLACES = {
     "inferno_pull": ("InfernoTower", "pull"),
     "tombstone_pull": ("Tombstone", "pull"),
     "bombtower_pull": ("BombTower", "pull"),
+    # stage 5's new decks (2026-12-02)
+    "gy_tower": ("Graveyard", "close"),       # within 3 tiles of an enemy tower's centre (its 5-tile
+                                              # circle then covers the tower)
+    "mortar_in_range": ("Mortar", "xbow"),    # its 11.5-tile range, as the X-Bow's
+    "giant_bridge": ("Giant", "bridge"),
+    "ggiant_bridge": ("GoblinGiant", "bridge"),
+    "egiant_bridge": ("ElectroGiant", "bridge"),
+    "egolem_bridge": ("ElixirGolem", "bridge"),
+    "hogs_bridge": ("RoyalHogs", "bridge"),
+    "musk_back": ("ThreeMusketeers", "back"), # (split behind its towers, the slow push)
+    "drill_tower": ("GoblinDrill", "near"),
+    "skelbarrel_bridge": ("SkeletonBalloon", "bridge"),
+    "cage_pull": ("GoblinCage", "pull"),
+    "collector_back": ("Elixir Collector", "back"),   # (behind its towers, away from spells)
 }
 # defensive buildings whose plays are counted by what was on its half then (TwoPlayerEnv.
 # building_summary): logged <name>_answer, the share played with an enemy troop or building there
 BUILDINGS = {"cannon": "Cannon", "tesla": "Tesla", "inferno": "InfernoTower", "tombstone": "Tombstone",
-             "bombtower": "BombTower"}
+             "bombtower": "BombTower", "cage": "GoblinCage"}
 # the enemy towers in a player's own view, in the order of its observation's tower HP (scalars
 # 8-10: king, the princess tower at x 3500, the one at x 14500): (x, y, on-tower radius, radius)
 ENEMY_TOWERS = ((9000, 29000, 2000, 1400), (3500, 25500, 1500, 1000), (14500, 25500, 1500, 1000))
@@ -1145,6 +1183,7 @@ def place_tiles(kind: str, device):
     if kind == "pull":
         return torch.tensor([9 <= r <= 12 and 6 <= c <= 11 for r, c in rows_cols], device=device)
     reach = ((lambda on, rad: on) if kind == "tower" else (lambda on, rad: on + 1000) if kind == "near"
+             else (lambda on, rad: 3000) if kind == "close"
              else (lambda on, rad: 11500 + rad))                                         # (an X-Bow's range)
     return torch.tensor([[math.hypot(c * TILE + TILE // 2 - tx, r * TILE + TILE // 2 - ty) <= reach(on, rad)
                           for r, c in rows_cols] for tx, ty, on, rad in ENEMY_TOWERS], device=device)
@@ -1174,6 +1213,34 @@ def place_shares(probs, hand, mask, a, scalars=None) -> dict:
         at = (hand[:, :N_SLOTS].long() == card_id) & good.any(-1)
         if at.any():
             out[name] = float(((tiles * good).sum(-1) / total)[at].mean().item())
+    return out
+
+
+def place_sums(probs, hand, mask, a, scalars, did, k1: int):
+    """place_shares by deck, added up on the device (no reading back per minibatch): [len(a.places),
+    2, k1] - for each PLACES name, each deck's summed share (as place_shares measures one decision)
+    and its count of decisions. `did`: each decision's deck index (k1 - 1: none)."""
+    from rl.env import CELLS, N_SLOTS, PLAY_BASE
+    places = getattr(a, "places", None) or {}
+    out = probs.new_zeros(len(places), 2, k1)
+    if not places:
+        return out
+    legal = mask[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
+    tiles = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
+    total = tiles.sum(-1) + 1e-12
+    standing = (scalars[:, ENEMY_HP] > 0).float() if scalars is not None else None
+    for i, (card_id, where) in enumerate(places.values()):
+        if where.dim() == 2:                                   # per enemy tower: those still standing
+            if standing is None:
+                continue
+            good = legal & ((standing @ where.float()) > 0)[:, None, :]
+        else:
+            good = legal & where
+        at = (hand[:, :N_SLOTS].long() == card_id) & good.any(-1)              # [B, 4]
+        share = ((tiles * good).sum(-1) / total * at).sum(-1)                  # [B] (a card in two slots: twice)
+        cnt = at.sum(-1).to(share.dtype)
+        out[i, 0].index_add_(0, did, share)
+        out[i, 1].index_add_(0, did, cnt)
     return out
 
 
@@ -2437,6 +2504,18 @@ def main(argv=None):
                     if n:
                         row[f"{name}_answer"] = round(sum((e.get("buildings") or {}).get(card, [0, 0])[1]
                                                           for e in eps) / n, 4)
+                # the same by deck: {deck: {name: [plays, answers]}} (counts: the viewer pools them
+                # over its window, a deck plays only a few of each in an update)
+                ans = {}
+                for e in eps:
+                    for name, card in BUILDINGS.items():
+                        b = (e.get("buildings") or {}).get(card)
+                        if b and b[0] and e.get("deck"):
+                            x = ans.setdefault(e["deck"], {}).setdefault(name, [0, 0])
+                            x[0] += b[0]
+                            x[1] += b[1]
+                if ans:
+                    row["deck_answers"] = ans
                 # its P.E.K.K.As, all its battles: the share placed on an enemy troop on its half (a
                 # defence) and the share played with none there (the start of a push)
                 pk = [sum((e.get("roles") or {}).get("Pekka", [0, 0, 0])[i] for e in eps) for i in range(3)]

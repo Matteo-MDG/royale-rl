@@ -1224,8 +1224,12 @@ class ClashEnv(_Base, gym.Env):
 # tier 0 2.9% of its save-ups got there (its own Bandits / Ghosts dying woke them) against 19-30% for
 # the tier 1 cards. The same 64 battles (PEKKA Bridge Spam vs the bot's 8 decks) under tier 0 / 2 / 1:
 # 21 / 19 / 31 wins, towers lost 1.56 / 1.62 / 1.44 a battle.
+# Royal Recruits (2026-12-02, user OK): the same for a 7-elixir split push; Royal Hogs Recruits vs
+# the bot's 20 decks, 60 battles, tier 0 / 2 / 1: 43 / 50 / 49 wins, 0.37 / 0.97 / 1.27 Royal
+# Recruits a battle, 2.8% / 13.8% / 18.5% of its save-ups reached. (Checked and left as they are:
+# Three Musketeers tier 1 49 wins vs 44 / 44 at 0 / 2; Mega Knight tier 0 54 wins vs 51 / 51.)
 SAVE_TIERS = {**{c: 1 for c in ("Golem", "Xbow", "LavaHound", "ElectroGiant", "ThreeMusketeers", "Giant",
-                                "RoyalGiant", "GoblinGiant", "Balloon", "Mortar", "Pekka")},
+                                "RoyalGiant", "GoblinGiant", "Balloon", "Mortar", "Pekka", "RoyalRecruits")},
               **{c: 2 for c in ("Rocket", "Lightning", "Graveyard")}}
 
 
