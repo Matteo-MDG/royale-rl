@@ -194,6 +194,96 @@ class TilesBoost(unittest.TestCase):
         self.assertEqual(net2.added_layers, ["card_tile"])
 
 
+class OneBlock(unittest.TestCase):
+    def test_weights_in_one_block_copy_as_one(self):
+        """A saved policy's weights into the spare network in one copy: the spare then answers
+        exactly as the saved policy does, and the saved policy still loads new weights."""
+        import torch
+        from rl.infer import PolicyServer
+        from rl.model import ClashNet
+
+        enc = Encoder(CARDS)
+
+        def make():
+            return ClashNet(len(enc.vocab.units), len(enc.vocab.cards))
+        srv = PolicyServer(lambda: [], make, device="cpu")
+        torch.manual_seed(1)
+        saved, other, spare = make().eval(), make().eval(), make().eval()
+        with torch.no_grad():
+            for net in (saved, other):                             # (no weight left at its zero start)
+                for p in net.parameters():
+                    p.normal_(0, 0.05)
+        want = {k: v.clone() for k, v in saved.state_dict().items()}
+        srv.spare = spare
+        n = sum(p.numel() for p in spare.parameters())
+        self.assertEqual(srv._one_block(spare).numel(), n)
+        self.assertEqual(srv._one_block(saved).numel(), n)
+        for k, v in saved.state_dict().items():                    # laid out again: the same weights
+            self.assertTrue(torch.equal(v, want[k]), k)
+        srv._to_spare("a", saved)
+        for k, v in spare.state_dict().items():
+            self.assertTrue(torch.equal(v, want[k]), k)
+        b = FakeBattle()
+        o = {k: torch.as_tensor(v)[None] for k, v in enc.observe(b, 0).items()}
+        m = torch.as_tensor(enc.action_mask(b, 0))[None]
+        with torch.inference_mode():
+            (l1, v1), (l2, v2) = saved(o, m), spare(o, m)
+        self.assertTrue(torch.equal(l1, l2) and torch.equal(v1, v2))
+        srv._to_spare("b", other)                                  # one not laid out: copied one by one
+        for k, v in spare.state_dict().items():
+            self.assertTrue(torch.equal(v, other.state_dict()[k]), k)
+        self.assertEqual(srv.spare_copies, 2)
+        saved.load_state_dict(other.state_dict())                  # new weights go into the block
+        self.assertTrue(torch.equal(saved.__dict__["_block"],
+                                    torch.cat([p.reshape(-1) for p in other.parameters()])))
+
+
+class EmptyRequests(unittest.TestCase):
+    def test_nothing_to_ask_is_answered_in_the_worker(self):
+        from rl.infer import PolicyClient
+
+        class Pipe:
+            def __init__(self):
+                self.sent, self.answers = [], []
+
+            def send(self, msg):
+                self.sent.append(msg)
+
+            def recv(self):
+                return self.answers.pop(0)
+        pipe = Pipe()
+        c = PolicyClient(pipe, slots=2)
+        c._put = lambda *a: None                                   # (no shared block in this test)
+        c.send([("play", [], [])], slot=0)                         # nothing to ask: stays here
+        c.send([("play", ["obs"], ["mask"])], slot=1)              # goes to the server
+        c.send([("play", [], []), ("snap.pt", [], [])], slot=0)    # two empty parts: stays here
+        self.assertEqual(len(pipe.sent), 1)
+        pipe.answers.append([([3], [-0.5], [0.1])])
+        self.assertEqual(c.recv(), [([], [], [])])                 # answers come in the order asked
+        self.assertEqual(c.recv(), [([3], [-0.5], [0.1])])
+        self.assertEqual(c.recv(), [([], [], []), ([], [], [])])
+        self.assertEqual(len(c.pending), 0)
+
+
+class TimeShares(unittest.TestCase):
+    def test_workers_time_by_part(self):
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        out = train_selfplay.time_shares([{"moves": 3.0, "engine": 1.0}, None, {"moves": 1.0, "idle": 5.0}])
+        self.assertEqual(set(out), set(train_selfplay.WORKER_PARTS))
+        self.assertEqual((out["moves"], out["engine"], out["idle"], out["obs"]), (0.4, 0.1, 0.5, 0.0))
+        self.assertEqual(train_selfplay.time_shares([None]), {})
+
+    def test_battle_program_time_counted(self):
+        from rl import engine
+        b = object.__new__(engine.EngineBattle)
+        b._read_state = lambda: setattr(b, "_first", __import__("time").perf_counter())
+        before = dict(engine.TIMES)
+        engine.EngineBattle._read(b)
+        self.assertGreaterEqual(engine.TIMES["engine"], before["engine"])
+        self.assertGreaterEqual(engine.TIMES["parse"], before["parse"])
+
+
 class PairBlend(unittest.TestCase):
     def test_few_battles_lean_on_the_deck(self):
         sys.path.insert(0, str(ROOT / "examples"))

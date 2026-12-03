@@ -1267,7 +1267,40 @@ const METRICS = [
       "Moves (waits and plays) both sides make per second, over all battles."},
     {key: "update_s", label: "Update time", avg: 20, fmt: v => v.toFixed(1) + " s", desc:
       "Seconds the learner takes to learn from one batch (the battles keep running meanwhile)."},
-  ]],
+    {key: "learn_s", optional: true, label: "— learning passes", avg: 20, fmt: v => v.toFixed(1) + " s", desc:
+      "Part of the update time: the learning itself (the passes over the batch on the GPU)."},
+    {key: "measure_s", optional: true, label: "— measuring the layers", avg: 20, fmt: v => v.toFixed(1) + " s", desc:
+      "Part of the update time: working out the Layers numbers (each part of what it sees hidden in turn). " +
+      "Changes nothing in training."},
+    {key: "prep_s", optional: true, label: "— putting the batch together", avg: 20, fmt: v => v.toFixed(1) + " s", desc:
+      "Part of the update time: joining the workers' decisions into one batch and copying it to the GPU."},
+    {key: "wait_s", optional: true, label: "Waiting for battles", avg: 20, fmt: v => v.toFixed(1) + " s", desc:
+      "Seconds the learner waits, after an update, for the workers to finish the next batch of decisions. " +
+      "Near 0: the learning step is what limits speed. Large: the battles are."},
+    {key: "srv_busy", optional: true, label: "Move server busy", avg: 20, fmt: v => pct(v), desc:
+      "The share of the time the move server (the one place on the GPU that picks every battle's moves, the " +
+      "exam's too) is working on requests rather than waiting for one. Near 100%: the battles are waiting on it."},
+    {key: "srv_round_ms", optional: true, label: "Move server: time per round", avg: 20, fmt: v => v.toFixed(1) + " ms", desc:
+      "How long the move server takes to answer one round of requests on the GPU. It rises while a learning " +
+      "step shares the GPU, or when the GPU slows itself down for heat."},
+    {key: "wt_moves", optional: true, label: "Workers: waiting for a move", avg: 20, fmt: v => pct(v), desc:
+      "Of all the time the battle workers have, the share spent waiting for the move server's answer."},
+    {key: "wt_engine", optional: true, label: "Workers: battle program running", avg: 20, fmt: v => pct(v), desc:
+      "The share spent waiting while the battle program plays the battle forward to the next decision."},
+    {key: "wt_parse", optional: true, label: "Workers: reading the battle's state", avg: 20, fmt: v => pct(v), desc:
+      "The share spent reading the battle program's answer (every unit, tower and spell) into the form the " +
+      "rest of training uses."},
+    {key: "wt_obs", optional: true, label: "Workers: building what the AI sees", avg: 20, fmt: v => pct(v), desc:
+      "The share spent turning the battle's state into what each player sees: the board picture, the unit " +
+      "list, the cards and the numbers."},
+    {key: "wt_idle", optional: true, label: "Workers: waiting for the next batch", avg: 20, fmt: v => pct(v), desc:
+      "The share a worker spends done with its part of a batch, waiting for the others to finish and the " +
+      "next batch to be asked for."},
+    {key: "wt_rest", optional: true, label: "Workers: everything else", avg: 20, fmt: v => pct(v), desc:
+      "The rest of the workers' time: the game's rules around each step, working out the legal moves, the " +
+      "bot choosing its moves, starting new battles, and sending requests and finished batches."},
+  ], "How fast training runs and where the time goes. The time breakdown (everything below Update time) is " +
+     "measured from update ~12470. The workers' shares add up to 100%."],
 ];
 const pct = v => (100 * v).toFixed(1) + "%";
 // what each curriculum stage is (examples/train_selfplay.py --stages)
@@ -1878,7 +1911,12 @@ async function pollStats(cached) {
     $("trainCol").hidden = false;
     if (!trainBuilt) buildTrain();
     $("trainName").textContent = "· " + d.run;
-    const rows = d.rows.map(r => ({...r, bph: r.episodes && r.sps ? r.episodes / (r.steps / r.sps) * 3600 : undefined}));
+    // (worker_time: the workers' time by part, as wt_<part>; the small parts together as wt_rest)
+    const WT_MAIN = ["moves", "engine", "parse", "obs", "idle"];
+    const wt = w => !w ? {} : {...Object.fromEntries(WT_MAIN.map(k => ["wt_" + k, w[k]])),
+      wt_rest: Object.entries(w).filter(([k]) => !WT_MAIN.includes(k)).reduce((a, [, v]) => a + v, 0)};
+    const rows = d.rows.map(r => ({...r, ...wt(r.worker_time),
+                                   bph: r.episodes && r.sps ? r.episodes / (r.steps / r.sps) * 3600 : undefined}));
     const t = d.totals, last = rows[rows.length - 1];
     const ago = d.updated ? d.now - d.updated : null;
     $("trainHead").textContent = `update ${last ? last.it : 0} · ${t.battles.toLocaleString()} battles · ` +

@@ -33,7 +33,7 @@ import os
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from multiprocessing import shared_memory
 
 import numpy as np
@@ -84,6 +84,9 @@ class PolicyClient:
     def __init__(self, conn, slots: int = 1):
         self.conn, self.slots = conn, slots
         self.shm = self.views = None
+        # the requests out, oldest first: None for one the server answers, else the number of
+        # (empty) parts of one answered here (see send)
+        self.pending: deque = deque()
 
     def _setup(self, obs, mask):
         spec = [(k, tuple(obs[k].shape), obs[k].dtype.str) for k in OBS_KEYS] + [("mask", tuple(mask.shape), "|b1")]
@@ -113,10 +116,20 @@ class PolicyClient:
                 self._put(slot, row, o, m)
                 row += 1
             msg.append((key, slot, row - len(obs_list), len(obs_list), greedy))
+        if all(m is None for m in msg):
+            # nothing to ask (a battle step where only the bot moves): answered here, in its turn,
+            # without a trip to the server. On run3 (2026-12-02) half of all requests were empty
+            # and each waited ~1.5 rounds of the server (~14 ms) like the others
+            self.pending.append(len(msg))
+            return
+        self.pending.append(None)
         self.conn.send(msg)
 
     def recv(self) -> list:
         """The answer to the oldest request not read yet: per part (actions, log-probs, values)."""
+        here = self.pending.popleft() if self.pending else None
+        if here is not None:
+            return [([], [], []) for _ in range(here)]
         r = self.conn.recv()
         if isinstance(r, tuple) and r and r[0] == "error":
             raise RuntimeError(f"the policy server failed: {r[1]}")
@@ -179,9 +192,15 @@ class PolicyServer(threading.Thread):
         self.lock = threading.Lock()
         self.stopping = False
         self.served = 0             # observations answered (for the log)
-        # (debug, CRTIMING set) where the server's time goes
-        self.timing = ({"rounds": 0, "requests": 0, "groups": 0, "read": 0.0, "answer": 0.0, "send": 0.0}
-                       if os.environ.get("CRTIMING") else None)
+        # where the server's time goes: counted always (the trainer logs it), printed with CRTIMING set
+        # (per answer through a recorded graph: n_/s_ its count and seconds by kind - "play" the
+        # playing policy, "spare" a saved policy the spare network held already, "copied" one whose
+        # weights were copied in first, "plain" one answered without a graph; "fill" the seconds
+        # putting the inputs together, "obs" the observations answered, "rows" with the padding)
+        self.timing = {"rounds": 0, "requests": 0, "groups": 0, "read": 0.0, "answer": 0.0, "send": 0.0,
+                       "n_play": 0, "s_play": 0.0, "n_spare": 0, "s_spare": 0.0, "n_copied": 0, "s_copied": 0.0,
+                       "n_plain": 0, "s_plain": 0.0, "fill": 0.0, "obs": 0, "rows": 0}
+        self.timing_print = bool(os.environ.get("CRTIMING"))
 
     def set_net(self, key: str, state_dict):
         """Put (or replace) network `key` with these weights (copied into the same memory, so the
@@ -241,6 +260,7 @@ class PolicyServer(threading.Thread):
                 return
             try:
                 self.spare = self.make_net().to(self.device).eval()
+                self._one_block(self.spare)         # (before recording: a graph keeps where the weights are)
                 self.graphs["spare"] = self._record_graphs(self.spare)
             except Exception as e:                  # noqa: BLE001 (the plain way still works)
                 print(f"policy server: no CUDA graphs for saved policies ({type(e).__name__}: {e})",
@@ -297,15 +317,22 @@ class PolicyServer(threading.Thread):
         torch = self.torch
         P = next(p for p in self.BUCKETS if p >= n)
         gr = self.graphs[name][P]
+        t_fill = 0.0
         with torch.inference_mode():
             for k in OBS_KEYS:
+                t0 = time.perf_counter()
                 h = gr["host"][k].numpy()
                 np.concatenate([v[k][s, i:i + c] for v, s, i, c in parts], out=h[:n])
                 h[n:] = h[0]                        # padding rows: copies of a real one
+                t_fill += time.perf_counter() - t0
                 gr["in"][k].copy_(gr["host"][k], non_blocking=True)
+            t0 = time.perf_counter()
             hm = gr["host_m"].numpy()
             np.concatenate([v["mask"][s, i:i + c] for v, s, i, c in parts], out=hm[:n])
             hm[n:] = hm[0]
+            self.timing["fill"] += t_fill + time.perf_counter() - t0
+            self.timing["obs"] += n
+            self.timing["rows"] += P
             gr["m"].copy_(gr["host_m"], non_blocking=True)
             gr["u"].uniform_()
             gr["g"].replay()
@@ -330,16 +357,48 @@ class PolicyServer(threading.Thread):
             w = net.__dict__["_weight_list"] = list(net.state_dict().values())
         return w
 
+    def _one_block(self, net):
+        """Lay the network's learned weights out in one block of memory (each weight then a view
+        into it), so that all of them are copied from one network to another in one go (see
+        _to_spare). The block is kept on the network with what is not in it (the buffers).
+        Takes GPU memory for a moment: called where a network is loaded, on the default stream."""
+        torch = self.torch
+        named, seen, ps = dict(net.named_parameters(remove_duplicate=False)), set(), []
+        for name in net.state_dict():               # (state_dict order: the same for every network)
+            p = named.get(name)
+            if p is not None and id(p) not in seen and p.dtype == torch.float32:
+                seen.add(id(p))
+                ps.append(p)
+        with torch.no_grad():
+            block = torch.cat([p.detach().reshape(-1) for p in ps])
+            at = 0
+            for p in ps:
+                p.data = block[at:at + p.numel()].view(p.shape)
+                at += p.numel()
+        net.__dict__.pop("_weight_list", None)      # (the old list pointed at the old memory)
+        net.__dict__["_block"] = block
+        net.__dict__["_block_rest"] = [t for t in net.state_dict().values()
+                                       if not any(t.data_ptr() == p.data_ptr() for p in ps)]
+        return block
+
     def _to_spare(self, key: str, net):
         """The saved policy's weights (`net`, from _net(key)) into the spare network the graphs
         were recorded on, unless the spare holds them already. Until 2026-12-02 they were copied
         before every answer: with one saved policy asked again and again (an exam: one snapshot
         for 800 battles) that was the same ~60 tensors over and over, 15-28% of the server
-        thread's time on run3."""
+        thread's time on run3. Since later that day the copy is one block (_one_block) instead of
+        ~75 tensors one by one: with an exam running beside the league's snapshots the spare
+        changed hands before 0.9 answers a round, ~3.5 ms each time, 48% of the server's GPU time."""
         if self.spare_holds is net and self.spare_key == key:
             return
+        a, b = self.spare.__dict__.get("_block"), net.__dict__.get("_block")
         with self.torch.inference_mode():
-            self.torch._foreach_copy_(self._weights(self.spare), self._weights(net))
+            if a is not None and b is not None and a.shape == b.shape:
+                a.copy_(b)
+                for x, y in zip(self.spare.__dict__["_block_rest"], net.__dict__["_block_rest"]):
+                    x.copy_(y)
+            else:                                   # (a network not laid out in one block: one by one)
+                self.torch._foreach_copy_(self._weights(self.spare), self._weights(net))
         self.spare_key, self.spare_holds = key, net
         self.spare_copies += 1
 
@@ -350,6 +409,8 @@ class PolicyServer(threading.Thread):
             net = self.make_net()
             net.load_state_dict(st["net"] if isinstance(st, dict) and "net" in st else st)
             net = net.to(self.device).eval()
+            if self.spare is not None and "_block" in self.spare.__dict__:
+                self._one_block(net)
             self._settle()                          # (on the GPU in full before the server's stream reads it)
             self.nets[key] = net
             while len(self.nets) > self.CACHE:
@@ -392,6 +453,7 @@ class PolicyServer(threading.Thread):
             with self.lock:
                 # (a saved policy is loaded on the default stream, like everything that takes GPU memory)
                 src = self._net(key) if name == "spare" else None
+                copies, t_g = self.spare_copies, time.perf_counter()
                 try:
                     a, lp, val = self._graph_moves(name, key, src, parts, n_all)
                 except Exception as e:              # noqa: BLE001
@@ -403,11 +465,16 @@ class PolicyServer(threading.Thread):
                     self.stream = None
                     self.spare_key = self.spare_holds = None
                     a, lp, val = self._graph_moves(name, key, src, parts, n_all)
+                kind = "play" if src is None else "copied" if self.spare_copies > copies else "spare"
+                self.timing["n_" + kind] += 1
+                self.timing["s_" + kind] += time.perf_counter() - t_g
             out, j = [], 0
             for *_, n in parts:
                 out.append((a[j:j + n], lp[j:j + n], val[j:j + n]))
                 j += n
             return out
+        t_g = time.perf_counter()
+        self.timing["n_plain"] += 1
         with self.lock, torch.inference_mode():
             net = self._net(key)
             ob = {k: torch.as_tensor(np.concatenate([v[k][s, i:i + n] for v, s, i, n in parts]), device=self.device)
@@ -425,6 +492,9 @@ class PolicyServer(threading.Thread):
                 a = d.sample()
                 lp = d.log_prob(a)
             a, lp, val = a.tolist(), lp.tolist(), val.reshape(-1).tolist()
+        self.timing["s_plain"] += time.perf_counter() - t_g
+        self.timing["obs"] += n_all
+        self.timing["rows"] += n_all
         out, j = [], 0
         for *_, n in parts:
             out.append((a[j:j + n], lp[j:j + n], val[j:j + n]))
@@ -501,7 +571,7 @@ class PolicyServer(threading.Thread):
                 t["read"] += t_read - t_round
                 t["answer"] += t_answer - t_read
                 t["send"] += time.perf_counter() - t_answer
-                if t["rounds"] % 2000 == 0:
+                if self.timing_print and t["rounds"] % 2000 == 0:
                     n = t["rounds"]
                     print(f"server: {t['requests'] / n:.1f} requests and {t['groups'] / n:.1f} networks per round; "
                           f"ms per round: read {1000 * t['read'] / n:.2f}, answer {1000 * t['answer'] / n:.2f}, "

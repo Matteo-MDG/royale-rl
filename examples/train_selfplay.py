@@ -79,6 +79,8 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "roll-back-clean": "A rollback puts a layer added after the saved AI back to switched off (it kept what it had learned since), and a layer still in its faster-learning stretch at the saved AI carries on from where it was then",
+    "server-speed-2": "Move-picking speed: a battle step where only the bot moves no longer waits its turn at the part that picks the moves (half of all steps), each worker steps whichever of its battles can go on, and a saved AI's weights are copied in one piece instead of 75",
     "play-history": "Play history: the AI sees the last 32 plays of both sides (which card, whose, where, how long ago), as it saw them in the battle; starts as no change",
     "server-stream": "Move-picking speed: the part that picks every battle's moves has its own lane on the graphics card (it queued behind the learning step, so battles played at about half speed while one ran), and a saved AI's weights are copied only when a different one is asked for",
     "card-floor-by-deck": "The card floor works per deck: each deck's cards are pushed up where that deck rarely plays them (until now each card was judged over every deck that has it together, so one deck could neglect a card the others played enough)",
@@ -357,6 +359,17 @@ def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, infer_
                                   seed=seed + wid * 1000 + j), "obs": None} for j in range(n_envs)]
     for s in slots:
         s["env"].measure_big = True            # big cards' tower damage is logged, rewarded only with --big-damage
+    if not getattr(TwoPlayerEnv._obs, "_timed", False):     # (measured only: the time building observations)
+        plain = TwoPlayerEnv._obs
+
+        def timed_obs(*args, **kw):
+            t = time.perf_counter()
+            try:
+                return plain(*args, **kw)
+            finally:
+                _OBS_T["obs"] += time.perf_counter() - t
+        timed_obs._timed = True
+        TwoPlayerEnv._obs = timed_obs
     _W.update(slots=slots, version=None, client=PolicyClient(infer_conn, slots=n_envs), data=data,
               rng=random.Random(seed + wid), stage=DeckStage.parse(deck_spec, data), deck_spec=deck_spec, wid=wid)
     if watch_dir and wid == 1:          # one battle of the first worker is saved for tools/viewer.py --run
@@ -400,6 +413,25 @@ def _new_episode(s, league, mix):
                                 "update": _W["version"]})
 
 
+# where a worker's time goes (logged as worker_time: each part's share of all workers' time):
+#   moves   waiting for the move server's answer          send   handing it the request
+#   engine  the battle program running                    parse  reading its answer into the battle here
+#   obs     building what each player sees                rules  the rest of a step (applying moves, wake rules, measures)
+#   mask    working out the legal moves                   bot    the bot choosing its moves
+#   new     starting the next battle                      ship   sending the finished batch to the trainer
+#   idle    waiting for the next batch to be asked for    other  whatever is left
+WORKER_PARTS = ("moves", "engine", "parse", "obs", "rules", "mask", "bot", "send", "new", "ship", "idle", "other")
+_OBS_T = {"obs": 0.0}                      # this process's seconds in TwoPlayerEnv._obs (see _worker_init)
+
+
+def time_shares(times: list) -> dict:
+    """{part: its share of the workers' time} from each worker's seconds by part (_rollout's fourth
+    result; None from a worker that sent none)."""
+    tot = {k: sum(float((t or {}).get(k, 0.0)) for t in times) for k in WORKER_PARTS}
+    s = sum(tot.values())
+    return {k: round(v / s, 4) for k, v in tot.items()} if s > 0 else {}
+
+
 def _policy(key, obs_list, mask_list):
     """Moves from the main process's network `key` ("play" = the policy collecting this batch,
     else a league snapshot's path): -> (actions, log-probabilities, values)."""
@@ -440,13 +472,19 @@ def _rollout(args):
     finished, crashed = [], 0
     client = _W["client"]
     t_ask, t_all = [0.0], time.perf_counter()
+    from rl import engine as _eng
+    spent = lambda: (_eng.TIMES["engine"], _eng.TIMES["parse"], _OBS_T["obs"])      # noqa: E731
+    base = spent()
+    t_x = {"mask": 0.0, "bot": 0.0, "new": 0.0, "new_in": [0.0, 0.0, 0.0]}
 
     def ask(i):
         """Send the request for battle i's next moves (answered in order; see the loop below):
         the learner and a "self" opponent from the current policy, a league snapshot from its
         own network. A player waiting out a wait action has no decision."""
         s = slots[i]
+        t_m = time.perf_counter()
         mask = s["env"].action_masks()
+        t_x["mask"] += time.perf_counter() - t_m
         acting = [s["info"][t]["acting"] for t in (0, 1)]
         me, op = s["side"], 1 - s["side"]
         # which kind of opponent each side faces, for the win prediction only (see rl/env.py OBS_KEYS)
@@ -458,23 +496,37 @@ def _rollout(args):
         if snap:
             parts.append((s["opp"], [s["obs"][op]], [mask[op]]))
         t_s = time.perf_counter()
-        client.send(parts, slot=i)
+        if play or snap:
+            client.send(parts, slot=i)
+            asked_out.append(i)         # (the server answers in the order asked)
+        else:
+            asked_free.append(i)        # nothing to ask (only the bot moves, or nobody): it can step now
         t_ask[0] += time.perf_counter() - t_s
         s["asked"] = (mask, acting, play, snap)
 
-    # Pipelined: a request is out for every battle at all times. Taking battle i's answer (the
-    # oldest one out), stepping battle i and asking again for it means the answer for the next
-    # battle is being worked out while this one runs in the battle program.
+    # Pipelined: every battle has its next step asked for at all times - a request out at the move
+    # server (asked_out, answered in that order), or nothing to ask (asked_free). Each turn steps
+    # one battle and asks again for it: the one whose answer has come already, else one with
+    # nothing to ask, else it waits for the oldest request out. So while one battle waits for its
+    # moves the others go on (until 2026-12-02 the battles were stepped strictly in turn: a step
+    # that asked nothing still waited behind the other battle's answer, ~13 ms, and half of all
+    # steps ask nothing).
+    asked_out: list = []
+    asked_free: list = []
     for i in range(len(slots)):
         ask(i)
     timing = os.environ.get("CRTIMING")         # (debug) where a worker's time goes
     t_wait = t_step = 0.0
     for _ in range(max(1, n_steps // len(slots))):
-        for i, s in enumerate(slots):
-            t_a = time.perf_counter()
-            (pa, pl, pv), *rest = client.recv()
-            t_b = time.perf_counter()
-            t_wait += t_b - t_a
+        for _ in slots:
+            if asked_free and not (asked_out and client.conn.poll()):
+                i, (pa, pl, pv), rest = asked_free.pop(0), ((), (), ()), []
+            else:
+                i = asked_out.pop(0)
+                t_a = time.perf_counter()
+                (pa, pl, pv), *rest = client.recv()
+                t_wait += time.perf_counter() - t_a
+            s = slots[i]
             mask, acting, play, snap = s.pop("asked")
             me, op = s["side"], 1 - s["side"]
             moves = [WAIT, WAIT]
@@ -490,7 +542,9 @@ def _rollout(args):
             if snap:
                 moves[op] = rest[0][0][0]
             if s["opp_kind"] in ("heuristic", "random") and acting[op]:
+                t_o = time.perf_counter()
                 moves[op] = s["opp"](s["obs"][op], mask[op], s["info"][op])
+                t_x["bot"] += time.perf_counter() - t_o
             t_c = time.perf_counter()
             nobs, r, done, ninfo = s["env"].step(tuple(moves))
             s["big"] = s.get("big", 0.0) + s["env"].last_big[me]       # (logged)
@@ -551,17 +605,26 @@ def _rollout(args):
                 s.pop("carry", None)
                 if "writer" in s:
                     s["writer"].end_battle(s["env"])
+                t_n, in0 = time.perf_counter(), spent()
                 _new_episode(s, league, mix)
+                t_x["new"] += time.perf_counter() - t_n
+                for j, x in enumerate(spent()):          # (its battle-program and observation time: counted as "new")
+                    t_x["new_in"][j] += x - in0[j]
             else:
                 s["obs"], s["info"] = nobs, ninfo
             ask(i)
-    for s in slots:                     # the requests still out: not played this batch
+    t_a = time.perf_counter()
+    for _ in asked_out:                 # the requests still out: not played this batch
         client.recv()
+    for s in slots:
         s.pop("asked", None)
+    t_wait += time.perf_counter() - t_a
     if timing:
         print(f"worker {_W['wid']}: waiting for moves {t_wait:.1f} s, battles {t_step:.1f} s, sending "
               f"{t_ask[0]:.1f} s, all {time.perf_counter() - t_all:.1f} s", file=sys.stderr, flush=True)
+    t_a = time.perf_counter()
     _, _, last_v = _policy("play", [s["obs"][s["side"]] for s in slots], [s["env"].action_masks()[s["side"]] for s in slots])
+    t_wait += time.perf_counter() - t_a
     segs = []
     for s, lv in zip(slots, last_v):
         tr = s.pop("traj")
@@ -574,7 +637,14 @@ def _rollout(args):
                      "mask": np.stack(tr["mask"]), "last_val": float(lv),
                      "t_ms": np.array(tr["t_ms"], np.int64), "t_end": int(s["info"][s["side"]]["t_ms"]),
                      "deck": tr["deck"]})
-    return segs, finished, crashed
+    # where this worker's time went (WORKER_PARTS; seconds): the steps' battle-program, reading and
+    # observation time, less what starting new battles took of them
+    eng, par, ob = (x - b - n for x, b, n in zip(spent(), base, t_x["new_in"]))
+    times = {"moves": t_wait, "engine": eng, "parse": par, "obs": ob, "rules": max(0.0, t_step - eng - par - ob),
+             "mask": t_x["mask"], "bot": t_x["bot"], "send": t_ask[0], "new": t_x["new"]}
+    times["other"] = max(0.0, time.perf_counter() - t_all - sum(times.values()))
+    times["ship"], times["idle"] = _W.pop("ship", 0.0), _W.pop("idle", 0.0)      # (since its last batch)
+    return segs, finished, crashed, times
 
 
 def _worker_main(conn, wid, initargs, infer_conn):
@@ -582,12 +652,19 @@ def _worker_main(conn, wid, initargs, infer_conn):
     moves over infer_conn)."""
     try:
         _worker_init(wid, *initargs, infer_conn=infer_conn)
+        t_sent = None
         while True:
             task = conn.recv()
             if task is None:
                 break
+            if t_sent is not None:                      # (logged: the wait for this batch to be asked for)
+                _W["idle"] = time.perf_counter() - t_sent
             try:
-                conn.send(("ok", _rollout(task)))
+                out = _rollout(task)
+                t_s = time.perf_counter()
+                conn.send(("ok", out))
+                t_sent = time.perf_counter()
+                _W["ship"] = t_sent - t_s               # (logged: sending the batch to the trainer)
             except Exception as e:                      # noqa: BLE001 (reported, the worker is replaced)
                 conn.send(("err", f"{type(e).__name__}: {e}"))
                 break
@@ -914,6 +991,15 @@ def ppo_update(net, opt, segs, a, n_actions):
     """PPO epochs on the device the net is on (the whole batch is copied there once)."""
     from rl.model import masked_dist
     dev = next(net.parameters()).device
+    t_lap = [time.perf_counter()]
+
+    def lap() -> float:
+        """Seconds since the last lap (the GPU's queued work finished first, so it counts where it was asked)."""
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
+        now = time.perf_counter()
+        t_lap[0], d = now, now - t_lap[0]
+        return d
     # channels-last conv layout: about a quarter faster per minibatch on this CPU, same maths
     net.to(memory_format=torch.channels_last)
     obs = {k: torch.as_tensor(np.concatenate([s["obs"][k] for s in segs]), device=dev) for k in OBS_KEYS}
@@ -941,6 +1027,7 @@ def ppo_update(net, opt, segs, a, n_actions):
     sums_card = torch.zeros(2, (K + 1) * n_ids, device=dev)
     stats = []
     too_far = False
+    t_prep = lap()                              # (the batch put together and copied to the device)
     for epoch in range(a.epochs):
         if too_far:
             break
@@ -999,8 +1086,11 @@ def ppo_update(net, opt, segs, a, n_actions):
             if epoch > 0 and a.target_kl and stats[-1][3] > a.target_kl:
                 too_far = True              # the policy has moved far enough from the one that played
                 break
+    t_learn = lap()                             # (the learning passes themselves)
     a._attn_effect = unit_attn_effect(net, obs, mask)
     a._input_use = input_use(net, obs, mask)
+    # (logged: the update's parts; measure = the Layers numbers, which change nothing)
+    a._times = {"prep_s": round(t_prep, 2), "learn_s": round(t_learn, 2), "measure_s": round(lap(), 2)}
     # where it places some cards (PLACES): each averaged over the minibatches that had one
     pl = {}
     for st in stats:
@@ -2011,10 +2101,25 @@ def main(argv=None):
             # the network as a saved snapshot had it (once: trainer.pt keeps which), with fresh
             # optimizer history; the update count, stage and logs carry on
             snap = torch.load(a.roll_back, map_location="cpu", weights_only=False)
-            net.load_state_dict(snap["net"] if isinstance(snap, dict) and "net" in snap else snap)
+            # through a fresh network: a layer the snapshot is from before then starts switched off,
+            # as when it was first added. Loaded straight into `net` it kept what it had learned
+            # since (trainer.pt's, loaded above), beside a network it never trained with (run3
+            # 2026-12-02: the play history, added at 12390, on the roll back to snap_012250)
+            fresh = _make_net(vocab)
+            fresh.load_state_dict(snap["net"] if isinstance(snap, dict) and "net" in snap else snap)
+            net.load_state_dict(fresh.state_dict())
+            net.added_layers = list(fresh.added_layers)
             opt.state.clear()
-            for n in getattr(net, "added_layers", []):
+            # an added layer the snapshot has: its faster-learning stretch carries on from where it
+            # was at the snapshot (the update count is not rolled back, so it would lose the rolled
+            # back updates of it otherwise: card_tile had 444 of its 1000 left at 12250)
+            snap_at = re.search(r"snap_(\d+)", Path(a.roll_back).name)
+            for n in list(layer_born):
+                if snap_at and n not in net.added_layers:
+                    layer_born[n] += max(0, start - int(snap_at.group(1)))
+            for n in net.added_layers:
                 layer_born[n] = start                   # (the snapshot is from before it: in afresh)
+            set_lrs(start)
             rolled_back = a.roll_back
             roll_note[0] = a.roll_back
         cur = {"stage": min(st.get("stage", 0), len(stages) - 1), "since": st.get("stage_since", 0)}
@@ -2521,14 +2626,18 @@ def main(argv=None):
     try:
         pending = collect(start) if a.overlap else None
         t_prev = time.time()
+        srv_prev: dict = {}                     # the move server's counters at the last update (rl/infer.py timing)
+        srv_served = 0                          # and the moves it had answered then
         for it in range(start, start + a.iterations):
             t0 = time.time()
             res = batch(pending, it)
-            segs = [sg for worker_segs, _, _ in res for sg in worker_segs]
-            eps = [e for _, worker_eps, _ in res for e in worker_eps]
-            crashed = sum(c for _, _, c in res)
+            segs = [sg for r in res for sg in r[0]]
+            eps = [e for r in res for e in r[1]]
+            crashed = sum(r[2] for r in res)
+            worker_time = time_shares([r[3] if len(r) > 3 else None for r in res])
             battles_done[0] += len(eps)
             t1 = time.time()
+            srv_mid = (server.served, dict(getattr(server, "timing", None) or {}))     # (logged below)
             pending = None
             if a.overlap and it + 1 < start + a.iterations:
                 pending = collect(it + 1)       # the next batch plays with the weights from before this update
@@ -2588,6 +2697,33 @@ def main(argv=None):
                       if a.bot_mirror_weight and targets_now() and not frozen_now() else {})}
             if deck_learn:
                 row["deck_learn"] = deck_learn      # the learning numbers above, by deck (ppo_update)
+            # where the time goes (measured only): the update's parts, what came between the last
+            # update and this batch's wait (saving, logging, starting an exam), the workers' time by
+            # part, and the move server: the share of the time it was busy, its GPU time per round
+            # and the requests it answered per round
+            row.update(getattr(a, "_times", None) or {})
+            row["after_s"] = round(t0 - t_prev, 2)
+            if worker_time:
+                row["worker_time"] = worker_time
+            srv_now = dict(getattr(server, "timing", None) or {})
+            if srv_now.get("rounds", 0) > srv_prev.get("rounds", 0) and t2 > t_prev:
+                srv_d = {k: srv_now[k] - srv_prev.get(k, 0) for k in srv_now}
+                row["srv_busy"] = round((srv_d["read"] + srv_d["answer"] + srv_d["send"]) / (t2 - t_prev), 4)
+                row["srv_round_ms"] = round(1000 * srv_d["answer"] / srv_d["rounds"], 2)
+                row["srv_reqs"] = round(srv_d["requests"] / srv_d["rounds"], 2)
+                # (every counter of the server over this update: seconds and counts, see rl/infer.py timing)
+                row["srv_parts"] = {k: round(v, 3) for k, v in srv_d.items()}
+                # the same split in two: between learning steps (from the last update's end to this
+                # batch being in) and while this learning step ran - moves answered a second, and
+                # the GPU time of a round
+                for srv_ph, (srv_n0, srv_c0), (srv_n1, srv_c1), srv_secs in (
+                        ("wait", (srv_served, srv_prev), srv_mid, t1 - t_prev),
+                        ("learn", srv_mid, (server.served, srv_now), t2 - t1)):
+                    srv_rounds = srv_c1.get("rounds", 0) - srv_c0.get("rounds", 0)
+                    if srv_secs > 0.5 and srv_rounds > 0 and srv_prev:
+                        row[f"srv_moves_{srv_ph}"] = round((srv_n1 - srv_n0) / srv_secs)
+                        row[f"srv_ms_{srv_ph}"] = round(1000 * (srv_c1["answer"] - srv_c0.get("answer", 0)) / srv_rounds, 2)
+            srv_prev, srv_served = srv_now, server.served
             t_prev = t2
             if not all(math.isfinite(x) for x in (pg, vl, ent)):
                 raise SystemExit(f"stopped at iteration {it}: the update produced a non-number (loss {pg}, {vl}); "

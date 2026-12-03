@@ -35,6 +35,7 @@ import json
 import os
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -106,6 +107,12 @@ class Player:
     # whole elixir the game lets this player spend now (the play command's check: the bar, less
     # plays on their way and what recent plays hold back); None from a backend that doesn't say
     spend: int | None = None
+
+
+# seconds this process has spent on its battle programs (measured only; the trainer logs where a
+# worker's time goes): "engine" waiting for a program's first line of output after a command (the
+# battle running), "parse" reading the rest and turning it into the battle's state here
+TIMES = {"engine": 0.0, "parse": 0.0}
 
 
 class EngineBattle:
@@ -191,12 +198,25 @@ class EngineBattle:
             self.over = self.crashed = True
 
     def _read(self):
+        t0 = time.perf_counter()
+        self._first = None                      # when the answer's first line came (TIMES)
+        try:
+            self._read_state()
+        finally:
+            t2 = time.perf_counter()
+            t1 = self._first if self._first is not None else t2
+            TIMES["engine"] += t1 - t0
+            TIMES["parse"] += t2 - t1
+
+    def _read_state(self):
         self.unread = [[], []]                  # the run being read took the plays sent before it
         units, flags, validate, effects, status = [], {}, None, [], {}
         before, t_before = {u.id: (u.x, u.y) for u in self.units}, self.tick
         fx_before = {e[0]: (e[4], e[5]) for e in self.effects}
         hands = [(list(pl.hand), list(pl.cost)) for pl in self.players]
         for raw in self.proc.stdout:
+            if self._first is None:
+                self._first = time.perf_counter()
             p = raw.split()
             if not p:
                 continue
