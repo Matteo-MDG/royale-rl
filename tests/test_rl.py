@@ -174,7 +174,7 @@ class InputUse(unittest.TestCase):
         self.assertEqual(set(got), {"use_board", "use_units", "use_cards", "use_opp_cards", "use_cycle", "use_numbers",
                                     "use_tilepos", "use_unit_tiles", "use_card_tile", "use_kind_pickers",
                                     "use_history", "use_effects", "use_timers", "use_card_stats", "use_unit_stats",
-                                    "use_shots", "use_evo", "use_tower_troops", "use_own_deck",
+                                    "use_shots", "use_evo", "use_tower_troops", "use_own_deck", "use_card_levels",
                                     *train_selfplay.INPUT_NUMBERS})
         self.assertEqual(got["use_unit_tiles"], 0.0)                         # (starts as no change)
         self.assertEqual(got["use_card_stats"], 0.0)                         # (the cards' and units' numbers too)
@@ -499,7 +499,8 @@ class Encoding(unittest.TestCase):
         # then the cards' numbers, the units' numbers, the shots in flight, the evolution cycles,
         # the tower troops
         newest = [*net2.card_stat.parameters(), *net2.unit_stat.parameters(), *net2.shots.parameters(),
-                  *net2.card_live.parameters(), *net2.tower_kind.parameters(), *net2.own_deck.parameters()]
+                  *net2.card_live.parameters(), *net2.tower_kind.parameters(), *net2.own_deck.parameters(),
+                  *net2.card_level.parameters()]
         n_num = len(newest)
         self.assertEqual([id(p) for p in list(net2.parameters())[-n_num:]], [id(p) for p in newest])
         before = list(net2.parameters())[:-n_num]
@@ -1024,12 +1025,12 @@ class Encoding(unittest.TestCase):
                 q.weight.normal_(0, 0.5)
             net.unit_state.net[-1].weight.normal_(0, 0.05)               # (the timers layer already in use)
         old = {k: v.clone() for k, v in net.state_dict().items()
-               if not k.startswith(("shots.", "card_live.", "tower_kind.", "own_deck."))}
-        n_new = 6                                                        # idle_prog, idle_left, charge, level x3
+               if not k.startswith(("shots.", "card_live.", "tower_kind.", "own_deck.", "card_level."))}
+        n_new = 8                                                        # idle_prog, idle_left, charge, level x5
         old["unit_state.net.0.weight"] = old["unit_state.net.0.weight"][:, :-n_new]
         net2 = ClashNet(len(vocab.units), len(vocab.cards))
         net2.load_state_dict(old)
-        self.assertEqual(net2.added_layers, ["shots", "card_live", "tower_kind", "own_deck"])
+        self.assertEqual(net2.added_layers, ["shots", "card_live", "tower_kind", "own_deck", "card_level"])
         self.assertFalse(bool(net2.unit_state.net[0].weight[:, -n_new:].any()))
         # (the same moment without the new parts: no shots, no cycles, the three new timer columns 0)
         plain = {**seen, "shots": np.zeros_like(seen["shots"]), "shot_ids": np.zeros_like(seen["shot_ids"]),
@@ -1057,6 +1058,15 @@ class Encoding(unittest.TestCase):
             lf, _ = net2(ts, mask)
             self.assertFalse(torch.allclose(la, lf, atol=1e-4))
         self.assertFalse(bool(torch.isnan(ld).any() or torch.isnan(le).any() or torch.isnan(lf).any()))
+
+    def test_waiting_layers(self):
+        """The layers whose boost waits for their input are added layers, each with its own part."""
+        import train_selfplay
+        from rl.env import OBS_KEYS
+        from rl.model import ADDED_LAYERS
+        for n, k in train_selfplay.WAITING_LAYERS.items():
+            self.assertIn(n, ADDED_LAYERS)
+            self.assertIn(k, OBS_KEYS)
 
     def test_tower_troops(self):
         """Each side's tower troop is an input of its own (0 for the Tower Princess); a network
@@ -1093,10 +1103,10 @@ class Encoding(unittest.TestCase):
         with torch.no_grad():
             for q in net.queries:
                 q.weight.normal_(0, 0.5)
-        old = {k: v.clone() for k, v in net.state_dict().items() if not k.startswith(("tower_kind.", "own_deck."))}
+        old = {k: v.clone() for k, v in net.state_dict().items() if not k.startswith(("tower_kind.", "own_deck.", "card_level."))}
         net2 = ClashNet(len(vocab.units), len(vocab.cards))
         net2.load_state_dict(old)
-        self.assertEqual(net2.added_layers, ["tower_kind", "own_deck"])
+        self.assertEqual(net2.added_layers, ["tower_kind", "own_deck", "card_level"])
         # (the same moment with Tower Princesses on both sides)
         tp, ts = to_torch({**seen, "tower_kind": np.zeros_like(seen["tower_kind"])}), to_torch(seen)
         bare = {k: v for k, v in ts.items() if k != "tower_kind"}
@@ -1131,21 +1141,47 @@ class Encoding(unittest.TestCase):
         self.assertEqual(enc.observe(b, 0)["deck"].tolist(), want)        # (no order information)
         us = {n: i for i, n in enumerate(UNIT_STATE)}
         self.assertFalse(seen["unit_state"][:, us["level"]].any())        # (a backend that doesn't say: 0)
-        b.base_level = [10, 10]
+        from rl.env import CARD_SLOTS, CLV_F
+        self.assertFalse(seen["card_level"].any())                       # (a backend that doesn't say)
+        # tournament standard: every card at level 11 (each card's own index: 10 for a common, 8 a rare...)
+        b.deck_lvls = [[enc.card_index(c, 11) for c in b.decks[t]] for t in (0, 1)]
+        self.assertEqual({enc.unified_level(c, i) for c, i in zip(b.decks[0], b.deck_lvls[0])}, {10})
         for u in b.units:
             u.level = 10
         knight, minion = b.units[-2], b.units[-1]
-        knight.level, minion.level = 11, 9                               # Mirrored; de-levelled
+        knight.level, minion.level = 11, 9                               # Mirrored / fed pancakes; de-levelled
+        b.level_first = {knight.id: 10, minion.id: 10}
         o = enc.observe(b, 0)
+        self.assertEqual(o["card_level"].shape, (CARD_SLOTS, CLV_F))
+        self.assertFalse(o["card_level"].any())                          # (one level for all: nothing)
         rows = {int(i): k for k, i in enumerate(o["unit_ids"])}
         k, m = o["unit_state"][rows[vocab.unit("Knight")]], o["unit_state"][rows[vocab.unit("Minion")]]
         self.assertAlmostEqual(float(k[us["level"]]), 12 / 16, places=6)
         self.assertAlmostEqual(float(k[us["level_up"]]), 1 / 3, places=6)
         self.assertEqual(float(k[us["level_down"]]), 0.0)
+        self.assertAlmostEqual(float(k[us["level_gain"]]), 1 / 3, places=6)
         self.assertAlmostEqual(float(m[us["level_down"]]), 1 / 3, places=6)
+        self.assertAlmostEqual(float(m[us["level_loss"]]), 1 / 3, places=6)
         t = o["unit_state"][rows[vocab.unit("PrincessTower")]]
         self.assertAlmostEqual(float(t[us["level"]]), 11 / 16, places=6)
-        self.assertEqual(float(t[us["level_up"]] + t[us["level_down"]]), 0.0)
+        self.assertEqual(float(t[us["level_up"]] + t[us["level_down"]] + t[us["level_gain"]]), 0.0)
+        # mixed levels (a ladder game): its Hog Rider at 14, the rest at 11; the opponent's Fireball
+        # seen at 9 - the average is over the cards it knows
+        hog = b.decks[0].index("HogRider")
+        b.deck_lvls[0][hog] = enc.card_index("HogRider", 14)
+        b.played = [[], [(50, "Fireball", 4)]]
+        b.played_lvls = [[], [enc.card_index("Fireball", 9)]]
+        mean = (7 * 10 + 13 + 8) / 9
+        mixed = enc.observe(b, 0)
+        name = {i: c for c, i in vocab.card_id.items()}
+        hand_names = [name.get(int(i)) for i in mixed["hand"]]
+        f = hand_names.index("Fireball")                                 # (a hand card, own: level 11)
+        self.assertAlmostEqual(float(mixed["card_level"][f, 1]), (mean - 10) / 3, places=5)
+        opp_names = [name.get(int(i)) for i in mixed["opp"]]
+        if "Fireball" in opp_names:                                      # the opponent's, as seen
+            self.assertAlmostEqual(float(mixed["card_level"][8 + opp_names.index("Fireball"), 1]), (mean - 8) / 3, places=5)
+        self.assertAlmostEqual(float(mixed["unit_state"][rows[vocab.unit("Knight")], us["level_up"]]), (11 - mean) / 3, places=5)
+        o = mixed
         mask = torch.as_tensor(enc.action_mask(b, 0))[None]
         torch.manual_seed(13)
         net = ClashNet(len(vocab.units), len(vocab.cards))
@@ -1153,24 +1189,31 @@ class Encoding(unittest.TestCase):
             for q in net.queries:
                 q.weight.normal_(0, 0.5)
             net.unit_state.net[-1].weight.normal_(0, 0.05)
-        old = {k_: v.clone() for k_, v in net.state_dict().items() if not k_.startswith("own_deck.")}
-        old["unit_state.net.0.weight"] = old["unit_state.net.0.weight"][:, :-3]
+        old = {k_: v.clone() for k_, v in net.state_dict().items() if not k_.startswith(("own_deck.", "card_level."))}
+        old["unit_state.net.0.weight"] = old["unit_state.net.0.weight"][:, :-5]
         net2 = ClashNet(len(vocab.units), len(vocab.cards))
         net2.load_state_dict(old)
-        self.assertEqual(net2.added_layers, ["own_deck"])
-        plain = {**o, "deck": np.zeros_like(o["deck"]), "unit_state": o["unit_state"].copy()}
-        plain["unit_state"][:, -3:] = 0.0
+        self.assertEqual(net2.added_layers, ["own_deck", "card_level"])
+        plain = {**o, "deck": np.zeros_like(o["deck"]), "card_level": np.zeros_like(o["card_level"]),
+                 "unit_state": o["unit_state"].copy()}
+        plain["unit_state"][:, -5:] = 0.0
         tp, ts = to_torch(plain), to_torch(o)
         with torch.no_grad():
             la, va = net2(tp, mask)
             lb, vb = net2(ts, mask)
             self.assertTrue(torch.equal(la, lb) and torch.equal(va, vb))
-            self.assertTrue(torch.equal(la, net2({k_: v for k_, v in ts.items() if k_ != "deck"}, mask)[0]))
+            self.assertTrue(torch.equal(la, net2({k_: v for k_, v in ts.items() if k_ not in ("deck", "card_level")}, mask)[0]))
             net2.own_deck.out.weight.normal_(0, 0.05)
             lc, _ = net2(ts, mask)
             self.assertFalse(torch.allclose(la, lc, atol=1e-4))
             net2.own_deck.out.weight.zero_()
-            net2.unit_state.net[0].weight[:, -3:].normal_(0, 0.5)
+            net2.card_level.inp.weight.fill_(1.0)                        # (small inputs: a clear effect)
+            net2.card_level.out.weight.normal_(0, 2.0)
+            le, _ = net2(ts, mask)
+            self.assertFalse(torch.allclose(la, le, atol=1e-4))
+            self.assertTrue(torch.equal(net2(tp, mask)[0], la))          # one level for all: exactly nothing
+            net2.card_level.out.weight.zero_()
+            net2.unit_state.net[0].weight[:, -5:].normal_(0, 0.5)
             ld, _ = net2(ts, mask)
             self.assertFalse(torch.allclose(la, ld, atol=1e-4))
         self.assertFalse(bool(torch.isnan(lc).any() or torch.isnan(ld).any()))
@@ -2964,8 +3007,48 @@ class WithBackend(unittest.TestCase):
             self.assertTrue(up)
             o = enc.observe(b, 0)
             self.assertAlmostEqual(float(o["unit_state"][:, us["level_up"]].max()), 1 / 3, places=6)
+            self.assertFalse(o["unit_state"][:, us["level_gain"]].any())    # (it came out at 11)
+            self.assertFalse(o["card_level"].any())
         finally:
             b.close()
+        # levels per card: the deck line, the hand, a play the opponent sees, and the units
+        deck0 = ["Knight", "Musketeer", "Pekka", "MegaKnight", "Skeletons", "Archer", "Cannon", "Fireball"]
+        lv0 = [13, 11, 11, 12, 9, 11, 11, 11]
+        b = EngineBattle(deck0, ["Knight"] * 8, seed=3, zones=enc.corner_cards(),
+                         levels=([enc.card_index(c, l) for c, l in zip(deck0, lv0)], None))
+        try:
+            b._send(["elixir 1"])
+            self.assertEqual([enc.unified_level(c, i) + 1 for c, i in zip(deck0, b.deck_lvls[0])], lv0)
+            self.assertEqual({enc.unified_level("Knight", i) for i in b.deck_lvls[1]}, {10})
+            pl = b.players[0]
+            self.assertEqual([enc.unified_level(c, i) + 1 for c, i in zip(pl.hand, pl.levels)],
+                             [lv0[deck0.index(c)] for c in pl.hand])
+            b.advance(b.FIRST_PLAY_TICK + 5)
+            card = next(c for c in pl.hand if c in ("Knight", "Skeletons", "Archer", "Musketeer"))
+            b.play(0, pl.hand.index(card), 9000, 10000)
+            b.advance(140)
+            unit = {"Knight": "Knight", "Skeletons": "Skeleton", "Archer": "Archer", "Musketeer": "Musketeer"}[card]
+            self.assertEqual({u.level + 1 for u in b.units if u.name == unit}, {lv0[deck0.index(card)]})
+            self.assertEqual(enc.unified_level(card, b.played_lvls[0][-1]) + 1, lv0[deck0.index(card)])
+            seen = enc.observe(b, 1)                                     # the opponent knows it now
+            own, opp, mean = enc.known_levels(b, 1)
+            self.assertEqual(opp, {card: lv0[deck0.index(card)] - 1})
+            self.assertAlmostEqual(mean, (10 + lv0[deck0.index(card)] - 1) / 2, places=6)     # (each card once)
+            mine = enc.observe(b, 0)
+            self.assertTrue(mine["card_level"].any())                    # (its own deck's mixed levels)
+            self.assertEqual(seen["card_level"].shape, mine["card_level"].shape)
+        finally:
+            b.close()
+        # through the env: a deck's levels
+        from rl.decks import DeckEntry
+        from rl.env import TwoPlayerEnv
+        env = TwoPlayerEnv(CARDS)
+        try:
+            env.reset(seed=3, decks=(DeckEntry(deck0, "test", levels=lv0), HOG))
+            got = dict(zip(env.battle.decks[0], env.battle.deck_lvls[0]))
+            self.assertEqual({c: enc.unified_level(c, i) + 1 for c, i in got.items()}, dict(zip(deck0, lv0)))
+        finally:
+            env.close()
 
     def test_tower_troops_from_the_backend(self):
         """A deck's tower troop stands on its princess towers, with its own name, hitpoints and

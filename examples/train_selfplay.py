@@ -85,6 +85,7 @@ CHANGES = {
     "evo-cycle": "New input for later: each card's evolution cycle (all 0 until decks have evolutions)",
     "tower-troops": "New input for later: both sides' tower troops (all Tower Princess until decks have others)",
     "own-deck-levels": "New inputs: its whole deck from the start (not the order), each unit's level and level changes",
+    "card-levels": "Card levels in hand; unit levels vs the known cards' average, not the King Tower; waiting layers' boost starts with their input",
     "calm-tile-push": "Empty-board troops: a tile holding over half of them all gets pushed down (tile only)",
     "unit-ids-all": "Every unit, evo and hero name gets an id of its own (Poison, Goblin Barrel in flight, Balloon bomb blast moved)",
     "unit-ids": "Cannon, Mega Knight and Firecracker get unit ids of their own (were shared)",
@@ -918,6 +919,8 @@ def _input_use(net, obs, mask, n: int) -> dict:
             out["use_tower_troops"] = moved(run({**ob, "tower_kind": zero("tower_kind")}))
         if "deck" in ob:                                     # its whole deck (rl.model.OwnDeck)
             out["use_own_deck"] = moved(run({**ob, "deck": zero("deck")}))
+        if "card_level" in ob:                               # the cards' levels (rl.model.CardLevel)
+            out["use_card_levels"] = moved(run({**ob, "card_level": zero("card_level")}))
         out["use_numbers"] = moved(run({**ob, "scalars": zero("scalars")}))
         for name, idx in INPUT_NUMBERS.items():
             sc = ob["scalars"].clone()
@@ -978,6 +981,11 @@ def _input_use(net, obs, mask, n: int) -> dict:
             finally:
                 tp.pos.data.copy_(keep)
     return out
+
+
+# added layers for features not in play yet, and the observation part each needs: their 5x boost
+# (layer_boost) starts only once a batch has that input
+WAITING_LAYERS = {"card_live": "card_live", "tower_kind": "tower_kind", "card_level": "card_level"}
 
 
 def layer_boost(it: int, born: int | None, boost: float, length: int, taper: int) -> float:
@@ -2906,6 +2914,12 @@ def main(argv=None):
             if not segs:                        # (only if every worker's battles broke)
                 continue
             a.place_coef_now = place_coef(it)       # (the temporary placement floors' push now)
+            # a layer for a feature not in play yet (evolutions, tower troops, mixed levels: its input
+            # all 0 in every battle) can't learn: its boost waits, starting from the first update whose
+            # battles have the input
+            for n, k in WAITING_LAYERS.items():
+                if n in layer_born and layer_born[n] <= it and not any(bool(np.any(sg["obs"][k])) for sg in segs if k in sg["obs"]):
+                    layer_born[n] = it + 1
             set_lrs(it)                             # (the added layers' boosts, tapering: layer_boost)
             (pg, vl, ent, kl0, clip0, ent_choice, floor_on, cards_low, save_on, big_save_low, big_play_low, xb_share, places), n, deck_learn = \
                 ppo_update(net, opt, segs, a, n_actions)
@@ -2934,7 +2948,9 @@ def main(argv=None):
                    # the units on tiles' learning rate as a multiple of the rest's, and its schedule
                    **({"layer_lr_x": {n: round(boost_now(n, it), 3) for n in added if n in layer_born},
                        "layer_boost_until": {n: layer_born[n] + a.new_layer_boost_for for n in added if n in layer_born},
-                       "layer_boost_taper": a.new_layer_taper} if layer_born else {}),
+                       "layer_boost_taper": a.new_layer_taper,
+                       # (layers whose boost waits for their input: WAITING_LAYERS)
+                       "layer_waiting": [n for n in WAITING_LAYERS if layer_born.get(n) == it + 1]} if layer_born else {}),
                    "stage": stages[cur["stage"]][0],
                    # the settings the viewer draws: the entropy floor (None: no floor) and the
                    # exam score this stage needs to pass

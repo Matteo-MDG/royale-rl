@@ -225,6 +225,7 @@ class DeckEntry:
     trophies: int | None = None
     weight: float = 1.0
     tower: str = ""                  # its tower troop (a TOWER_TROOPS name); "" = the Tower Princess
+    levels: list[int] | None = None  # each card's in-game level (11 = tournament standard); None = all 11
 
 
 @dataclass

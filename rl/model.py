@@ -43,7 +43,7 @@ import torch.nn as nn
 import torch.nn.functional as Fn
 
 from .env import (CELLS, FX_F, FX_RESERVED, US_F, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, N_STATES, N_TAG_BITS, OBS_KEYS,  # noqa: F401
-                  OPP_KINDS, PLAY_BASE, PLAY_F, SAVE_BASE, SAVES, UNIT_F, WAIT, W, SHOT_F, CL_F)
+                  OPP_KINDS, PLAY_BASE, PLAY_F, SAVE_BASE, SAVES, UNIT_F, WAIT, W, SHOT_F, CL_F, CLV_F)
 
 N_OTHER = PLAY_BASE                       # the waits, the ability, the save-ups
 N_TYPES = N_OTHER + N_SLOTS
@@ -54,7 +54,7 @@ KINDS = ("troop", "building", "spell")    # one tile picker each (by the card da
 # before): a network saved before one loads with this network's own starting one, and training
 # boosts its learning rate for a while (train_selfplay layer_boost). In the order they came
 ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist", "unit_fx", "unit_state", "card_stat", "unit_stat",
-                "shots", "card_live", "tower_kind", "own_deck")
+                "shots", "card_live", "tower_kind", "own_deck", "card_level")
 STATS_FILE = Path(__file__).resolve().parent / "card_stats.json"      # (tools/make_card_stats.py)
 POS_F = 8                                 # learned features per tile: where on the board it is
 
@@ -284,6 +284,24 @@ class CardLive(nn.Module):
         return self.out(torch.relu(self.inp(live)))
 
 
+class CardLevel(nn.Module):
+    """Each read card's level above / below the average of the cards known in the battle (obs
+    "card_level"), turned into 16 numbers added to the card's code, like the evolution cycles. No
+    constant terms: with every card at one level (tournament standard) it is all 0 and gives exactly
+    nothing, neither changing play nor learning until games have mixed levels. The last layer
+    starts at zero (run3 stage 5)."""
+
+    def __init__(self, d: int = 16):
+        super().__init__()
+        self.inp = nn.Linear(CLV_F, 16, bias=False)
+        self.out = nn.Linear(16, d, bias=False)
+        nn.init.zeros_(self.out.weight)
+
+    def forward(self, lv: torch.Tensor) -> torch.Tensor:
+        """lv [B, N, CLV_F] -> [B, N, d], added to the cards' codes."""
+        return self.out(torch.relu(self.inp(lv)))
+
+
 class OwnDeck(nn.Module):
     """Its own deck's 8 cards (obs "deck", sorted: no order), each card's code (embedding plus the
     game's numbers) through a small layer, averaged and max-pooled, added to the summary the choice,
@@ -482,7 +500,8 @@ class ClashNet(nn.Module):
         self.shots = Shots(width)               # (after unit_stat)
         self.card_live = CardLive()             # (after shots)
         self.tower_kind = TowerKind(width)      # (after card_live)
-        self.own_deck = OwnDeck(width)          # (after tower_kind: the newest addition last)
+        self.own_deck = OwnDeck(width)          # (after tower_kind)
+        self.card_level = CardLevel()           # (after own_deck: the newest addition last)
         # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
         self.register_buffer("card_kind", card_kinds(n_cards))
 
@@ -544,6 +563,9 @@ class ClashNet(nn.Module):
         live = obs.get("card_live")             # (an observation built without the evolution cycles: as if none)
         if live is not None:
             h = h + self.card_live(live.to(h.dtype))
+        clv = obs.get("card_level")             # (an observation built without the card levels: all one level)
+        if clv is not None:
+            h = h + self.card_level(clv.to(h.dtype))
         x = self.trunk(torch.cat([g, u_mean, u_max, h.flatten(1), obs["scalars"]], -1))
         past = obs.get("plays")                 # (an observation built without the history: as if no plays)
         if past is not None:

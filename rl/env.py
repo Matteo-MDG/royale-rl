@@ -49,6 +49,8 @@ Observation (dict):
   tower_kind int64 (2,)         its own tower troop and the opponent's (the unit ids' table; 0 = the
                                 Tower Princess)
   deck     int64   (8,)         its own deck's 8 cards, sorted by card id (not in cycle order)
+  card_level float32 (16, 2)    each read card's level above / below the known cards' average (all 0
+                                at one level for all, tournament standard)
 
 Action (Discrete):
   i < len(WAITS)          wait WAITS[i] ticks, then decide again (sooner if something happens)
@@ -187,11 +189,15 @@ UNIT_STATE = ("rep_left", "rep_share", "timed_left", "timed_share", "quest", "qu
               # "charge": how far a charging unit (Prince, Dark Prince, Battle Ram, Ram Rider) has
               # run toward its charge (1 = charging)
               "idle_prog", "idle_left", "charge",
-              # (run3 ~14900) "level": its level (/16, the game's index + 1: 11 -> 0.69);
-              # "level_up" / "level_down": levels above / below its side's standard (its King
-              # Tower's), /3 - a Mirrored card, a troop fed the Royal Chef's pancakes, one the evo
-              # Electro Giant de-levelled. As a player reads it off the unit's level badge
-              "level", "level_up", "level_down")
+              # (run3 ~14900) "level": its level (/16: level 11 -> 0.69), as a player reads it off
+              # the unit's badge; "level_up" / "level_down": levels above / below the average level
+              # of the cards this player knows in the battle (its own eight and the opponent's seen:
+              # card_levels), /3 - a Mirrored card, a troop fed the Royal Chef's pancakes, one the evo
+              # Electro Giant de-levelled, or in a game with mixed levels one of a higher level card
+              # (from ~15000; ~14900 compared with its side's King Tower);
+              # "level_gain" / "level_loss" (~15000): levels gained / lost since it came on the board
+              # (the pancakes, the de-level), /3
+              "level", "level_up", "level_down", "level_gain", "level_loss")
 US_F = len(UNIT_STATE)
 # shots in flight that don't follow their target (obs "shots" / "shot_ids": a Mortar's shell, a
 # Bowler's rock, a Magic Archer's arrow, a Princess's arrows...): they land where they were aimed,
@@ -208,6 +214,15 @@ SHOT_F = 10
 # has evolutions. An opponent's card: only once it has been seen evolved
 CARD_SLOTS = 16
 CL_F = 4
+# each read card's level (obs "card_level": a row for each of the 16 cards the network reads, as
+# "card_live"): levels above / below the average of the cards this player knows the levels of
+# (its own eight from the start, the opponent's as each is played), /3. All 0 when every card is
+# at one level (tournament standard), so only games with mixed levels make it count
+CLV_F = 2
+# a card's own level index counts within its rarity (the battle program's card +0x18: common 10,
+# rare 8, epic 5, legendary 2, champion 0 are all level 11); units and towers are on one scale
+# (index 10 = level 11). The rarity's first level - 1, to go from one to the other
+RARITY_BASE = {"Common": 0, "Rare": 2, "Epic": 5, "Legendary": 8, "Champion": 10}
 # its own deck (obs "deck": the 8 cards it brought, sorted by card id so they say nothing of the
 # order they come in - it knows its deck going in, not its rotation)
 DECK_N = 8
@@ -221,7 +236,7 @@ N_STATES = 16                          # unit states (unit_bits[..., 1]): 0 idle
 # OPP_KINDS) is for training's win prediction only: the policy never reads it, a player wouldn't
 # know it. The env leaves it 0; the trainer fills it in for the learner's side
 OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars", "opp_kind", "plays", "play_ids",
-            "unit_fx", "unit_bits", "unit_state", "shots", "shot_ids", "card_live", "tower_kind", "deck")
+            "unit_fx", "unit_bits", "unit_state", "shots", "shot_ids", "card_live", "tower_kind", "deck", "card_level")
 OPP_KINDS = ("heuristic", "random", "self", "snapshot")
 
 
@@ -584,6 +599,7 @@ class Encoder:
         unit_state = np.zeros((MAX_UNITS, US_F), np.float32)
         king_y = 3000
         rows, shot_rows = [], []
+        own_lv, opp_lv, mean_lv = self.known_levels(b, team)
         # (with the death bombs on their fuse: no HP, their fuse is their deploy timer - from run3 ~14300)
         for u in b.units + getattr(b, "bombs", []):
             vy = self.view_y(team, u.y)
@@ -667,10 +683,12 @@ class Encoder:
                 lv = getattr(u, "level", -1)
                 if lv >= 0:
                     unit_state[i, _US["level"]] = min(1.0, (lv + 1) / 16.0)
-                    base = getattr(b, "base_level", (-1, -1))[u.team]
-                    if base >= 0:
-                        unit_state[i, _US["level_up"]] = min(1.0, max(0, lv - base) / 3.0)
-                        unit_state[i, _US["level_down"]] = min(1.0, max(0, base - lv) / 3.0)
+                    if mean_lv is not None:
+                        unit_state[i, _US["level_up"]] = min(1.0, max(0.0, lv - mean_lv) / 3.0)
+                        unit_state[i, _US["level_down"]] = min(1.0, max(0.0, mean_lv - lv) / 3.0)
+                    first = getattr(b, "level_first", {}).get(u.id, lv)
+                    unit_state[i, _US["level_gain"]] = min(1.0, max(0, lv - first) / 3.0)
+                    unit_state[i, _US["level_loss"]] = min(1.0, max(0, first - lv) / 3.0)
         sgn_ = 1.0 if team == 0 else -1.0
         shots = np.zeros((MAX_SHOTS, SHOT_F), np.float32)
         shot_ids = np.zeros(MAX_SHOTS, np.int64)
@@ -739,7 +757,50 @@ class Encoder:
                 "unit_state": unit_state, "shots": shots, "shot_ids": shot_ids,
                 "card_live": self.card_live(b, team, hand, cycle, opp),
                 "tower_kind": self.tower_kind(b, team),
-                "deck": self.own_deck(b, team)}
+                "deck": self.own_deck(b, team),
+                "card_level": self.card_levels(b, team, hand, cycle, opp, own_lv, opp_lv, mean_lv)}
+
+    def card_index(self, card: str, level: int) -> int:
+        """An in-game card level (11 = tournament standard) as the card's own level index."""
+        r = (self.cards.cards.get(card) or {}).get("Rarity")
+        return int(level) - 1 - RARITY_BASE.get(r, 0)
+
+    def unified_level(self, card: str, idx: int) -> int:
+        """A card's own level index (within its rarity) on the units' one scale (10 = level 11)."""
+        r = (self.cards.cards.get(card) or {}).get("Rarity")
+        return idx + RARITY_BASE.get(r, 0)
+
+    def known_levels(self, b, team: int):
+        """-> (its own cards' levels {card: level index on the units' scale}, the opponent's played
+        cards', the average over both); ({}, {}, None) from a backend that doesn't say."""
+        own, opp = {}, {}
+        for c, lv in zip(b.decks[team], getattr(b, "deck_lvls", ([], []))[team]):
+            if lv >= 0:
+                own[c] = self.unified_level(c, lv)
+        for (_, c, _), lv in zip(b.played[1 - team], getattr(b, "played_lvls", ([], []))[1 - team]):
+            if lv >= 0 and c != MIRROR:
+                opp[c] = self.unified_level(c, lv)
+        vals = list(own.values()) + list(opp.values())
+        return own, opp, (sum(vals) / len(vals) if vals else None)
+
+    def card_levels(self, b, team: int, hand, cycle, opp, own_lv, opp_lv, mean_lv) -> np.ndarray:
+        """obs "card_level": each read card's level above / below the known cards' average (CLV_F
+        a row, rows as "card_live")."""
+        out = np.zeros((CARD_SLOTS, CLV_F), np.float32)
+        if mean_lv is None:
+            return out
+        name = {i: c for c, i in self.vocab.card_id.items()}
+        pl = b.players[team]
+        rows = [(int(i), own_lv) for i in hand] + [(int(i), own_lv) for i in cycle] + [(int(i), opp_lv) for i in opp]
+        for k, (cid, known) in enumerate(rows[:CARD_SLOTS]):
+            card = name.get(cid)
+            lv = known.get(card)
+            if k < 4 and k < len(pl.levels) and pl.levels[k] >= 0 and card:      # (a hand card: its own)
+                lv = self.unified_level(card, pl.levels[k])
+            if lv is None:
+                continue
+            out[k] = [min(1.0, max(0.0, lv - mean_lv) / 3.0), min(1.0, max(0.0, mean_lv - lv) / 3.0)]
+        return out
 
     def own_deck(self, b, team: int) -> np.ndarray:
         """obs "deck": the 8 cards of its own deck as card ids, sorted (no order information)."""
@@ -883,6 +944,7 @@ def observation_space(enc: Encoder) -> spaces.Dict:
         "card_live": spaces.Box(0, 1, (CARD_SLOTS, CL_F), np.float32),
         "tower_kind": spaces.Box(0, N_UNIT_IDS, (2,), np.int64),
         "deck": spaces.Box(0, len(enc.vocab.cards), (DECK_N,), np.int64),
+        "card_level": spaces.Box(0, 1, (CARD_SLOTS, CLV_F), np.float32),
     })
 
 
@@ -1093,10 +1155,16 @@ class _Base:
         self.enemy_xbows = [{}, {}]            # per player: the opponent's X-Bow id -> [first tick seen, last]
         # the battle takes each deck in cycle order (the first 4 are the starting hand); the
         # shuffle is part of setting the match up, as in the game
-        order = [self.rng.sample(list(d.cards), len(d.cards)) for d in decks]
+        perm = [self.rng.sample(range(len(d.cards)), len(d.cards)) for d in decks]
+        order = [[d.cards[i] for i in p] for d, p in zip(decks, perm)]
+        # each card's level (DeckEntry.levels: in-game levels, 11 = tournament standard) as the
+        # battle program takes it: the card's own index within its rarity
+        lvls = tuple([self.enc.card_index(d.cards[i], d.levels[i]) for i in p] if getattr(d, "levels", None) else None
+                     for d, p in zip(decks, perm))
         self.battle = EngineBattle(order[0], order[1], seed=self.rng.randrange(1, 2 ** 31), level=self.level,
                                    max_ticks=self.max_ticks, reuse=old, zones=self.enc.corner_cards(),
-                                   towers=tuple(tower_row(getattr(d, "tower", "")) for d in decks))
+                                   towers=tuple(tower_row(getattr(d, "tower", "")) for d in decks),
+                                   levels=lvls if any(lvls) else None)
         if not self.battle.crashed and all(z is None for t in (0, 1) for z in self.battle.zones[t]):
             self.battle.close()
             raise RuntimeError("the battle backend reports no drop zones: rebuild it (tools/parity/host/build.sh)")

@@ -1057,6 +1057,8 @@ const METRICS = [
       "How much its choices change without each card's evolution cycle (evolved on its next play, plays to go). 0% while no deck has evolutions: it is there for when they are added."},
     {key: "use_own_deck", optional: true, label: "Its own deck", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without knowing its whole deck (all 8 cards, not their order) from the start of the battle. Starts at 0% and grows as it learns to use it."},
+    {key: "use_card_levels", optional: true, label: "Card levels", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without each card's level against the others in the battle. 0% while every card is at one level (tournament standard): it is there for games with mixed levels."},
     {key: "use_tower_troops", optional: true, label: "Tower troops", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without knowing each side's tower troop (Cannoneer, Dagger Duchess, Royal Chef). 0% while every deck plays the Tower Princess: it is there for when other tower troops are added."},
     {key: "use_opp_cards", optional: true, label: "Opponent's cards seen", avg: 20, fmt: v => pct(v), desc:
@@ -2203,10 +2205,12 @@ async function pollStats(cached) {
       const layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile", use_history: "play_hist",
                        use_effects: "unit_fx", use_timers: "unit_state",
                        use_unit_stats: "unit_stat", use_card_stats: "card_stat",
-                       use_shots: "shots", use_evo: "card_live", use_tower_troops: "tower_kind", use_own_deck: "own_deck"}[m.key];
+                       use_shots: "shots", use_evo: "card_live", use_tower_troops: "tower_kind", use_own_deck: "own_deck", use_card_levels: "card_level"}[m.key];
       const lx = layerOf && last && (last.layer_lr_x ? last.layer_lr_x[layerOf]
                                      : layerOf === "unit_tiles" ? last.tiles_lr_x : undefined);
-      if (lx !== undefined) {
+      if (lx !== undefined && last.layer_waiting && last.layer_waiting.includes(layerOf)) {
+        note += " Its input is 0 in every battle so far: its 5x learning starts once battles have it.";
+      } else if (lx !== undefined) {
         const x = lx, u = last.layer_boost_until ? last.layer_boost_until[layerOf] : last.tiles_boost_until,
               tp = last.layer_boost_taper !== undefined ? last.layer_boost_taper : last.tiles_boost_taper;
         note += x > 1.0005

@@ -6,6 +6,8 @@ The program is named by local configuration only (nothing about it lives in this
 
 Protocol (stdin, one command per line; stdout answers):
   seed N | elixir 0 | level N | deck0 A,B,... | deck1 A,B,...    battle setup ('+' for a space)
+  deck0 A@L,B,...                        a card at level index L (the card's own index, within its
+                                         rarity); without @: the "level" setting / its default
   tower0 ROW | tower1 ROW                a team's tower troop (King_CannonTowers, King_KnifeTowers,
                                          King_ChefTowers; King_PrincessTowers is the default)
   run T                                  advance until tick T, then print the state and "# ready T+1"
@@ -171,6 +173,9 @@ class Player:
     # whole elixir the game lets this player spend now (the play command's check: the bar, less
     # plays on their way and what recent plays hold back); None from a backend that doesn't say
     spend: int | None = None
+    # each hand card's level as the card's own index (it counts within its rarity: a common's 10
+    # is a rare's 8 - both level 11; rl.env.unified_level); [] from a backend that doesn't say
+    levels: list[int] = field(default_factory=list)
 
 
 # seconds this process has spent on its battle programs (measured only; the trainer logs where a
@@ -189,14 +194,17 @@ class EngineBattle:
     def __init__(self, deck0: list[str], deck1: list[str], seed: int = 1, level: int | None = None,
                  cmd: list[str] | None = None, max_ticks: int = 12000, reuse: "EngineBattle | None" = None,
                  zones: tuple[str, ...] | None = None, evo: bool = False,
-                 towers: tuple[str | None, str | None] | None = None):
+                 towers: tuple[str | None, str | None] | None = None,
+                 levels: tuple[list[int] | None, list[int] | None] | None = None):
         """reuse: a finished (or abandoned) battle whose backend process plays this one.
         zones: ask the backend where each hand card may be played (the game's own drop check),
         after every step: self.zones[team][slot]. The names are the cards dropped on a tile's
         corner (2x2 buildings) rather than its centre.
         towers: each team's tower troop, as the battle program's row name (rl.decks.TOWER_TROOPS);
         None = the Tower Princess. The princess towers then carry that troop's name (Cannoneer,
-        DaggerDuchess, ChefTower) and its numbers."""
+        DaggerDuchess, ChefTower) and its numbers.
+        levels: each team's card levels, in deck order, as each card's own level index (within its
+        rarity: rl.env.card_index); None = the battle program's default (level 11 for all)."""
         self.decks = (list(deck0), list(deck1))
         self.max_ticks = max_ticks
         broken = reuse is not None and reuse.crashed
@@ -227,6 +235,12 @@ class EngineBattle:
         self.effects: list[tuple] = []
         self.towers: list[Unit] = []
         self.base_level = [-1, -1]
+        # each deck card's level index as the battle built it (the D line; the card's own index,
+        # in deck order), each played card's (aligned with self.played) and each unit's level when
+        # it was first seen (a change after that: the Royal Chef's pancakes, the evo Electro Giant)
+        self.deck_lvls: list[list[int]] = [[], []]
+        self.played_lvls: list[list[int]] = [[], []]
+        self.level_first: dict[int, int] = {}
         self.tower_max: list[int] = []
         self.plays: list[tuple] = []          # (tick, team, card, slot or -1) as the backend reported
         self.refused: list[tuple] = []        # (tick, team, card, code): plays the backend refused at once
@@ -272,7 +286,9 @@ class EngineBattle:
             proc.tower_named = True
             lines += [f"tower{t} {self.tower_rows[t] or TOWER_ROW}" for t in (0, 1)]
         for t in (0, 1):
-            lines.append(f"deck{t} " + ",".join(c.replace(" ", "+") for c in self.decks[t]))
+            lv = (levels or (None, None))[t]
+            lines.append(f"deck{t} " + ",".join(c.replace(" ", "+") + (f"@{int(lv[i])}" if lv and lv[i] is not None and lv[i] >= 0 else "")
+                                                for i, c in enumerate(self.decks[t])))
         lines.append("run 0")
         self._send(lines)
         self._read()
@@ -302,7 +318,7 @@ class EngineBattle:
         units, flags, validate, effects, status, timers, variables, shots = [], {}, None, [], {}, {}, {}, {}
         before, t_before = {u.id: (u.x, u.y) for u in self.units}, self.tick
         fx_before = {e[0]: (e[4], e[5]) for e in self.effects}
-        hands = [(list(pl.hand), list(pl.cost)) for pl in self.players]
+        hands = [(list(pl.hand), list(pl.cost), list(pl.levels)) for pl in self.players]
         for raw in self.proc.stdout:
             if self._first is None:
                 self._first = time.perf_counter()
@@ -330,6 +346,9 @@ class EngineBattle:
                         self.holds[team] = [h for h in self.holds[team] if not (h[2] == slot and h[0] >= self.tick - 1)]
                     validate = None
                 continue
+            if p[0] == "D":                     # each deck card's level index, in deck order
+                self.deck_lvls[int(p[1])] = [int(v) for v in p[2:10]]
+                continue
             if p[0] == "P":
                 pl = self.players[int(p[1])]
                 pl.elixir = int(p[3]) / 10000
@@ -345,6 +364,9 @@ class EngineBattle:
                 if "evo" in p[e:]:                   # hand cards with their evolution on (see evo_cards)
                     v = p.index("evo", e)
                     self.evo_cards.update(c for c, on in zip(pl.hand, p[v + 1:v + 5]) if on == "1")
+                if "lv" in p[e:]:
+                    v = p.index("lv", e)
+                    pl.levels = [int(x) for x in p[v + 1:v + 5]]
             elif p[0] == "S":
                 # S id flags shield shield_max | buff:ms ...
                 k = p.index("|") if "|" in p else len(p)
@@ -394,13 +416,14 @@ class EngineBattle:
             # the output ended without "# ready" / "# over": the backend process died. The battle
             # stops here without a result (crashed), it must not count as won or lost.
             self.over = self.crashed = True
-        for t, (hand, cost) in enumerate(hands):
+        for t, (hand, cost, lvls) in enumerate(hands):
             new = self.players[t].hand
             for s, card in enumerate(hand[:4]):
                 if card not in ("-", "") and s < len(new) and new[s] != card:
                     sent_cost = next((q[2] for q in self.pending[t] if q[0] == s and q[1] == card), None)
                     self.played[t].append((self.tick, card, sent_cost if sent_cost is not None else
                                            (cost[s] if s < len(cost) else 0)))
+                    self.played_lvls[t].append(lvls[s] if s < len(lvls) else -1)
         if units:
             dt_fx = max(1, self.tick - t_before)
             # a spell that just left the king tower: its target is where that card was sent
@@ -424,6 +447,9 @@ class EngineBattle:
             self.effects = [e + (self.fx_target.get(e[0]),) for e in self.effects]
             self.shot_to = shots
             units.sort(key=lambda u: u.id)
+            for u in units:
+                if u.level >= 0:
+                    self.level_first.setdefault(u.id, u.level)
             if not self.towers:
                 self.towers = units[:TOWER_IDS]
                 # each side's standard level: its King Tower's (every card comes at it; a unit
