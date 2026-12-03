@@ -3,86 +3,100 @@
   "display_name": "Elite Barbarians",
   "elixir": 6,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "Archer": {
   "display_name": "Archers",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 2
  },
  "ArcherQueen": {
   "display_name": "Archer Queen",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Champion"
+  "rarity": "Champion",
+  "evo_cycles": 1
  },
  "Arrows": {
   "display_name": "Arrows",
   "elixir": 3,
   "kind": "spell",
   "rarity": "Common",
-  "transit": true
+  "transit": true,
+  "evo_cycles": 1
  },
  "Assassin": {
   "display_name": "Bandit",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  },
  "AxeMan": {
   "display_name": "Executioner",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "BabyDragon": {
   "display_name": "Baby Dragon",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 2
  },
  "Balloon": {
   "display_name": "Balloon",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "BarbLog": {
   "display_name": "Barbarian Barrel",
   "elixir": 2,
   "kind": "spell",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "BarbarianHut": {
   "display_name": "Barbarian Hut",
   "elixir": 6,
   "kind": "building",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "Barbarians": {
   "display_name": "Barbarians",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "Bats": {
   "display_name": "Bats",
   "elixir": 2,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 2
  },
  "BattleHealer": {
   "display_name": "Battle Healer",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "BattleRam": {
   "display_name": "Battle Ram",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 2
  },
  "Berserker": {
   "display_name": "Berserker",
@@ -94,19 +108,22 @@
   "display_name": "Dart Goblin",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 2
  },
  "BombTower": {
   "display_name": "Bomb Tower",
   "elixir": 4,
   "kind": "building",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "Bomber": {
   "display_name": "Bomber",
   "elixir": 2,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 2
  },
  "BossBandit": {
   "display_name": "Boss Bandit",
@@ -118,19 +135,22 @@
   "display_name": "Bowler",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "Cannon": {
   "display_name": "Cannon",
   "elixir": 3,
   "kind": "building",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 2
  },
  "Clone": {
   "display_name": "Clone",
   "elixir": 3,
   "kind": "spell",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "DarkMagic": {
   "display_name": "Void",
@@ -142,116 +162,135 @@
   "display_name": "Dark Prince",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "DarkWitch": {
   "display_name": "Night Witch",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  },
  "DartBarrell": {
   "display_name": "Flying Machine",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "Earthquake": {
   "display_name": "Earthquake",
   "elixir": 3,
   "kind": "spell",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "ElectroDragon": {
   "display_name": "Electro Dragon",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "ElectroGiant": {
   "display_name": "Electro Giant",
   "elixir": 7,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "ElectroSpirit": {
   "display_name": "Electro Spirit",
   "elixir": 1,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "ElectroWizard": {
   "display_name": "Electro Wizard",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  },
  "EliteArcher": {
   "display_name": "Magic Archer",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  },
  "Elixir Collector": {
   "display_name": "Elixir Collector",
   "elixir": 6,
   "kind": "building",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "ElixirGolem": {
   "display_name": "Elixir Golem",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "FireSpirits": {
   "display_name": "Fire Spirit",
   "elixir": 1,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "Fireball": {
   "display_name": "Fireball",
   "elixir": 4,
   "kind": "spell",
   "rarity": "Rare",
-  "transit": true
+  "transit": true,
+  "evo_cycles": 1
  },
  "Firecracker": {
   "display_name": "Firecracker",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 2
  },
  "FirespiritHut": {
   "display_name": "Furnace",
   "elixir": 4,
   "kind": "building",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 2
  },
  "Fisherman": {
   "display_name": "Fisherman",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  },
  "Freeze": {
   "display_name": "Freeze",
   "elixir": 4,
   "kind": "spell",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "Ghost": {
   "display_name": "Royal Ghost",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 2
  },
  "Giant": {
   "display_name": "Giant",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "GiantBuffer": {
   "display_name": "Rune Giant",
@@ -263,20 +302,23 @@
   "display_name": "Giant Skeleton",
   "elixir": 6,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "GoblinBarrel": {
   "display_name": "Goblin Barrel",
   "elixir": 3,
   "kind": "spell",
   "rarity": "Epic",
-  "transit": true
+  "transit": true,
+  "evo_cycles": 2
  },
  "GoblinCage": {
   "display_name": "Goblin Cage",
   "elixir": 4,
   "kind": "building",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 2
  },
  "GoblinCurse": {
   "display_name": "Goblin Curse",
@@ -297,25 +339,29 @@
   "rarity": "Epic",
   "placement": "anywhere",
   "anchor": "corner",
-  "transit": true
+  "transit": true,
+  "evo_cycles": 2
  },
  "GoblinGang": {
   "display_name": "Goblin Gang",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "GoblinGiant": {
   "display_name": "Goblin Giant",
   "elixir": 6,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "GoblinHut": {
   "display_name": "Goblin Hut",
   "elixir": 4,
   "kind": "building",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "GoblinMachine": {
   "display_name": "Goblin Machine",
@@ -327,7 +373,8 @@
   "display_name": "Goblins",
   "elixir": 2,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "Goblinstein": {
   "display_name": "Goblinstein",
@@ -339,85 +386,99 @@
   "display_name": "Golden Knight",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Champion"
+  "rarity": "Champion",
+  "evo_cycles": 1
  },
  "Golem": {
   "display_name": "Golem",
   "elixir": 8,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "Graveyard": {
   "display_name": "Graveyard",
   "elixir": 5,
   "kind": "spell",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  },
  "Heal": {
   "display_name": "Heal Spirit",
   "elixir": 1,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "HogRider": {
   "display_name": "Hog Rider",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "Hunter": {
   "display_name": "Hunter",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 2
  },
  "IceGolemite": {
   "display_name": "Ice Golem",
   "elixir": 2,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "IceSpirits": {
   "display_name": "Ice Spirit",
   "elixir": 1,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 2
  },
  "IceWizard": {
   "display_name": "Ice Wizard",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  },
  "InfernoDragon": {
   "display_name": "Inferno Dragon",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 2
  },
  "InfernoTower": {
   "display_name": "Inferno Tower",
   "elixir": 5,
   "kind": "building",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "Knight": {
   "display_name": "Knight",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 2
  },
  "LavaHound": {
   "display_name": "Lava Hound",
   "elixir": 7,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  },
  "Lightning": {
   "display_name": "Lightning",
   "elixir": 6,
   "kind": "spell",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "LittlePrince": {
   "display_name": "Little Prince",
@@ -429,19 +490,22 @@
   "display_name": "The Log",
   "elixir": 2,
   "kind": "spell",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  },
  "MegaKnight": {
   "display_name": "Mega Knight",
   "elixir": 7,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  },
  "MegaMinion": {
   "display_name": "Mega Minion",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "MergeMaiden": {
   "display_name": "Spirit Empress",
@@ -453,7 +517,8 @@
   "display_name": "Mighty Miner",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Champion"
+  "rarity": "Champion",
+  "evo_cycles": 1
  },
  "Miner": {
   "display_name": "Miner",
@@ -461,19 +526,22 @@
   "kind": "troop",
   "rarity": "Legendary",
   "placement": "anywhere",
-  "transit": true
+  "transit": true,
+  "evo_cycles": 1
  },
  "MiniPekka": {
   "display_name": "Mini P.E.K.K.A",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "MiniSparkys": {
   "display_name": "Zappies",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "MinionGiant": {
   "display_name": "Minion Giant",
@@ -485,104 +553,121 @@
   "display_name": "Minion Horde",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "Minions": {
   "display_name": "Minions",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "Mirror": {
   "display_name": "Mirror",
   "elixir": 1,
   "kind": "spell",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 2
  },
  "Monk": {
   "display_name": "Monk",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Champion"
+  "rarity": "Champion",
+  "evo_cycles": 1
  },
  "Mortar": {
   "display_name": "Mortar",
   "elixir": 4,
   "kind": "building",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 2
  },
  "MovingCannon": {
   "display_name": "Cannon Cart",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "Musketeer": {
   "display_name": "Musketeer",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 2
  },
  "Pekka": {
   "display_name": "P.E.K.K.A",
   "elixir": 7,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "Phoenix": {
   "display_name": "Phoenix",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  },
  "Poison": {
   "display_name": "Poison",
   "elixir": 4,
   "kind": "spell",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "Prince": {
   "display_name": "Prince",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "Princess": {
   "display_name": "Princess",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 2
  },
  "Rage": {
   "display_name": "Rage",
   "elixir": 2,
   "kind": "spell",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "RageBarbarian": {
   "display_name": "Lumberjack",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 2
  },
  "RamRider": {
   "display_name": "Ram Rider",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  },
  "Rascals": {
   "display_name": "Rascals",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "Rocket": {
   "display_name": "Rocket",
   "elixir": 6,
   "kind": "spell",
   "rarity": "Rare",
-  "transit": true
+  "transit": true,
+  "evo_cycles": 1
  },
  "Ronin": {
   "display_name": "Ronin",
@@ -594,74 +679,86 @@
   "display_name": "Royal Delivery",
   "elixir": 3,
   "kind": "spell",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "RoyalGiant": {
   "display_name": "Royal Giant",
   "elixir": 6,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "RoyalHogs": {
   "display_name": "Royal Hogs",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 2
  },
  "RoyalRecruits": {
   "display_name": "Royal Recruits",
   "elixir": 7,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "SkeletonArmy": {
   "display_name": "Skeleton Army",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 2
  },
  "SkeletonBalloon": {
   "display_name": "Skeleton Barrel",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 2
  },
  "SkeletonDragons": {
   "display_name": "Skeleton Dragons",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "SkeletonKing": {
   "display_name": "Skeleton King",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Champion"
+  "rarity": "Champion",
+  "evo_cycles": 1
  },
  "SkeletonWarriors": {
   "display_name": "Guards",
   "elixir": 3,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "Skeletons": {
   "display_name": "Skeletons",
   "elixir": 1,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 2
  },
  "Snowball": {
   "display_name": "Giant Snowball",
   "elixir": 2,
   "kind": "spell",
   "rarity": "Common",
-  "transit": true
+  "transit": true,
+  "evo_cycles": 2
  },
  "SpearGoblins": {
   "display_name": "Spear Goblins",
   "elixir": 2,
   "kind": "troop",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 1
  },
  "SuspiciousBush": {
   "display_name": "Suspicious Bush",
@@ -674,31 +771,36 @@
   "elixir": 4,
   "kind": "building",
   "rarity": "Common",
-  "anchor": "corner"
+  "anchor": "corner",
+  "evo_cycles": 2
  },
  "ThreeMusketeers": {
   "display_name": "Three Musketeers",
   "elixir": 9,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "Tombstone": {
   "display_name": "Tombstone",
   "elixir": 3,
   "kind": "building",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "Tornado": {
   "display_name": "Tornado",
   "elixir": 3,
   "kind": "spell",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "Valkyrie": {
   "display_name": "Valkyrie",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 2
  },
  "Vines": {
   "display_name": "Vines",
@@ -710,42 +812,49 @@
   "display_name": "Wall Breakers",
   "elixir": 2,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 2
  },
  "Witch": {
   "display_name": "Witch",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "WitchMother": {
   "display_name": "Mother Witch",
   "elixir": 4,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  },
  "Wizard": {
   "display_name": "Wizard",
   "elixir": 5,
   "kind": "troop",
-  "rarity": "Rare"
+  "rarity": "Rare",
+  "evo_cycles": 1
  },
  "Xbow": {
   "display_name": "X-Bow",
   "elixir": 6,
   "kind": "building",
-  "rarity": "Epic"
+  "rarity": "Epic",
+  "evo_cycles": 1
  },
  "Zap": {
   "display_name": "Zap",
   "elixir": 2,
   "kind": "spell",
-  "rarity": "Common"
+  "rarity": "Common",
+  "evo_cycles": 2
  },
  "ZapMachine": {
   "display_name": "Sparky",
   "elixir": 6,
   "kind": "troop",
-  "rarity": "Legendary"
+  "rarity": "Legendary",
+  "evo_cycles": 1
  }
 }

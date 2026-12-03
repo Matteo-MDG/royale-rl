@@ -123,6 +123,9 @@ class UnitIds(unittest.TestCase):
         for k in range(300):                    # made-up names: their hash id, or "unknown" when it is taken
             i = vocab.unit(f"NotACard{k}")
             self.assertTrue(i not in taken or i == UNIT_IDS["unknown"])
+        from rl.env import UNIT_UNLISTED                # (and each is said, so it gets listed)
+        self.assertIn("NotACard7", UNIT_UNLISTED)
+        self.assertNotIn("Cannon", UNIT_UNLISTED)
 
 
 class RolePlays(unittest.TestCase):
@@ -170,8 +173,12 @@ class InputUse(unittest.TestCase):
         got = train_selfplay.input_use(net, obs, mask)
         self.assertEqual(set(got), {"use_board", "use_units", "use_cards", "use_opp_cards", "use_cycle", "use_numbers",
                                     "use_tilepos", "use_unit_tiles", "use_card_tile", "use_kind_pickers",
-                                    "use_history", "use_effects", "use_timers", *train_selfplay.INPUT_NUMBERS})
+                                    "use_history", "use_effects", "use_timers", "use_card_stats", "use_unit_stats",
+                                    "use_shots", "use_evo",
+                                    *train_selfplay.INPUT_NUMBERS})
         self.assertEqual(got["use_unit_tiles"], 0.0)                         # (starts as no change)
+        self.assertEqual(got["use_card_stats"], 0.0)                         # (the cards' and units' numbers too)
+        self.assertEqual(got["use_unit_stats"], 0.0)
         self.assertEqual(got["use_history"], 0.0)                            # (the play history too)
         self.assertEqual(got["use_effects"], 0.0)                            # (and the effects on units)
         self.assertTrue(all(0.0 <= v <= 1.0 for v in got.values()))
@@ -488,13 +495,19 @@ class Encoding(unittest.TestCase):
         self.assertGreater(sum(p.numel() for p in net2.tile_pos.parameters()), 0)
         # added parameters come last, in the order they were added (a saved optimizer lines up):
         # the position features, then the unit attention's, then the units on tiles', then the cards' tile maps
-        # ... then the play history's, then the effects on units', then the units' timers
+        # ... then the play history's, then the effects on units', then the units' timers,
+        # then the cards' numbers, the units' numbers, the shots in flight, the evolution cycles
+        newest = [*net2.card_stat.parameters(), *net2.unit_stat.parameters(), *net2.shots.parameters(),
+                  *net2.card_live.parameters()]
+        n_num = len(newest)
+        self.assertEqual([id(p) for p in list(net2.parameters())[-n_num:]], [id(p) for p in newest])
+        before = list(net2.parameters())[:-n_num]
         n_us = len(list(net2.unit_state.parameters()))
-        self.assertEqual([id(p) for p in list(net2.parameters())[-n_us:]], [id(p) for p in net2.unit_state.parameters()])
+        self.assertEqual([id(p) for p in before[-n_us:]], [id(p) for p in net2.unit_state.parameters()])
         n_fx = len(list(net2.unit_fx.parameters()))
-        self.assertEqual([id(p) for p in list(net2.parameters())[-n_us - n_fx:-n_us]],
+        self.assertEqual([id(p) for p in before[-n_us - n_fx:-n_us]],
                          [id(p) for p in net2.unit_fx.parameters()])
-        rest = list(net2.parameters())[:-n_us - n_fx]
+        rest = before[:-n_us - n_fx]
         n_hist = len(list(net2.play_hist.parameters()))
         self.assertEqual([id(p) for p in rest[-n_hist:]], [id(p) for p in net2.play_hist.parameters()])
         self.assertIs(rest[-1 - n_hist], net2.card_tile.weight)
@@ -863,6 +876,185 @@ class Encoding(unittest.TestCase):
         b.units[-1].variables = ((748739730, 1),)
         o = Encoder(CARDS).observe(b, 0)
         self.assertEqual(int((o["unit_state"][:, I("var_count")] == 1.0).sum()), 1)
+
+    def test_card_and_unit_numbers(self):
+        """The game's numbers for cards and units (rl/card_stats.json): the tables line up with the
+        ids the AI is given; a network saved before them loads with both layers switched off and
+        plays the same; once a layer moves, the numbers count; a table with more columns than the
+        saved layer knew starts those columns at zero."""
+        import json
+        import torch
+        from rl.env import Vocab
+        from rl.model import STATS_FILE, ClashNet, stat_tables, to_torch
+        raw = json.loads(STATS_FILE.read_text(encoding="utf-8"))
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        tabs = stat_tables(len(vocab.units), len(vocab.cards))
+        col = raw["cols"].index
+        own = [c for c in raw["card_cols"] if not c.startswith(("a_", "b_"))]
+        knight, fireball = vocab.unit("Knight"), vocab.card_id["Fireball"]
+        # a Knight in a battle has 1766 hitpoints; a Fireball does 77% less to a crown tower
+        self.assertAlmostEqual(float(tabs["unit"][knight, col("hp")]), 1.7664, places=3)
+        self.assertEqual(float(tabs["unit"][knight, col("melee")]), 1.0)
+        self.assertAlmostEqual(float(tabs["card_a"][fireball, col("tower_cut")]), 0.77, places=3)
+        self.assertEqual(float(tabs["card_own"][fireball, own.index("spell")]), 1.0)
+        self.assertAlmostEqual(float(tabs["card_own"][vocab.card_id["Golem"], own.index("cost")]), 0.8, places=3)
+        # Earthquake hits buildings harder, a Royal Ghost goes invisible 2 s after its last hit,
+        # a Goblin Gang brings a second kind of goblin, a Miner does a fifth to towers
+        self.assertGreater(float(tabs["unit"][vocab.unit("Earthquake"), col("bld_bonus")]), 0.5)
+        self.assertAlmostEqual(float(tabs["unit"][vocab.unit("Ghost"), col("idle_after")]), 0.2, places=3)
+        self.assertEqual(float(tabs["unit"][vocab.unit("Ghost"), col("idle_invis")]), 1.0)
+        self.assertGreater(float(tabs["card_b"][vocab.card_id["GoblinGang"], col("range")]), 0.3)
+        self.assertAlmostEqual(float(tabs["unit"][vocab.unit("Miner"), col("tower_cut")]), 0.8, places=3)
+        self.assertEqual((float(tabs["unit"][0].abs().sum()), float(tabs["unit_real"][0]), float(tabs["card_real"][0])), (0.0, 0.0, 0.0))
+        # every card the AI can be dealt has numbers; so has every unit it has met
+        self.assertTrue(all(float(tabs["card_own"][i].abs().sum()) > 0 for n, i in vocab.card_id.items() if i))
+        for n in ("Knight", "PrincessTower", "KingTower", "Poison", "GoblinBarrelSpell", "BalloonBomb", "Golemite"):
+            self.assertGreater(float(tabs["unit"][vocab.unit(n)].abs().sum()), 0, n)
+        obs = to_torch(enc.observe(b, 0))
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None]
+        torch.manual_seed(11)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)
+        self.assertFalse(any(k.startswith("stats_") for k in net.state_dict()))     # (the tables aren't saved)
+        old = {k: v for k, v in net.state_dict().items() if not k.startswith(("card_stat.", "unit_stat."))}
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)
+        self.assertEqual(net2.added_layers, ["card_stat", "unit_stat"])
+        with torch.no_grad():
+            la, va = net(obs, mask)
+            lb, vb = net2(obs, mask)
+            self.assertTrue(torch.equal(la, lb) and torch.equal(va, vb))
+            # switched off, it is the network without them: the numbers zeroed change nothing
+            keep = {k: getattr(net2, k).clone() for k in ("stats_unit", "stats_card_own", "stats_card_a", "stats_card_b")}
+            for k in keep:
+                getattr(net2, k).zero_()
+            lz, _ = net2(obs, mask)
+            self.assertTrue(torch.equal(lb, lz))
+            for k, v in keep.items():
+                getattr(net2, k).copy_(v)
+            net2.unit_stat.out.weight.normal_(0, 0.05)
+            lu, _ = net2(obs, mask)
+            self.assertFalse(torch.allclose(lb, lu))
+            net2.unit_stat.out.weight.zero_()
+            net2.card_stat.out.weight.normal_(0, 0.05)
+            lc, _ = net2(obs, mask)
+            self.assertFalse(torch.allclose(lb, lc))
+        # and it learns: the layers' last weights get a gradient from the start
+        net3 = ClashNet(len(vocab.units), len(vocab.cards))
+        logits, v = net3(obs, mask)
+        (logits.masked_fill(~mask, 0).pow(2).mean() + v.sum()).backward()
+        self.assertGreater(float(net3.unit_stat.out.weight.grad.abs().sum()), 0)
+        self.assertGreater(float(net3.card_stat.out.weight.grad.abs().sum()), 0)
+        # saved when the data had fewer columns: the new ones start at zero, the rest as saved
+        sd = {k: v.clone() for k, v in net.state_dict().items()}
+        for k in ("card_stat.own.weight", "card_stat.a.weight", "card_stat.b.weight", "unit_stat.inp.weight"):
+            sd[k] = sd[k][:, :-3]
+        net4 = ClashNet(len(vocab.units), len(vocab.cards))
+        net4.load_state_dict(sd)
+        self.assertEqual(net4.added_layers, [])
+        w = net4.unit_stat.inp.weight
+        self.assertTrue(torch.equal(w[:, :-3], net.unit_stat.inp.weight[:, :-3]) and float(w[:, -3:].abs().sum()) == 0.0)
+
+    def test_shots_idle_charge_and_evo_cycles(self):
+        """Shots that land where they were aimed, a unit's wait to its not-attacking buff, a charge's
+        run-up and the cards' evolution cycles are read from the battle; a network saved before
+        them loads with all of it switched off and plays exactly as before; once the layers move,
+        they count; without evolutions the cycle layer gives exactly nothing."""
+        import torch
+        from rl.env import CARD_SLOTS, CL_F, MAX_SHOTS, SHOT_F, UNIT_STATE, Vocab
+        from rl.model import ClashNet, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        plain = enc.observe(b, 0)
+        self.assertEqual(plain["shots"].shape, (MAX_SHOTS, SHOT_F))
+        self.assertEqual(plain["card_live"].shape, (CARD_SLOTS, CL_F))
+        self.assertFalse(plain["shots"].any() or plain["card_live"].any() or plain["shot_ids"].any())
+        # an enemy Mortar shell on its way down (it lands where it was aimed), and a shot that
+        # follows its target (not listed: it is in its target's shot_dmg / shot_time)
+        b.effects = [(4000001, 4, 1, "MortarProjectile", 8000, 20000, -20.0, -400.0, None),
+                     (4000002, 4, 1, "MusketeerProjectile", 8000, 20000, 0.0, -600.0, None),
+                     (4000003, 4, 0, "BowlerProjectile", 9000, 9000, 0.0, 150.0, None),
+                     (4000004, 4, 1, "PrincessProjectileDeco", 8000, 20000, 0.0, -600.0, None)]     # (for show only)
+        b.shot_to = {4000001: (7000, 10000, False), 4000002: (9000, 8000, True), 4000003: (9000, 12000, False),
+                     4000004: (9000, 8000, False)}
+        ghost, prince = b.units[-2], b.units[-1]
+        ghost.idle, ghost.idle_full, ghost.state = 500, 2000, 1
+        prince.charge = 2500
+        seen = enc.observe(b, 0)
+        sh = seen["shots"]
+        self.assertEqual(int((sh[:, 0] > 0).sum()), 2)                  # (the homing one is left out)
+        self.assertEqual(float(sh[0, 3]), 0.0)                           # the enemy's first
+        self.assertEqual(float(sh[1, 3]), 1.0)
+        self.assertAlmostEqual(float(sh[0, 6]), (7000 - 8000) / 18000, places=5)     # where it lands, from where it is
+        self.assertAlmostEqual(float(sh[0, 7]), (10000 - 20000) / 32000, places=5)
+        secs = (1000 ** 2 + 10000 ** 2) ** 0.5 / (20 ** 2 + 400 ** 2) ** 0.5 * 0.05
+        self.assertAlmostEqual(float(sh[0, 9]), secs / 5.0, places=4)    # and when
+        self.assertEqual(int(seen["shot_ids"][0]), vocab.unit("MortarProjectile"))
+        us = {n: i for i, n in enumerate(UNIT_STATE)}
+        rows = {int(i): k for k, i in enumerate(seen["unit_ids"])}
+        g, p = rows[vocab.unit(ghost.name)], rows[vocab.unit(prince.name)]
+        self.assertAlmostEqual(float(seen["unit_state"][g, us["idle_prog"]]), 0.75, places=5)
+        self.assertAlmostEqual(float(seen["unit_state"][g, us["idle_left"]]), 0.1, places=5)
+        self.assertAlmostEqual(float(seen["unit_state"][p, us["charge"]]), 0.25, places=5)
+        ghost.state = 2                                                  # attacking: the wait starts after
+        self.assertEqual(float(enc.observe(b, 0)["unit_state"][g, us["idle_prog"]]), 0.0)
+        ghost.state = 1
+        # evolution cycles: a Knight (2 plays between evolved ones) played twice comes out evolved next
+        self.assertEqual(CARDS.evo_cycles("Knight"), 2)
+        self.assertEqual(CARDS.evo_cycles("NoSuchCard"), 0)
+        b.played = [[(10, "Knight", 3), (40, "Knight", 3), (50, "Cannon", 3)], [(20, "Knight", 3)]]
+        self.assertFalse(enc.observe(b, 0)["card_live"].any())           # (evolutions off: nothing)
+        b.evo_cards = {"Knight", "Cannon"}          # (as the battle program reports them)
+        live = enc.observe(b, 0)["card_live"]
+        self.assertEqual(live[0].tolist(), [1.0, 1.0, 1.0, 0.0])         # slot 0, the Knight: evolved next
+        cyc = CARDS.evo_cycles("Cannon")
+        for got, want in zip(live[3].tolist(), [1.0, float(cyc == 1), 1.0 / cyc, (cyc - 1) / 3.0]):
+            self.assertAlmostEqual(got, want, places=6)
+        self.assertFalse(live[1].any())                                  # the Fireball has none
+        self.assertFalse(live[8:].any())                                 # the opponent's: not seen evolved yet
+        seen = enc.observe(b, 0)
+        # the network: one saved before all of this
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None]
+        torch.manual_seed(11)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)
+            net.unit_state.net[-1].weight.normal_(0, 0.05)               # (the timers layer already in use)
+        old = {k: v.clone() for k, v in net.state_dict().items() if not k.startswith(("shots.", "card_live."))}
+        n_new = 3                                                        # idle_prog, idle_left, charge
+        old["unit_state.net.0.weight"] = old["unit_state.net.0.weight"][:, :-n_new]
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)
+        self.assertEqual(net2.added_layers, ["shots", "card_live"])
+        self.assertFalse(bool(net2.unit_state.net[0].weight[:, -n_new:].any()))
+        # (the same moment without the new parts: no shots, no cycles, the three new timer columns 0)
+        plain = {**seen, "shots": np.zeros_like(seen["shots"]), "shot_ids": np.zeros_like(seen["shot_ids"]),
+                 "card_live": np.zeros_like(seen["card_live"]), "unit_state": seen["unit_state"].copy()}
+        plain["unit_state"][:, -n_new:] = 0.0
+        tp, ts = to_torch(plain), to_torch(seen)
+        bare = {k: v for k, v in ts.items() if k not in ("shots", "shot_ids", "card_live")}
+        with torch.no_grad():
+            la, va = net2(tp, mask)
+            lb, vb = net2(ts, mask)
+            lc, _ = net2(bare, mask)
+            self.assertTrue(torch.equal(la, lb) and torch.equal(va, vb))
+            self.assertTrue(torch.equal(la, lc))
+            net2.shots.out.weight.normal_(0, 0.05)
+            ld, _ = net2(ts, mask)
+            self.assertFalse(torch.allclose(la, ld, atol=1e-4))
+            self.assertTrue(torch.equal(net2(tp, mask)[0], la))          # no shots: still nothing
+            net2.shots.out.weight.zero_()
+            net2.card_live.out.weight.normal_(0, 0.5)
+            le, _ = net2(ts, mask)
+            self.assertFalse(torch.allclose(la, le, atol=1e-4))
+            self.assertTrue(torch.equal(net2(tp, mask)[0], la))          # no evolutions: exactly nothing
+            net2.card_live.out.weight.zero_()
+            net2.unit_state.net[0].weight[:, -n_new:].normal_(0, 0.5)
+            lf, _ = net2(ts, mask)
+            self.assertFalse(torch.allclose(la, lf, atol=1e-4))
+        self.assertFalse(bool(torch.isnan(ld).any() or torch.isnan(le).any() or torch.isnan(lf).any()))
 
     def test_unit_timers_start_as_nothing(self):
         """A network saved before the units' timers loads with them switched off: the same play

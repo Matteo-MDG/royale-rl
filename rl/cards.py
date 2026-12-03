@@ -17,13 +17,21 @@ class CardTable:
                           "Rarity": c.get("rarity"), "ManaCost": c.get("elixir"),
                           "placement": c.get("placement", c["kind"]),
                           "anchor": c.get("anchor", "centre"),
-                          "transit": bool(c.get("transit"))} for n, c in raw.items()}
+                          "transit": bool(c.get("transit")),
+                          "evo_cycles": int(c.get("evo_cycles") or 0)} for n, c in raw.items()}
 
     def card(self, name: str) -> dict:
         return self.cards[name]
 
     def playable_cards(self) -> list[str]:
         return sorted(self.cards)
+
+    def evo_cycles(self, name: str) -> int:
+        """Plays of the card between two evolved ones (the game's count: 1 or 2), 0 for a card
+        without an evolution. With its evolution on, the card comes out evolved on every
+        (cycles + 1)th play."""
+        c = self.cards.get(name)
+        return c["evo_cycles"] if c else 0
 
     def kind(self, name: str) -> str:
         c = self.cards.get(name)

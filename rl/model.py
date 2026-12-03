@@ -12,6 +12,9 @@
   unit_state (64 x each unit's timers: next repeat, timed effect, quest bar, waiting, ability,
        card cooldowns / charges / uses / build-up, named variables)
        -> UnitState, added the same way
+  the game's own numbers for every card and unit (rl/card_stats.json: hp, damage, range, speed,
+       what it can hit, damage to towers and buildings, what its hits / landing / death do, ...)
+       -> CardStat / UnitStat, added to each card's and each unit's embedding
   -> trunk -> value, and a factorised policy:
        type:  each wait / ability / save-up / play hand slot 0..3
        tile:  for each hand slot, a map over the 32x18 board (per-cell features from the first
@@ -31,13 +34,16 @@ Deliberately small so it trains on CPU; swap in something bigger once things wor
 """
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as Fn
 
 from .env import (CELLS, FX_F, FX_RESERVED, US_F, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, N_STATES, N_TAG_BITS, OBS_KEYS,  # noqa: F401
-                  OPP_KINDS, PLAY_BASE, PLAY_F, SAVE_BASE, SAVES, UNIT_F, WAIT, W)
+                  OPP_KINDS, PLAY_BASE, PLAY_F, SAVE_BASE, SAVES, UNIT_F, WAIT, W, SHOT_F, CL_F)
 
 N_OTHER = PLAY_BASE                       # the waits, the ability, the save-ups
 N_TYPES = N_OTHER + N_SLOTS
@@ -47,7 +53,9 @@ KINDS = ("troop", "building", "spell")    # one tile picker each (by the card da
 # layers added to a trained network switched off (their output starts at zero, so it plays as
 # before): a network saved before one loads with this network's own starting one, and training
 # boosts its learning rate for a while (train_selfplay layer_boost). In the order they came
-ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist", "unit_fx", "unit_state")
+ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist", "unit_fx", "unit_state", "card_stat", "unit_stat",
+                "shots", "card_live")
+STATS_FILE = Path(__file__).resolve().parent / "card_stats.json"      # (tools/make_card_stats.py)
 POS_F = 8                                 # learned features per tile: where on the board it is
 
 
@@ -231,6 +239,143 @@ class UnitState(nn.Module):
         return self.net(torch.cat([emb, st.to(emb.dtype)], -1))
 
 
+class Shots(nn.Module):
+    """Shots in flight that land where they were aimed (obs "shots" / "shot_ids": a Mortar's shell,
+    a Bowler's rock, a Magic Archer's arrow...), summed up and added to the trunk's output like the
+    play history. Until this the network saw none of them: a shell already on its way to a tile
+    looked the same as no shell. Each shot is its unit code (embedding and numbers: its damage,
+    radius, speed) and where it is, how it moves, where and when it lands; they are pooled as
+    their average and their maximum. The last layer starts at zero, so a trained network loads it
+    switched off and plays exactly as before (run3 stage 5)."""
+
+    def __init__(self, width: int, d: int = 32):
+        super().__init__()
+        self.inp = nn.Sequential(nn.Linear(16 + SHOT_F, d), nn.ReLU(), nn.Linear(d, d), nn.ReLU())
+        self.out = nn.Linear(2 * d, width)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, emb: torch.Tensor, shots: torch.Tensor) -> torch.Tensor:
+        """emb [B, N, 16] each shot's unit code, shots [B, N, SHOT_F] (its first number: 1 for a
+        shot, 0 for an empty row) -> [B, width]."""
+        p = (shots[..., :1] > 0).to(emb.dtype)                               # [B, N, 1]
+        h = self.inp(torch.cat([emb, shots.to(emb.dtype)], -1))
+        any_shot = (p.sum(1) > 0).to(emb.dtype)                              # [B, 1]
+        mean = (h * p).sum(1) / p.sum(1).clamp(min=1)
+        top = (h * p - (1 - p) * 1e4).max(1).values * any_shot
+        return self.out(torch.cat([mean, top], -1))
+
+
+class CardLive(nn.Module):
+    """Each read card's evolution cycle (obs "card_live": its evolution on, evolved on its next
+    play, how far through the cycle, plays to go), turned into 16 numbers added to the card's code,
+    so the choice, the tile pickers and the win prediction all get it. No constant terms: a card
+    without an evolution (all 0) gets exactly nothing, and while no deck has evolutions the layer
+    neither changes play nor learns. The last layer starts at zero (run3 stage 5)."""
+
+    def __init__(self, d: int = 16):
+        super().__init__()
+        self.inp = nn.Linear(CL_F, 32, bias=False)
+        self.out = nn.Linear(32, d, bias=False)
+        nn.init.zeros_(self.out.weight)
+
+    def forward(self, live: torch.Tensor) -> torch.Tensor:
+        """live [B, N, CL_F] -> [B, N, d], added to the cards' codes."""
+        return self.out(torch.relu(self.inp(live)))
+
+
+class UnitStat(nn.Module):
+    """The game's own numbers for each unit, spell in flight and spell area (rl/card_stats.json
+    "units": hp, damage, time between hits, range, speed, what it can hit, damage to crown towers
+    and buildings, what a hit does to its targets, charges, dashes, what it brings out, what its
+    landing and its death do, ...), turned into 16 numbers added to the unit's embedding - so
+    everything that reads a unit gets them. Until this a unit was a learned code alone: what a
+    Musketeer's range is, or that a Miner does a fifth of its damage to a tower, had to be worked
+    out from wins, card by card, and a unit new to it started blank. The same columns mean the
+    same thing for every unit, so what it learns about "range 6" carries over (user 2026-12-03).
+    One pass over the whole table (not over each unit on the board). The last layer starts at
+    zero: until training finds a use for it the network plays exactly as before."""
+
+    def __init__(self, n_cols: int, d: int = 16):
+        super().__init__()
+        self.inp = nn.Linear(n_cols, 64)
+        self.mid = nn.Linear(64, 64)
+        self.out = nn.Linear(64, d)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, table: torch.Tensor, real: torch.Tensor) -> torch.Tensor:
+        """table [N, n_cols] one row a unit id, real [N, 1] (0 for the padding id) -> [N, d]."""
+        return self.out(torch.relu(self.mid(torch.relu(self.inp(table))))) * real
+
+
+class CardStat(nn.Module):
+    """The same for each card (rl/card_stats.json "cards"): its own numbers (cost, how many it
+    brings, where it may go, its radius ...), the numbers of what it makes (a troop, a building, a
+    spell in flight or a spell area: UnitStat's columns) and of a second kind it makes (Goblin
+    Gang's Spear Goblins). Added to the card's embedding wherever a card is read: its hand and
+    next card, its cycle, the opponent's cards seen and the play history. Each part has its own
+    first layer, so columns added to the data later (at the end) start as no change. The last
+    layer starts at zero."""
+
+    def __init__(self, n_own: int, n_cols: int, d: int = 16):
+        super().__init__()
+        self.own = nn.Linear(n_own, 64)
+        self.a = nn.Linear(n_cols, 64, bias=False)
+        self.b = nn.Linear(n_cols, 64, bias=False)
+        self.mid = nn.Linear(64, 64)
+        self.out = nn.Linear(64, d)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, own: torch.Tensor, a: torch.Tensor, b: torch.Tensor, real: torch.Tensor) -> torch.Tensor:
+        """own [N, n_own], a / b [N, n_cols] one row a card id, real [N, 1] -> [N, d]."""
+        return self.out(torch.relu(self.mid(torch.relu(self.own(own) + self.a(a) + self.b(b))))) * real
+
+
+def stat_tables(n_unit_types: int, n_cards: int) -> dict:
+    """The stat tables by id (rl.env.Vocab's): {"unit": [n_unit_types + 1, F], "card_own":
+    [n_cards + 1, O], "card_a" / "card_b": [n_cards + 1, F], "unit_real" / "card_real": [N, 1]
+    (0 for the padding id)}, float32. A name the data doesn't have: zeros. No data file, or a
+    card list that doesn't match: all zeros (with the file's columns, or 1)."""
+    cols, own_cols, units, cards = ["-"], ["-"], {}, {}
+    try:
+        raw = json.loads(STATS_FILE.read_text(encoding="utf-8"))
+        cols, units, cards = list(raw["cols"]), raw["units"], raw["cards"]
+        own_cols = [c for c in raw["card_cols"] if not c.startswith(("a_", "b_"))]
+    except (OSError, ValueError, KeyError):
+        pass
+    at = {c: i for i, c in enumerate(cols)}
+    own_at = {c: i for i, c in enumerate(own_cols)}
+    out = {"unit": torch.zeros(n_unit_types + 1, len(cols)), "card_own": torch.zeros(n_cards + 1, len(own_cols)),
+           "card_a": torch.zeros(n_cards + 1, len(cols)), "card_b": torch.zeros(n_cards + 1, len(cols)),
+           "unit_real": torch.ones(n_unit_types + 1, 1), "card_real": torch.ones(n_cards + 1, 1)}
+    out["unit_real"][0] = 0.0
+    out["card_real"][0] = 0.0
+    try:
+        from .cards import CardTable
+        from .env import Vocab
+        vocab = Vocab(CardTable())
+        for name, row in units.items():
+            i = vocab.unit(name)
+            if 0 < i <= n_unit_types:
+                for c, v in row.items():
+                    if c in at:
+                        out["unit"][i, at[c]] = float(v)
+        if len(vocab.cards) in (n_cards, n_cards + 1):
+            for name, i in vocab.card_id.items():
+                if not 0 < i <= n_cards:
+                    continue
+                for c, v in (cards.get(name) or {}).items():
+                    if c in own_at:
+                        out["card_own"][i, own_at[c]] = float(v)
+                    elif c[:2] in ("a_", "b_") and c[2:] in at:
+                        out["card_" + c[0]][i, at[c[2:]]] = float(v)
+    except Exception:                           # noqa: BLE001 (no card data: zeros)
+        pass
+    return out
+
+
 class ClashNet(nn.Module):
     def __init__(self, n_unit_types: int, n_cards: int, width: int = 256):
         super().__init__()
@@ -281,7 +426,15 @@ class ClashNet(nn.Module):
         nn.init.zeros_(self.card_tile.weight)
         self.play_hist = PlayHist(width)        # (after card_tile)
         self.unit_fx = UnitFx(64)               # (after play_hist)
-        self.unit_state = UnitState(64)         # (after unit_fx: the newest addition last)
+        self.unit_state = UnitState(64)         # (after unit_fx)
+        # the game's numbers for each card and unit (the tables are read from rl/card_stats.json
+        # each time: they are not saved with the network, so a regenerated file is what it sees)
+        for k, v in stat_tables(n_unit_types, n_cards).items():
+            self.register_buffer("stats_" + k, v, persistent=False)
+        self.card_stat = CardStat(self.stats_card_own.shape[1], self.stats_unit.shape[1])   # (after unit_state)
+        self.unit_stat = UnitStat(self.stats_unit.shape[1])     # (after card_stat)
+        self.shots = Shots(width)               # (after unit_stat)
+        self.card_live = CardLive()             # (after shots: the newest addition last)
         # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
         self.register_buffer("card_kind", card_kinds(n_cards))
 
@@ -292,9 +445,18 @@ class ClashNet(nn.Module):
         from before the unit attention (UnitAttn) gets this network's own starting one, which
         changes nothing (its output starts at zero); the same for one from before the units on
         tiles (UnitTiles), for the per-card tile preferences (card_tile, zero), the cards' kinds
-        (card_kind), the play history (PlayHist), the effects on units (UnitFx) and the units' timers
-        (UnitState)."""
+        (card_kind), the play history (PlayHist), the effects on units (UnitFx), the units' timers
+        (UnitState) and the cards' and units' numbers (CardStat, UnitStat: saved with fewer columns
+        than the data has now, the new columns' weights start at zero)."""
         sd = upgrade_state_dict(state_dict)
+        # (and the units' timers: inputs added after the layer went in - idle_prog, idle_left, charge)
+        for k in ("card_stat.own.weight", "card_stat.a.weight", "card_stat.b.weight", "unit_stat.inp.weight",
+                  "unit_state.net.0.weight"):
+            mod, _, par = k.rpartition(".")
+            want = self.get_submodule(mod).weight.shape[1]
+            if k in sd and sd[k].shape[1] < want:
+                sd = dict(sd)
+                sd[k] = torch.cat([sd[k], sd[k].new_zeros(sd[k].shape[0], want - sd[k].shape[1])], 1)
         self.added_layers = []                  # (the ADDED_LAYERS this load started switched off)
         for name in ADDED_LAYERS:
             if not any(k.startswith(name + ".") for k in sd):
@@ -311,7 +473,11 @@ class ClashNet(nn.Module):
         """-> (flat logits [B, N_ACTIONS], value [B]). mask: [B, N_ACTIONS] bool legal actions."""
         f1 = self.conv1(obs["grid"])
         g = self.cnn(f1)
-        emb = self.unit_emb(obs["unit_ids"])
+        # each unit's and each card's code: its learned embedding plus its numbers from the game's data
+        unit_num = self.unit_stat(self.stats_unit, self.stats_unit_real)
+        emb = self.unit_emb(obs["unit_ids"]) + unit_num[obs["unit_ids"]]
+        card_num = self.card_stat(self.stats_card_own, self.stats_card_a, self.stats_card_b, self.stats_card_real)
+        cards = lambda ids: self.card_emb(ids) + card_num[ids]                    # noqa: E731
         e = torch.cat([emb, obs["units"]], -1)
         is_unit = obs["unit_ids"] > 0
         u = self.unit_mlp(e)
@@ -326,11 +492,18 @@ class ClashNet(nn.Module):
         n = present.sum(1).clamp(min=1)
         u_mean = (u * present).sum(1) / n
         u_max = (u * present - (1 - present) * 1e4).max(1).values.clamp(min=0)
-        h = self.card_emb(torch.cat([obs["hand"], obs["cycle"], obs["opp"]], 1))     # 5 + 3 + 8 cards
+        h = cards(torch.cat([obs["hand"], obs["cycle"], obs["opp"]], 1))             # 5 + 3 + 8 cards
+        live = obs.get("card_live")             # (an observation built without the evolution cycles: as if none)
+        if live is not None:
+            h = h + self.card_live(live.to(h.dtype))
         x = self.trunk(torch.cat([g, u_mean, u_max, h.flatten(1), obs["scalars"]], -1))
         past = obs.get("plays")                 # (an observation built without the history: as if no plays)
         if past is not None:
-            x = x + self.play_hist(x, self.card_emb(obs["play_ids"]), past)
+            x = x + self.play_hist(x, cards(obs["play_ids"]), past)
+        flying = obs.get("shots")               # (an observation built without the shots in flight: as if none)
+        if flying is not None:
+            sid = obs["shot_ids"]
+            x = x + self.shots(self.unit_emb(sid) + unit_num[sid], flying)
         B = x.shape[0]
         units_on = self.unit_tiles(u, is_unit, obs["units"][..., :2]).flatten(2)   # [B, CELL_F, CELLS] (shared)
         # From here in full precision, whatever precision the caller runs the rest in (the learning
@@ -341,7 +514,7 @@ class ClashNet(nn.Module):
         # play history) is fine in half: the learning signal comes out the same. Where the caller
         # runs in full precision already, this changes nothing.
         with torch.autocast(x.device.type, enabled=False):
-            x, f1, units_on = x.float(), f1.float(), units_on.float()
+            x, f1, units_on, h = x.float(), f1.float(), units_on.float(), h.float()
             t = self.pi_type(x)                                                   # [B, N_TYPES]
             ctx = self.cell_ctx(x)                                                # [B, 32]
             pos = self.tile_pos.pos[None].to(f1.dtype)                            # [1, POS_F, H, W]

@@ -41,6 +41,11 @@ Observation (dict):
                                 on, its ability's cooldown and charges, card cooldowns, charges,
                                 uses made, a build-up bar, and its named variables (counters,
                                 timers, yes/no)
+  shots    float32 (16, 10)     shots in flight that land where they were aimed (a Mortar's shell,
+                                a Bowler's rock...): where each is, how it moves, where and when it lands
+  shot_ids int64   (16,)        which shot each is (the unit ids' table)
+  card_live float32 (16, 4)     each read card's evolution cycle: on, evolved next, how far through,
+                                plays to go (all 0 without evolutions)
 
 Action (Discrete):
   i < len(WAITS)          wait WAITS[i] ticks, then decide again (sooner if something happens)
@@ -71,6 +76,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import sys
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -170,8 +176,30 @@ FX_RESERVED = 8
 # game's way of saying "for good") are left out: they tell nothing.
 UNIT_STATE = ("rep_left", "rep_share", "timed_left", "timed_share", "quest", "quest_stage", "waiting",
               "ability_cd", "ability_charges", "ability_ready", "cd_left", "cd_share", "charges", "uses_made", "build_up",
-              "var_count", "var_timer", "var_flags")
+              "var_count", "var_timer", "var_flags",
+              # added after the layer went in (run3 ~14800; their weights start at 0, see ClashNet.load_state_dict):
+              # "idle_prog" / "idle_left": a unit with a buff for when it isn't attacking (the Royal
+              # Ghost going invisible, the Battle Healer healing herself) - how far the wait has run
+              # (0 while it attacks, 1 = the buff is on) and the time left (/5 s);
+              # "charge": how far a charging unit (Prince, Dark Prince, Battle Ram, Ram Rider) has
+              # run toward its charge (1 = charging)
+              "idle_prog", "idle_left", "charge")
 US_F = len(UNIT_STATE)
+# shots in flight that don't follow their target (obs "shots" / "shot_ids": a Mortar's shell, a
+# Bowler's rock, a Magic Archer's arrow, a Princess's arrows...): they land where they were aimed,
+# whatever moves meanwhile. SHOT_F numbers each: 1 (a shot), where it is (x, y), 1 if its own,
+# its movement per tick (dx, dy), where it lands relative to where it is (dx, dy), 1 when its
+# time to land is known, that time (/5 s). The ones that follow their target are in each unit's
+# "shot_dmg" / "shot_time"; spells in flight are rows of "units"
+MAX_SHOTS = 16
+SHOT_F = 10
+# each card's evolution cycle (obs "card_live": a row for each of the 16 cards the network reads -
+# its hand and next card, its last three plays, the opponent's eight). CL_F numbers: 1 when the
+# card's evolution is on, 1 when its next play comes out evolved, how far through the cycle it is
+# (plays since its last evolved one / the cycle), plays still to go (/3). All 0 while no deck
+# has evolutions. An opponent's card: only once it has been seen evolved
+CARD_SLOTS = 16
+CL_F = 4
 N_TAG_BITS = 63                        # the game's unit tags (62 today), one bit each (unit_bits[..., 0])
 N_STATES = 16                          # unit states (unit_bits[..., 1]): 0 idle, 1 walking, 2 attacking, 3 dashing,
                                        # 4 deploying, 5 charge hit, 6 underground, 11-14 special (Fisherman's hook...)
@@ -179,7 +207,7 @@ N_STATES = 16                          # unit states (unit_bits[..., 1]): 0 idle
 # OPP_KINDS) is for training's win prediction only: the policy never reads it, a player wouldn't
 # know it. The env leaves it 0; the trainer fills it in for the learner's side
 OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars", "opp_kind", "plays", "play_ids",
-            "unit_fx", "unit_bits", "unit_state")
+            "unit_fx", "unit_bits", "unit_state", "shots", "shot_ids", "card_live")
 OPP_KINDS = ("heuristic", "random", "self", "snapshot")
 
 
@@ -490,6 +518,11 @@ class Vocab:
                 i = 1 + zlib.crc32(name.encode()) % (N_UNIT_IDS - 1)
                 if name not in _UNIT_NAMES and i in _UNIT_TAKEN:
                     i = UNIT_IDS["unknown"]         # (a name not listed yet: never another unit's id)
+            if name and name not in _UNIT_NAMES:
+                # (said once per process: a new card's names belong in the table, or two new names
+                # could share an id, the "unknown" one or a hash id of their own)
+                UNIT_UNLISTED.add(name)
+                print(f"unit name {name!r} is not in rl/unit_ids.json (id {i} for now): add it", file=sys.stderr, flush=True)
             _UNIT_CACHE[name] = i
         return i
 
@@ -504,6 +537,7 @@ UNIT_IDS = json.loads((Path(__file__).resolve().parent / "unit_ids.json").read_t
 _UNIT_NAMES = frozenset(UNIT_IDS["names"])
 _UNIT_TAKEN = frozenset(UNIT_IDS["moved"].get(n, 1 + zlib.crc32(n.encode()) % (N_UNIT_IDS - 1)) for n in _UNIT_NAMES)
 _UNIT_CACHE: dict = {}
+UNIT_UNLISTED: set = set()          # names met that the table doesn't list (each said once)
 
 
 class Encoder:
@@ -535,7 +569,7 @@ class Encoder:
         unit_bits = np.zeros((MAX_UNITS, 2), np.int64)
         unit_state = np.zeros((MAX_UNITS, US_F), np.float32)
         king_y = 3000
-        rows = []
+        rows, shot_rows = [], []
         # (with the death bombs on their fuse: no HP, their fuse is their deploy timer - from run3 ~14300)
         for u in b.units + getattr(b, "bombs", []):
             vy = self.view_y(team, u.y)
@@ -551,7 +585,11 @@ class Encoder:
         for e in getattr(b, "effects", []):
             eid, kind, eteam, name, ex, ey = e[:6]
             if kind == 4 and not name.startswith(self._spell_names):
-                continue                                  # a unit's or tower's shot
+                # a unit's or tower's shot: one that doesn't follow its target goes to "shots"
+                to = getattr(b, "shot_to", {}).get(eid)
+                if to is not None and not to[2] and "Deco" not in name:      # ("...Deco": extra arrows for show)
+                    shot_rows.append((0 if eteam != team else 1, eid, e, to))
+                continue
             evy = self.view_y(team, ey)
             rows.append((0 if eteam == team else 1, abs(evy - king_y), e, evy, eteam == team))
         rows.sort(key=lambda r: (r[0], r[1]))
@@ -606,6 +644,23 @@ class Encoder:
                     unit_timers(unit_state[i], u.timers)
                 if u.variables:
                     unit_vars(unit_state[i], u.variables)
+                if getattr(u, "idle_full", -1) > 0:       # (a FakeBattle's unit has none of these)
+                    waiting = u.idle if u.state != 2 else u.idle_full       # (attacking: the wait starts after)
+                    unit_state[i, _US["idle_prog"]] = min(1.0, max(0.0, 1.0 - waiting / u.idle_full))
+                    unit_state[i, _US["idle_left"]] = min(1.0, max(0, waiting) / 5000.0)
+                if getattr(u, "charge", -1) >= 0:
+                    unit_state[i, _US["charge"]] = min(1.0, u.charge / 10000.0)
+        sgn_ = 1.0 if team == 0 else -1.0
+        shots = np.zeros((MAX_SHOTS, SHOT_F), np.float32)
+        shot_ids = np.zeros(MAX_SHOTS, np.int64)
+        for i, (_, _, e, to) in enumerate(sorted(shot_rows, key=lambda r: r[:2])[:MAX_SHOTS]):
+            ex, ey, edx, edy = e[4], e[5], e[6], e[7]
+            speed = float(np.hypot(edx, edy))                      # (per tick; 0 the first time it is seen)
+            left = float(np.hypot(to[0] - ex, to[1] - ey)) / speed * TICK_MS / 1000.0 if speed > 0 else 0.0
+            shots[i] = [1.0, ex / ARENA_W, self.view_y(team, ey) / ARENA_H, float(e[2] == team),
+                        edx / 100.0, sgn_ * edy / 100.0, (to[0] - ex) / ARENA_W, sgn_ * (to[1] - ey) / ARENA_H,
+                        float(speed > 0), min(1.0, left / 5.0)]
+            shot_ids[i] = self.vocab.unit(e[3])
         pl = b.players[team]
         hand = np.zeros(5, np.int64)
         for s, c in enumerate(pl.hand[:4]):
@@ -660,7 +715,8 @@ class Encoder:
         return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "cycle": cycle, "opp": opp,
                 "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32),
                 "plays": plays, "play_ids": play_ids, "unit_fx": unit_fx, "unit_bits": unit_bits,
-                "unit_state": unit_state}
+                "unit_state": unit_state, "shots": shots, "shot_ids": shot_ids,
+                "card_live": self.card_live(b, team, hand, cycle, opp)}
 
     # ------------------------------------------------------------------ actions
     def decode(self, team: int, action: int):
@@ -702,6 +758,33 @@ class Encoder:
             return True
         c = b.crowns()
         return b.tick > REGULATION_TICKS and c[0] != c[1]
+
+    def card_live(self, b, team: int, hand, cycle, opp) -> np.ndarray:
+        """obs "card_live": each read card's evolution cycle (CL_F numbers a row; rows as the
+        network reads the cards: hand and next card, the last three plays, the opponent's eight).
+        A card with its evolution on comes out evolved on every (cycles + 1)th play, so where it
+        is in its cycle follows from how often it has been played - which both players see. An
+        opponent's card shows only once it has come out evolved (until then a player can't know
+        its evolution is on)."""
+        out = np.zeros((CARD_SLOTS, CL_F), np.float32)
+        on = getattr(b, "evo_cards", None)        # (cards whose evolution is on in this battle)
+        if not on:
+            return out
+        name = {i: c for c, i in self.vocab.card_id.items()}
+        n_played = [{}, {}]
+        for t in (0, 1):
+            for _, c, _ in b.played[t]:
+                n_played[t][c] = n_played[t].get(c, 0) + 1
+        ids = [(int(i), team) for i in hand] + [(int(i), team) for i in cycle] + [(int(i), 1 - team) for i in opp]
+        for k, (cid, t) in enumerate(ids[:CARD_SLOTS]):
+            card = name.get(cid)
+            cyc = self.cards.evo_cycles(card) if card in on else 0
+            n = n_played[t].get(card, 0)
+            if cyc <= 0 or (t != team and n <= cyc):
+                continue
+            stage = n % (cyc + 1)
+            out[k] = [1.0, float(stage == cyc), stage / cyc, (cyc - stage) / 3.0]
+        return out
 
     def corner_cards(self) -> tuple[str, ...]:
         """Cards dropped on a tile's lower-left corner (2x2 buildings: see _apply)."""
@@ -755,6 +838,9 @@ def observation_space(enc: Encoder) -> spaces.Dict:
         "unit_fx": spaces.Box(0, np.inf, (MAX_UNITS, FX_F), np.float32),
         "unit_bits": spaces.Box(0, np.iinfo(np.int64).max, (MAX_UNITS, 2), np.int64),
         "unit_state": spaces.Box(0, 1, (MAX_UNITS, US_F), np.float32),
+        "shots": spaces.Box(-np.inf, np.inf, (MAX_SHOTS, SHOT_F), np.float32),
+        "shot_ids": spaces.Box(0, N_UNIT_IDS, (MAX_SHOTS,), np.int64),
+        "card_live": spaces.Box(0, 1, (CARD_SLOTS, CL_F), np.float32),
     })
 
 

@@ -17,8 +17,10 @@ Protocol (stdin, one command per line; stdout answers):
   end                                    quit
 State lines printed after each run:
   T tick ...
-  P team mana M hand c0 c1 c2 c3 idx i0..i3 q q0.. cost k0..k3
-  F id air building clock load spawn enchant enchant_n incoming incoming_ms
+  P team mana M hand c0 c1 c2 c3 idx i0..i3 q q0.. cost k0..k3 spend N evo e0..e3
+                                         evo: 1 for a hand card whose evolution is on (it comes out
+                                         evolved on every (cycle + 1)th play)
+  F id air building clock load spawn enchant enchant_n incoming incoming_ms idle idle_full charge
                                          spawn: ms until a spawner's next spawn (Tombstone, Witch,
                                          Barbarian Hut...) or an Elixir Collector's next elixir,
                                          -1 for every other unit; enchant / enchant_n: a Rune
@@ -26,6 +28,11 @@ State lines printed after each run:
                                          and the count at which one gets the extra damage (-1 -1
                                          without one); incoming / incoming_ms: damage already on
                                          its way to the unit from homing shots, and when it lands
+                                         idle / idle_full: ms until a buff for not attacking comes
+                                         on (Royal Ghost's invisibility; 0 = on) and its full time;
+                                         charge: a charging unit's run-up, 0..10000 (-1: none)
+  K id tx ty homing                      a shot in flight: where it is going, and 1 when it follows
+                                         its target (0: it lands where it was aimed)
   R id rep rep_len dur dur_len quest quest_len stage stages wait ab_cd ab_cd_full ab_charges
                                          (units with any; -1 = none) the unit's live timers, from
                                          the game's action runtimes: ms to the soonest repeat of
@@ -105,7 +112,7 @@ def backend_cmd() -> list[str]:
 
 # an F line's fields when the backend doesn't print them: id air building clock load spawn enchant
 # enchant_n incoming incoming_ms
-F_REST = [0, 0, 0, -1, -1, -1, -1, -1, 0, 0]
+F_REST = [0, 0, 0, -1, -1, -1, -1, -1, 0, 0, -1, -1, -1]
 
 
 @dataclass
@@ -129,6 +136,9 @@ class Unit:
     enchant_n: int = -1       # the attack made with the count at enchant_n - 1 gets the extra damage
     incoming: int = 0         # damage already on its way to it from homing shots (the game's own
     incoming_ms: int = 0      # count, by which shooters skip a target about to die), and ms until it lands
+    idle: int = -1            # a buff for when it isn't attacking (Royal Ghost's invisibility): ms until it
+    idle_full: int = -1       # comes on (0 = on; counts down once it stops attacking) and the full time; -1 none
+    charge: int = -1          # how far a charging unit has run toward its charge, 0..10000 (charging); -1 none
     timers: tuple = ()        # the R line's 21 numbers (rep ... ab_cost), () without one
     variables: tuple = ()     # the V line's (hash, value) pairs, () without one
     dx: float = 0.0           # movement per tick since the previous state
@@ -171,7 +181,7 @@ class EngineBattle:
 
     def __init__(self, deck0: list[str], deck1: list[str], seed: int = 1, level: int | None = None,
                  cmd: list[str] | None = None, max_ticks: int = 12000, reuse: "EngineBattle | None" = None,
-                 zones: tuple[str, ...] | None = None):
+                 zones: tuple[str, ...] | None = None, evo: bool = False):
         """reuse: a finished (or abandoned) battle whose backend process plays this one.
         zones: ask the backend where each hand card may be played (the game's own drop check),
         after every step: self.zones[team][slot]. The names are the cards dropped on a tile's
@@ -217,6 +227,14 @@ class EngineBattle:
         # where each play was sent: a spell flying from the king lands there (its target)
         self.sent: list[list[tuple]] = [[], []]        # (tick, card, x, y)
         self.fx_target: dict[int, tuple[int, int]] = {}
+        # shots in flight, by id (the K line): (x, y) where it is going and whether it follows its
+        # target; a shot that doesn't (a Mortar's shell, a Bowler's rock) lands where it was aimed
+        self.shot_to: dict[int, tuple[int, int, bool]] = {}
+        # evolutions on (the battle program's switch: every card of both decks that has one): the
+        # cards seen in a hand with theirs on, as the program says (the P line's "evo"). Where a
+        # card is in its cycle - its plays since its last evolved one - follows from self.played
+        self.evo_on = bool(evo)
+        self.evo_cards: set[str] = set()
         # a mirrored Miner / Goblin Drill shows where it will come up (its effect does in the game):
         # unit id underground -> (x, y)
         self.dig_target: dict[int, tuple[int, int]] = {}
@@ -229,7 +247,7 @@ class EngineBattle:
         # where each hand card may be dropped, by the game's own check (with zones=...): per team
         # and slot a (32, 18) bool array in the player's own view (row 0 = its back row), or None
         self.zones: list[list] | None = [[None] * 4, [None] * 4] if zones is not None else None
-        lines = (["reset"] if reset else []) + [f"seed {int(seed)}", "elixir 0"]
+        lines = (["reset"] if reset else []) + [f"seed {int(seed)}", "elixir 0", f"evo {int(bool(evo))}"]
         if zones is not None:
             lines.append("zones 1 " + (",".join(c.replace(" ", "+") for c in zones) or "-"))
         if level is not None:
@@ -262,7 +280,7 @@ class EngineBattle:
 
     def _read_state(self):
         self.unread = [[], []]                  # the run being read took the plays sent before it
-        units, flags, validate, effects, status, timers, variables = [], {}, None, [], {}, {}, {}
+        units, flags, validate, effects, status, timers, variables, shots = [], {}, None, [], {}, {}, {}, {}
         before, t_before = {u.id: (u.x, u.y) for u in self.units}, self.tick
         fx_before = {e[0]: (e[4], e[5]) for e in self.effects}
         hands = [(list(pl.hand), list(pl.cost)) for pl in self.players]
@@ -305,6 +323,9 @@ class EngineBattle:
                 pl.queue = [int(v) for v in p[k + 1:e]]
                 pl.cost = [int(v) for v in p[e + 1:e + 5]] if e < len(p) else [0] * 4
                 pl.spend = int(p[p.index("spend") + 1]) if "spend" in p else None
+                if "evo" in p[e:]:                   # hand cards with their evolution on (see evo_cards)
+                    v = p.index("evo", e)
+                    self.evo_cards.update(c for c, on in zip(pl.hand, p[v + 1:v + 5]) if on == "1")
             elif p[0] == "S":
                 # S id flags shield shield_max | buff:ms ...
                 k = p.index("|") if "|" in p else len(p)
@@ -317,11 +338,13 @@ class EngineBattle:
             elif p[0] == "F":
                 f = [int(v) for v in p[1:]]
                 f += F_REST[len(f):]                 # (an older backend prints fewer fields)
-                flags[f[0]] = (f[1] != 0, f[2] != 0, *f[3:10])
+                flags[f[0]] = (f[1] != 0, f[2] != 0, *f[3:13])
             elif p[0] == "R":
                 r = [int(v) for v in p[1:23]]
                 r += [-1] * (22 - len(r))            # (an older backend prints fewer)
                 timers[r[0]] = tuple(r[1:])
+            elif p[0] == "K":
+                shots[int(p[1])] = (int(p[2]), int(p[3]), p[4] != "0")
             elif p[0] == "V":
                 variables[int(p[1])] = tuple(tuple(int(v) for v in kv.split(":")) for kv in p[2:])
             elif p[0] == "O":
@@ -335,7 +358,7 @@ class EngineBattle:
                 # (name may contain spaces: id team name... x y hp max_hp and 6 more fields)
                 name = " ".join(p[3:len(p) - 9])
                 x, y, hp, mhp = (int(v) for v in p[len(p) - 9:len(p) - 5])
-                air, bld, clk, ld, spn, ench, ench_n, inc, inc_ms = flags.get(oid, (False, False, *F_REST[3:]))
+                air, bld, clk, ld, spn, ench, ench_n, inc, inc_ms, idl, idl_full, chg = flags.get(oid, (False, False, *F_REST[3:]))
                 st = status.get(oid, ("", 0, 0, ()))
                 try:                    # (the tag word, hex; 63 bits kept)
                     tags = int(p[len(p) - 3], 16) & 0x7fffffffffffffff
@@ -343,7 +366,8 @@ class EngineBattle:
                     tags = 0
                 units.append(Unit(oid, int(p[2]), name, x, y, hp, mhp, air, bld, state=int(p[len(p) - 5]),
                                   target=int(p[-1]), clock=clk, load=ld, spawn=spn, enchant=ench,
-                                  enchant_n=ench_n, incoming=inc, incoming_ms=inc_ms, flags=st[0], shield=st[1],
+                                  enchant_n=ench_n, incoming=inc, incoming_ms=inc_ms, idle=idl, idle_full=idl_full,
+                                  charge=chg, flags=st[0], shield=st[1],
                                   shield_max=st[2], buffs=st[3], tags=tags, timers=timers.get(oid, ()),
                                   variables=variables.get(oid, ())))
         else:
@@ -378,6 +402,7 @@ class EngineBattle:
             self.effects = [e + ((e[4] - fx_before[e[0]][0]) / dt_fx, (e[5] - fx_before[e[0]][1]) / dt_fx)
                             if e[0] in fx_before else e + (0.0, 0.0) for e in effects]
             self.effects = [e + (self.fx_target.get(e[0]),) for e in self.effects]
+            self.shot_to = shots
             units.sort(key=lambda u: u.id)
             if not self.towers:
                 self.towers = units[:TOWER_IDS]

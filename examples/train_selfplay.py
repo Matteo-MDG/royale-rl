@@ -80,6 +80,9 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "card-unit-stats": "New layers: the game's numbers for every card and unit (hp, damage, range, tower damage ...)",
+    "shots-idle-charge": "New inputs: shots that land where aimed (Mortar shell...), the Ghost's invisibility countdown, charge build-up",
+    "evo-cycle": "New input for later: each card's evolution cycle (all 0 until decks have evolutions)",
     "calm-tile-push": "Empty-board troops: a tile holding over half of them all gets pushed down (tile only)",
     "unit-ids-all": "Every unit, evo and hero name gets an id of its own (Poison, Goblin Barrel in flight, Balloon bomb blast moved)",
     "unit-ids": "Cannon, Mega Knight and Firecracker get unit ids of their own (were shared)",
@@ -865,7 +868,8 @@ def input_use(net, obs, mask, n: int = 512) -> dict:
     the attention. {use_board: the grid, use_units: the unit list, use_cards: the opponent's cards
     seen and its own cycle (and each alone: use_opp_cards, use_cycle), use_history: the play
     history, use_effects: the effects on units (rl.model.UnitFx), use_timers: the units' timers
-    (rl.model.UnitState), use_numbers: the scalars (and
+    (rl.model.UnitState), use_card_stats / use_unit_stats: the game's numbers for cards / units
+    (rl.model.CardStat / UnitStat, switched off), use_numbers: the scalars (and
     their groups: INPUT_NUMBERS), use_tilepos: the tiles' own features}. The
     parts overlap (the board and the unit list show some of the same things), so they don't add
     up to 100%. Measured only (2026-12-01, a 3,587-decision test: board 69%, cards seen 29%, own
@@ -904,6 +908,10 @@ def _input_use(net, obs, mask, n: int) -> dict:
             out["use_effects"] = moved(run({**ob, "unit_fx": zero("unit_fx"), "unit_bits": zero("unit_bits")}))
         if "unit_state" in ob:                               # the units' timers (rl.model.UnitState)
             out["use_timers"] = moved(run({**ob, "unit_state": zero("unit_state")}))
+        if "shots" in ob:                                    # shots in flight (rl.model.Shots)
+            out["use_shots"] = moved(run({**ob, "shots": zero("shots"), "shot_ids": zero("shot_ids")}))
+        if "card_live" in ob:                                # the cards' evolution cycles (rl.model.CardLive)
+            out["use_evo"] = moved(run({**ob, "card_live": zero("card_live")}))
         out["use_numbers"] = moved(run({**ob, "scalars": zero("scalars")}))
         for name, idx in INPUT_NUMBERS.items():
             sc = ob["scalars"].clone()
@@ -943,6 +951,18 @@ def _input_use(net, obs, mask, n: int) -> dict:
                 out["use_card_tile"] = moved(run(ob))
             finally:
                 ct.weight.data.copy_(keep)
+        # the game's numbers for cards and for units (rl.model.CardStat / UnitStat): each switched off
+        for key, name in (("use_card_stats", "card_stat"), ("use_unit_stats", "unit_stat")):
+            mod = getattr(net, name, None)
+            if mod is not None:
+                keep_w, keep_b = mod.out.weight.data.clone(), mod.out.bias.data.clone()
+                mod.out.weight.data.zero_()
+                mod.out.bias.data.zero_()
+                try:
+                    out[key] = moved(run(ob))
+                finally:
+                    mod.out.weight.data.copy_(keep_w)
+                    mod.out.bias.data.copy_(keep_b)
         tp = getattr(net, "tile_pos", None)
         if tp is not None:
             keep = tp.pos.data.clone()
@@ -1238,6 +1258,7 @@ def ppo_update(net, opt, segs, a, n_actions):
         plc["calm_shared_tile"] = float(sc_[2:].max() / sc_[1])
     if getattr(a, "calm_tile_coef", 0.0) and calm_ons:      # (the share of minibatches it pushed on)
         plc["calm_push_on"] = float(np.mean(calm_ons))
+        plc["calm_tile_cap"] = float(a.calm_tile_cap)        # (the viewer's dashed line)
     for j, name in enumerate(getattr(a, "places", None) or {}):
         if sp[j, 1].sum():
             plc[name] = float(sp[j, 0].sum() / sp[j, 1].sum())
@@ -2309,7 +2330,9 @@ def main(argv=None):
         # history for those either
         for p in net.parameters():
             for k, v in list(opt.state.get(p, {}).items()):
-                if torch.is_tensor(v) and v.dim() == 4 and v.shape != p.shape and v.shape[1] < p.shape[1]:
+                # (and a card / unit numbers layer saved when the data had fewer columns: 2 dimensions)
+                if (torch.is_tensor(v) and v.dim() in (2, 4) and v.shape != p.shape and v.shape[0] == p.shape[0]
+                        and v.shape[1] < p.shape[1]):
                     pad = v.new_zeros((v.shape[0], p.shape[1] - v.shape[1]) + tuple(v.shape[2:]))
                     opt.state[p][k] = torch.cat([v, pad], 1)
         # the optimizer's running averages for the save-up rows (from no save-ups, or the old

@@ -1013,6 +1013,13 @@ const METRICS = [
       "rewarded any more: rewarding this one made run2 spam cheap cards on scattered tiles."},
     {key: "cards_low", optional: true, label: "Cards under the floor", avg: 10, fmt: v => v.toFixed(1), desc:
       "How many of its cards it plays less often than the card floor allows. A card under the floor is pushed back up so the AI keeps trying it; above it, wins alone decide. Falling toward 0 is good."},
+    {key: "calm_one_tile", optional: true, label: "Empty-board troops on one tile", avg: 20, fmt: v => pct(v), desc:
+      "With nothing on the board but the towers (mostly a battle's first play), how much of a troop card's placement goes to " +
+      "its single most likely tile. 100% = always the same tile; spread evenly over its own half, under 1%. Measured only " +
+      "(the push is on the busiest tile, the next graph). " +
+      "A check of snapshots in 40 battles each: 82% of those troops on one tile beside the King Tower at 11550, 92% at 14350."},
+    {key: "calm_shared_tile", optional: true, line: 0.5, lineName: "Pushed down above", label: "Empty-board troops on the busiest tile", avg: 20, fmt: v => pct(v), desc:
+      "On an empty board, the share of all troop cards' placement on the single busiest tile. It should stay under the dashed line: above it training pushes that tile down - the tile only, never whether to play or which card - so not every troop goes to the same spot; each card can still keep a spot of its own (the graph before)."},
     {key: "vf", label: "Value loss", avg: 10, fmt: v => v.toFixed(4), desc:
       "How wrong its guesses of who will win were. It learns from these guesses, so lower " +
       "(better predictions) helps the rest of the learning."},
@@ -1039,6 +1046,14 @@ const METRICS = [
       "How much its choices change without the effects on units: frozen, stunned, slowed, raged, poisoned and the like, shields, charges and dashes, an Inferno's ramp-up, time left to deploy or spawn, and damage already flying at a unit. Part of the unit list."},
     {key: "use_timers", optional: true, label: "— unit timers", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the units' timers and counters: ability cooldowns and charges, repeat timers, a king waking up, evolution counters, the Royal Chef's bar. Mostly champions, evolutions, heroes and tower troops, so near 0% until the decks have them. Part of the unit list."},
+    {key: "use_unit_stats", optional: true, label: "— unit numbers", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without the game's own numbers for each unit on the board: hitpoints, damage, time between hits, range, speed, what it can hit, damage to crown towers and buildings, what its hits, its landing and its death do. Starts at 0% (the layer goes in switched off) and grows as it learns to use them. Part of the unit list."},
+    {key: "use_card_stats", optional: true, label: "Card numbers", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without the game's own numbers for each card: its cost, how many units it brings and their numbers (or its spell's damage, radius and tower damage), wherever a card is read - its hand, its cycle, the opponent's cards seen and the play history. Starts at 0% and grows as it learns to use them."},
+    {key: "use_shots", optional: true, label: "Shots in flight", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without the shots that land where they were aimed (a Mortar's shell, a Bowler's rock, a Magic Archer's arrow): where each is, where and when it lands. Starts at 0% and grows only if training finds a use for them."},
+    {key: "use_evo", optional: true, label: "Evolution cycles", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without each card's evolution cycle (evolved on its next play, plays to go). 0% while no deck has evolutions: it is there for when they are added."},
     {key: "use_opp_cards", optional: true, label: "Opponent's cards seen", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the cards the opponent has played: their last four plays (the next one back in their " +
       "hand) and the others seen, so which are in their hand now."},
@@ -1081,13 +1096,6 @@ const METRICS = [
       "How often a battle it chose a normal wait: keep its elixir and decide again within 2 s, or sooner if something happens. With save-ups and cards played, every choice it makes."},
     {key: "saves", optional: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:
       "How often a battle it chose to save up: for a card it can't pay for yet, or to 9 elixir for a big push. While saving only threats wake it, so building up to a Golem is one decision instead of dozens."},
-    {key: "calm_one_tile", optional: true, label: "Empty-board troops on one tile", avg: 20, fmt: v => pct(v), desc:
-      "With nothing on the board but the towers (mostly a battle's first play), how much of a troop card's placement goes to " +
-      "its single most likely tile. 100% = always the same tile; spread evenly over its own half, under 1%. Measured only " +
-      "(the push is on the busiest tile, the next graph). " +
-      "A check of snapshots in 40 battles each: 82% of those troops on one tile beside the King Tower at 11550, 92% at 14350."},
-    {key: "calm_shared_tile", optional: true, line: 0.5, label: "Empty-board troops on the busiest tile", avg: 20, fmt: v => pct(v), desc:
-      "On an empty board, the share of all troop cards' placement on the single busiest tile. Above the dashed line (half) training pushes that tile down - the tile only, never whether to play or which card - so not every troop goes to the same spot; each card can still keep a spot of its own (the graph before)."},
     {key: "refused", onlyIfAny: true, label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
       "Plays the game rejected, all run. Must stay 0: anything else means the AI was offered a " +
       "move the game doesn't allow."},
@@ -1948,7 +1956,9 @@ async function pollStats(cached) {
       prevGroup = group;
      for (const m of ms) {
       if (!await breather()) return;
-      let v, ser, goal = m.line, note = "", what = "", wait, lineName = m.line !== undefined ? "Needs" : undefined, tagText = "";
+      let v, ser, goal = m.line, note = "", what = "", wait, lineName = m.line !== undefined ? m.lineName || "Needs" : undefined, tagText = "";
+      // (the run's own cap, once it logs it; until then the default it runs with)
+      if (m.key === "calm_shared_tile" && last && typeof last.calm_tile_cap === "number") goal = last.calm_tile_cap;
       const deck = pick;
       let split = false;                   // (a deck is picked and this graph shows it alone)
       if (m.key === "ent_choice") {
@@ -2186,7 +2196,9 @@ async function pollStats(cached) {
       // an added layer's own learning rate (training logs it: layer_lr_x and its schedule; before
       // ~11720 only the units on tiles', as tiles_lr_x)
       const layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile", use_history: "play_hist",
-                       use_effects: "unit_fx", use_timers: "unit_state"}[m.key];
+                       use_effects: "unit_fx", use_timers: "unit_state",
+                       use_unit_stats: "unit_stat", use_card_stats: "card_stat",
+                       use_shots: "shots", use_evo: "card_live"}[m.key];
       const lx = layerOf && last && (last.layer_lr_x ? last.layer_lr_x[layerOf]
                                      : layerOf === "unit_tiles" ? last.tiles_lr_x : undefined);
       if (lx !== undefined) {
