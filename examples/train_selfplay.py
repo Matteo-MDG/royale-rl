@@ -80,6 +80,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "bombs-seen": "The AI sees death bombs, Lumberjack rage bottles and falling barrels, with their timers",
     "lava-corner-3x3": "Lava Hound back corner: the 3x3 tiles in each back corner (was 5 rows x 5 columns)",
     "bridge-jumpers": "Bridge graphs: river jumpers and fliers count the whole width; new Lava Hound back graph",
     "xbow-reach": "Placement graphs redrawn: X-Bow reach, 3-column bridges, back by the king, 2 tiles round towers",

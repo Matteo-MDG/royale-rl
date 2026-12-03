@@ -972,6 +972,11 @@ const METRICS = [
       "Stage 4's score: 384 battles against the rule-based bot, every pairing of the 8 decks. It passes when the last 3 exams average the pass mark (dashed line) and each deck reached its own mark in one of them."},
     {key: "exam3", exam: "frozen", vs: "stage2", decks: "archetypes", starts: "3", label: "Exam vs its stage 2 self", fmt: v => pct(v), desc:
       "Stage 3's score: 192 battles against itself as it was when it passed stage 2 (frozen), each side with one of the 4 archetypes. Marks allow for the matchup, and it must still beat the rule-based bot often enough."},
+    // (user 2026-12-03: its own graph under the exam's, All decks only)
+    {key: "decks_reached", reached: true, optional: true, label: "Decks at their mark", fmt: v => v.toFixed(0), desc:
+      "At each exam: how many decks reached their own mark (the dashed line on each deck's exam graph) in that exam or " +
+      "the ones just before it, as many as the stage counts (its last 3). The stage needs every deck (dashed line). " +
+      "Every point is measured against the marks as they are now."},
     {key: "vs_bot", optional: true, starts: "3", until: "3", line: 0.75, label: "Bot check", avg: 1, fmt: v => pct(v), desc:
       "Stage 3: its wins in training battles against the rule-based bot (a fifth of the battles), the last 100 " +
       "updates, each of the 16 pairings counted equally as an exam scores them. A stage 3 exam passes only while " +
@@ -982,20 +987,21 @@ const METRICS = [
     {key: "exam", until: "1", exam: "heuristic", decks: "mirror:Hog 2.6 Cycle", exact: true, starts: "1", label: "Exam vs heuristic, Hog mirror", fmt: v => pct(v), desc:
       "Stage 1's score: each saved AI plays the same 200 battles against the rule-based bot, both with Hog 2.6 " +
       "Cycle, choosing its moves as it does in training, so scores compare fairly. At 95% training moves on to stage 2."},
-    {key: "win_vs_random", until: "0.5", label: "Wins vs random bot", avg: 20, fmt: v => pct(v), desc:
+    // (the wins: the right-hand column, col: 2; the exams and the rest on the left)
+    {key: "win_vs_random", col: 2, until: "0.5", label: "Wins vs random bot", avg: 20, fmt: v => pct(v), desc:
       "Training battles against the random bot (stage 0.5): only a few per update and different " +
       "every time, so noisier than the exam."},
-    {key: "win_vs_heuristic", starts: "1", label: "Wins vs heuristic", avg: 20, fmt: v => pct(v), desc:
+    {key: "win_vs_heuristic", col: 2, starts: "1", label: "Wins vs heuristic", avg: 20, fmt: v => pct(v), desc:
       "Training battles against the rule-based bot (stage 1): only a few per update and different " +
       "every time, so noisier than the exam."},
-    {key: "win_vs_frozen", starts: "3", until: "3", label: "Wins vs its stage 2 self", avg: 20, fmt: v => pct(v), desc:
+    {key: "win_vs_frozen", col: 2, starts: "3", until: "3", label: "Wins vs its stage 2 self", avg: 20, fmt: v => pct(v), desc:
       "Training battles against itself as it was when it passed stage 2 (snapshot 7050, frozen), a fifth of the " +
       "battles in stage 3: only a few per update and different every time, so noisier than the exam."},
-    {key: "win_vs_self", label: "Wins vs itself", avg: 20, fmt: v => pct(v), desc:
-      "Battles against itself as it is now. Under 50% with all decks, because its weakest decks and pairings are played more often. With a deck picked: that deck's wins against the others between equal players."},
-    {key: "win_vs_snapshot", label: "Wins vs old selves", avg: 20, fmt: v => pct(v), desc:
+    {key: "win_vs_snapshot", col: 2, label: "Wins vs old selves", avg: 20, fmt: v => pct(v), desc:
       "Battles against earlier saved versions of itself. Above 50% means it beats its past self, " +
       "so it is still improving."},
+    {key: "win_vs_self", col: 2, label: "Wins vs itself", avg: 20, fmt: v => pct(v), desc:
+      "Battles against itself as it is now. Under 50% with all decks, because its weakest decks and pairings are played more often. With a deck picked: that deck's wins against the others between equal players."},
     {key: "ep_return", label: "Reward per battle", avg: 20, fmt: v => sgn(v, 2), desc:
       "Its average result: +1 a win, −1 a loss, −0.5 a draw. This is all it is trained on."},
   ]],
@@ -1883,6 +1889,21 @@ async function pollStats(cached) {
     // the decks of the current stage (from its exams and the training log), for the picker
     // (the decks training draws now when the log says so - deck_weights - so a deck swapped out
     // mid-stage, e.g. Miner Poison Control at ~8732, gets no tab)
+    // an exam graph's results, one per snapshot, oldest first (the exam scores the newest first, so
+    // the file isn't in order): its exam on the lists it trained with (the tag in its deck spec is
+    // that snapshot's deck era: deck_eras, rl.decks.DECK_CHANGES), else the one run last
+    const snapOf = e => +((String(e.player).match(/snap_0*(\d+)/) || [])[1] || 0);
+    const examSeries = m => {
+      const mine = d.exam.filter(e => typeof e.score === "number" && examOf(m, e.opponent, e.decks));
+      const eraOf = u => Math.max(0, ...(d.deck_eras || []).filter(x => x <= u));
+      const tagOf = e => +((String(e.decks || "").match(/^\w+@(\d+):/) || [])[1] ?? -1);
+      const bySnap = new Map();
+      for (const e of mine) {
+        const k = snapOf(e), had = bySnap.get(k);
+        if (!had || tagOf(had) !== eraOf(k - 1) || tagOf(e) === eraOf(k - 1)) bySnap.set(k, e);
+      }
+      return [...bySnap.values()].sort((a, b) => snapOf(a) - snapOf(b));
+    };
     const decks = new Set(), stageExam = metricByKey(STAGE_EXAM[stage]);
     if (last && last.deck_weights) for (const k of Object.keys(last.deck_weights)) decks.add(k);
     else {
@@ -1930,20 +1951,30 @@ async function pollStats(cached) {
         if (goal === null) goal = undefined;
         lineName = "Floor";
       }
-      if (m.exam) {
-        // this opponent's exams, by snapshot (the exam scores the newest first, so the file isn't in order)
-        const snapOf = e => +((String(e.player).match(/snap_0*(\d+)/) || [])[1] || 0);
-        const mine = d.exam.filter(e => typeof e.score === "number" && examOf(m, e.opponent, e.decks));
-        // one point per snapshot: its exam on the lists it trained with (the tag in its deck spec is
-        // that snapshot's deck era: deck_eras, rl.decks.DECK_CHANGES), else the one run last
-        const eraOf = u => Math.max(0, ...(d.deck_eras || []).filter(x => x <= u));
-        const tagOf = e => +((String(e.decks || "").match(/^\w+@(\d+):/) || [])[1] ?? -1);
-        const bySnap = new Map();
-        for (const e of mine) {
-          const k = snapOf(e), had = bySnap.get(k);
-          if (!had || tagOf(had) !== eraOf(k - 1) || tagOf(e) === eraOf(k - 1)) bySnap.set(k, e);
-        }
-        const ex = [...bySnap.values()].sort((a, b) => snapOf(a) - snapOf(b));
+      if (m.reached) {
+        // how many decks are at their own mark at each of the stage's exams, counting the exams the
+        // stage passes on (pass_over: that one and the ones just before it); All decks only
+        const sm = metricByKey(STAGE_EXAM[stage]), each = last && last.pass_each;
+        const over = last && last.pass_over > 1 ? last.pass_over : 1;
+        if (sm && each && typeof each === "object") {
+          const ex = examSeries(sm), names = Object.keys(each);
+          const at = (x, k) => (deckScore(x, k) ?? -1) >= each[k] - 1e-9;
+          const ys = ex.map((x, i) => names.filter(k => ex.slice(Math.max(0, i - over + 1), i + 1).some(y => at(y, k))).length);
+          ser = {ys, xs: ex};
+          v = ys.length ? ys[ys.length - 1] : null;
+          goal = names.length;
+          lineName = "Needs every deck";
+          what = "Exam of ";
+          const e = ex[ex.length - 1];
+          if (e) {
+            const now = names.filter(k => at(e, k)).length;
+            tagText = `of ${names.length}`;
+            note = ` Latest: snapshot ${snapOf(e)}, ${now} of ${names.length} at their mark in that exam alone.`;
+          }
+          if (ex.length === 1) wait = "1 exam so far";
+        } else ser = {ys: [], xs: []};
+      } else if (m.exam) {
+        const ex = examSeries(m);
         // the newest snapshot's exam (not the last one run: with nothing new to score the exam
         // fills in older snapshots, which would otherwise show an old score here)
         const e = ex[ex.length - 1];
@@ -1960,15 +1991,6 @@ async function pollStats(cached) {
         if (over && ex.length) {
           const lastN = ser.ys.slice(-over);
           tagText = `last ${over} averaged: ${pct(lastN.reduce((s, y) => s + y, 0) / lastN.length)}`;
-          // how many decks are at their own mark: in the newest exam, and in one of the last few (what
-          // the stage needs; user 2026-12-03). Only here, on All decks: not on the per-deck graphs
-          const each = last && last.pass_each;
-          if (!deck && each && typeof each === "object") {
-            const names = Object.keys(each), at = (x, k) => (deckScore(x, k) ?? -1) >= each[k] - 1e-9;
-            const now = names.filter(k => at(e, k)).length;
-            const any = names.filter(k => ex.slice(-over).some(x => at(x, k))).length;
-            tagText += ` · decks at their mark: ${now}/${names.length} (${any}/${names.length} in the last ${over})`;
-          }
           lineName = `Pass mark, for the last ${over} averaged`;
         }
         if (e) {

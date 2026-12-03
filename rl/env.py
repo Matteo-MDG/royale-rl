@@ -515,12 +515,13 @@ class Encoder:
         unit_state = np.zeros((MAX_UNITS, US_F), np.float32)
         king_y = 3000
         rows = []
-        for u in b.units:
+        # (with the death bombs on their fuse: no HP, their fuse is their deploy timer - from run3 ~14300)
+        for u in b.units + getattr(b, "bombs", []):
             vy = self.view_y(team, u.y)
             col, row = min(W - 1, max(0, u.x // TILE)), min(H - 1, max(0, vy // TILE))
             own = u.team == team
             cat = 3 if u.tower else 2 if u.building else 1 if u.air else 0
-            if own or u.state != UNDERGROUND:                # an enemy underground: no HP shown
+            if (own or u.state != UNDERGROUND) and u.hp > 0:     # an enemy underground: no HP shown
                 grid[(0 if own else 4) + cat, row, col] += u.hp / 1000.0
             grid[8 if own else 9, row, col] += 1.0
             rows.append((0 if own else 1, abs(vy - king_y), u, vy, own))
@@ -560,7 +561,7 @@ class Encoder:
             dig = getattr(b, "dig_target", {}).get(u.id) if hidden else None
             if dig:                               # a mirrored digger: its effect shows where it comes up
                 tdx, tdy = (dig[0] - u.x) / ARENA_W, sgn * (dig[1] - u.y) / ARENA_H
-            hp, mhp = (0, 0) if hidden else (u.hp, u.max_hp)
+            hp, mhp = (0, 0) if hidden or u.hp < 0 else (u.hp, u.max_hp)     # (a bomb: no HP)
             units[i] = [u.x / ARENA_W, vy / ARENA_H, hp / max(1, mhp), hp / 1000.0, float(own),
                         float(u.air), float(u.building), float(u.tower), mhp / 1000.0, 1.0,
                         float(u.state == 1), float(u.state == 2), float(u.state == 4),

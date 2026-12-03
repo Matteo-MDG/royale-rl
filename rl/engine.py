@@ -198,6 +198,7 @@ class EngineBattle:
         self.crashed = False                  # the backend died mid-battle: over, but with no result
         self.players = [Player(), Player()]
         self.units: list[Unit] = []
+        self.bombs: list[Unit] = []           # death bombs on their fuse (no HP): the AI's inputs only
         # projectiles (kind 4) and area effects (kind 3): (id, kind, team, name, x, y, dx, dy, target),
         # dx / dy = movement per tick since the previous state, target = (x, y) where a spell flying
         # from the king tower lands (None otherwise)
@@ -388,13 +389,18 @@ class EngineBattle:
                 else:
                     tw.hp = 0
             self.units = [u for u in units if u.hp > 0]
+            # units with no HP at all (-1; dead ones are 0): death bombs (Balloon, Giant Skeleton, Bomb
+            # Tower) while their fuse runs - deploying (state 4) for the fuse's length. Kept apart so
+            # only the AI's inputs see them (rl/env.py Encoder), with their fuse as a deploy timer;
+            # the bot, wake-ups and measures go on reading `units` alone
+            self.bombs = [u for u in units if u.hp < 0 and u.id not in {tw.id for tw in self.towers}]
             dt = max(1, self.tick - t_before)
             for u in self.units:
                 if u.id in before:
                     u.dx, u.dy = (u.x - before[u.id][0]) / dt, (u.y - before[u.id][1]) / dt
             for u in self.units:
                 u.tower = u.id in {tw.id for tw in self.towers}
-            self.deploy_from = {u.id: self.deploy_from.get(u.id, self.tick) for u in self.units if u.state == 4}
+            self.deploy_from = {u.id: self.deploy_from.get(u.id, self.tick) for u in self.units + self.bombs if u.state == 4}
         if self.tick >= self.max_ticks:
             self.over = True
 
