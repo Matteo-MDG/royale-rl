@@ -7,6 +7,8 @@
   scalars
   plays (32 x [card embedding + PLAY_F features]: the last plays of both sides) -> PlayHist,
        added to the trunk's output
+  unit_fx / unit_bits (64 x the effects on each unit: buffs, shield, game tags, state) -> UnitFx,
+       added to each unit's features before the units look at each other
   -> trunk -> value, and a factorised policy:
        type:  each wait / ability / save-up / play hand slot 0..3
        tile:  for each hand slot, a map over the 32x18 board (per-cell features from the first
@@ -31,8 +33,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as Fn
 
-from .env import (CELLS, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, OBS_KEYS, OPP_KINDS, PLAY_BASE,  # noqa: F401
-                  PLAY_F, SAVE_BASE, SAVES, UNIT_F, WAIT, W)
+from .env import (CELLS, FX_F, FX_RESERVED, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, N_STATES, N_TAG_BITS, OBS_KEYS,  # noqa: F401
+                  OPP_KINDS, PLAY_BASE, PLAY_F, SAVE_BASE, SAVES, UNIT_F, WAIT, W)
 
 N_OTHER = PLAY_BASE                       # the waits, the ability, the save-ups
 N_TYPES = N_OTHER + N_SLOTS
@@ -42,7 +44,7 @@ KINDS = ("troop", "building", "spell")    # one tile picker each (by the card da
 # layers added to a trained network switched off (their output starts at zero, so it plays as
 # before): a network saved before one loads with this network's own starting one, and training
 # boosts its learning rate for a while (train_selfplay layer_boost). In the order they came
-ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist")
+ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist", "unit_fx")
 POS_F = 8                                 # learned features per tile: where on the board it is
 
 
@@ -174,6 +176,38 @@ class PlayHist(nn.Module):
         return self.out(torch.cat([mean, top, picked], -1))
 
 
+class UnitFx(nn.Module):
+    """The effects on each unit (obs "unit_fx": what its buffs do, its shield, a spell area's time
+    left; "unit_bits": its game tags and its state number) added to the unit's features before
+    the units look at each other, so everything downstream gets them: the attention, the pooled
+    summary and the units on tiles. Until this the network could not tell a frozen troop from a
+    moving one, an invisible Royal Ghost from a visible one, or a Dark Prince with its shield
+    from one without. It reads the unit's embedding too (a shield means something else on a Guard
+    than on a Dark Prince). The last layer starts at zero: until training finds a use for it the
+    network plays exactly as before (added to a trained network, run3 stage 5, like UnitAttn)."""
+
+    STATE_F = 8
+
+    def __init__(self, d: int = 64):
+        super().__init__()
+        self.state = nn.Embedding(N_STATES, self.STATE_F)
+        self.net = nn.Sequential(nn.Linear(16 + FX_F + N_TAG_BITS + self.STATE_F, 64), nn.ReLU(), nn.Linear(64, d))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+        # the inputs kept free (rl.env FX_RESERVED: always 0 for now): their weights start at 0, and
+        # stay there while the input is 0, so one filled in later starts as no change
+        with torch.no_grad():
+            self.net[0].weight[:, 16 + FX_F - FX_RESERVED:16 + FX_F] = 0.0
+
+    def forward(self, emb: torch.Tensor, fx: torch.Tensor, bits: torch.Tensor) -> torch.Tensor:
+        """emb [B, N, 16] each unit's embedding, fx [B, N, FX_F], bits [B, N, 2] int64 (the tag
+        word, the state) -> [B, N, d], added to the units' features."""
+        shift = torch.arange(N_TAG_BITS, device=bits.device)
+        tags = ((bits[..., :1] >> shift) & 1).to(emb.dtype)                  # [B, N, N_TAG_BITS]
+        st = self.state(bits[..., 1].clamp(0, N_STATES - 1))
+        return self.net(torch.cat([emb, fx.to(emb.dtype), tags, st], -1))
+
+
 class ClashNet(nn.Module):
     def __init__(self, n_unit_types: int, n_cards: int, width: int = 256):
         super().__init__()
@@ -222,7 +256,8 @@ class ClashNet(nn.Module):
         # tile scores: room of its own that no other card's lessons move. Starts at zero
         self.card_tile = nn.Embedding(n_cards + 1, CELLS)
         nn.init.zeros_(self.card_tile.weight)
-        self.play_hist = PlayHist(width)        # (after card_tile: the newest addition last)
+        self.play_hist = PlayHist(width)        # (after card_tile)
+        self.unit_fx = UnitFx(64)               # (after play_hist: the newest addition last)
         # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
         self.register_buffer("card_kind", card_kinds(n_cards))
 
@@ -233,7 +268,7 @@ class ClashNet(nn.Module):
         from before the unit attention (UnitAttn) gets this network's own starting one, which
         changes nothing (its output starts at zero); the same for one from before the units on
         tiles (UnitTiles), for the per-card tile preferences (card_tile, zero), the cards' kinds
-        (card_kind) and the play history (PlayHist)."""
+        (card_kind), the play history (PlayHist) and the effects on units (UnitFx)."""
         sd = upgrade_state_dict(state_dict)
         self.added_layers = []                  # (the ADDED_LAYERS this load started switched off)
         for name in ADDED_LAYERS:
@@ -251,9 +286,14 @@ class ClashNet(nn.Module):
         """-> (flat logits [B, N_ACTIONS], value [B]). mask: [B, N_ACTIONS] bool legal actions."""
         f1 = self.conv1(obs["grid"])
         g = self.cnn(f1)
-        e = torch.cat([self.unit_emb(obs["unit_ids"]), obs["units"]], -1)
+        emb = self.unit_emb(obs["unit_ids"])
+        e = torch.cat([emb, obs["units"]], -1)
         is_unit = obs["unit_ids"] > 0
-        u = self.unit_attn(self.unit_mlp(e), is_unit)
+        u = self.unit_mlp(e)
+        fx = obs.get("unit_fx")                 # (an observation built without the effects: as if none)
+        if fx is not None:
+            u = u + self.unit_fx(emb, fx, obs["unit_bits"])
+        u = self.unit_attn(u, is_unit)
         present = is_unit.unsqueeze(-1).float()
         n = present.sum(1).clamp(min=1)
         u_mean = (u * present).sum(1) / n

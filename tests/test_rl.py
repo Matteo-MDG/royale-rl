@@ -141,9 +141,10 @@ class InputUse(unittest.TestCase):
         got = train_selfplay.input_use(net, obs, mask)
         self.assertEqual(set(got), {"use_board", "use_units", "use_cards", "use_opp_cards", "use_cycle", "use_numbers",
                                     "use_tilepos", "use_unit_tiles", "use_card_tile", "use_kind_pickers",
-                                    "use_history", *train_selfplay.INPUT_NUMBERS})
+                                    "use_history", "use_effects", *train_selfplay.INPUT_NUMBERS})
         self.assertEqual(got["use_unit_tiles"], 0.0)                         # (starts as no change)
         self.assertEqual(got["use_history"], 0.0)                            # (the play history too)
+        self.assertEqual(got["use_effects"], 0.0)                            # (and the effects on units)
         self.assertTrue(all(0.0 <= v <= 1.0 for v in got.values()))
         self.assertTrue(torch.equal(net.tile_pos.pos, keep))                 # (put back as it was)
 
@@ -363,6 +364,9 @@ class Encoding(unittest.TestCase):
         from rl.env import MAX_PLAYS, OBS_KEYS, PLAY_F
         self.assertEqual((o["plays"].shape, o["play_ids"].shape), ((MAX_PLAYS, PLAY_F), (MAX_PLAYS,)))
         self.assertFalse(o["plays"].any() or o["play_ids"].any())         # (no history given: no plays)
+        from rl.env import FX_F
+        self.assertEqual((o["unit_fx"].shape, o["unit_bits"].shape), ((MAX_UNITS, FX_F), (MAX_UNITS, 2)))
+        self.assertFalse(o["unit_fx"].any() or o["unit_bits"].any())      # (no effects, every unit idle)
         self.assertEqual(set(o), set(OBS_KEYS))
 
     def test_mirroring(self):
@@ -455,11 +459,14 @@ class Encoding(unittest.TestCase):
         self.assertGreater(sum(p.numel() for p in net2.tile_pos.parameters()), 0)
         # added parameters come last, in the order they were added (a saved optimizer lines up):
         # the position features, then the unit attention's, then the units on tiles', then the cards' tile maps
-        # ... and then the play history's
+        # ... then the play history's, and then the effects on units'
+        n_fx = len(list(net2.unit_fx.parameters()))
+        self.assertEqual([id(p) for p in list(net2.parameters())[-n_fx:]], [id(p) for p in net2.unit_fx.parameters()])
+        rest = list(net2.parameters())[:-n_fx]
         n_hist = len(list(net2.play_hist.parameters()))
-        self.assertEqual([id(p) for p in list(net2.parameters())[-n_hist:]], [id(p) for p in net2.play_hist.parameters()])
-        self.assertIs(list(net2.parameters())[-1 - n_hist], net2.card_tile.weight)
-        ps = list(net2.parameters())[:-1 - n_hist]
+        self.assertEqual([id(p) for p in rest[-n_hist:]], [id(p) for p in net2.play_hist.parameters()])
+        self.assertIs(rest[-1 - n_hist], net2.card_tile.weight)
+        ps = rest[:-1 - n_hist]
         n_attn, n_ut = len(list(net2.unit_attn.parameters())), len(list(net2.unit_tiles.parameters()))
         self.assertIs(ps[-1 - n_attn - n_ut], net2.tile_pos.pos)
         self.assertEqual([id(p) for p in ps[-n_attn - n_ut:-n_ut]], [id(p) for p in net2.unit_attn.parameters()])
@@ -680,6 +687,112 @@ class Encoding(unittest.TestCase):
         with torch.no_grad():
             lf, _ = net2(bare, mask)
         self.assertTrue(torch.allclose(lf, le, atol=1e-6))
+
+    def test_effects_on_units(self):
+        """What the observation says about the effects on each unit: its buffs by what they do,
+        its shield, its game tags and state; a spell area's time left; nothing about an enemy
+        underground but that it is."""
+        from rl.env import FX, FX_F, UNDERGROUND, Effects
+        enc, b, fx = Encoder(CARDS), FakeBattle(), Effects.shared()
+        I = FX.index
+        self.assertEqual(FX_F, len(FX))
+        self.assertEqual((fx.tag("MOVING"), fx.tag("CHARGING"), fx.tag("INACTIVE"), fx.tag("HAS_SHIELD")),
+                         (1, 1 << 3, 1 << 20, 1 << 22))
+        # every buff the game has is in the data; a made-up one still shows as "other"
+        self.assertGreater(len(fx.buffs), 150)
+        knight, minion = b.units[-2], b.units[-1]
+        knight.buffs = (("Freeze", 2500), ("Poison", 6000), ("NotInTheData", 100))
+        knight.shield, knight.shield_max = 150, 300
+        knight.tags, knight.state = fx.tag("CHARGING") | fx.tag("HAS_SHIELD"), 5
+        minion.buffs = (("Rage", 4000), ("Invisibility", 999999), ("IceWizardSlowDown", 1000))
+        minion.tags, minion.state = fx.tag("UNTARGETABLE"), 2
+        b.effects = [(3000001, 3, 1, "Poison", 9000, 9000, 0.0, 0.0, None),
+                     (3000002, 3, 0, "NoSuchArea", 5000, 9000, 0.0, 0.0, None)]
+        b.fx_born = {3000001: b.tick - 40, 3000002: b.tick - 20}             # 2 s and 1 s ago
+        o = enc.observe(b, 0)
+        row = lambda name: int(np.flatnonzero(o["unit_ids"] == enc.vocab.unit(name))[0])     # noqa: E731
+        k, m = o["unit_fx"][row("Knight")], o["unit_fx"][row("Minion")]
+        self.assertEqual((k[I("stopped")], k[I("hit_stopped")], k[I("hurting")], k[I("other")]), (1.0, 1.0, 1.0, 1.0))
+        self.assertAlmostEqual(float(k[I("stop_left")]), 0.5, places=6)          # 2.5 of 5 s
+        self.assertAlmostEqual(float(k[I("buff_left")]), 0.6, places=6)          # its longest: 6 of 10 s
+        self.assertAlmostEqual(float(k[I("slowed")]), 0.15, places=6)            # Poison slows a little
+        self.assertAlmostEqual(float(k[I("buffs")]), 0.75, places=6)
+        self.assertAlmostEqual(float(k[I("shield")]), 0.15, places=6)
+        self.assertAlmostEqual(float(k[I("shield_share")]), 0.5, places=6)
+        self.assertEqual((float(k[I("invisible")]), float(k[I("faster")])), (0.0, 0.0))
+        self.assertEqual(o["unit_bits"][row("Knight")].tolist(), [(1 << 3) | (1 << 22), 5])
+        self.assertEqual((m[I("invisible")], m[I("stopped")], m[I("buff_left")]), (1.0, 0.0, 1.0))
+        self.assertAlmostEqual(float(m[I("faster")]), 0.3, places=6)             # Rage: 30% faster
+        self.assertAlmostEqual(float(m[I("hit_faster")]), 0.3, places=6)
+        self.assertAlmostEqual(float(m[I("slowed")]), 0.3, places=6)             # and the Ice Wizard's slow
+        self.assertEqual(o["unit_bits"][row("Minion")].tolist(), [fx.tag("UNTARGETABLE"), 2])
+        # the areas: Poison lasts 8 s (the game's data), 2 s down; one the data doesn't know: its age only
+        p, q = o["unit_fx"][row("Poison")], o["unit_fx"][row("NoSuchArea")]
+        life = fx.area_life["Poison"]
+        self.assertAlmostEqual(float(p[I("area_left")]), (life - 2000) / life, places=6)
+        self.assertAlmostEqual(float(p[I("area_secs")]), (life - 2000) / 10000, places=6)
+        self.assertAlmostEqual(float(p[I("area_age")]), 0.2, places=6)
+        self.assertEqual((float(q[I("area_left")]), float(q[I("area_secs")])), (0.0, 0.0))
+        self.assertAlmostEqual(float(q[I("area_age")]), 0.1, places=6)
+        self.assertFalse(o["unit_bits"][row("Poison")].any())
+        # the towers: nothing on them
+        self.assertFalse(o["unit_fx"][row("Tower")].any())
+        # an enemy underground: that it is underground, nothing else (as for its HP and target)
+        minion.state = UNDERGROUND
+        o = enc.observe(b, 0)
+        self.assertEqual(o["unit_bits"][row("Minion")].tolist(), [0, UNDERGROUND])
+        self.assertFalse(o["unit_fx"][row("Minion")].any())
+        o1 = enc.observe(b, 1)                                              # (its own player sees it all)
+        mine = int(np.flatnonzero(o1["unit_ids"] == enc.vocab.unit("Minion"))[0])
+        self.assertEqual(int(o1["unit_bits"][mine][0]), fx.tag("UNTARGETABLE"))
+        self.assertEqual(float(o1["unit_fx"][mine][I("invisible")]), 1.0)
+
+    def test_effects_start_as_nothing(self):
+        """A network saved before the effects on units loads with them and plays exactly as before
+        (the layer's output starts at zero) whatever the effects are; once it moves, they change
+        its choices; an observation without those parts plays as with none."""
+        import torch
+        from rl.env import Effects, Vocab
+        from rl.model import ClashNet, to_torch
+        enc, b, vocab, fx = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS), Effects.shared()
+        plain = to_torch(enc.observe(b, 0))
+        b.units[-1].buffs = (("Freeze", 3000),)
+        b.units[-1].tags, b.units[-1].state = fx.tag("COMBAT_DISABLED"), 0
+        b.units[-2].shield, b.units[-2].shield_max, b.units[-2].tags = 200, 200, fx.tag("HAS_SHIELD")
+        frozen = to_torch(enc.observe(b, 0))
+        self.assertTrue(bool(frozen["unit_fx"].any()) and bool(frozen["unit_bits"].any()))
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None]
+        torch.manual_seed(5)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)
+        old = {k: v for k, v in net.state_dict().items() if not k.startswith("unit_fx.")}
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)
+        self.assertEqual(net2.added_layers, ["unit_fx"])
+        from rl.env import FX_F, FX_RESERVED                                # (the inputs kept free: weights at 0)
+        w0 = net2.unit_fx.net[0].weight
+        self.assertFalse(bool(w0[:, 16 + FX_F - FX_RESERVED:16 + FX_F].any()))
+        self.assertTrue(bool(w0[:, 16:16 + FX_F - FX_RESERVED].any()))
+        bare = {k: v for k, v in frozen.items() if k not in ("unit_fx", "unit_bits")}
+        with torch.no_grad():
+            la, va = net(plain, mask)
+            lb, vb = net2(frozen, mask)
+            lc, vc = net2(bare, mask)
+            self.assertTrue(torch.equal(la, lb) and torch.equal(va, vb))            # (the effects: no change yet)
+            self.assertTrue(torch.equal(la, lc) and torch.equal(va, vc))
+            net2.unit_fx.net[-1].weight.normal_(0, 0.05)
+            ld, vd = net2(frozen, mask)
+            le, ve = net2(plain, mask)
+            lf, _ = net2(bare, mask)
+        self.assertFalse(torch.allclose(ld, le, atol=1e-4) or torch.allclose(vd, ve, atol=1e-5))
+        self.assertTrue(torch.allclose(lf, la, atol=1e-6))                           # without the parts: as before
+        self.assertFalse(bool(torch.isnan(ld).any()))
+        # in half precision too (the learning step's --half): the same choices to rounding
+        with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+            lh, _ = net2(frozen, mask)
+        self.assertFalse(bool(torch.isnan(lh.float()).any()))
 
     def test_saved_policy_weights_copied_once(self):
         """A saved policy's weights go into the spare network (the one its graphs are recorded on)
@@ -1984,6 +2097,59 @@ class WithBackend(unittest.TestCase):
             hog = b.zones[0][b.players[0].hand.index("HogRider")]
             self.assertFalse(hog[9:12, 8:11].any())
             self.assertTrue(hog[12, 8:11].all() and hog[8, 8:11].all())
+        finally:
+            if b is not None:
+                b.close()
+
+    def test_effects_from_the_backend(self):
+        """The backend's own word on each unit: a king asleep, a Dark Prince's shield, a troop
+        frozen by a Freeze, and the Freeze's area running down."""
+        from rl.engine import EngineBattle
+        from rl.env import FX, Effects
+        enc, fx, I = Encoder(CARDS), Effects.shared(), FX.index
+        deck = ["DarkPrince"] * 4 + ["Freeze"] * 4
+        b = None
+        try:
+            for seed in range(3, 40):
+                b = EngineBattle(deck, deck, seed=seed, zones=enc.corner_cards(), reuse=b)
+                b.advance(100)
+                if {"DarkPrince", "Freeze"} <= set(b.players[0].hand):
+                    break
+            king_ids = {b.towers[0].id, b.towers[3].id}
+            now = [u for u in b.units if u.tower]                             # (the towers as just read)
+            self.assertEqual(len(now), 6)
+            self.assertTrue(all(u.tags & fx.tag("INACTIVE") for u in now if u.id in king_ids))    # both asleep
+            self.assertFalse(any(u.tags & fx.tag("INACTIVE") for u in now if u.id not in king_ids))
+            b._send(["elixir 1"])
+            b.advance(1)
+            self.assertTrue(b.play(0, b.players[0].hand.index("DarkPrince"), 9500, 12500))
+            b.advance(40)
+            dp = next(u for u in b.units if u.name == "DarkPrince")
+            self.assertTrue(dp.shield > 0 and dp.shield_max >= dp.shield and dp.tags & fx.tag("HAS_SHIELD"))
+            o = enc.observe(b, 1)                                              # as its opponent sees it
+            row = int(np.flatnonzero(o["unit_ids"] == enc.vocab.unit("DarkPrince"))[0])
+            self.assertGreater(float(o["unit_fx"][row, I("shield")]), 0.0)
+            self.assertEqual(float(o["unit_fx"][row, I("shield_share")]), 1.0)
+            self.assertTrue(int(o["unit_bits"][row, 0]) & fx.tag("HAS_SHIELD"))
+            self.assertEqual(float(o["unit_fx"][row, I("stopped")]), 0.0)
+            for _ in range(60):                                                # (until the Freeze is in hand)
+                if "Freeze" in b.players[1].hand and b.slot_ready(1, b.players[1].hand.index("Freeze")):
+                    break
+                b.advance(5)
+            dp = next(u for u in b.units if u.name == "DarkPrince")
+            self.assertTrue(b.play(1, b.players[1].hand.index("Freeze"), dp.x, dp.y))
+            seen = []
+            for _ in range(30):
+                b.advance(4)
+                o = enc.observe(b, 1)
+                hit = np.flatnonzero(o["unit_ids"] == enc.vocab.unit("DarkPrince"))
+                if len(hit) and o["unit_fx"][hit[0], I("stopped")] == 1.0:
+                    seen.append((float(o["unit_fx"][hit[0], I("stop_left")]),
+                                 max(float(r[I("area_left")]) for r in o["unit_fx"])))
+            self.assertGreater(len(seen), 3)                                   # frozen for a while
+            self.assertTrue(0.0 < seen[0][0] <= 1.0)
+            self.assertTrue(0.0 < seen[0][1] <= 1.0)                           # the Freeze's area, running down
+            self.assertLess(seen[-1][1], seen[0][1])
         finally:
             if b is not None:
                 b.close()

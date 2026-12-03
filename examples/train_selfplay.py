@@ -79,6 +79,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "unit-effects": "The AI sees the effects on every unit: frozen, stunned, slowed, raged, poisoned, healing, invisible, cursed, pulled by a Tornado, shields and their HP, every game tag (charging, dashing, a king asleep, untargetable...), every unit state, and how long each spell area has left; starts as no change",
     "bot-mirror-20": "The pass marks allow for how well the bot plays each deck again: that needed 30 mirror battles per deck in the last 250 updates, which with 20 decks never happened, so every mark assumed the AI wins any mirror 85%. Now every deck counts, its results starting from that 85% worth 10 battles",
     "roll-back-clean": "A rollback puts a layer added after the saved AI back to switched off (it kept what it had learned since), and a layer still in its faster-learning stretch at the saved AI carries on from where it was then",
     "server-speed-2": "Move-picking speed: a battle step where only the bot moves no longer waits its turn at the part that picks the moves (half of all steps), each worker steps whichever of its battles can go on, and a saved AI's weights are copied in one piece instead of 75",
@@ -850,8 +851,8 @@ def input_use(net, obs, mask, n: int = 512) -> dict:
     share of the move odds that moves (half the summed difference), as unit_attn_effect does for
     the attention. {use_board: the grid, use_units: the unit list, use_cards: the opponent's cards
     seen and its own cycle (and each alone: use_opp_cards, use_cycle), use_history: the play
-    history, use_numbers: the scalars (and their groups: INPUT_NUMBERS), use_tilepos: the tiles'
-    own features}. The
+    history, use_effects: the effects on units (rl.model.UnitFx), use_numbers: the scalars (and
+    their groups: INPUT_NUMBERS), use_tilepos: the tiles' own features}. The
     parts overlap (the board and the unit list show some of the same things), so they don't add
     up to 100%. Measured only (2026-12-01, a 3,587-decision test: board 69%, cards seen 29%, own
     cycle 20%, numbers 17%, units 12%, tile positions 11%, attention 4%).
@@ -885,6 +886,8 @@ def _input_use(net, obs, mask, n: int) -> dict:
         out["use_cycle"] = moved(run({**ob, "cycle": zero("cycle")}))
         if "plays" in ob:                                    # the play history (rl.model.PlayHist)
             out["use_history"] = moved(run({**ob, "plays": zero("plays"), "play_ids": zero("play_ids")}))
+        if "unit_fx" in ob:                                  # the effects on units (rl.model.UnitFx)
+            out["use_effects"] = moved(run({**ob, "unit_fx": zero("unit_fx"), "unit_bits": zero("unit_bits")}))
         out["use_numbers"] = moved(run({**ob, "scalars": zero("scalars")}))
         for name, idx in INPUT_NUMBERS.items():
             sc = ob["scalars"].clone()

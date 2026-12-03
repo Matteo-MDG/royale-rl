@@ -277,12 +277,13 @@ class PolicyServer(threading.Thread):
         """-> batch size -> a recorded graph of `net` (forward pass and sampling)."""
         torch = self.torch
         graphs = {}
-        from .env import GRID_C, H, MAX_PLAYS, MAX_UNITS, N_ACTIONS, N_SCALARS, OPP_KINDS, PLAY_F, UNIT_F, W
+        from .env import FX_F, GRID_C, H, MAX_PLAYS, MAX_UNITS, N_ACTIONS, N_SCALARS, OPP_KINDS, PLAY_F, UNIT_F, W
         shapes = {"grid": ((GRID_C, H, W), torch.float32), "units": ((MAX_UNITS, UNIT_F), torch.float32),
                   "unit_ids": ((MAX_UNITS,), torch.int64), "hand": ((5,), torch.int64), "cycle": ((3,), torch.int64),
                   "opp": ((8,), torch.int64), "scalars": ((N_SCALARS,), torch.float32),
                   "opp_kind": ((len(OPP_KINDS),), torch.float32),
-                  "plays": ((MAX_PLAYS, PLAY_F), torch.float32), "play_ids": ((MAX_PLAYS,), torch.int64)}
+                  "plays": ((MAX_PLAYS, PLAY_F), torch.float32), "play_ids": ((MAX_PLAYS,), torch.int64),
+                  "unit_fx": ((MAX_UNITS, FX_F), torch.float32), "unit_bits": ((MAX_UNITS, 2), torch.int64)}
         assert set(shapes) == set(OBS_KEYS), "a recorded graph needs the shape of every part of the observation"
         for P in self.BUCKETS:
             st = {k: torch.zeros((P, *s), dtype=d, device=self.device) for k, (s, d) in shapes.items()}

@@ -1,0 +1,108 @@
+"""Writes rl/effects.json: what the AI is told about the effects on a unit (rl/env.py, the
+observation's "unit_fx" / "unit_bits"), from the game's own data.
+
+  tags       the game's unit tags in bit order (game_tags.csv: a unit's tag word has bit i set
+             for row i - checked on the battle backend: a sleeping king has INACTIVE, a Dark
+             Prince HAS_SHIELD, a charging Prince CHARGING)
+  buffs      every buff (character_buffs and the BUFF sections of the cards' own files) by what
+             it does to the unit carrying it, from its columns:
+               speed / hit     SpeedMultiplier / HitSpeedMultiplier (-100 stopped, -30 slowed by
+                               30%, 130 = 30% faster)
+               dot / heal      1: DamagePerSecond / HealPerSecond
+               invisible       1: Invisible
+               dmg             DamageMultiplier (300 = triple damage, -100 = none)
+               armor           DamageReduction (60 = takes 60% less, -100 = takes double)
+               curse / spawn   1: DeathSpawn for the other side / for its own side (or SpawnObject)
+               pull            1: AttractPercentage (Tornado)
+               clone / charm   1: Clone / SwitchTeam
+               grow            1: Scale, HitpointMultiplier or LevelIncrease
+             A buff with none of these is listed empty: the AI is still told the unit has it.
+  area_life  how long each area effect lasts, ms (tools/effect_radius.json "life")
+
+Sources (local game data, not in the repository): decoded/csv_logic/**/*.toml (the cards' own
+files) and archive/simulator/database/all_tables.json (the character_buffs table, whose toml has a
+duplicate key and does not parse). Run from the repository root: python -I tools/make_effects.py"""
+from __future__ import annotations
+
+import csv
+import glob
+import json
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def all_buffs() -> dict:
+    buffs = dict(json.loads((ROOT / "archive/simulator/database/all_tables.json").read_text(encoding="utf-8"))["character_buffs"])
+    for f in glob.glob(str(ROOT / "decoded/csv_logic/**/*.toml"), recursive=True):
+        try:
+            d = tomllib.loads(Path(f).read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError:
+            continue
+        for k, v in (d.get("BUFF") or {}).items():
+            buffs[k] = v                                  # (the game's files as decoded now win)
+    return buffs
+
+
+def resolved(name: str, buffs: dict, seen=()) -> dict:
+    """A buff's columns with its parent's (ExtendsFrom "BUFF.Name") underneath."""
+    row = dict(buffs.get(name) or {})
+    parent = str(row.get("ExtendsFrom") or "").replace("BUFF.", "")
+    if parent and parent in buffs and parent not in seen:
+        row = {**resolved(parent, buffs, seen + (name,)), **row}
+    return row
+
+
+def what_it_does(row: dict) -> dict:
+    out = {}
+    num = lambda k: row.get(k) if isinstance(row.get(k), (int, float)) and not isinstance(row.get(k), bool) else 0   # noqa: E731
+    if num("SpeedMultiplier"):
+        out["speed"] = num("SpeedMultiplier")
+    if num("HitSpeedMultiplier"):
+        out["hit"] = num("HitSpeedMultiplier")
+    if num("DamagePerSecond") > 0:
+        out["dot"] = 1
+    if num("HealPerSecond") > 0:
+        out["heal"] = 1
+    if row.get("Invisible"):
+        out["invisible"] = 1
+    if num("DamageMultiplier"):
+        out["dmg"] = num("DamageMultiplier")
+    if num("DamageReduction"):
+        out["armor"] = num("DamageReduction")
+    if row.get("DeathSpawn"):
+        out["curse" if row.get("DeathSpawnIsEnemy") else "spawn"] = 1
+    if row.get("SpawnObject"):
+        out["spawn"] = 1
+    if num("AttractPercentage"):
+        out["pull"] = 1
+    if row.get("Clone"):
+        out["clone"] = 1
+    if row.get("SwitchTeam"):
+        out["charm"] = 1
+    if num("Scale") > 100 or num("HitpointMultiplier") or num("LevelIncrease"):
+        out["grow"] = 1
+    return out
+
+
+def main():
+    with open(ROOT / "decoded/csv_logic/game_tags.csv", encoding="utf-8", newline="") as f:
+        tags = [r[0] for r in list(csv.reader(f))[2:] if r]
+    assert len(tags) <= 63, "the tag word is read as 63 bits"
+    buffs = all_buffs()
+    doc = {"about": "What the AI is told about the effects on a unit, from the game's data: written by "
+                    "tools/make_effects.py (see its notes for each field).",
+           "tags": tags,
+           "buffs": {n: what_it_does(resolved(n, buffs)) for n in sorted(buffs)},
+           "area_life": json.loads((ROOT / "tools/effect_radius.json").read_text(encoding="utf-8"))["life"]}
+    out = ROOT / "rl" / "effects.json"
+    out.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+    empty = [n for n, v in doc["buffs"].items() if not v]
+    print(f"{out}: {len(tags)} tags, {len(doc['buffs'])} buffs ({len(empty)} with nothing modelled), "
+          f"{len(doc['area_life'])} areas")
+    print("nothing modelled:", ", ".join(empty))
+
+
+if __name__ == "__main__":
+    main()

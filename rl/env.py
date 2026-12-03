@@ -30,6 +30,12 @@ Observation (dict):
   plays    float32 (32, P)      the last plays of both sides as this player saw them, newest first
                                 (PlayHistory): whose, where (in its own view), how long ago
   play_ids int64   (32,)        the card of each of those plays (0 = no play)
+  unit_fx  float32 (64, X)      the effects on each unit (FX): what its buffs do to it (stopped,
+                                slowed, raged, poisoned, healing, invisible, cursed, pulled, ...
+                                and how long they last), its shield, and for a spell area how
+                                much of its time is left
+  unit_bits int64  (64, 2)      each unit's game tags as the game's own word (63 bits: charging,
+                                dashing, asleep, untargetable, ...) and its state number
 
 Action (Discrete):
   i < len(WAITS)          wait WAITS[i] ticks, then decide again (sooner if something happens)
@@ -106,10 +112,34 @@ MAX_PLAYS = 32
 PLAY_F = 8
 PLAY_AGES = (100, 1200)                # a play's age on two scales (ticks: 5 s and 60 s), each capped at 1
 PLAY_EXPIRES = 60                      # ticks after which a play that never landed is forgotten
+# the effects on a unit ("unit_fx", filled by Effects from rl/effects.json: the game's own buff
+# data). Everything a buff can do to the unit carrying it, by what it does and not by its name, so
+# a buff of a card not played yet reads the same; "other": it has a buff that does none of these
+FX = ("buffs",                                  # how many buffs it carries (/4)
+      "stopped", "slowed", "faster",            # movement: frozen / stunned / snared; by how much
+      "hit_stopped", "hit_slowed", "hit_faster",    # the same for its attack speed
+      "hurting", "healing", "invisible",        # damage over time (Poison, Earthquake), heal, can't be targeted
+      "dmg_up", "dmg_down", "armor", "exposed",     # hits harder / weaker, takes less / more damage
+      "cursed", "spawns",                       # dying leaves a unit for the other side / its own
+      "pulled", "clone", "charmed", "grown", "other",
+      "stop_left", "buff_left",                 # time left: of what stops it (/5 s), of its longest buff (/10 s)
+      "shield", "shield_share",                 # its shield's HP (/1000) and how much of it is left
+      "area_left", "area_secs", "area_age",     # a spell area: share of its time left, seconds left / down (/10)
+      # kept free (FX_RESERVED: always 0 for now, and the network's weights on them start at 0, so
+      # filling one in later changes no play until training finds a use for it): what the battle
+      # program doesn't report yet - how far an Inferno Tower / Dragon has ramped up, a spawner's
+      # clock (Tombstone, Witch, Goblin Hut, Elixir Collector), deploy time left, a building's life left
+      "ramp", "spawn_clock", "deploy_left", "life_left", "free1", "free2", "free3", "free4")
+FX_F = len(FX)
+FX_RESERVED = 8                        # the last FX entries: not filled in yet
+N_TAG_BITS = 63                        # the game's unit tags (62 today), one bit each (unit_bits[..., 0])
+N_STATES = 16                          # unit states (unit_bits[..., 1]): 0 idle, 1 walking, 2 attacking, 3 dashing,
+                                       # 4 deploying, 5 charge hit, 6 underground, 11-14 special (Fisherman's hook...)
 # the observation's parts. "opp_kind" (which kind of opponent this battle is against, one-hot over
 # OPP_KINDS) is for training's win prediction only: the policy never reads it, a player wouldn't
 # know it. The env leaves it 0; the trainer fills it in for the learner's side
-OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars", "opp_kind", "plays", "play_ids")
+OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars", "opp_kind", "plays", "play_ids",
+            "unit_fx", "unit_bits")
 OPP_KINDS = ("heuristic", "random", "self", "snapshot")
 
 
@@ -205,6 +235,86 @@ def _placement_maps(team: int) -> dict:
     return _PLACEMENT[team]
 
 
+EFFECTS_FILE = Path(__file__).resolve().parent / "effects.json"
+_EFFECTS: dict = {}
+
+
+class Effects:
+    """What the effects on a unit do (the observation's "unit_fx"), from the game's own data
+    (rl/effects.json, written by tools/make_effects.py): each buff by its columns, each spell
+    area's life. Until 2026-12-02 the AI was told none of this: a frozen troop, an invisible
+    Royal Ghost, a raged Lumberjack or a Dark Prince's shield looked like any other unit."""
+
+    def __init__(self, path: Path = EFFECTS_FILE):
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        self.tags = tuple(doc["tags"])
+        self.buffs = doc["buffs"]
+        self.area_life = doc["area_life"]
+
+    @classmethod
+    def shared(cls) -> "Effects":
+        if "fx" not in _EFFECTS:
+            _EFFECTS["fx"] = cls()
+        return _EFFECTS["fx"]
+
+    def tag(self, name: str) -> int:
+        """The bit of a game tag in a unit's tag word (Unit.tags)."""
+        return 1 << self.tags.index(name)
+
+    def unit(self, out: np.ndarray, u) -> None:
+        """Fill out (FX_F,) for unit u from its buffs ((name, ms left)...) and its shield."""
+        I = FX.index
+        if u.shield_max > 0:
+            out[I("shield")] = max(0, u.shield) / 1000.0
+            out[I("shield_share")] = max(0, u.shield) / u.shield_max
+        if not u.buffs:
+            return
+        up = lambda k, v: out.__setitem__(I(k), max(out[I(k)], v))                # noqa: E731
+        for name, ms in u.buffs:
+            d = self.buffs.get(name)
+            left = min(1.0, max(0, ms) / 10000.0)
+            up("buff_left", left)
+            if not d:                           # (not in the data, or it does none of the things listed)
+                out[I("other")] = 1.0
+                continue
+            for col, stop, slow, fast in (("speed", "stopped", "slowed", "faster"),
+                                          ("hit", "hit_stopped", "hit_slowed", "hit_faster")):
+                v = d.get(col, 0)
+                if v <= -100:
+                    out[I(stop)] = 1.0
+                    up("stop_left", min(1.0, max(0, ms) / 5000.0))
+                elif v < 0:
+                    up(slow, -v / 100.0)
+                elif v > 100:
+                    up(fast, (v - 100) / 100.0)
+            for col, key in (("dot", "hurting"), ("heal", "healing"), ("invisible", "invisible"), ("curse", "cursed"),
+                             ("spawn", "spawns"), ("pull", "pulled"), ("clone", "clone"), ("charm", "charmed"),
+                             ("grow", "grown")):
+                if d.get(col):
+                    out[I(key)] = 1.0
+            dm = d.get("dmg", 0)
+            if dm > 100:
+                up("dmg_up", (dm - 100) / 200.0)
+            elif dm < 0:
+                up("dmg_down", min(1.0, -dm / 100.0))
+            ar = d.get("armor", 0)
+            if ar > 0:
+                up("armor", min(1.0, ar / 100.0))
+            elif ar < 0:
+                up("exposed", min(1.0, -ar / 100.0))
+        out[I("buffs")] = min(1.0, len(u.buffs) / 4.0)
+
+    def area(self, out: np.ndarray, name: str, age_ms: float) -> None:
+        """Fill out (FX_F,) for a spell area that has been down age_ms."""
+        I = FX.index
+        out[I("area_age")] = min(1.0, max(0.0, age_ms) / 10000.0)
+        life = self.area_life.get(name, 0)
+        if 0 < life < 600000:                   # (a few last "for ever": 999999)
+            left = max(0.0, life - age_ms)
+            out[I("area_left")] = left / life
+            out[I("area_secs")] = min(1.0, left / 10000.0)
+
+
 class Vocab:
     """Stable integer ids for cards (hand) and units (board: a hash of the unit's name)."""
 
@@ -222,6 +332,7 @@ class Encoder:
 
     def __init__(self, cards: CardTable):
         self.cards, self.vocab = cards, Vocab(cards)
+        self.fx = Effects.shared()
 
     @staticmethod
     def view_y(team, y):
@@ -241,6 +352,8 @@ class Encoder:
         grid = np.zeros((GRID_C, H, W), np.float32)
         units = np.zeros((MAX_UNITS, UNIT_F), np.float32)
         ids = np.zeros(MAX_UNITS, np.int64)
+        unit_fx = np.zeros((MAX_UNITS, FX_F), np.float32)
+        unit_bits = np.zeros((MAX_UNITS, 2), np.int64)
         king_y = 3000
         rows = []
         for u in b.units:
@@ -274,6 +387,9 @@ class Encoder:
                             + [0.0] * 6 + [float(land is not None), tdx, tdy, 0.0]
                             + [edx / 100.0, sgn * edy / 100.0, float(kind == 4), float(kind == 3), 0.0])
                 ids[i] = self.vocab.unit(name)
+                if kind == 3:                     # an area: how long it has been down, how long it has left
+                    born = getattr(b, "fx_born", {}).get(u[0], b.tick)
+                    self.fx.area(unit_fx[i], name, (b.tick - born) * TICK_MS)
                 continue
             # an enemy travelling underground (Miner, Goblin Drill): its trail shows (the engine routes
             # it by a bridge, so many targets share the same path), not its target or its HP
@@ -294,6 +410,13 @@ class Encoder:
                         float(tg is not None or bool(dig)), tdx, tdy, float(bool(tg and tg.tower)),
                         u.dx / 100.0, sgn * u.dy / 100.0, 0.0, 0.0, float(under)]
             ids[i] = self.vocab.unit(u.name)
+            # the effects on it: its game tags, its state, what its buffs do, its shield (an enemy
+            # underground: only that it is underground)
+            unit_bits[i, 1] = min(max(int(u.state), 0), N_STATES - 1)
+            if not hidden:
+                unit_bits[i, 0] = u.tags
+                if u.buffs or u.shield_max > 0:
+                    self.fx.unit(unit_fx[i], u)
         pl = b.players[team]
         hand = np.zeros(5, np.int64)
         for s, c in enumerate(pl.hand[:4]):
@@ -347,7 +470,7 @@ class Encoder:
                 play_ids[i] = self.vocab.card_id.get(card, 0)
         return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "cycle": cycle, "opp": opp,
                 "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32),
-                "plays": plays, "play_ids": play_ids}
+                "plays": plays, "play_ids": play_ids, "unit_fx": unit_fx, "unit_bits": unit_bits}
 
     # ------------------------------------------------------------------ actions
     def decode(self, team: int, action: int):
@@ -438,6 +561,8 @@ def observation_space(enc: Encoder) -> spaces.Dict:
         "opp_kind": spaces.Box(0, 1, (len(OPP_KINDS),), np.float32),
         "plays": spaces.Box(0, 1, (MAX_PLAYS, PLAY_F), np.float32),
         "play_ids": spaces.Box(0, len(enc.vocab.cards), (MAX_PLAYS,), np.int64),
+        "unit_fx": spaces.Box(0, np.inf, (MAX_UNITS, FX_F), np.float32),
+        "unit_bits": spaces.Box(0, np.iinfo(np.int64).max, (MAX_UNITS, 2), np.int64),
     })
 
 

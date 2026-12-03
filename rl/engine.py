@@ -19,7 +19,9 @@ State lines printed after each run:
   T tick ...
   P team mana M hand c0 c1 c2 c3 idx i0..i3 q q0.. cost k0..k3
   F id air building clock load
-  O id team name x y hp max_hp state _ _ _ target
+  O id team name x y hp max_hp state _ tags _ target   tags: the unit's game tags as one hex
+                                         word, bit i = row i of the game's tag table
+                                         (rl/effects.json "tags")
   S id flags shield shield_max | buff:ms (with zones) a unit's game tags (c charging, i inactive,
                                          a activating, s shield, m no move, k no attack), shield
                                          HP and buffs with their time left
@@ -95,6 +97,9 @@ class Unit:
     shield: int = 0
     shield_max: int = 0
     buffs: tuple = ()
+    # every game tag the unit carries, as the game's own word (bit i: rl/effects.json "tags"[i] -
+    # CHARGING, DASHING, INACTIVE, UNTARGETABLE, ...); 0 from a backend that doesn't say
+    tags: int = 0
 
 
 @dataclass
@@ -172,6 +177,8 @@ class EngineBattle:
         # a mirrored Miner / Goblin Drill shows where it will come up (its effect does in the game):
         # unit id underground -> (x, y)
         self.dig_target: dict[int, tuple[int, int]] = {}
+        # area effect / projectile id -> the tick it was first seen (how long an area has been down)
+        self.fx_born: dict[int, int] = {}
         # cards that left each hand (were played), as both players see it: (tick, card, cost)
         self.played: list[list[tuple]] = [[], []]
         # where each hand card may be dropped, by the game's own check (with zones=...): per team
@@ -278,9 +285,13 @@ class EngineBattle:
                 x, y, hp, mhp = (int(v) for v in p[len(p) - 9:len(p) - 5])
                 air, bld, clk, ld = flags.get(oid, (False, False, -1, -1))
                 st = status.get(oid, ("", 0, 0, ()))
+                try:                    # (the tag word, hex; 63 bits kept)
+                    tags = int(p[len(p) - 3], 16) & 0x7fffffffffffffff
+                except ValueError:
+                    tags = 0
                 units.append(Unit(oid, int(p[2]), name, x, y, hp, mhp, air, bld, state=int(p[len(p) - 5]),
                                   target=int(p[-1]), clock=clk, load=ld, flags=st[0], shield=st[1],
-                                  shield_max=st[2], buffs=st[3]))
+                                  shield_max=st[2], buffs=st[3], tags=tags))
         else:
             # the output ended without "# ready" / "# over": the backend process died. The battle
             # stops here without a result (crashed), it must not count as won or lost.
@@ -308,6 +319,7 @@ class EngineBattle:
             alive_units = {u.id for u in units}
             self.dig_target = {i: t for i, t in self.dig_target.items() if i in alive_units}
             alive_fx = {e[0] for e in effects}
+            self.fx_born = {i: self.fx_born.get(i, self.tick) for i in alive_fx}
             self.fx_target = {i: t for i, t in self.fx_target.items() if i in alive_fx}
             self.effects = [e + ((e[4] - fx_before[e[0]][0]) / dt_fx, (e[5] - fx_before[e[0]][1]) / dt_fx)
                             if e[0] in fx_before else e + (0.0, 0.0) for e in effects]

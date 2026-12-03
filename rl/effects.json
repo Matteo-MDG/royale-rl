@@ -1,0 +1,689 @@
+{
+ "about": "What the AI is told about the effects on a unit, from the game's data: written by tools/make_effects.py (see its notes for each field).",
+ "tags": [
+  "MOVING",
+  "JUMPING",
+  "DASHING",
+  "CHARGING",
+  "PATHFINDING",
+  "ATTACKING",
+  "NO_MOVE",
+  "NO_JUMP",
+  "NO_DASH",
+  "NO_CHARGE",
+  "NO_ATTACK",
+  "NO_TARGET",
+  "LOCK_TARGET",
+  "NO_SPAWNTIMER",
+  "NO_CHECKCOLLISIONS",
+  "NO_CHECKAVOIDANCE",
+  "NO_BUFFS",
+  "NO_PUSHED_BY_ENEMY",
+  "NO_SHADOW",
+  "STOP_FREEZE",
+  "INACTIVE",
+  "ACTIVATING",
+  "HAS_SHIELD",
+  "TAKING_DAMAGE",
+  "HIDDEN",
+  "ABILITY_DISABLED",
+  "BUILDING_DEATH_SPAWN_FIND_LOCATION",
+  "ABILITY_ACTIVATION",
+  "ABILITY_READY",
+  "ABILITY_POSTPONED",
+  "UNIT_CUSTOM_TAG_1",
+  "NO_SUMMON",
+  "SUPERKNIGHT_SHIELD_ON",
+  "SPAWNED_PEKKA",
+  "SPAWNED_MK",
+  "NO_SPECIAL_ATTACK",
+  "DEFLECTING_PROJECTILES",
+  "HAS_CAPTURE",
+  "COMBAT_DISABLED",
+  "FORCE_IS_GROUND",
+  "NO_PUSHBACK",
+  "NO_DAMAGE",
+  "GIANTBUFFER_ENCHANTMENT",
+  "NO_GIANTBUFFER_CHEF_ENCHANTMENT",
+  "FORCE_IS_AIR",
+  "CAPTURED",
+  "DISABLE_PHYSICAL_INTERACTIONS_WITH_OBJECTS",
+  "FURNACE_STOP_QUICK_SPAWN",
+  "FURNACE_DELAY_NORMAL_SPAWN",
+  "ABILITY_CASTED",
+  "CASTING_ABILITY",
+  "UNTARGETABLE",
+  "NO_PUSHED_BY_ALLY",
+  "AVOIDANCE_AS_OBSTACLE",
+  "ABILITY_COOLDOWN_PAUSED",
+  "WARP",
+  "NO_CLONE",
+  "NO_MOVE_ALLOW_ATTRACT",
+  "SKELETROOPER_HIT",
+  "ABILITY_PENDING",
+  "UNKILLABLE",
+  "IGNORE_RANGE_EXTENSION_TO_KEEP_TARGET"
+ ],
+ "buffs": {
+  "ArcherQueenRapid": {
+   "speed": -25,
+   "hit": 280,
+   "invisible": 1
+  },
+  "BabyDragon_EV1_wind_buff_negative": {
+   "speed": -30
+  },
+  "BabyDragon_EV1_wind_buff_positive": {
+   "speed": 130
+  },
+  "Barbarian_EVO_Rage": {
+   "speed": 130,
+   "hit": 130,
+   "grow": 1
+  },
+  "BatsEV1_Heal": {
+   "heal": 1
+  },
+  "BattleHealerAll": {
+   "heal": 1
+  },
+  "BattleHealerSelf": {
+   "heal": 1
+  },
+  "BattleHealerSpawnBuff": {
+   "heal": 1
+  },
+  "Berserk_Rage": {
+   "speed": 170,
+   "hit": 170
+  },
+  "BerserkerHero_buff": {
+   "speed": 150,
+   "hit": 300,
+   "dmg": 164
+  },
+  "BlowdartPoisonBuff": {},
+  "BolaSnare": {
+   "speed": -70
+  },
+  "BossBandit_ability_buff": {
+   "invisible": 1
+  },
+  "BowlerHero_ability_buff": {
+   "speed": -100
+  },
+  "BushInvisibility": {
+   "invisible": 1
+  },
+  "Cannon_EV1_barrage_damage_buff": {
+   "dot": 1
+  },
+  "ChefTower_increase_level_buff": {},
+  "Clone": {
+   "speed": -100,
+   "hit": -100,
+   "clone": 1
+  },
+  "ContinueFreeze": {
+   "speed": -100,
+   "hit": -100
+  },
+  "DarkElixirBuff": {
+   "speed": 200,
+   "hit": 200,
+   "armor": -100
+  },
+  "DropBomb": {
+   "spawn": 1
+  },
+  "DummyCollisionBoostEpic": {},
+  "Earthquake": {
+   "speed": -50,
+   "dot": 1
+  },
+  "ElectroGiantZapFreeze": {
+   "speed": -100,
+   "hit": -100
+  },
+  "ElectroGiant_EV1_Pulse_Debuff": {},
+  "ElectroWizardHero_Ability_Buff": {
+   "speed": 100
+  },
+  "ElectroWizardHero_Recovery_Buff": {},
+  "ElectroWizardHero_Recovery_Root_Buff": {},
+  "EliteArcherHero_Ability_Buff": {
+   "invisible": 1
+  },
+  "Event_Berserk_OnStartBuff": {},
+  "Event_Freeze": {
+   "speed": -100,
+   "hit": -100
+  },
+  "Event_FreezeTimer": {},
+  "Event_Global_VoodooCurse": {
+   "curse": 1
+  },
+  "Event_LoveBuff": {},
+  "Event_increase_level_buff": {},
+  "FireballProjectile": {
+   "hit": -75
+  },
+  "FirecrackerFireworks_EV1": {
+   "speed": -15,
+   "dot": 1
+  },
+  "Freeze": {
+   "speed": -100,
+   "hit": -100
+  },
+  "GhostInvisibility": {
+   "invisible": 1
+  },
+  "Ghost_EV1_Invisibility": {
+   "invisible": 1
+  },
+  "Ghost_EV1_Summon_Invisibility": {
+   "invisible": 1
+  },
+  "GiantHero_Slap_Stun": {
+   "speed": -100,
+   "hit": -100
+  },
+  "GoblinCage_EV1_incapacitate_target": {
+   "speed": -100,
+   "hit": -100
+  },
+  "GoblinCurse": {
+   "curse": 1
+  },
+  "GoblinCurseDamage": {
+   "speed": -15,
+   "dot": 1
+  },
+  "GoblinCurseFoe": {
+   "curse": 1
+  },
+  "GoblinCurseFriend": {
+   "spawn": 1
+  },
+  "GoblinDemolisher_ResetTargetBuff": {},
+  "GoblinHero_Last_To_Fall_Override_Effect_Buff": {},
+  "GoldenKnightCharge": {
+   "speed": 200
+  },
+  "GrowthBoost": {
+   "dmg": 120,
+   "grow": 1
+  },
+  "Heal": {
+   "heal": 1
+  },
+  "HealModeHeal": {
+   "heal": 1
+  },
+  "HealSpiritBuff": {
+   "heal": 1
+  },
+  "HeroWizardNoMove": {},
+  "Hunter_EV1_bear_trap_snare_large": {
+   "speed": -100,
+   "hit": -100
+  },
+  "Hunter_EV1_bear_trap_snare_medium": {
+   "speed": -100,
+   "hit": -100
+  },
+  "Hunter_EV1_bear_trap_snare_no_effect": {
+   "speed": -100,
+   "hit": -100
+  },
+  "Hunter_EV1_bear_trap_snare_small": {
+   "speed": -100,
+   "hit": -100
+  },
+  "IceGolemiteHero_Slow_Buff_Base": {
+   "speed": -30,
+   "hit": -30
+  },
+  "IceGolemiteHero_Slow_Buff_Large": {
+   "speed": -30,
+   "hit": -30
+  },
+  "IceGolemiteHero_Slow_Buff_Medium": {
+   "speed": -30,
+   "hit": -30
+  },
+  "IceGolemiteHero_Slow_Buff_Small": {
+   "speed": -30,
+   "hit": -30
+  },
+  "IceGolemiteHero_Slow_Buff_Tower": {
+   "speed": -30,
+   "hit": -30
+  },
+  "IceSpirits_Target_EV1": {},
+  "IceWizardCold": {
+   "speed": -30,
+   "hit": -30
+  },
+  "IceWizardHeroCold": {
+   "speed": -30,
+   "hit": -30
+  },
+  "IceWizardHeroSlow": {
+   "speed": -30,
+   "hit": -30
+  },
+  "IceWizardHero_FreezeBuff": {
+   "speed": -100,
+   "hit": -100
+  },
+  "IceWizardHero_FreezeBuff_dummy": {
+   "speed": -100,
+   "hit": -100
+  },
+  "IceWizardHero_SlowBuff": {
+   "speed": -30,
+   "hit": -30
+  },
+  "IceWizardSlowDown": {
+   "speed": -30,
+   "hit": -30
+  },
+  "IgnoreBarrel": {
+   "speed": 100,
+   "hit": 100
+  },
+  "ImmuneToWeakPushback": {},
+  "Invisibility": {
+   "invisible": 1
+  },
+  "InvisibilityRemoveOnAttack": {
+   "invisible": 1
+  },
+  "InvisibilityTemp": {
+   "invisible": 1
+  },
+  "JumpHack_Ignore_Pushback_Buff": {},
+  "KingTower_CrazyArena": {
+   "grow": 1
+  },
+  "Knight_Fortify_EV1": {
+   "armor": 60
+  },
+  "Knight_hero_AbilitySelfBuff": {},
+  "Knight_hero_IsTauntedBuff": {},
+  "LevelUp": {
+   "grow": 1
+  },
+  "LittlePrinceLvl1": {
+   "hit": 200
+  },
+  "LittlePrinceLvlMax": {
+   "hit": 300
+  },
+  "LoveCharm": {
+   "charm": 1
+  },
+  "MegaMinionHeroBuffForBots": {},
+  "MegaMinion_hero_Damage_Buff": {
+   "invisible": 1
+  },
+  "MiniPekkaHero_buff_for_tag": {},
+  "MinionHorde_EV1_GhostBuff": {
+   "speed": -33,
+   "hit": -33,
+   "invisible": 1
+  },
+  "MinionHorde_EV1_Reapply_Shadow_Buff": {},
+  "MysteryBuff_DeathSpawn_Bomb": {
+   "spawn": 1
+  },
+  "MysteryBuff_DeathSpawn_Skeleton": {
+   "spawn": 1
+  },
+  "MysteryBuff_DeathSpawn_Wallbreaker": {
+   "spawn": 1
+  },
+  "MysteryBuff_DoubleBrawler": {},
+  "MysteryBuff_Heal": {
+   "heal": 1
+  },
+  "MysteryBuff_Invisibility": {
+   "invisible": 1
+  },
+  "MysteryBuff_Poison": {
+   "speed": -15,
+   "dot": 1
+  },
+  "MysteryBuff_Projectile_Axeman": {},
+  "MysteryBuff_Projectile_BlowDartGoblin": {},
+  "MysteryBuff_Projectile_BombTower": {},
+  "MysteryBuff_Projectile_Bomber": {},
+  "MysteryBuff_Projectile_SkeletonDragon": {},
+  "MysteryBuff_Projectile_SpearGoblin": {},
+  "MysteryBuff_Projectile_Witch": {},
+  "MysteryBuff_Spawn_Hog": {
+   "spawn": 1
+  },
+  "MysteryBuff_Spawn_Skeleton": {
+   "spawn": 1
+  },
+  "MysteryBuff_ZapFreeze": {
+   "speed": -100,
+   "hit": -100
+  },
+  "Neutral_Rage": {
+   "speed": 170,
+   "hit": 170
+  },
+  "PancakesCurse": {
+   "curse": 1
+  },
+  "PekkaEV1_HealMax": {
+   "heal": 1
+  },
+  "PekkaEV1_HealMed": {
+   "heal": 1
+  },
+  "PekkaEV1_HealMin": {
+   "heal": 1
+  },
+  "Poison": {
+   "speed": -15,
+   "dot": 1
+  },
+  "PoisonModePoison": {
+   "dot": 1
+  },
+  "PrinceRageBuff1": {
+   "speed": 135,
+   "hit": 135
+  },
+  "PrinceRageBuff2": {
+   "speed": 170,
+   "hit": 170,
+   "grow": 1
+  },
+  "PrinceRageBuff3": {
+   "speed": 230,
+   "hit": 230,
+   "grow": 1
+  },
+  "PrincessTower_CrazyArena": {
+   "grow": 1
+  },
+  "Rage": {
+   "speed": 130,
+   "hit": 130
+  },
+  "RageBarbarianEvoGhostForeverInvisibleBuff": {
+   "invisible": 1
+  },
+  "RageBarbarianEvoGhostLifeControllerBuff": {
+   "invisible": 1
+  },
+  "RageDummyBuff": {},
+  "RageModeRage": {
+   "speed": 130,
+   "hit": 130
+  },
+  "RecruitsCharge_EV1": {},
+  "RegenT": {
+   "heal": 1
+  },
+  "ShieldBoost": {},
+  "ShieldBoostMonk": {
+   "armor": 65
+  },
+  "SkeletonArmy_EV1_Spectral_Invisibility_Buff": {
+   "invisible": 1
+  },
+  "SkeletonCurseFoe": {
+   "curse": 1
+  },
+  "SkeletonCurseFriend": {
+   "spawn": 1
+  },
+  "SkeletonDuplication_EV1": {
+   "spawn": 1
+  },
+  "Stun": {
+   "speed": -100,
+   "hit": -100
+  },
+  "SuperArcherTornado": {
+   "dot": 1,
+   "pull": 1
+  },
+  "SuperEliteArcherCharm": {
+   "charm": 1
+  },
+  "SuperHogJumpCharge": {
+   "speed": 200
+  },
+  "SuperKnight_ShieldBuff": {},
+  "SuperKnight_ShieldBuff_other": {
+   "armor": 100
+  },
+  "SuperMiniPekkaPancakesHeal": {
+   "heal": 1
+  },
+  "SuperRage": {
+   "speed": 170,
+   "hit": 170
+  },
+  "Tesla_EV1_WithDamage": {
+   "speed": -100,
+   "hit": -100,
+   "dot": 1
+  },
+  "Tombstone_hero_Monster_NoAttacksBuff": {
+   "speed": -100,
+   "dmg": -100
+  },
+  "Tombstone_hero_Monster_StandStillBuff": {
+   "speed": -100,
+   "dmg": -100
+  },
+  "Tornado": {
+   "dot": 1,
+   "pull": 1
+  },
+  "TripleDamage": {
+   "dmg": 300
+  },
+  "ValkyrieHero_AttackChain": {
+   "speed": 250
+  },
+  "ValkyrieHero_Charge": {
+   "speed": 200
+  },
+  "ValkyrieHero_Damage_Reduction_Buff": {
+   "armor": 15
+  },
+  "ValkyrieHero_Forbid_Attack_After_Whirlwind_Buff": {
+   "hit": -100
+  },
+  "Valkyrie_MiniTornado_EV1_BUFF": {
+   "dot": 1,
+   "pull": 1
+  },
+  "Valkyrie_NotPushed_BUF": {},
+  "Vines_Trap_Snare_Base": {
+   "speed": -100,
+   "hit": -100,
+   "dot": 1
+  },
+  "Vines_Trap_Snare_Large": {
+   "speed": -100,
+   "hit": -100,
+   "dot": 1
+  },
+  "Vines_Trap_Snare_Medium": {
+   "speed": -100,
+   "hit": -100,
+   "dot": 1
+  },
+  "Vines_Trap_Snare_No_Effect": {
+   "speed": -100,
+   "hit": -100
+  },
+  "Vines_Trap_Snare_Small": {
+   "speed": -100,
+   "hit": -100,
+   "dot": 1
+  },
+  "Vines_Trap_Snare_XLarge": {
+   "speed": -100,
+   "hit": -100,
+   "dot": 1
+  },
+  "Vines_Trap_Snare_XXLarge": {
+   "speed": -100,
+   "hit": -100,
+   "dot": 1
+  },
+  "VoodooCurse": {
+   "curse": 1
+  },
+  "WarmUp": {
+   "heal": 1
+  },
+  "Witch_EV1_Heal_Buff": {
+   "heal": 1
+  },
+  "Witch_EV1_Healing_Skeleton_Tint": {},
+  "WizardHeroAbilityBuff": {
+   "speed": 150
+  },
+  "WizardHero_MiniTornadoBuff": {
+   "pull": 1
+  },
+  "Wizard_EV1_ShieldVFX": {},
+  "ZapFreeze": {
+   "speed": -100,
+   "hit": -100
+  },
+  "buff_goblinstein_doctor": {
+   "speed": -100,
+   "hit": -100
+  },
+  "electro_dragon_hit_buff": {
+   "speed": -100,
+   "hit": -100
+  },
+  "goblinstein_doctor_aura": {},
+  "ronin_reflect_stun_buff": {
+   "speed": -100,
+   "hit": -95
+  },
+  "snowball_spell_ev1_after_release": {
+   "speed": -35,
+   "hit": -35
+  },
+  "snowball_spell_ev1_hit": {
+   "speed": -35,
+   "hit": -35,
+   "dot": 1
+  },
+  "snowball_spell_ev1_incapacitate_target": {
+   "speed": -100,
+   "hit": -100
+  }
+ },
+ "area_life": {
+  "AOE_goblinstein_ability": 999999,
+  "BabyDragon_EV1_wind_aeo": 6000,
+  "BarbarianRage": 5500,
+  "BarbarianRageDamage": 1,
+  "BattleHealerHeal": 1000,
+  "BattleHealerSpawnHealArea": 1000,
+  "BlowDartPoisonAeO_baseDamage": 1000,
+  "BoostAOE_Event_LoveBuff": 15000,
+  "BoostAOE_TrickOrTreat_Bomb": 22000,
+  "BoostAOE_TrickOrTreat_Clone": 22000,
+  "BoostAOE_TrickOrTreat_Elixir": 22000,
+  "BoostAOE_TrickOrTreat_Pekka": 22000,
+  "BoostAOE_TrickOrTreat_Skeletons": 22000,
+  "BoostAOE_TrickOrTreat_SuperRage": 22000,
+  "BoostCloneBottle": 10000,
+  "BoostCloneBottle_Battleground": 25000,
+  "BoostHealBottle": 10000,
+  "BoostHealBottle_Battleground": 25000,
+  "BoostInvisibilityBottle": 10000,
+  "BoostInvisibilityBottle_Battleground": 25000,
+  "BoostLevelUp": 10000,
+  "BoostRageBottle": 10000,
+  "BoostRageBottle_Battleground": 25000,
+  "BoostShieldBottle": 10000,
+  "CancelTauntAEO": 50,
+  "Cannon_EV1_barrage_aeo_JULIO": 1200,
+  "Cannon_EV1_barrage_aeo_fast": 1100,
+  "Cannon_EV1_barrage_aeo_slow": 1300,
+  "Cannon_EV1_barrage_visualizer_JULIO": 1200,
+  "Cannon_EV1_barrage_visualizer_fast": 1100,
+  "Cannon_EV1_barrage_visualizer_slow": 1300,
+  "ChampionGuardCleave": 99999,
+  "Clone": 1000,
+  "DarkElixirAOE": 12000,
+  "DarkMagicAOE": 4000,
+  "Deflect": 4000,
+  "DummySpawnLittlePrinceGuard": 1000,
+  "Earthquake": 3000,
+  "EarthquakeHiddenDamage": 3050,
+  "ElectroGiant_EV1_Pulse_AEO": 550,
+  "ElectroWizardZap": 1,
+  "ElixirDrop": 999999,
+  "Event_Global_Lightning": 3000,
+  "Event_Global_Lightning_Charge1": 100,
+  "EvoRoyalGiantPush_EV1": 1,
+  "FirecrackerFireworksBig_EV1": 3000,
+  "FirecrackerFireworksSmall_EV1": 2500,
+  "Freeze": 3500,
+  "FreezeIceGolemite": 1000,
+  "Ghost_EV1_Summon_Damage_Area": 250,
+  "Ghost_EV1_Summon_Spawn_Area": 1100,
+  "GlobalClone": 1000,
+  "GoblinCurse": 6000,
+  "GoblinCurseBase": 6000,
+  "GoblinDrillDamageArea": 1,
+  "GoblinMorphAOEDamage": 1,
+  "GoblinMorphAOEFoe": 1000,
+  "GoblinMorphAOEFriend": 1000,
+  "Graveyard_rework": 9000,
+  "Heal": 2000,
+  "HealSpirit": 1000,
+  "IceSpiritsAOE_EV1": 3000,
+  "IceWizardCold": 1,
+  "InvisibilityArea": 1000,
+  "Lightning": 1500,
+  "MegaDeflect": 4000,
+  "MegaDeflectBuff": 4000,
+  "Poison": 8000,
+  "Princess_EV1_DeathFreeze": 3500,
+  "Rage": 4500,
+  "RageBarbarianDummyForSpawn": 50,
+  "RageBarbarianEvoDummyForSpawn": 50,
+  "RageDamage": 1,
+  "RoyalDeliveryArea": 2000,
+  "RoyalHog_EV1_Landing_Damage_Area": 100,
+  "SantaPresentBoostClone": 10000,
+  "SantaPresentBoostHeal": 10000,
+  "SantaPresentBoostInvisibility": 10000,
+  "SantaPresentBoostRage": 10000,
+  "SkeletonBalloonEvoDummyAeO": 600,
+  "SkeletonKingGraveyard": 10000,
+  "SuperArcherChargePull": 1050,
+  "SuperFreezeIceGolemite": 4000,
+  "SuperMiniPekkaPancakesHeal": 1000,
+  "Tornado": 1050,
+  "TriWizardSpawn": 500,
+  "TrickOrTreat_Bomb_AOE": 1,
+  "Vines_AeO": 1400,
+  "WarmAOE": 1000,
+  "Wizard_EV1_ShieldLostExplosion": 1,
+  "Zap": 1,
+  "goblin_machine_rocket_target_signal": 9999
+ }
+}

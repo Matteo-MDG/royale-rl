@@ -10,6 +10,7 @@
 | [exam.py](exam.py) | the fixed exam: the same 200 battles every time, scored with a 95% interval (`tools/exam.py`). |
 | [replay.py](replay.py) | battle frames for the viewer, and saving a training run's battles (`--watch`). |
 | [placement.json](placement.json) | where cards can go, measured on the backend by `tools/probe_placement.py`. |
+| [effects.json](effects.json) | the game's unit tags, every buff by what it does, and each spell area's life; written by `tools/make_effects.py`. |
 
 ## Observations and actions
 
@@ -21,7 +22,29 @@
   next one), `cycle` (3: its own cycle after the next card, from the cards it played last; unknown
   until it has played that many), `opp` (8: the opponent cards seen so far, see below), `scalars` (27: elixir, clock,
   crowns, tower HP, hand costs and readiness, unit counts, the opponent's counted elixir),
-  `plays` and `play_ids` (32 x 8 and 32: the play history, see below).
+  `plays` and `play_ids` (32 x 8 and 32: the play history, see below), `unit_fx` and `unit_bits`
+  (64 x 36 and 64 x 2: the effects on each unit, see below).
+* **Effects on units** (`Effects` in env.py, `UnitFx` in model.py): for every unit in the list,
+  what its buffs do to it - stopped (frozen, stunned, snared), slowed or sped up and by how
+  much, the same for its attack speed, taking damage over time (Poison, Earthquake), healing,
+  invisible, hitting harder or weaker, taking less or more damage, cursed (dying leaves a unit
+  for the other side), pulled (Tornado), a clone, charmed, grown - with the time left of what
+  stops it and of its longest buff; its shield's HP; and for a spell area the share of its time
+  left. Buffs are read by what they do (the game's own buff columns, all 173 buffs, in
+  `effects.json`), not by name, and one that does none of these still shows as "other". With
+  them come the unit's game tags as the game's own 62-bit word (charging, dashing, jumping, a
+  king asleep or waking, has a shield, untargetable, no damage, forced to the ground or the air,
+  captured, deflecting, casting an ability, ...) and its state number (idle, walking, attacking,
+  dashing, deploying, underground, the Fisherman's hook states), where `units` only said
+  walking / attacking / deploying / other. An enemy underground shows only that it is. In the
+  network they are added to each unit's features before the units look at each other, through a
+  last layer that starts at zero (`ADDED_LAYERS`). Logged as `use_effects`. Added 2026-12-02:
+  until then a frozen troop, an invisible Royal Ghost or a Dark Prince's shield looked like any
+  other unit. Not included, because the battle program doesn't report them yet: how far an
+  Inferno Tower / Dragon has ramped up, spawners' clocks (Tombstone, Witch, Goblin Hut), deploy
+  time left and a building's life left. Eight inputs are kept free for them (`FX_RESERVED`:
+  zero for now, with the network's weights on them at zero), so they can be filled in later
+  without changing how the network plays.
 * **Play history** (`PlayHistory` in env.py, `PlayHist` in model.py): the last 32 plays of both
   sides, newest first, each with its card, whose it was, the tile it was played on (in the
   player's own view), how long ago (on a 5 s and a 60 s scale) and, for its own, whether it is

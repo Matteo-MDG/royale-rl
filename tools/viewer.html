@@ -1057,6 +1057,12 @@ const METRICS = [
       "The same without the units on tiles: each unit's details put on the tile it stands on, so the part " +
       "that picks a tile sees which unit is where and what it is doing. Added at update ~10000 as no change " +
       "(0%): it rises as training finds a use for it. Part of the unit list."},
+    {key: "use_effects", optional: true, label: "\u2014 effects on units", avg: 20, fmt: v => pct(v), desc:
+      "The same without the effects on units: what is frozen, stunned, slowed, raged, poisoned, healing, " +
+      "invisible, cursed or pulled by a Tornado and for how long, shields and their HP, the game's own tags " +
+      "(charging, dashing, a king still asleep, untargetable...), each unit's exact state, and how long each " +
+      "spell area has left. Added as no change (0%): it rises as training finds a use for it. Part of the " +
+      "unit list."},
     {key: "use_opp_cards", optional: true, label: "Opponent's cards seen", avg: 20, fmt: v => pct(v), desc:
       "The same without the cards the opponent has played: their last four plays (the next one back in their " +
       "hand) and the others seen, so which are in their hand now."},
@@ -2178,7 +2184,8 @@ async function pollStats(cached) {
       }
       // an added layer's own learning rate (training logs it: layer_lr_x and its schedule; before
       // ~11720 only the units on tiles', as tiles_lr_x)
-      const layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile", use_history: "play_hist"}[m.key];
+      const layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile", use_history: "play_hist",
+                       use_effects: "unit_fx"}[m.key];
       const lx = layerOf && last && (last.layer_lr_x ? last.layer_lr_x[layerOf]
                                      : layerOf === "unit_tiles" ? last.tiles_lr_x : undefined);
       if (lx !== undefined) {
