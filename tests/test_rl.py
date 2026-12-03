@@ -1237,12 +1237,14 @@ class Encoding(unittest.TestCase):
         probs = torch.softmax(torch.zeros(B, N_ACTIONS).masked_fill(~mask, -1e9), -1)
         opts = types.SimpleNamespace(places={"golem_back": (9, train_selfplay.place_tiles("back", "cpu")),
                                              "golem_bridge": (9, train_selfplay.place_tiles("bridge", "cpu")),
-                                             "hog_bridge": (8, train_selfplay.place_tiles("bridge", "cpu"))})
+                                             "hog_bridge": (8, train_selfplay.place_tiles("bridge_any", "cpu"))})
+        self.assertEqual(int(train_selfplay.place_tiles("bridge", "cpu").sum()), 18)       # 2 bridges x 3 x 3
+        self.assertEqual(int(train_selfplay.place_tiles("bridge_any", "cpu").sum()), 54)   # jumpers, fliers: 3 rows
         hand = torch.tensor([[1, 9, 2, 3, 4]] * B)                            # slot 1: the Golem (id 9)
         got = train_selfplay.place_shares(probs, hand, mask, opts)
         self.assertEqual(sorted(got), ["golem_back", "golem_bridge"])          # (no Hog Rider in hand)
-        self.assertAlmostEqual(got["golem_back"], 7 / 15, places=4)                # the 7 back rows
-        self.assertAlmostEqual(got["golem_bridge"], 1 / 5, places=4)
+        self.assertAlmostEqual(got["golem_back"], 10 / 270, places=4)    # 6 behind the king + 2 x 2 beside it
+        self.assertAlmostEqual(got["golem_bridge"], 18 / 270, places=4)  # 2 bridges x 3 columns x 3 rows
         # X-Bow in range counts only the enemy towers still standing: on the own half, 42 tiles
         # (rows 13-14, 6 of row 12) reach a princess tower; with the left one (x 3500) down, the 23
         # that reach the right one (the 4 in the middle reach both)

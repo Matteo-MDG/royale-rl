@@ -299,6 +299,7 @@ class RunStats:
         self.events: list[dict] = []
         self._set = {}
         self._start_prev = None     # the last training start logged (its settings and changes)
+        self._change_text = {}      # each CHANGES id -> its text at the newest start (a line shows that)
         # each stretch of training at one learning rate (from the starts' settings), with its updates'
         # update size (kl0) and clipped share (clip0) added up: [{"from", "to", "lr", "kl", "clip", "n"}]
         self.lr_periods: list[dict] = []
@@ -352,6 +353,7 @@ class RunStats:
         update for each setting that differs from the start before, and each change new since
         then. (The first start logged has nothing to compare with.)"""
         prev, self._start_prev = self._start_prev, d
+        self._change_text.update(d.get("changes") or {})    # (a line's text reworded later: the newest)
         lr = (d.get("settings") or {}).get("lr")
         if lr is not None and (not self.lr_periods or self.lr_periods[-1]["lr"] != lr):
             self.lr_periods.append({"from": d["start"], "to": None, "lr": lr, "kl": 0.0, "clip": 0.0, "n": 0})
@@ -377,13 +379,13 @@ class RunStats:
             self.events.append(ev)
         for cid, what in (d.get("changes") or {}).items():
             if cid not in (prev.get("changes") or {}):
-                self.events.append({"it": d["start"], "what": what})
+                self.events.append({"it": d["start"], "what": what, "cid": cid})
 
     def _events(self) -> list:
         """The setting lines, less a --stages change whose added stages all began within a few
         updates of it (the stage's own "Stage N began here" line says it already)."""
         began = lambda st, it: any(str(x["stage"]) == st and abs(x["it"] - it) <= 5 for x in self.stage_starts)  # noqa: E731
-        return [{"it": e["it"], "what": e["what"]} for e in self.events
+        return [{"it": e["it"], "what": self._change_text.get(e.get("cid"), e["what"])} for e in self.events
                 if not (e.get("added") and "dropped" not in e["what"] and all(began(st, e["it"]) for st in e["added"]))]
 
     def _read_log(self):

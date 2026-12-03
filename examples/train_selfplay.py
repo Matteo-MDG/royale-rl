@@ -79,54 +79,56 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
-    "xbow-reach": "Placement graphs (measured only) fixed. X-Bows / Mortars in range: every spot that reaches a tower on the real engine (the X-Bow's own size was left out, so the middle spots just before the river counted as out of range). 'At the back': the 7 back rows (was 5, which left out the rows beside the Princess Towers). Beside / on a tower (Miner, Goblin Drill, Goblin Barrel): the tower's square, corners included (circles left the corner tiles out)",
-    "unit-timers": "The AI sees each unit's timers from the game's own actions: the time to its next repeat (an evolution's pulse, a hero's cube), its timed effect (a king waking up), its quest bar (the Mini P.E.K.K.A hero's), whether it is waiting to switch on (a king asleep), a champion's or hero's ability cooldown and charges, card cooldowns, charges and one-time uses (Hunter evo net, Rune Giant, Dagger Duchess daggers, Musketeer evo ammo, Goblin Drill evo), the Royal Chef's cooking bar, and the game's named per-unit counters (evolution attack counts, the Little Prince's...), and whether its ability button is live; the ability button itself (ABILITY) is now offered when the game would take the press - never in decks without a champion or hero; a new layer that starts as no change",
-    "third-hit-shots": "The AI also sees the damage already flying at each unit (arrows, bolts and other homing shots: how much of its HP, and when it lands) and, for a troop enchanted by a Rune Giant, how close it is to its boosted third attack; starts as no change",
-    "ramp-deploy": "The AI also sees how far an Inferno Tower or Inferno Dragon has ramped up on its target, how much of its deploy time a unit still has to wait, and the time to a spawner's next spawn (Tombstone, Witch, Goblin Hut, Furnace) or an Elixir Collector's next elixir; starts as no change",
-    "unit-effects": "The AI sees the effects on every unit: frozen, stunned, slowed, raged, poisoned, healing, invisible, cursed, pulled by a Tornado, shields and their HP, every game tag (charging, dashing, a king asleep, untargetable...), every unit state, and how long each spell area has left; starts as no change",
-    "bot-mirror-20": "The pass marks allow for how well the bot plays each deck again: that needed 30 mirror battles per deck in the last 250 updates, which with 20 decks never happened, so every mark assumed the AI wins any mirror 85%. Now every deck counts, its results starting from that 85% worth 10 battles",
-    "roll-back-clean": "A rollback puts a layer added after the saved AI back to switched off (it kept what it had learned since), and a layer still in its faster-learning stretch at the saved AI carries on from where it was then",
-    "server-speed-2": "Move-picking speed: a battle step where only the bot moves no longer waits its turn at the part that picks the moves (half of all steps), each worker steps whichever of its battles can go on, and a saved AI's weights are copied in one piece instead of 75",
-    "play-history": "Play history: the AI sees the last 32 plays of both sides (which card, whose, where, how long ago), as it saw them in the battle; starts as no change",
-    "server-stream": "Move-picking speed: the part that picks every battle's moves has its own lane on the graphics card (it queued behind the learning step, so battles played at about half speed while one ran), and a saved AI's weights are copied only when a different one is asked for",
-    "card-floor-by-deck": "The card floor works per deck: each deck's cards are pushed up where that deck rarely plays them (until now each card was judged over every deck that has it together, so one deck could neglect a card the others played enough)",
-    "pair-blend": "Training battles are drawn by pairing again (AI's deck vs the bot's deck, the ones furthest below their marks more): each pairing's recent results are blended with its deck's (15 battles' worth), so the shares start without waiting for all 400 pairings to have 30 battles each (in stage 5 they never did: median 15). Pairings count battles only since either deck's list last changed",
-    "deck-share-scaled": "The minimum share of training battles each deck gets is scaled to the number of decks (0.1 is for 8: with 20 it took everything, so no deck got more for being behind; now 0.04 each, the other 20% to the decks furthest below their lines)",
-    "decks-pre-evo": "8 deck lists moved to the versions played before evolutions existed (RoyaleAPI 2022-23): Hog EQ, Miner WB (was WB Miner Poison), Elixir Golem, Royal Giant Fisherman, Splashyard, Giant Sparky, Giant Double Prince, Mortar Bait",
-    "recruits-save-tier": "Save-ups for Royal Recruits are cut short only by an enemy near a tower or tower damage, as for P.E.K.K.A (2.8% of them reached 7 elixir before; 60 test battles: 43 -> 49 wins)",
-    "pekka-save-tier": "Save-ups for P.E.K.K.A are cut short only by an enemy near a tower or tower damage, as for Golem and the other big tanks (2.9% of them reached 7 elixir before)",
-    "self-odds-since-change": "Matchup marks: a pairing's battles against itself count only from the last change to either deck's list (Golem, LavaLoon, Royal Giant and WB Miner pairings from 8808)",
-    "deck-classics": "Decks moved to the game's official Classic Decks lists: Golem Beatdown plays Zap (was Barbarian Barrel), LavaLoon Barbarians and Zap (were Guards and Arrows), Royal Giant Fisherman Heal Spirit and Skeleton Dragons (were Royal Ghost and Electro Spirit); WB Miner Poison takes the Knight version (Knight, Spear Goblins, Royal Delivery for Bomber, Electro Spirit, The Log)",
-    "deck-variants": "Deck lists checked against played versions: Miner Poison Control -> WB Miner Poison (Wall Breakers, Bomb Tower, Bomber, Electro Spirit for Valkyrie, Inferno Tower, Skeletons, Ice Spirit); Royal Giant Fisherman plays Royal Ghost for Mother Witch",
+    # (keep these short: one line on the graph, user 2026-12-03)
+    "bridge-jumpers": "Bridge graphs: river jumpers and fliers count the whole width; new Lava Hound back graph",
+    "xbow-reach": "Placement graphs redrawn: X-Bow reach, 3-column bridges, back by the king, 2 tiles round towers",
+    "unit-timers": "New layer: units' timers, cooldowns, charges and counters; ability button added",
+    "third-hit-shots": "The AI sees damage already flying at each unit and Rune Giant third-hit progress",
+    "ramp-deploy": "The AI sees Inferno ramp-up, deploy time left and spawners' next spawn",
+    "unit-effects": "New layer: effects on units (frozen, stunned, slowed, raged, poisoned, shields...)",
+    "bot-mirror-20": "Pass marks use every deck's mirror results again (none qualified with 20 decks)",
+    "roll-back-clean": "A rollback switches later-added layers off again and keeps their boost where it was",
+    "server-speed-2": "Faster move-picking: bot-only steps skip the queue, weights copied in one piece",
+    "play-history": "New layer: play history, the last 32 plays of both sides",
+    "server-stream": "Faster move-picking: its own GPU lane, weights copied only when they change",
+    "card-floor-by-deck": "Card floor judged per deck, not per card over all decks",
+    "pair-blend": "Pairing shares blend each pairing's results with its deck's, so they start at once",
+    "deck-share-scaled": "Minimum deck share scaled to 20 decks (0.04 each; was 0.1)",
+    "decks-pre-evo": "8 deck lists moved to their pre-evolution versions (RoyaleAPI 2022-23)",
+    "recruits-save-tier": "Royal Recruits save-ups wake only for threats to towers, like P.E.K.K.A",
+    "pekka-save-tier": "P.E.K.K.A save-ups wake only for threats to towers, like the big tanks",
+    "self-odds-since-change": "Matchup marks count self-play only since either deck's list last changed",
+    "deck-classics": "Decks moved to the game's Classic Decks lists (Golem, LavaLoon, RG Fisherman, WB Miner)",
+    "deck-variants": "Deck lists checked against played versions (WB Miner Poison, RG Fisherman)",
     "tile-pos": "Tiles get their own position features: the AI can learn where on the board to play",
-    "stage-4": "Stage 4: 8 decks against the bot (4 new: LavaLoon, Miner Poison Control, PEKKA Bridge Spam, Royal Giant Fisherman); stage 3 moved on from by hand at ~58-62% vs its stage 2 self",
-    "stage3-mark-70": "Stage 3 pass marks: a mirror needs 70% against the frozen stage 2 winner (was 65%; overall ~61% -> ~65%)",
+    "stage-4": "Stage 4: 8 decks vs the bot (4 new); stage 3 moved on from by hand",
+    "stage3-mark-70": "Stage 3 mirror mark 65% → 70%",
     "save-wakes": "Save-ups are cut short only by threats to its towers (an enemy within tower range, tower damage)",
-    "save-wakes-big": "Only save-ups for 5+ elixir cards use the tower-range rule; banking and cheap-card save-ups wake as before",
-    "save-tiers": "Save-up tiers: win conditions (Golem, X-Bow) tower-range only; big spells (Rocket, Lightning) not for units dying; Inferno Tower and the rest as before",
-    "new-layer-boost": "Every layer added switched off learns at 5x for its first 1000 updates, then back to 1x over 300 (as the units on tiles did): the cards' own tile maps from 11694",
-    "stage-5": "Stage 5: all 20 archetypes against the bot (stage 4 moved on from by hand: every deck at its line but PEKKA Bridge Spam ~69% of 80%), from stage 4's best snapshot 11550 (76.8%)",
-    "tile-pickers": "Tile pickers per kind of card (troops, buildings, spells), 64 tile numbers instead of 32, and each card's own tile map: all started so the AI plays as before",
-    "bot-mirror-marks": "Pass marks against each bot deck allow, halfway, for how well the bot plays it (the AI's mirror results against it): the column against the bot's PEKKA Bridge Spam came down most",
-    "tiles-boost": "Units on tiles learns at 5x the learning rate until update 11000, then back to the rest's rate by 11300 (it was learning slowly from its switched-off start)",
-    "unit-tiles": "Units on tiles: the part that picks a tile now sees which unit stands on and around each tile (its target, attack timing), not only HP totals; starts as no change",
-    "pass-allowances": "Stage pass allowances: each deck its goal less 4 points (was 8) in one of the last 3 exams; overall, the last 3 exams averaged at the mark less 1.5 points (was the newest exam at the full mark)",
-    "pair-winnable": "Pairing shares: a pairing counts as at least as teachable as one won at a third of its mark, and the gap is squared: more battles for pairings far below a high mark (the bot's PEKKA Bridge Spam ~19% -> ~25% of bot battles), few for ones with a low mark",
-    "pass-last-3": "Stage pass: each deck needs its mark in one of the last 3 exams (was: all in the same exam); the newest exam still needs the overall mark",
+    "save-wakes-big": "Tower-range wake rule only for 5+ elixir save-ups",
+    "save-tiers": "Save-up tiers: win conditions, big spells, the rest",
+    "new-layer-boost": "New layers learn at 5x for their first 1000 updates",
+    "stage-5": "Stage 5: all 20 decks vs the bot, from stage 4's best snapshot 11550",
+    "tile-pickers": "Tile pickers per card kind, bigger tile features, each card's own tile map",
+    "bot-mirror-marks": "Pass marks allow for how well the bot plays each deck",
+    "tiles-boost": "Units on tiles learns at 5x until 11000",
+    "unit-tiles": "New layer: units on tiles (the tile picker sees which unit is where)",
+    "pass-allowances": "Pass allowances: decks 4 points under their mark (was 8), overall 1.5 under",
+    "pair-winnable": "Pairing shares favour pairings far below a high mark",
+    "pass-last-3": "Stage pass: each deck at its mark in one of the last 3 exams",
     "deck-focus": "Training battles weighted toward the decks furthest below 80% on recent exams (exams stay even)",
-    "spell-aim": "Spell-aim floor: at least half of each spell's chance on tiles where it reaches an enemy unit or tower",
+    "spell-aim": "Spell-aim floor: half of each spell's odds where it hits something",
     "spell-aim-targets": "Spell-aim targets: enemy troops and buildings, and a tower only when low (1,000 HP or less)",
     "golem-save": "Golem save floor: at least a 6% chance to save up for a Golem in hand",
-    "spell-aim-off-rollback": "Spell-aim floor off and the network rolled back to snapshot 6200 (the floor had moved every card forward; exams 76% -> 61%)",
+    "spell-aim-off-rollback": "Spell-aim floor off; rolled back to snapshot 6200 (exams 76% → 61%)",
     "matchup-self": "Matchup marks from how the AI plays the decks against itself (was: community guides' odds)",
-    "pair-teach":"Pairing shares by what a pairing can teach: gap x p(1-p) of its win rate, each 4% to 15% (Hog vs Golem at ~1% drew ~20%)",
+    "pair-teach": "Pairing shares by what a pairing can teach",
     "barrel-push":"Temporary push: Goblin Barrels on a tower at least 30% of their odds (until ~6750, gone by ~6950)",
     "spell-aim-towers-neutral":"Spell-aim floor: a cast that would only hit a healthy tower is neutral (it counted as a miss)",
-    "pair-shares": "Training battles drawn by pairing (AI's deck vs the opponent's), the furthest below their marks most, from recent bot battles",
-    "matchup-marks":"Stage 2 pass marks by matchup: a mirror needs 85%, each pairing its odds plus the same skill edge (overall ~85%)",
-    "deck-share-side":"Deck shares go to the AI's own deck when each side draws its own (stage 2); before, half went to the bot's",
+    "pair-shares": "Training battles drawn by pairing, furthest below their marks most",
+    "matchup-marks": "Stage 2 pass marks per matchup (mirror 85%)",
+    "deck-share-side": "Deck shares go to the AI's own deck",
     "deck-share-90":"Deck shares: by each deck's gap below the stage's 90% mark (was below 80%)",
-    "self-play-stage": "Stage 3 set up: 50% itself, 20% its frozen stage 2 winner, 20% the bot, 10% recent snapshots; balanced exams vs the frozen winner, bot check 75%",
+    "self-play-stage": "Stage 3: 50% itself, 20% frozen stage 2 winner, 20% bot, 10% snapshots",
 }
 
 
@@ -1362,17 +1364,18 @@ def xbow_tiles(device):
 # the enemy towers still standing (an X-Bow in a fallen tower's lane reaches nothing; with one
 # down, spots in the opened side that reach the king count)
 PLACES = {
-    "golem_back": ("Golem", "back"),          # the 7 back rows (behind and beside its towers)
-    "golem_bridge": ("Golem", "bridge"),      # the 3 rows before the river
-    "hog_bridge": ("HogRider", "bridge"),
-    "barrel_tower": ("GoblinBarrel", "tower"),    # on an enemy tower's square (3x3 princess, 4x4 king)
+    "golem_back": ("Golem", "back"),          # behind the King Tower and right beside it (place_tiles)
+    "golem_bridge": ("Golem", "bridge"),      # a bridge's 3 columns, the 3 rows before the river
+    "hog_bridge": ("HogRider", "bridge_any"),     # (jumps the river: the whole width)
+    "barrel_tower": ("GoblinBarrel", "tower"),    # on an enemy tower or within 2 tiles of it (as "near")
     "xbow_in_range": ("Xbow", "xbow"),        # within its reach (XBOW_RANGE) plus the tower's radius
     # stage 4's new decks (2026-11-30)
-    "lava_corner": ("LavaHound", "corner"),   # a back corner: the 5 back rows behind a Princess Tower (it
-                                              # flies slowly, so it goes in the corner, not behind the king)
-    "lava_bridge": ("LavaHound", "bridge"),
-    "loon_bridge": ("Balloon", "bridge"),
-    "miner_tower": ("Miner", "near"),         # the ring of tiles around an enemy tower, corners included
+    "lava_corner": ("LavaHound", "corner"),   # a back corner: the 5 back rows on the outer side of a
+                                              # Princess Tower (columns 0-4 / 13-17)
+    "lava_back": ("LavaHound", "back"),       # the back as the Golem's: behind and right beside the King Tower
+    "lava_bridge": ("LavaHound", "bridge_any"),   # (flies: the whole width)
+    "loon_bridge": ("Balloon", "bridge_any"),
+    "miner_tower": ("Miner", "near"),         # within 2 tiles of an enemy tower, corners included
     "wb_bridge": ("Wallbreakers", "bridge"),
     "ram_bridge": ("BattleRam", "bridge"),
     "rg_bridge": ("RoyalGiant", "bridge"),
@@ -1392,10 +1395,10 @@ PLACES = {
     "ggiant_bridge": ("GoblinGiant", "bridge"),
     "egiant_bridge": ("ElectroGiant", "bridge"),
     "egolem_bridge": ("ElixirGolem", "bridge"),
-    "hogs_bridge": ("RoyalHogs", "bridge"),
+    "hogs_bridge": ("RoyalHogs", "bridge_any"),
     "musk_back": ("ThreeMusketeers", "back"), # (split behind its towers, the slow push)
     "drill_tower": ("GoblinDrill", "near"),
-    "skelbarrel_bridge": ("SkeletonBalloon", "bridge"),
+    "skelbarrel_bridge": ("SkeletonBalloon", "bridge_any"),
     "cage_pull": ("GoblinCage", "pull"),
     "collector_back": ("Elixir Collector", "back"),   # (behind its towers, away from spells)
 }
@@ -1465,21 +1468,32 @@ def place_tiles(kind: str, device):
     the tower ones (3, CELLS), one row per enemy tower (ENEMY_TOWERS order)."""
     from rl.env import CELLS, TILE, W
     rows_cols = [divmod(c, W) for c in range(CELLS)]
-    # the back: the 6 back rows plus one to be lenient (user 2026-12-03; until run3 ~14100 the 5
-    # back rows, which left out the rows beside the Princess Towers)
+    # the back (user 2026-12-03): the 6 back-row tiles behind the King Tower, and in the 2 rows in
+    # front of them only the tiles right beside the King Tower (columns 6 and 11). (Until run3 ~14130
+    # the 5 back rows, all columns; for a few updates before that the 7 back rows.)
     if kind == "back":
-        return torch.tensor([r < 7 for r, _ in rows_cols], device=device)
+        return torch.tensor([(r == 0 and 6 <= c <= 11) or (1 <= r <= 2 and c in (6, 11)) for r, c in rows_cols],
+                            device=device)
     if kind == "corner":                        # the back rows on the outer side of each Princess Tower
-        return torch.tensor([r < 7 and (c <= 4 or c >= 13) for r, c in rows_cols], device=device)
+        return torch.tensor([r < 5 and (c <= 4 or c >= 13) for r, c in rows_cols], device=device)
+    # the bridge (user 2026-12-03): each bridge's 3 tiles across (columns 2-4 and 13-15: Knights
+    # walking over on the real engine cross at x 2.3-4.8 and 13.2-15.7) in the 3 rows before the
+    # river. (Until run3 ~14130 those 3 rows across the whole width, the middle included.)
     if kind == "bridge":
+        return torch.tensor([12 <= r <= 14 and (2 <= c <= 4 or 13 <= c <= 15) for r, c in rows_cols], device=device)
+    # for a troop that jumps the river (JumpEnabled in the game data: Hog Rider, Royal Hogs, Ram
+    # Rider, Prince, Dark Prince) or flies over it: the 3 rows before the river across the whole
+    # width, since it crosses anywhere (user 2026-12-03)
+    if kind == "bridge_any":
         return torch.tensor([12 <= r <= 14 for r, _ in rows_cols], device=device)
     if kind == "pull":
         return torch.tensor([9 <= r <= 12 and 6 <= c <= 11 for r, c in rows_cols], device=device)
     if kind in ("tower", "near"):
-        # the tower's square (on: half its side), or that square and the ring of tiles around it,
-        # corners included (until run3 ~14100 circles, which left out the corner tiles: the King
-        # Tower's 4 corner tiles for "tower", every tower's diagonal neighbours for "near")
-        grow = 0 if kind == "tower" else 1000
+        # on or beside a tower, one area for both (user 2026-12-03): the tower's square (on: half
+        # its side) and 2 tiles around it, corners included. (Until run3 ~14100 circles: 1.5 / 2
+        # tiles from the centre for "tower", the edge + 1 tile for "near"; then for a few updates
+        # the square alone / the square + 1 tile.)
+        grow = 2000
         return torch.tensor([[max(abs(c * TILE + TILE // 2 - tx), abs(r * TILE + TILE // 2 - ty)) <= on + grow
                               for r, c in rows_cols] for tx, ty, on, rad in ENEMY_TOWERS], device=device)
     reach = ((lambda on, rad: 3000) if kind == "close"
