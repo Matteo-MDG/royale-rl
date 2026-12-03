@@ -79,6 +79,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "bot-mirror-20": "The pass marks allow for how well the bot plays each deck again: that needed 30 mirror battles per deck in the last 250 updates, which with 20 decks never happened, so every mark assumed the AI wins any mirror 85%. Now every deck counts, its results starting from that 85% worth 10 battles",
     "roll-back-clean": "A rollback puts a layer added after the saved AI back to switched off (it kept what it had learned since), and a layer still in its faster-learning stretch at the saved AI carries on from where it was then",
     "server-speed-2": "Move-picking speed: a battle step where only the bot moves no longer waits its turn at the part that picks the moves (half of all steps), each worker steps whichever of its battles can go on, and a saved AI's weights are copied in one piece instead of 75",
     "play-history": "Play history: the AI sees the last 32 plays of both sides (which card, whose, where, how long ago), as it saw them in the battle; starts as no change",
@@ -186,17 +187,24 @@ def matchup_targets(spec: str, mirror: float, games: int, cards, odds: dict | No
     return marks, per_deck, overall
 
 
-def bot_edges(mirrors: dict, mirror: float, weight: float) -> dict:
+def bot_edges(mirrors: dict, mirror: float, weight: float, prior: float = 0.0) -> dict:
     """{bot's deck: log-odds skill edge for the pairings against it} from {deck: (wins, battles)}
     in the mirror against the bot (the AI and the bot with the same deck: an even matchup, so the
     result is the skill gap with that deck alone). The marks assume one edge for every deck
     (`mirror`: 85%); where the bot plays a deck better than that (run3 ~11000: the AI won its
     PEKKA Bridge Spam mirror 49%, the marks against that deck assumed 85%: Royal Giant needed 72%
     and won 15%) the edge comes down `weight` of the way to the measured one (0.5: halfway - all
-    the way would make a mirror's mark its own result). Never above the mirror's edge."""
+    the way would make a mirror's mark its own result). Never above the mirror's edge. `prior`:
+    the measured result starts from the assumed one (`mirror`) worth that many battles, so a deck
+    with few mirror battles stays near the assumed edge (0: from an even 1 of 2, as until
+    2026-12-02, when it needed 30 mirror battles to count at all)."""
     logit = lambda p: math.log(p / (1 - p))                   # noqa: E731
     e = logit(mirror)
-    return {d: e + weight * min(0.0, logit((w + 1) / (n + 2)) - e) for d, (w, n) in mirrors.items()}
+
+    def measured(w, n):
+        return (w + prior * mirror) / (n + prior) if prior > 0 else (w + 1) / (n + 2)
+    return {d: e + weight * min(0.0, logit(min(0.999, max(0.001, measured(w, n)))) - e)
+            for d, (w, n) in mirrors.items()}
 
 
 def pair_shares(pairs: dict, min_share: float, max_share: float, focus: float, teach: bool,
@@ -987,6 +995,52 @@ def regroup_opt_state(so: dict, layout: list, opt, net) -> dict:
     return {"state": {i: v for i, v in so["state"].items() if i in used}, "param_groups": groups}
 
 
+def half_check(net, scaler, ob, m, act, old_logp, adv, ret, a) -> dict:
+    """One minibatch through the network and back both ways, in full and in half precision (--half),
+    nothing learned from it: -> {ms32, ms16: the time of each (the best of 3), finite: no number went
+    wrong in half, grad_cos: how alike the two learning signals are (the cosine between the two
+    gradients, 1 = the same direction), grad_norm_ratio: their sizes, logp_diff / logp_diff_max: how
+    far the log chance of the move played is off in half}. The loss here is PPO's own two parts
+    (policy and value), without the floors."""
+    from rl.model import masked_dist
+    out, grads, logps = {}, {}, {}
+    kind = act.device.type
+
+    def done():
+        if kind == "cuda":
+            torch.cuda.synchronize()
+    for name, on in (("32", False), ("16", True)):
+        best = None
+        for _ in range(3):
+            done()
+            t0 = time.perf_counter()
+            with torch.autocast(kind, dtype=torch.float16, enabled=on):
+                logits, v = net(ob, m)
+            logits, v = logits.float(), v.float()
+            logp = masked_dist(logits, m).log_prob(act)
+            ratio = torch.exp(logp - old_logp)
+            loss = (-torch.min(ratio * adv, ratio.clamp(1 - a.clip, 1 + a.clip) * adv).mean()
+                    + a.vf * 0.5 * (v - ret).pow(2).mean())
+            net.zero_grad()
+            (scaler.scale(loss) if on else loss).backward()
+            done()
+            dt = time.perf_counter() - t0
+            best = dt if best is None else min(best, dt)
+        k = scaler.get_scale() if on else 1.0
+        grads[name] = torch.cat([p.grad.reshape(-1).float() for p in net.parameters() if p.grad is not None]) / k
+        logps[name] = logp.detach()
+        out["ms" + name] = round(1000 * best, 1)
+    net.zero_grad()
+    g32, g16 = grads["32"], grads["16"]
+    out["finite"] = bool(g16.shape == g32.shape and torch.isfinite(g16).all() and torch.isfinite(logps["16"]).all())
+    if out["finite"]:
+        out["grad_cos"] = round(float(torch.nn.functional.cosine_similarity(g32, g16, dim=0)), 5)
+        out["grad_norm_ratio"] = round(float(g16.norm() / g32.norm().clamp_min(1e-20)), 4)
+        diff = (logps["32"] - logps["16"]).abs()
+        out["logp_diff"], out["logp_diff_max"] = round(float(diff.mean()), 5), round(float(diff.max()), 5)
+    return out
+
+
 def ppo_update(net, opt, segs, a, n_actions):
     """PPO epochs on the device the net is on (the whole batch is copied there once)."""
     from rl.model import masked_dist
@@ -1027,6 +1081,26 @@ def ppo_update(net, opt, segs, a, n_actions):
     sums_card = torch.zeros(2, (K + 1) * n_ids, device=dev)
     stats = []
     too_far = False
+    # --half: the pass through the network in half precision (16-bit numbers; the losses stay in
+    # full). Checked once at the first update against full precision on one minibatch (half_check):
+    # anything not a number, or a learning signal that points elsewhere, and it stays in full
+    half = (bool(getattr(a, "half", 0)) and (dev.type == "cuda" or a.half == 2)      # (2: off the GPU too, for the tests)
+            and not getattr(a, "_half_off", False))
+    scaler = getattr(a, "_scaler", None)
+    if half and scaler is None:
+        scaler = a._scaler = torch.amp.GradScaler(dev.type)
+        idx = torch.arange(min(n, a.minibatch), device=dev)
+        ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
+        ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
+        try:
+            chk = half_check(net, scaler, ob, mask[idx], act[idx], old_logp[idx], adv[idx], ret[idx], a)
+        except Exception as e:                  # noqa: BLE001 (full precision still works)
+            chk = {"finite": False, "error": f"{type(e).__name__}: {e}"[:200]}
+        opt.zero_grad()
+        if not chk.get("finite") or chk.get("grad_cos", 0.0) < 0.98:
+            a._half_off, half = True, False
+        a._half_check = chk
+        print(f"half precision check: {chk}" + ("" if half else " -> staying in full precision"), flush=True)
     t_prep = lap()                              # (the batch put together and copied to the device)
     for epoch in range(a.epochs):
         if too_far:
@@ -1036,7 +1110,9 @@ def ppo_update(net, opt, segs, a, n_actions):
             idx = perm[i:i + a.minibatch]
             ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
             ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
-            logits, v = net(ob, mask[idx])
+            with torch.autocast(dev.type, dtype=torch.float16, enabled=half):
+                logits, v = net(ob, mask[idx])
+            logits, v = logits.float(), v.float()
             d = masked_dist(logits, mask[idx])
             logp = d.log_prob(act[idx])
             ratio = torch.exp(logp - old_logp[idx])
@@ -1063,9 +1139,19 @@ def ppo_update(net, opt, segs, a, n_actions):
                     + a.big_floor_coef * bigf_loss + a.xbow_coef * xb_loss + getattr(a, "spell_aim_coef", 0.0) * aim_loss
                     + getattr(a, "card_save_coef", 0.0) * csave_loss + getattr(a, "place_coef_now", 0.0) * place_loss)
             opt.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
-            opt.step()
+            if half:
+                # (the loss scaled up on the way back, so small gradients don't round to 0 in 16
+                # bits, and scaled down again before the clip; a step with a number gone wrong in
+                # it is skipped and the scale lowered)
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                opt.step()
             with torch.no_grad():
                 # how far the playing policy is from the one being trained, and how much the clip bites
                 kl_each = old_logp[idx] - logp
@@ -1091,6 +1177,14 @@ def ppo_update(net, opt, segs, a, n_actions):
     a._input_use = input_use(net, obs, mask)
     # (logged: the update's parts; measure = the Layers numbers, which change nothing)
     a._times = {"prep_s": round(t_prep, 2), "learn_s": round(t_learn, 2), "measure_s": round(lap(), 2)}
+    if getattr(a, "half", 0):
+        # (logged: half precision in use this update, and the scale its gradients are worked out at -
+        # it falls each time a step is skipped for a number gone wrong)
+        a._times["half_on"] = int(half)
+        if half:
+            a._times["half_scale"] = scaler.get_scale()
+        if getattr(a, "_half_check", None):
+            a._times["half_check"], a._half_check = a._half_check, None
     # where it places some cards (PLACES): each averaged over the minibatches that had one
     pl = {}
     for st in stats:
@@ -1823,6 +1917,14 @@ def main(argv=None):
                          "bot plays it, measured by the AI's mirror results against it (bot_edges): its skill edge "
                          "comes down this share of the way from the mirror's to the measured one, never up. 0 = off "
                          "(one edge for every deck, as until update ~11000; user OK 2026-12-01)")
+    ap.add_argument("--bot-mirror-min", type=int, default=1,
+                    help="with --bot-mirror-weight: mirror battles a deck needs in the pairing window for its "
+                         "allowance (30 until 2026-12-02, the pairings' --pair-min-battles: with 20 decks never "
+                         "reached, so stage 5's marks never allowed for the bot; user OK)")
+    ap.add_argument("--bot-mirror-prior", type=float, default=10,
+                    help="with --bot-mirror-weight: a deck's mirror results start from the assumed edge "
+                         "(--matchup-mirror) worth this many battles, so few battles move its allowance little "
+                         "(0: from an even 1 of 2, as before 2026-12-02)")
     ap.add_argument("--matchup-prior", type=float, default=20,
                     help="with --matchup-source self: the guides' odds count as this many battles of a pairing, so "
                          "one with few battles against itself stays near them")
@@ -1902,6 +2004,11 @@ def main(argv=None):
     ap.add_argument("--big-fade", type=int, default=400, help="updates over which it fades to 0")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--minibatch", type=int, default=1024)
+    ap.add_argument("--half", type=int, default=0,
+                    help="1: the learning step's pass through the network in half precision (16-bit numbers on the "
+                         "GPU, about half the work; the losses, the weights and everything that plays stay in full "
+                         "precision). Checked at the first update against full precision on one minibatch (logged "
+                         "as half_check): if a number goes wrong or the learning signal differs, it stays in full")
     ap.add_argument("--snapshot-every", type=int, default=50,
                     help="iterations between saved versions (snap_*.pt, ~5 MB each; they join the league, the last "
                          "20 are played against). 50 iterations is about 7 minutes")
@@ -2449,12 +2556,16 @@ def main(argv=None):
 
     def bot_mirrors(labels) -> dict:
         """{deck: (wins, battles)} in the mirror against the stage's bot over the pairing window
-        (pair_window), for decks with at least --pair-min-battles there (bot_edges)."""
+        (pair_window), for decks with at least --bot-mirror-min there (bot_edges). Until
+        2026-12-02 that was --pair-min-battles (30): with 20 decks (400 pairings) no mirror got 30
+        battles in the window (8-26), so the allowance never switched on in stage 5 and every
+        deck's mark assumed the 85% edge against every bot deck; --bot-mirror-prior now keeps a
+        deck with few battles near that instead."""
         out = {}
         for d in labels:
             w = sum(ps.get(f"{d} vs {d}", [0, 0])[0] for ps in pair_window)
             n = sum(ps.get(f"{d} vs {d}", [0, 0])[1] for ps in pair_window)
-            if n >= a.pair_min_battles:
+            if n >= a.bot_mirror_min:
                 out[d] = (round(w, 1), n)
         return out
 
@@ -2475,7 +2586,7 @@ def main(argv=None):
                tuple(sorted(mirrors.items())))
         if targets_state["key"] != key:
             odds = self_odds(self_totals, labels, a.matchup_prior) if a.matchup_source == "self" else None
-            edges = bot_edges(mirrors, mirror, a.bot_mirror_weight) if mirrors else None
+            edges = bot_edges(mirrors, mirror, a.bot_mirror_weight, a.bot_mirror_prior) if mirrors else None
             targets_state.update(key=key, val=matchup_targets(spec, mirror, a.exam_games, None, odds,
                                                              draws_cache[(spec, even)], edges))
         return targets_state["val"]

@@ -46,6 +46,13 @@ ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist")
 POS_F = 8                                 # learned features per tile: where on the board it is
 
 
+def far_below(dtype) -> float:
+    """The number added to a score to rule it out: -1e9, or in half precision (the learning step
+    with --half) -3e4, since -1e9 doesn't fit in 16 bits - it becomes minus infinity, and a row
+    with everything ruled out then gives NaN."""
+    return -3e4 if dtype == torch.float16 else -1e9
+
+
 class TilePos(nn.Module):
     """Each tile's own learned features (POS_F x 32 x 18), for the tile head. Without them the
     head saw only the units within about a tile and a summary that is the same for every tile, so
@@ -83,7 +90,7 @@ class UnitAttn(nn.Module):
         h = self.HEADS
         q, k, v = self.qkv(self.norm(u)).view(B, N, 3, h, d // h).permute(2, 0, 3, 1, 4)    # each [B, h, N, d/h]
         # (an added -1e9, not a True/False mask: a list with no units at all must not give NaN)
-        bias = (~present).to(q.dtype)[:, None, None, :] * -1e9
+        bias = (~present).to(q.dtype)[:, None, None, :] * far_below(q.dtype)
         a = Fn.scaled_dot_product_attention(q, k, v, attn_mask=bias).transpose(1, 2).reshape(B, N, d)
         return u + self.out(a)
 
@@ -161,7 +168,8 @@ class PlayHist(nn.Module):
         mean = (h * p).sum(1) / p.sum(1).clamp(min=1)
         top = (h * p - (1 - p) * 1e4).max(1).values * any_play
         # (an added -1e9, as in UnitAttn: no plays at all must not give NaN)
-        score = torch.einsum("bd,bnd->bn", self.query(x), h) / self.d ** 0.5 + (~present).to(h.dtype) * -1e9
+        score = (torch.einsum("bd,bnd->bn", self.query(x), h) / self.d ** 0.5
+                 + (~present).to(h.dtype) * far_below(h.dtype))
         picked = torch.einsum("bn,bnd->bd", torch.softmax(score, -1) * p.squeeze(-1), h)
         return self.out(torch.cat([mean, top, picked], -1))
 
@@ -256,45 +264,53 @@ class ClashNet(nn.Module):
         if past is not None:
             x = x + self.play_hist(x, self.card_emb(obs["play_ids"]), past)
         B = x.shape[0]
-
-        t = self.pi_type(x)                                                   # [B, N_TYPES]
-        ctx = self.cell_ctx(x)                                                # [B, 32]
-        pos = self.tile_pos.pos[None].to(f1.dtype)                            # [1, POS_F, H, W]
         units_on = self.unit_tiles(u, is_unit, obs["units"][..., :2]).flatten(2)   # [B, CELL_F, CELLS] (shared)
-        slot_in = torch.cat([x[:, None].expand(-1, N_SLOTS, -1), h[:, :N_SLOTS]], -1)        # [B, 4, width + 16]
-        hand = obs["hand"][:, :N_SLOTS]
-        slot_kind = self.card_kind[hand]                                      # [B, 4]
-        # Each slot's tile scores: its kind's query . (cells_k(f1, ctx, pos) + units on the tile),
-        # cells_k a 1x1 conv, ReLU, 1x1 conv. Worked out in a cheaper order with the same result:
-        # the first conv split by input (the context is one vector a battle and the positions one
-        # map for all, so only f1 is done per tile), and the query taken back through the second
-        # conv instead of the second conv run on every tile (run3 ~11720: 3 pickers done the plain
-        # way made training ~2x slower)
-        q_sel = None
-        tile = None
-        for k in range(len(KINDS)):                                           # each slot by its card's kind
-            c1, c2 = self.cells[k][0], self.cells[k][2]
-            w1 = c1.weight
-            pre = (Fn.conv2d(f1, w1[:, :32]) + Fn.conv2d(pos, w1[:, 64:])
-                   + Fn.linear(ctx, w1[:, 32:64, 0, 0], c1.bias)[:, :, None, None])
-            hid = torch.relu(pre).flatten(2)                                  # [B, 64, CELLS]
-            on = (slot_kind == k).unsqueeze(-1)                               # [B, 4, 1]
-            q = self.queries[k](slot_in) * on.to(slot_in.dtype)               # [B, 4, CELL_F] (other kinds' slots: 0)
-            tk = torch.einsum("bsh,bhc->bsc", q @ c2.weight[:, :, 0, 0].to(q.dtype), hid) + (q @ c2.bias.to(q.dtype))[..., None]
-            tile = tk if tile is None else tile + tk
-            q_sel = q if q_sel is None else q_sel + q
-        tile = tile + torch.einsum("bsf,bfc->bsc", q_sel, units_on)           # (the units on tiles: one map for all kinds)
-        tile = tile / TILE_SCALE + self.card_tile(hand).to(tile.dtype)        # [B, 4, CELLS]
-        if mask is not None:
-            tm = mask[:, PLAY_BASE:].reshape(B, N_SLOTS, CELLS).to(tile.device)
-            tile = tile.masked_fill(~tm, -1e9)
-        tile = Fn.log_softmax(tile, -1)
-        play = t[:, N_OTHER:, None] + tile                                    # [B, 4, CELLS]
-        logits = torch.cat([t[:, :N_OTHER], play.reshape(B, N_SLOTS * CELLS)], 1)
-        kind = obs.get("opp_kind")
-        if kind is None:
-            kind = x.new_zeros(B, len(OPP_KINDS))
-        return logits, self.v(torch.cat([x, kind.float()], -1)).squeeze(-1)
+        # From here in full precision, whatever precision the caller runs the rest in (the learning
+        # step's --half): the tile scores reach the tens of thousands (run3 ~12750: up to 172,000
+        # before the scale), more than a 16-bit number holds, and they magnify small errors in what
+        # they are made from - in half the per-tile features alone put the chance of the move played
+        # off by 3% on average. Everything above (the board's and the units' layers, the trunk, the
+        # play history) is fine in half: the learning signal comes out the same. Where the caller
+        # runs in full precision already, this changes nothing.
+        with torch.autocast(x.device.type, enabled=False):
+            x, f1, units_on = x.float(), f1.float(), units_on.float()
+            t = self.pi_type(x)                                                   # [B, N_TYPES]
+            ctx = self.cell_ctx(x)                                                # [B, 32]
+            pos = self.tile_pos.pos[None].to(f1.dtype)                            # [1, POS_F, H, W]
+            slot_in = torch.cat([x[:, None].expand(-1, N_SLOTS, -1), h[:, :N_SLOTS]], -1)        # [B, 4, width + 16]
+            hand = obs["hand"][:, :N_SLOTS]
+            slot_kind = self.card_kind[hand]                                      # [B, 4]
+            # Each slot's tile scores: its kind's query . (cells_k(f1, ctx, pos) + units on the tile),
+            # cells_k a 1x1 conv, ReLU, 1x1 conv. Worked out in a cheaper order with the same result:
+            # the first conv split by input (the context is one vector a battle and the positions one
+            # map for all, so only f1 is done per tile), and the query taken back through the second
+            # conv instead of the second conv run on every tile (run3 ~11720: 3 pickers done the plain
+            # way made training ~2x slower)
+            q_sel = None
+            tile = None
+            for k in range(len(KINDS)):                                           # each slot by its card's kind
+                c1, c2 = self.cells[k][0], self.cells[k][2]
+                w1 = c1.weight
+                pre = (Fn.conv2d(f1, w1[:, :32]) + Fn.conv2d(pos, w1[:, 64:])
+                       + Fn.linear(ctx, w1[:, 32:64, 0, 0], c1.bias)[:, :, None, None])
+                hid = torch.relu(pre).flatten(2)                                  # [B, 64, CELLS]
+                on = (slot_kind == k).unsqueeze(-1)                               # [B, 4, 1]
+                q = self.queries[k](slot_in) * on.to(slot_in.dtype)               # [B, 4, CELL_F] (other kinds' slots: 0)
+                tk = torch.einsum("bsh,bhc->bsc", q @ c2.weight[:, :, 0, 0].to(q.dtype), hid) + (q @ c2.bias.to(q.dtype))[..., None]
+                tile = tk if tile is None else tile + tk
+                q_sel = q if q_sel is None else q_sel + q
+            tile = tile + torch.einsum("bsf,bfc->bsc", q_sel, units_on)           # (the units on tiles: one map for all kinds)
+            tile = tile / TILE_SCALE + self.card_tile(hand).to(tile.dtype)        # [B, 4, CELLS]
+            if mask is not None:
+                tm = mask[:, PLAY_BASE:].reshape(B, N_SLOTS, CELLS).to(tile.device)
+                tile = tile.masked_fill(~tm, -1e9)
+            tile = Fn.log_softmax(tile, -1)
+            play = t[:, N_OTHER:, None] + tile                                    # [B, 4, CELLS]
+            logits = torch.cat([t[:, :N_OTHER], play.reshape(B, N_SLOTS * CELLS)], 1)
+            kind = obs.get("opp_kind")
+            if kind is None:
+                kind = x.new_zeros(B, len(OPP_KINDS))
+            return logits, self.v(torch.cat([x, kind.float()], -1)).squeeze(-1)
 
 
 OLD_SAVES = 3                              # the 6 / 8 / 10 elixir save-ups (run3 updates ~1625-1940)

@@ -93,6 +93,7 @@
   .train .problem .msg { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; word-break: break-word; }
   .metric[hidden] { display: none; }
   .train .grid2[hidden], .train h3[hidden] { display: none; }
+  .train .gcol { min-width: 0; }               /* one of a group's two fixed columns (col: 2) */
   /* which deck the Progress graphs show */
   .deckpick { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0 0; }
   .deckpick[hidden] { display: none; }
@@ -1067,26 +1068,26 @@ const METRICS = [
       "where, how long ago). Its own plays it knows as it makes them; the opponent's when the card comes out, " +
       "and a Miner or Goblin Drill only shows where once it has come up. Added as no change (0%): it rises " +
       "as training finds a use for it."},
-    {key: "use_numbers", optional: true, label: "All the numbers", avg: 20, fmt: v => pct(v), desc:
+    {key: "use_numbers", col: 2, optional: true, label: "All the numbers", avg: 20, fmt: v => pct(v), desc:
       "The same without every number at once: the five groups below, and how many units each side has."},
-    {key: "use_towers", optional: true, label: "— tower HP and crowns", avg: 20, fmt: v => pct(v), desc:
+    {key: "use_towers", col: 2, optional: true, label: "— tower HP and crowns", avg: 20, fmt: v => pct(v), desc:
       "Part of the numbers: the crowns, each tower's HP and how much of each side's towers stands."},
-    {key: "use_clock", optional: true, label: "— clock and overtime", avg: 20, fmt: v => pct(v), desc:
+    {key: "use_clock", col: 2, optional: true, label: "— clock and overtime", avg: 20, fmt: v => pct(v), desc:
       "Part of the numbers: how far into the battle it is, whether it is overtime, and whether plays are allowed yet."},
-    {key: "use_hand_costs", optional: true, label: "— hand costs and ready cards", avg: 20, fmt: v => pct(v), desc:
+    {key: "use_hand_costs", col: 2, optional: true, label: "— hand costs and ready cards", avg: 20, fmt: v => pct(v), desc:
       "Part of the numbers: what each card in its hand costs, which it can play now, and the next card's cost."},
-    {key: "use_opp_elixir", optional: true, label: "— opponent's counted elixir", avg: 20, fmt: v => pct(v), desc:
+    {key: "use_opp_elixir", col: 2, optional: true, label: "— opponent's counted elixir", avg: 20, fmt: v => pct(v), desc:
       "Part of the numbers: the opponent's elixir as a player who counts their plays would know it, and how " +
       "many of their cards it has seen."},
-    {key: "use_elixir", optional: true, label: "— its own elixir", avg: 20, fmt: v => pct(v), desc:
+    {key: "use_elixir", col: 2, optional: true, label: "— its own elixir", avg: 20, fmt: v => pct(v), desc:
       "Part of the numbers: its own elixir. Low because the list of legal moves already rules out cards it " +
       "can't afford."},
-    {key: "use_kind_pickers", optional: true, label: "Tile pickers by kind", avg: 20, fmt: v => pct(v), desc:
+    {key: "use_kind_pickers", col: 2, optional: true, label: "Tile pickers by kind", avg: 20, fmt: v => pct(v), desc:
       "The same with troops, buildings and spells all given one tile picker (the three pickers' average) " +
       "instead of their own. The three started at update ~11650 as copies of the one shared picker, so this " +
       "is how far apart they have learnt: a lesson for one kind no longer moves the others. Measured from " +
       "update ~12081."},
-    {key: "use_card_tile", optional: true, label: "Cards' own tile maps", avg: 20, fmt: v => pct(v), desc:
+    {key: "use_card_tile", col: 2, optional: true, label: "Cards' own tile maps", avg: 20, fmt: v => pct(v), desc:
       "The same without each card's own tile map: a preference for each tile that only that card's own battles " +
       "train, so no other card's lessons move it (Miner learning the enemy tower tiles leaves the other troops " +
       "alone). Added at update ~11650 as no change (0%), with the tile pickers per kind of card."},
@@ -1267,40 +1268,15 @@ const METRICS = [
       "Moves (waits and plays) both sides make per second, over all battles."},
     {key: "update_s", label: "Update time", avg: 20, fmt: v => v.toFixed(1) + " s", desc:
       "Seconds the learner takes to learn from one batch (the battles keep running meanwhile)."},
-    {key: "learn_s", optional: true, label: "— learning passes", avg: 20, fmt: v => v.toFixed(1) + " s", desc:
-      "Part of the update time: the learning itself (the passes over the batch on the GPU)."},
-    {key: "measure_s", optional: true, label: "— measuring the layers", avg: 20, fmt: v => v.toFixed(1) + " s", desc:
-      "Part of the update time: working out the Layers numbers (each part of what it sees hidden in turn). " +
-      "Changes nothing in training."},
-    {key: "prep_s", optional: true, label: "— putting the batch together", avg: 20, fmt: v => v.toFixed(1) + " s", desc:
-      "Part of the update time: joining the workers' decisions into one batch and copying it to the GPU."},
     {key: "wait_s", optional: true, label: "Waiting for battles", avg: 20, fmt: v => v.toFixed(1) + " s", desc:
       "Seconds the learner waits, after an update, for the workers to finish the next batch of decisions. " +
       "Near 0: the learning step is what limits speed. Large: the battles are."},
-    {key: "srv_busy", optional: true, label: "Move server busy", avg: 20, fmt: v => pct(v), desc:
-      "The share of the time the move server (the one place on the GPU that picks every battle's moves, the " +
-      "exam's too) is working on requests rather than waiting for one. Near 100%: the battles are waiting on it."},
-    {key: "srv_round_ms", optional: true, label: "Move server: time per round", avg: 20, fmt: v => v.toFixed(1) + " ms", desc:
-      "How long the move server takes to answer one round of requests on the GPU. It rises while a learning " +
-      "step shares the GPU, or when the GPU slows itself down for heat."},
-    {key: "wt_moves", optional: true, label: "Workers: waiting for a move", avg: 20, fmt: v => pct(v), desc:
-      "Of all the time the battle workers have, the share spent waiting for the move server's answer."},
-    {key: "wt_engine", optional: true, label: "Workers: battle program running", avg: 20, fmt: v => pct(v), desc:
-      "The share spent waiting while the battle program plays the battle forward to the next decision."},
-    {key: "wt_parse", optional: true, label: "Workers: reading the battle's state", avg: 20, fmt: v => pct(v), desc:
-      "The share spent reading the battle program's answer (every unit, tower and spell) into the form the " +
-      "rest of training uses."},
-    {key: "wt_obs", optional: true, label: "Workers: building what the AI sees", avg: 20, fmt: v => pct(v), desc:
-      "The share spent turning the battle's state into what each player sees: the board picture, the unit " +
-      "list, the cards and the numbers."},
-    {key: "wt_idle", optional: true, label: "Workers: waiting for the next batch", avg: 20, fmt: v => pct(v), desc:
-      "The share a worker spends done with its part of a batch, waiting for the others to finish and the " +
-      "next batch to be asked for."},
-    {key: "wt_rest", optional: true, label: "Workers: everything else", avg: 20, fmt: v => pct(v), desc:
-      "The rest of the workers' time: the game's rules around each step, working out the legal moves, the " +
-      "bot choosing its moves, starting new battles, and sending requests and finished batches."},
-  ], "How fast training runs and where the time goes. The time breakdown (everything below Update time) is " +
-     "measured from update ~12470. The workers' shares add up to 100%."],
+    {key: "wt_moves", optional: true, label: "Battles waiting for their moves", avg: 20, fmt: v => pct(v), desc:
+      "Of all the time the battle workers have, the share spent waiting for their moves to be picked on the " +
+      "GPU (one place picks every battle's moves, the exam's too). The rest is the battles themselves."},
+  ], "How fast training runs, and which side limits it: the learning step (Update time) or the battles " +
+     "(Waiting for battles, Battles waiting for their moves; both measured from update ~12470). The full time " +
+     "breakdown is still in the log (learn_s, measure_s, srv_parts, worker_time)."],
 ];
 const pct = v => (100 * v).toFixed(1) + "%";
 // what each curriculum stage is (examples/train_selfplay.py --stages)
@@ -1485,9 +1461,16 @@ function buildTrain() {
       html += dyn("Spells", "spell") + dyn("How battles end", "end");
     html += `<h3 id="grph_${gi}">${group}` + (gdesc ? `<span class="info" tabindex="0" aria-label="What this section shows" ` +
       `data-tip="${esc(gdesc)}">?</span>` : "") + `</h3><div class="next" id="grpn_${gi}"></div><div class="grid2" id="grp_${gi}">`;
-    for (const m of ms) html += `<div class="metric"><span class="name">${m.label}<span class="info" id="md_${m.key}" ` +
+    const cell = m => `<div class="metric"><span class="name">${m.label}<span class="info" id="md_${m.key}" ` +
       `tabindex="0" aria-label="What this means">?</span></span><span class="val" id="mv_${m.key}">–</span>` +
       `<canvas id="ms_${m.key}"></canvas>` + (m.exam ? `<span class="next" id="mn_${m.key}" hidden></span>` : "") + `</div>`;
+    // (a group with col: 2 rows: two fixed columns, so a row's parts - the "—" rows - stay under it
+    // whatever the number of rows; otherwise the rows fill the columns left to right)
+    if (ms.some(m => m.col))
+      html += `<div class="gcol">${ms.filter(m => !m.col).map(cell).join("")}</div>` +
+              `<div class="gcol">${ms.filter(m => m.col).map(cell).join("")}</div>`;
+    else
+      html += ms.map(cell).join("");
     html += `</div>`;
     if (group === "Battles") html += dyn("Cards played", "card");
   }
@@ -1911,11 +1894,8 @@ async function pollStats(cached) {
     $("trainCol").hidden = false;
     if (!trainBuilt) buildTrain();
     $("trainName").textContent = "· " + d.run;
-    // (worker_time: the workers' time by part, as wt_<part>; the small parts together as wt_rest)
-    const WT_MAIN = ["moves", "engine", "parse", "obs", "idle"];
-    const wt = w => !w ? {} : {...Object.fromEntries(WT_MAIN.map(k => ["wt_" + k, w[k]])),
-      wt_rest: Object.entries(w).filter(([k]) => !WT_MAIN.includes(k)).reduce((a, [, v]) => a + v, 0)};
-    const rows = d.rows.map(r => ({...r, ...wt(r.worker_time),
+    // (wt_moves: the share of the workers' time spent waiting for their moves, from worker_time)
+    const rows = d.rows.map(r => ({...r, wt_moves: r.worker_time ? r.worker_time.moves : undefined,
                                    bph: r.episodes && r.sps ? r.episodes / (r.steps / r.sps) * 3600 : undefined}));
     const t = d.totals, last = rows[rows.length - 1];
     const ago = d.updated ? d.now - d.updated : null;

@@ -759,6 +759,65 @@ class Encoding(unittest.TestCase):
         self.assertGreater(by_deck["Hog"]["cards_low"], 0)
         self.assertTrue(set(by_deck["Hog"]["cards_low_names"]) <= set(hand))
 
+    def test_half_precision_update(self):
+        """--half: an update with the pass through the network in half precision learns (finite
+        weights that moved), after a check that its learning signal matches full precision's;
+        a failed check leaves the update in full precision."""
+        import types
+        import torch
+        from rl.env import Vocab
+        from rl.model import ClashNet
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        enc, vocab = Encoder(CARDS), Vocab(CARDS)
+        torch.manual_seed(3)
+        rng = np.random.default_rng(3)
+
+        def seg(n, empty=False):
+            b = FakeBattle(elixir=10.0)
+            if empty:
+                b.units = []                                            # (no units at all: nothing may go wrong)
+            obs, mask = enc.observe(b, 0), enc.action_mask(b, 0)
+            acts = rng.choice(np.flatnonzero(mask), n)
+            return {"obs": {k: np.stack([obs[k]] * n) for k in obs}, "act": acts,
+                    "logp": np.full(n, -3.0, np.float32), "val": np.zeros(n, np.float32),
+                    "rew": rng.normal(size=n).astype(np.float32), "done": np.zeros(n, bool),
+                    "mask": np.stack([np.packbits(mask)] * n), "last_val": 0.0,
+                    "t_ms": np.arange(n, dtype=np.int64) * 1000, "t_end": n * 1000, "deck": ["Hog"] * n}
+        segs = [seg(10), seg(6, empty=True)]
+
+        def opts():
+            return types.SimpleNamespace(
+                epochs=2, minibatch=8, clip=0.2, vf=0.5, ent=0.0, ent_floor=None, card_coef=0.0, card_floor=0.0,
+                save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0, xbow_floor=0.0, xbow_id=None,
+                card_cost=None, big_card_cost=5, gamma=0.996, lam=0.98, target_kl=None, half=2)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            for p in net.parameters():
+                p.add_(torch.randn_like(p) * 0.05)                      # (nothing left at its zero start)
+        before = [p.detach().clone() for p in net.parameters()]
+        a = opts()
+        train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+        chk = a._times["half_check"]
+        self.assertTrue(chk["finite"], chk)
+        self.assertGreater(chk["grad_cos"], 0.98, chk)
+        self.assertEqual(a._times["half_on"], 1)
+        self.assertTrue(all(torch.isfinite(p).all() for p in net.parameters()))
+        self.assertTrue(any(not torch.equal(p, q) for p, q in zip(net.parameters(), before)))
+        train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+        self.assertNotIn("half_check", a._times)                            # (checked once)
+        # a check that fails: the update runs in full precision, now and after
+        real = train_selfplay.half_check
+        train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.5}
+        try:
+            a = opts()
+            train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+        finally:
+            train_selfplay.half_check = real
+        self.assertEqual(a._times["half_on"], 0)
+        self.assertTrue(a._half_off)
+
     def test_save_actions(self):
         """Saving up for a slot is offered only for a card it can't pay for yet, the bank only
         under 9 elixir; both decode to ("save", slot or None)."""
@@ -1572,6 +1631,15 @@ class WithBackend(unittest.TestCase):
         self.assertAlmostEqual(lowered[("Hog 2.6 Cycle", "Hog 2.6 Cycle")], marks[("Hog 2.6 Cycle", "Hog 2.6 Cycle")])
         self.assertLess(lowered[("Hog 2.6 Cycle", "Golem Beatdown")], marks[("Hog 2.6 Cycle", "Golem Beatdown")])
         self.assertLess(overall2, overall)
+        # with a prior (the assumed 85% worth 10 battles): few mirror battles move the edge little, many
+        # about as without it; never above the assumed edge
+        logit = lambda p: math.log(p / (1 - p))
+        few = bot_edges({"Golem Beatdown": (1, 4)}, 0.85, 0.5, 10)["Golem Beatdown"]
+        many = bot_edges({"Golem Beatdown": (50, 100)}, 0.85, 0.5, 10)["Golem Beatdown"]
+        self.assertAlmostEqual(few, logit(0.85) + 0.5 * (logit((1 + 8.5) / 14) - logit(0.85)), places=9)
+        self.assertTrue(edges["Golem Beatdown"] < many < few < logit(0.85))
+        self.assertEqual(bot_edges({"Hog 2.6 Cycle": (0, 0)}, 0.85, 0.5, 10)["Hog 2.6 Cycle"], logit(0.85))
+        self.assertEqual(bot_edges({"Hog 2.6 Cycle": (20, 20)}, 0.85, 0.5, 10)["Hog 2.6 Cycle"], logit(0.85))
         self.assertIsNone(matchup_targets(spec, 0, 200, CardTable()))
         w = deck_weights([{d: per_deck[d] for d in per_deck} | {"Hog 2.6 Cycle": 0.4}], list(per_deck), per_deck, 0.1, 1.0)
         self.assertEqual(max(w, key=w.get), "Hog 2.6 Cycle")
