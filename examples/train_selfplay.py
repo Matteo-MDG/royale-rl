@@ -80,6 +80,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "calm-tile-push": "Empty-board troops: a tile holding over half of them all gets pushed down (tile only)",
     "unit-ids-all": "Every unit, evo and hero name gets an id of its own (Poison, Goblin Barrel in flight, Balloon bomb blast moved)",
     "unit-ids": "Cannon, Mega Knight and Firecracker get unit ids of their own (were shared)",
     "tower-rows": "Tower graphs: 3 rows above and below each princess tower (was 2)",
@@ -1093,7 +1094,9 @@ def ppo_update(net, opt, segs, a, n_actions):
     sums_all = torch.zeros(5, K + 1, device=dev)     # entropy, choice entropy, value loss, policy loss, count
     sums_first = torch.zeros(3, K + 1, device=dev)   # (first pass) KL, clipped, count
     sums_place = torch.zeros(len(getattr(a, "places", None) or {}), 2, K + 1, device=dev)   # place_sums
-    sums_calm = torch.zeros(2, device=dev)                                                     # calm_tile_sums
+    from rl.env import CELLS
+    sums_calm = torch.zeros(2 + CELLS, device=dev)                                             # calm_tile_sums
+    calm_ons = []                                                                              # calm_tile_term pushed
     # (first pass) each card's chance of being played by deck, on the decisions where it was in hand and
     # playable: [play chance, decisions] x (deck, card id), for the cards under the floor by deck
     n_ids = max(getattr(a, "card_names", None) or {0: None}) + 1
@@ -1154,9 +1157,12 @@ def ppo_update(net, opt, segs, a, n_actions):
             aim_loss, aims = spell_aim_term(d.probs, ob["grid"], ob["hand"], mask[idx], a)
             csave_loss = card_save_term(d.probs, ob["hand"], mask[idx], a)
             place_loss = place_floor_term(d.probs, ob["hand"], mask[idx], a, ob.get("scalars"))
+            calm_loss, calm_on = calm_tile_term(d.probs, ob["hand"], mask[idx], ob["units"], net.card_kind, a)
+            calm_ons.append(calm_on)
             loss = (pg + a.vf * vl + a.ent * ent_loss + a.card_coef * card_loss + a.save_coef * save_loss
                     + a.big_floor_coef * bigf_loss + a.xbow_coef * xb_loss + getattr(a, "spell_aim_coef", 0.0) * aim_loss
-                    + getattr(a, "card_save_coef", 0.0) * csave_loss + getattr(a, "place_coef_now", 0.0) * place_loss)
+                    + getattr(a, "card_save_coef", 0.0) * csave_loss + getattr(a, "place_coef_now", 0.0) * place_loss
+                    + getattr(a, "calm_tile_coef", 0.0) * calm_loss)
             opt.zero_grad()
             if half:
                 # (the loss scaled up on the way back, so small gradients don't round to 0 in 16
@@ -1227,8 +1233,11 @@ def ppo_update(net, opt, segs, a, n_actions):
     sp = sums_place.cpu().numpy()
     plc = {k: float(np.mean(v)) for k, v in pl.items()}
     sc_ = sums_calm.cpu().numpy()
-    if sc_[1] >= 5:                                         # (logged as calm_one_tile)
+    if sc_[1] >= 5:                                         # (logged as calm_one_tile, calm_shared_tile)
         plc["calm_one_tile"] = float(sc_[0] / sc_[1])
+        plc["calm_shared_tile"] = float(sc_[2:].max() / sc_[1])
+    if getattr(a, "calm_tile_coef", 0.0) and calm_ons:      # (the share of minibatches it pushed on)
+        plc["calm_push_on"] = float(np.mean(calm_ons))
     for j, name in enumerate(getattr(a, "places", None) or {}):
         if sp[j, 1].sum():
             plc[name] = float(sp[j, 0].sum() / sp[j, 1].sum())
@@ -1571,11 +1580,10 @@ def place_sums(probs, hand, mask, a, scalars, did, k1: int):
     return out
 
 
-def calm_tile_sums(probs, hand, mask, units, card_kind):
-    """Measured only (user 2026-12-03): on an empty board (no troop, building or spell of either side,
-    towers aside), how much of a troop card's placement goes to its single most likely tile - the
-    share on its top tile, summed over each troop card in hand that could be played, and their
-    count: [2] on the device. 1 = every such play on one tile; spread evenly over the own half, ~0."""
+def calm_slots(probs, hand, mask, units, card_kind):
+    """The troop cards that could be played on an empty board (no troop, building or spell of either
+    side, towers aside): [B, 4] which hand slots, and each slot's placement over the tiles as shares
+    of 1 [B, 4, CELLS]."""
     import torch
     from rl.env import CELLS, N_SLOTS, PLAY_BASE
     from rl.model import KINDS
@@ -1585,8 +1593,45 @@ def calm_tile_sums(probs, hand, mask, units, card_kind):
     tiles = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
     troop = card_kind[hand[:, :N_SLOTS].long()] == KINDS.index("troop")         # [B, 4]
     at = troop & legal.any(-1) & empty[:, None] & (hand[:, :N_SLOTS] > 0)
-    top = tiles.max(-1).values / (tiles.sum(-1) + 1e-12)
-    return torch.stack([(top * at).sum(), at.sum().to(top.dtype)])
+    return at, tiles / (tiles.sum(-1, keepdim=True) + 1e-12)
+
+
+def calm_tile_sums(probs, hand, mask, units, card_kind):
+    """Measured (user 2026-12-03), for those empty-board troop cards (calm_slots): the share on each
+    one's own top tile, summed (logged as calm_one_tile: 1 = every such card on a single tile of its
+    own; spread evenly over the own half, ~0), their count, then their shares summed tile by tile
+    (calm_shared_tile: the most crowded tile's share of them all, which calm_tile_term caps):
+    [2 + CELLS] on the device."""
+    import torch
+    at, q = calm_slots(probs, hand, mask, units, card_kind)
+    w = at.to(q.dtype)
+    top = q.max(-1).values
+    return torch.cat([torch.stack([(top * w).sum(), w.sum()]), (q * w[..., None]).sum((0, 1))])
+
+
+def calm_tile_term(probs, hand, mask, units, card_kind, a):
+    """The empty-board tile push as a loss term (multiplied by a.calm_tile_coef), and whether it
+    pushed (0 or 1). User 2026-12-03: troops played on an empty board had collapsed onto one tile
+    beside the King Tower (row 2 col 6, left lane only: 28 of 31 troop cards, ~88% of their
+    placement); some troops belonging on one spot is fine, every troop on the same one is not.
+    So it judges the tiles all those troop cards share, not each card: their placements pooled over
+    the minibatch, and the most crowded tile's share pushed down, in log terms, while it is above
+    a.calm_tile_cap. The tile only, never whether to play or which card. The push takes that
+    tile's share away in proportion, so each card moves toward its own next-likeliest tiles, and a
+    card that wins where it was gets pulled back by the wins; each card may still sit on one tile
+    of its own. Fewer than 20 such cards in the minibatch: not judged."""
+    import torch
+    zero = probs.new_zeros(())
+    if not getattr(a, "calm_tile_coef", 0.0):
+        return zero, 0.0
+    at, q = calm_slots(probs, hand, mask, units, card_kind)
+    w = at.to(q.dtype)
+    n = w.sum()
+    if float(n.item()) < 20:
+        return zero, 0.0
+    shared = (q * w[..., None]).sum((0, 1)) / n                                  # [CELLS]
+    gap = torch.relu(torch.log(shared.max() + 1e-12) - math.log(a.calm_tile_cap))
+    return gap, float(gap.item() > 0)
 
 
 def place_floor_term(probs, hand, mask, a, scalars):
@@ -1905,6 +1950,11 @@ def main(argv=None):
                          "above it wins alone decide. Against cards the AI went off early and stopped trying "
                          "(run3: Fireball 0.1, Cannon 0.4, Golem 0.5 a battle). Off by default (0); 0.01 = 1%%")
     ap.add_argument("--card-coef", type=float, default=0.01, help="strength of the card floor's push")
+    ap.add_argument("--calm-tile-cap", type=float, default=0.5,
+                    help="troops played on an empty board: the most any one tile may hold of them all, pooled "
+                         "over the minibatch's troop cards (calm_shared_tile); above it that tile is pushed down "
+                         "(see calm_tile_term). Each card may still keep a tile of its own (user 2026-12-03)")
+    ap.add_argument("--calm-tile-coef", type=float, default=0.1, help="strength of that push (0 = off)")
     ap.add_argument("--card-floor-by-deck", type=int, default=1,
                     help="1: the card floor judges each card of each deck on that deck's decisions (a card one deck "
                          "neglects is pushed up there; user 2026-12-02); 0: each card over all decks' decisions "

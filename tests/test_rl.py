@@ -1152,6 +1152,60 @@ class Encoding(unittest.TestCase):
         off, _ = train_selfplay.card_term(probs, hand, mask, types.SimpleNamespace(card_floor=0.0, card_coef=0.01))
         self.assertEqual(off.item(), 0.0)
 
+    def test_calm_tile_push(self):
+        """Empty-board troops: when their cards all crowd one tile, that tile is pushed down (only its
+        tiles, not the choice to play); each card on a tile of its own is left alone, and so is
+        anything with a unit on the board or a card that isn't a troop."""
+        import types
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        from rl.model import KINDS
+        train_selfplay.torch = torch
+        B = 40
+        mask = torch.zeros(B, N_ACTIONS, dtype=torch.bool)
+        mask[:, :PLAY_BASE - 1] = True
+        mask[:, PLAY_BASE:PLAY_BASE + 4 * CELLS] = True
+        hand = torch.tensor([[5, 6, 7, 8, 9]] * B)
+        card_kind = torch.full((20,), KINDS.index("troop"))
+        card_kind[8] = KINDS.index("spell")                      # slot 3: a spell, never judged
+        units = torch.zeros(B, 4, 30)
+        units[:, 0, 9], units[:, 0, 7] = 1, 1                    # a tower only: an empty board
+        a = types.SimpleNamespace(calm_tile_cap=0.5, calm_tile_coef=0.1)
+
+        def run(tiles_of_slot, units=units):
+            logits = torch.zeros(B, N_ACTIONS)
+            for s, t in enumerate(tiles_of_slot):
+                logits[:, PLAY_BASE + s * CELLS + t] += 10       # each slot's card nearly all on tile t
+            logits.requires_grad_(True)
+            probs = torch.softmax(logits.masked_fill(~mask, -1e9), -1)
+            loss, on = train_selfplay.calm_tile_term(probs, hand, mask, units, card_kind, a)
+            sums = train_selfplay.calm_tile_sums(probs, hand, mask, units, card_kind)
+            if loss.requires_grad:
+                loss.backward()
+            return on, logits.grad, sums
+
+        on, grad, sums = run([70, 70, 70, 70])                   # every troop on tile 70
+        self.assertEqual(on, 1.0)
+        self.assertGreater(float(sums[0] / sums[1]), 0.9)                    # calm_one_tile
+        self.assertGreater(float(sums[2:].max() / sums[1]), 0.9)             # calm_shared_tile
+        for s in range(3):
+            g = grad[:, PLAY_BASE + s * CELLS:PLAY_BASE + (s + 1) * CELLS]
+            self.assertGreater(g[:, 70].sum().item(), 0)          # tile 70 pushed down
+            self.assertAlmostEqual(g.sum().item(), 0.0, places=5)  # the card's own chance untouched
+        self.assertLess(grad[:, PLAY_BASE + 3 * CELLS:PLAY_BASE + 4 * CELLS].abs().sum().item(), 1e-6)  # the spell
+        self.assertLess(grad[:, :PLAY_BASE].abs().sum().item(), 1e-6)                                  # waits
+        on, _, sums = run([70, 71, 140, 70])                     # each troop on a tile of its own
+        self.assertEqual(on, 0.0)
+        self.assertGreater(float(sums[0] / sums[1]), 0.9)                    # still sharp per card
+        self.assertLess(float(sums[2:].max() / sums[1]), 0.5)                # but no crowd
+        busy = units.clone()
+        busy[:, 1, 9] = 1                                        # a troop on the board: not judged
+        on, grad, _ = run([70, 70, 70, 70], busy)
+        self.assertEqual((on, grad), (0.0, None))
+        a.calm_tile_coef = 0.0
+        self.assertEqual(run([70, 70, 70, 70])[0], 0.0)
+
     def test_card_floor_by_deck(self):
         """By deck, a card one deck neglects is pushed up on that deck's decisions even while another
         deck plays it often enough to lift its average over both above the floor."""

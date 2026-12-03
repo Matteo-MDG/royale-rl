@@ -987,7 +987,7 @@ const METRICS = [
     {key: "exam", until: "1", exam: "heuristic", decks: "mirror:Hog 2.6 Cycle", exact: true, starts: "1", label: "Exam vs heuristic, Hog mirror", fmt: v => pct(v), desc:
       "Stage 1's score: each saved AI plays the same 200 battles against the rule-based bot, both with Hog 2.6 " +
       "Cycle, choosing its moves as it does in training, so scores compare fairly. At 95% training moves on to stage 2."},
-    // (the wins: the right-hand column, col: 2; the exams and the rest on the left)
+    // (the wins and the reward: the right-hand column, col: 2; the exams on the left)
     {key: "win_vs_random", col: 2, until: "0.5", label: "Wins vs random bot", avg: 20, fmt: v => pct(v), desc:
       "Training battles against the random bot (stage 0.5): only a few per update and different " +
       "every time, so noisier than the exam."},
@@ -1002,7 +1002,7 @@ const METRICS = [
       "so it is still improving."},
     {key: "win_vs_self", col: 2, label: "Wins vs itself", avg: 20, fmt: v => pct(v), desc:
       "Battles against itself as it is now. Under 50% with all decks, because its weakest decks and pairings are played more often. With a deck picked: that deck's wins against the others between equal players."},
-    {key: "ep_return", label: "Reward per battle", avg: 20, fmt: v => sgn(v, 2), desc:
+    {key: "ep_return", col: 2, label: "Reward per battle", avg: 20, fmt: v => sgn(v, 2), desc:
       "Its average result: +1 a win, −1 a loss, −0.5 a draw. This is all it is trained on."},
   ]],
   ["Learning", [
@@ -1083,8 +1083,11 @@ const METRICS = [
       "How often a battle it chose to save up: for a card it can't pay for yet, or to 9 elixir for a big push. While saving only threats wake it, so building up to a Golem is one decision instead of dozens."},
     {key: "calm_one_tile", optional: true, label: "Empty-board troops on one tile", avg: 20, fmt: v => pct(v), desc:
       "With nothing on the board but the towers (mostly a battle's first play), how much of a troop card's placement goes to " +
-      "its single most likely tile. 100% = always the same tile; spread evenly over its own half, under 1%. Measured only. " +
+      "its single most likely tile. 100% = always the same tile; spread evenly over its own half, under 1%. Measured only " +
+      "(the push is on the busiest tile, the next graph). " +
       "A check of snapshots in 40 battles each: 82% of those troops on one tile beside the King Tower at 11550, 92% at 14350."},
+    {key: "calm_shared_tile", optional: true, line: 0.5, label: "Empty-board troops on the busiest tile", avg: 20, fmt: v => pct(v), desc:
+      "On an empty board, the share of all troop cards' placement on the single busiest tile. Above the dashed line (half) training pushes that tile down - the tile only, never whether to play or which card - so not every troop goes to the same spot; each card can still keep a spot of its own (the graph before)."},
     {key: "refused", onlyIfAny: true, label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
       "Plays the game rejected, all run. Must stay 0: anything else means the AI was offered a " +
       "move the game doesn't allow."},
