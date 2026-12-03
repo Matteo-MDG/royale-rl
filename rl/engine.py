@@ -6,6 +6,8 @@ The program is named by local configuration only (nothing about it lives in this
 
 Protocol (stdin, one command per line; stdout answers):
   seed N | elixir 0 | level N | deck0 A,B,... | deck1 A,B,...    battle setup ('+' for a space)
+  tower0 ROW | tower1 ROW                a team's tower troop (King_CannonTowers, King_KnifeTowers,
+                                         King_ChefTowers; King_PrincessTowers is the default)
   run T                                  advance until tick T, then print the state and "# ready T+1"
   wake W0 W1 E0 E1                       the next run stops after the first tick with an event for
                                          a waiting player (Wt = 1); Et: mana at which one of t's
@@ -81,6 +83,8 @@ from pathlib import Path
 LOCAL_CFG = Path(__file__).resolve().parent / "backend_local.json"
 MIRROR = "Mirror"          # plays as a copy of its player's last card (one level up, one elixir more)
 ARENA_W, ARENA_H = 18000, 32000
+TOWER_ROW = "King_PrincessTowers"      # the default tower troop's row (the Tower Princess)
+TOWER_PLAIN = "PrincessTower"          # ... and the name its princess towers carry
 TOWER_IDS = 6          # the first six character objects are the crown towers (king, princess, princess)
 
 
@@ -139,6 +143,9 @@ class Unit:
     idle: int = -1            # a buff for when it isn't attacking (Royal Ghost's invisibility): ms until it
     idle_full: int = -1       # comes on (0 = on; counts down once it stops attacking) and the full time; -1 none
     charge: int = -1          # how far a charging unit has run toward its charge, 0..10000 (charging); -1 none
+    level: int = -1           # its level as the game's index (10 = level 11; character +0x120's low byte,
+                              # what SetCharacterLevel changes: Mirror +1, the Royal Chef's pancakes,
+                              # the evo Electro Giant's de-level); -1 unknown
     timers: tuple = ()        # the R line's 21 numbers (rep ... ab_cost), () without one
     variables: tuple = ()     # the V line's (hash, value) pairs, () without one
     dx: float = 0.0           # movement per tick since the previous state
@@ -181,11 +188,15 @@ class EngineBattle:
 
     def __init__(self, deck0: list[str], deck1: list[str], seed: int = 1, level: int | None = None,
                  cmd: list[str] | None = None, max_ticks: int = 12000, reuse: "EngineBattle | None" = None,
-                 zones: tuple[str, ...] | None = None, evo: bool = False):
+                 zones: tuple[str, ...] | None = None, evo: bool = False,
+                 towers: tuple[str | None, str | None] | None = None):
         """reuse: a finished (or abandoned) battle whose backend process plays this one.
         zones: ask the backend where each hand card may be played (the game's own drop check),
         after every step: self.zones[team][slot]. The names are the cards dropped on a tile's
-        corner (2x2 buildings) rather than its centre."""
+        corner (2x2 buildings) rather than its centre.
+        towers: each team's tower troop, as the battle program's row name (rl.decks.TOWER_TROOPS);
+        None = the Tower Princess. The princess towers then carry that troop's name (Cannoneer,
+        DaggerDuchess, ChefTower) and its numbers."""
         self.decks = (list(deck0), list(deck1))
         self.max_ticks = max_ticks
         broken = reuse is not None and reuse.crashed
@@ -200,6 +211,7 @@ class EngineBattle:
             proc = subprocess.Popen(cmd or backend_cmd(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, text=True, bufsize=1)
             proc.battles = 0
+            proc.tower_named = False            # a tower troop was named in this process (it stays set there)
         reset = proc.battles > 0
         proc.battles += 1
         self.proc = proc
@@ -214,6 +226,7 @@ class EngineBattle:
         # from the king tower lands (None otherwise)
         self.effects: list[tuple] = []
         self.towers: list[Unit] = []
+        self.base_level = [-1, -1]
         self.tower_max: list[int] = []
         self.plays: list[tuple] = []          # (tick, team, card, slot or -1) as the backend reported
         self.refused: list[tuple] = []        # (tick, team, card, code): plays the backend refused at once
@@ -252,6 +265,12 @@ class EngineBattle:
             lines.append("zones 1 " + (",".join(c.replace(" ", "+") for c in zones) or "-"))
         if level is not None:
             lines.append(f"level {int(level)}")
+        # the program keeps a named tower troop for its later battles, so once one was named in
+        # this process both are named every time (the Tower Princess by its own row)
+        self.tower_rows = tuple(towers) if towers is not None else (None, None)
+        if any(self.tower_rows) or getattr(proc, "tower_named", False):
+            proc.tower_named = True
+            lines += [f"tower{t} {self.tower_rows[t] or TOWER_ROW}" for t in (0, 1)]
         for t in (0, 1):
             lines.append(f"deck{t} " + ",".join(c.replace(" ", "+") for c in self.decks[t]))
         lines.append("run 0")
@@ -365,6 +384,7 @@ class EngineBattle:
                 except ValueError:
                     tags = 0
                 units.append(Unit(oid, int(p[2]), name, x, y, hp, mhp, air, bld, state=int(p[len(p) - 5]),
+                                  level=int(p[len(p) - 4]) & 0xff,
                                   target=int(p[-1]), clock=clk, load=ld, spawn=spn, enchant=ench,
                                   enchant_n=ench_n, incoming=inc, incoming_ms=inc_ms, idle=idl, idle_full=idl_full,
                                   charge=chg, flags=st[0], shield=st[1],
@@ -406,6 +426,9 @@ class EngineBattle:
             units.sort(key=lambda u: u.id)
             if not self.towers:
                 self.towers = units[:TOWER_IDS]
+                # each side's standard level: its King Tower's (every card comes at it; a unit
+                # above or below it was levelled up or down in the battle)
+                self.base_level = [self.towers[3 * t].level if len(self.towers) > 3 * t else -1 for t in (0, 1)]
             alive = {u.id: u for u in units}
             for tw in self.towers:
                 tw.tower = True

@@ -367,7 +367,8 @@ function spellName(n) {
 // own unit, a spell card's own projectile or area: LogProjectileRolling -> The Log), otherwise its
 // name in the engine, as is (a troop's shot, a death spawn, a side effect)
 let SPELLS = new Set();
-const TOWER_NAMES = {KingTower: "King Tower", PrincessTower: "Princess Tower"};
+const TOWER_NAMES = {KingTower: "King Tower", PrincessTower: "Princess Tower", Cannoneer: "Cannoneer",
+                     DaggerDuchess: "Dagger Duchess", ChefTower: "Royal Chef", ChefTowerKing: "King Tower"};
 function labelOf(n) {
   if (!n) return "";
   if (NAMES[n]) return NAMES[n];
@@ -1045,7 +1046,7 @@ const METRICS = [
     {key: "use_effects", optional: true, label: "\u2014 effects on units", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the effects on units: frozen, stunned, slowed, raged, poisoned and the like, shields, charges and dashes, an Inferno's ramp-up, time left to deploy or spawn, and damage already flying at a unit. Part of the unit list."},
     {key: "use_timers", optional: true, label: "— unit timers", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change without the units' timers and counters: ability cooldowns and charges, repeat timers, a king waking up, evolution counters, the Royal Chef's bar. Mostly champions, evolutions, heroes and tower troops, so near 0% until the decks have them. Part of the unit list."},
+      "How much its choices change without the units' timers and counters: ability cooldowns and charges, repeat timers, a king waking up, evolution counters, the Royal Chef's bar, each unit's level and level changes (Mirror, the Royal Chef's pancakes). Mostly champions, evolutions, heroes and tower troops, so near 0% until the decks have them. Part of the unit list."},
     {key: "use_unit_stats", optional: true, label: "— unit numbers", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the game's own numbers for each unit on the board: hitpoints, damage, time between hits, range, speed, what it can hit, damage to crown towers and buildings, what its hits, its landing and its death do. Starts at 0% (the layer goes in switched off) and grows as it learns to use them. Part of the unit list."},
     {key: "use_card_stats", optional: true, label: "Card numbers", avg: 20, fmt: v => pct(v), desc:
@@ -1054,6 +1055,10 @@ const METRICS = [
       "How much its choices change without the shots that land where they were aimed (a Mortar's shell, a Bowler's rock, a Magic Archer's arrow): where each is, where and when it lands. Starts at 0% and grows only if training finds a use for them."},
     {key: "use_evo", optional: true, label: "Evolution cycles", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without each card's evolution cycle (evolved on its next play, plays to go). 0% while no deck has evolutions: it is there for when they are added."},
+    {key: "use_own_deck", optional: true, label: "Its own deck", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without knowing its whole deck (all 8 cards, not their order) from the start of the battle. Starts at 0% and grows as it learns to use it."},
+    {key: "use_tower_troops", optional: true, label: "Tower troops", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without knowing each side's tower troop (Cannoneer, Dagger Duchess, Royal Chef). 0% while every deck plays the Tower Princess: it is there for when other tower troops are added."},
     {key: "use_opp_cards", optional: true, label: "Opponent's cards seen", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the cards the opponent has played: their last four plays (the next one back in their " +
       "hand) and the others seen, so which are in their hand now."},
@@ -2198,7 +2203,7 @@ async function pollStats(cached) {
       const layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile", use_history: "play_hist",
                        use_effects: "unit_fx", use_timers: "unit_state",
                        use_unit_stats: "unit_stat", use_card_stats: "card_stat",
-                       use_shots: "shots", use_evo: "card_live"}[m.key];
+                       use_shots: "shots", use_evo: "card_live", use_tower_troops: "tower_kind", use_own_deck: "own_deck"}[m.key];
       const lx = layerOf && last && (last.layer_lr_x ? last.layer_lr_x[layerOf]
                                      : layerOf === "unit_tiles" ? last.tiles_lr_x : undefined);
       if (lx !== undefined) {

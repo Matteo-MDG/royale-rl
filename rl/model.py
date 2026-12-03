@@ -54,7 +54,7 @@ KINDS = ("troop", "building", "spell")    # one tile picker each (by the card da
 # before): a network saved before one loads with this network's own starting one, and training
 # boosts its learning rate for a while (train_selfplay layer_boost). In the order they came
 ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist", "unit_fx", "unit_state", "card_stat", "unit_stat",
-                "shots", "card_live")
+                "shots", "card_live", "tower_kind", "own_deck")
 STATS_FILE = Path(__file__).resolve().parent / "card_stats.json"      # (tools/make_card_stats.py)
 POS_F = 8                                 # learned features per tile: where on the board it is
 
@@ -284,6 +284,52 @@ class CardLive(nn.Module):
         return self.out(torch.relu(self.inp(live)))
 
 
+class OwnDeck(nn.Module):
+    """Its own deck's 8 cards (obs "deck", sorted: no order), each card's code (embedding plus the
+    game's numbers) through a small layer, averaged and max-pooled, added to the summary the choice,
+    the tile pickers and the win prediction are made from - so it knows from the first tick the three
+    cards it hasn't seen in hand yet. The last layer starts at zero (run3 stage 5)."""
+
+    def __init__(self, width: int, d: int = 32):
+        super().__init__()
+        self.inp = nn.Sequential(nn.Linear(16, d), nn.ReLU(), nn.Linear(d, d), nn.ReLU())
+        self.out = nn.Linear(2 * d, width)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, codes: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        """codes [B, 8, 16], ids [B, 8] -> [B, width]."""
+        p = (ids > 0).to(codes.dtype).unsqueeze(-1)
+        h = self.inp(codes)
+        mean = (h * p).sum(1) / p.sum(1).clamp(min=1)
+        top = (h * p - (1 - p) * 1e4).max(1).values * (p.sum(1) > 0).to(codes.dtype)
+        return self.out(torch.cat([mean, top], -1))
+
+
+class TowerKind(nn.Module):
+    """Each side's tower troop when it isn't the Tower Princess (obs "tower_kind": the unit id of
+    its own princess towers and of the opponent's, 0 for the Tower Princess): each one's code (its
+    learned embedding plus its numbers from the game's data, as for a unit on the board) goes
+    through a small layer of its own - its own tower troop and the opponent's mean different
+    things - and their sum is added to the summary the choice, the tile pickers and the win
+    prediction are made from. So it knows them from the first tick and after the towers have
+    fallen, not only through the towers standing on the board. A Tower Princess gives exactly
+    nothing: while every deck plays her the layer neither changes play nor learns. The last
+    layer starts at zero (run3 stage 5)."""
+
+    def __init__(self, width: int, d: int = 32):
+        super().__init__()
+        self.own = nn.Sequential(nn.Linear(16, d), nn.ReLU())
+        self.opp = nn.Sequential(nn.Linear(16, d), nn.ReLU())
+        self.out = nn.Linear(2 * d, width, bias=False)
+        nn.init.zeros_(self.out.weight)
+
+    def forward(self, emb: torch.Tensor, kind: torch.Tensor) -> torch.Tensor:
+        """emb [B, 2, 16] (own, opponent's), kind [B, 2] ids -> [B, width]."""
+        on = (kind > 0).to(emb.dtype).unsqueeze(-1)
+        return self.out(torch.cat([self.own(emb[:, 0]) * on[:, 0], self.opp(emb[:, 1]) * on[:, 1]], -1))
+
+
 class UnitStat(nn.Module):
     """The game's own numbers for each unit, spell in flight and spell area (rl/card_stats.json
     "units": hp, damage, time between hits, range, speed, what it can hit, damage to crown towers
@@ -434,7 +480,9 @@ class ClashNet(nn.Module):
         self.card_stat = CardStat(self.stats_card_own.shape[1], self.stats_unit.shape[1])   # (after unit_state)
         self.unit_stat = UnitStat(self.stats_unit.shape[1])     # (after card_stat)
         self.shots = Shots(width)               # (after unit_stat)
-        self.card_live = CardLive()             # (after shots: the newest addition last)
+        self.card_live = CardLive()             # (after shots)
+        self.tower_kind = TowerKind(width)      # (after card_live)
+        self.own_deck = OwnDeck(width)          # (after tower_kind: the newest addition last)
         # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
         self.register_buffer("card_kind", card_kinds(n_cards))
 
@@ -504,6 +552,12 @@ class ClashNet(nn.Module):
         if flying is not None:
             sid = obs["shot_ids"]
             x = x + self.shots(self.unit_emb(sid) + unit_num[sid], flying)
+        tk = obs.get("tower_kind")              # (an observation built without the tower troops: Tower Princesses)
+        if tk is not None:
+            x = x + self.tower_kind(self.unit_emb(tk) + unit_num[tk], tk)
+        dk = obs.get("deck")                    # (an observation built without its deck: as if unknown)
+        if dk is not None:
+            x = x + self.own_deck(cards(dk), dk)
         B = x.shape[0]
         units_on = self.unit_tiles(u, is_unit, obs["units"][..., :2]).flatten(2)   # [B, CELL_F, CELLS] (shared)
         # From here in full precision, whatever precision the caller runs the rest in (the learning

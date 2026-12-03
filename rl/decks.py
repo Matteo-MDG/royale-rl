@@ -194,6 +194,29 @@ def random_deck(data, rng: random.Random) -> list[str]:
             continue
 
 
+# Tower troops (the card on a player's two princess towers), by display name: the battle program's
+# row for it, and the name its princess towers carry in a battle (their unit id is from that name).
+# The Royal Chef's King Tower has a name of its own too (ChefTowerKing)
+TOWER_TROOPS = {"Tower Princess": ("King_PrincessTowers", "PrincessTower"),
+                "Cannoneer": ("King_CannonTowers", "Cannoneer"),
+                "Dagger Duchess": ("King_KnifeTowers", "DaggerDuchess"),
+                "Royal Chef": ("King_ChefTowers", "ChefTower")}
+DEFAULT_TOWER = "Tower Princess"
+# each archetype's tower troop (display name). One not listed plays the Tower Princess: all of
+# them today
+ARCHETYPE_TOWERS: dict[str, str] = {}
+
+
+def tower_row(name: str | None) -> str | None:
+    """The battle program's row for a tower troop's display name; None for the Tower Princess
+    (the program's own default) or no name."""
+    if not name or name == DEFAULT_TOWER:
+        return None
+    if name not in TOWER_TROOPS:
+        raise DeckError(f"unknown tower troop {name!r}; known: {sorted(TOWER_TROOPS)}")
+    return TOWER_TROOPS[name][0]
+
+
 @dataclass
 class DeckEntry:
     cards: list[str]                 # internal names
@@ -201,6 +224,7 @@ class DeckEntry:
     label: str = ""
     trophies: int | None = None
     weight: float = 1.0
+    tower: str = ""                  # its tower troop (a TOWER_TROOPS name); "" = the Tower Princess
 
 
 @dataclass
@@ -228,7 +252,8 @@ class DeckPool:
 
     def add_archetypes(self):
         for label, names in ARCHETYPES.items():
-            self.add(DeckEntry(validate(self.data, to_internal(self.data, names)), "archetype", label))
+            self.add(DeckEntry(validate(self.data, to_internal(self.data, names)), "archetype", label,
+                               tower=ARCHETYPE_TOWERS.get(label, "")))
 
     def load(self, path: Path, source: str):
         """Load a file written by tools/fetch_decks.py ({"decks": [{"cards": [...], "count": n, ...}]})."""
@@ -291,7 +316,8 @@ class DeckStage:
             missing = [lb for lb in labels if lb not in known]
             if missing:
                 raise DeckError(f"unknown archetypes {missing}; known: {sorted(known)}")
-            return [DeckEntry(validate(data, to_internal(data, known[lb])), "archetype", lb) for lb in labels]
+            return [DeckEntry(validate(data, to_internal(data, known[lb])), "archetype", lb,
+                              tower=ARCHETYPE_TOWERS.get(lb, "")) for lb in labels]
 
         if kind == "vs":
             mine, slash, theirs = rest.partition("/")

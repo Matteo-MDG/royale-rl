@@ -46,6 +46,9 @@ Observation (dict):
   shot_ids int64   (16,)        which shot each is (the unit ids' table)
   card_live float32 (16, 4)     each read card's evolution cycle: on, evolved next, how far through,
                                 plays to go (all 0 without evolutions)
+  tower_kind int64 (2,)         its own tower troop and the opponent's (the unit ids' table; 0 = the
+                                Tower Princess)
+  deck     int64   (8,)         its own deck's 8 cards, sorted by card id (not in cycle order)
 
 Action (Discrete):
   i < len(WAITS)          wait WAITS[i] ticks, then decide again (sooner if something happens)
@@ -86,8 +89,8 @@ import numpy as np
 from gymnasium import spaces
 
 from .cards import CardTable
-from .decks import DeckPool
-from .engine import ARENA_H, ARENA_W, MIRROR, EngineBattle
+from .decks import DeckPool, tower_row
+from .engine import ARENA_H, ARENA_W, MIRROR, TOWER_PLAIN, EngineBattle
 
 W, H = 18, 32
 TILE = 1000
@@ -183,7 +186,12 @@ UNIT_STATE = ("rep_left", "rep_share", "timed_left", "timed_share", "quest", "qu
               # (0 while it attacks, 1 = the buff is on) and the time left (/5 s);
               # "charge": how far a charging unit (Prince, Dark Prince, Battle Ram, Ram Rider) has
               # run toward its charge (1 = charging)
-              "idle_prog", "idle_left", "charge")
+              "idle_prog", "idle_left", "charge",
+              # (run3 ~14900) "level": its level (/16, the game's index + 1: 11 -> 0.69);
+              # "level_up" / "level_down": levels above / below its side's standard (its King
+              # Tower's), /3 - a Mirrored card, a troop fed the Royal Chef's pancakes, one the evo
+              # Electro Giant de-levelled. As a player reads it off the unit's level badge
+              "level", "level_up", "level_down")
 US_F = len(UNIT_STATE)
 # shots in flight that don't follow their target (obs "shots" / "shot_ids": a Mortar's shell, a
 # Bowler's rock, a Magic Archer's arrow, a Princess's arrows...): they land where they were aimed,
@@ -200,6 +208,12 @@ SHOT_F = 10
 # has evolutions. An opponent's card: only once it has been seen evolved
 CARD_SLOTS = 16
 CL_F = 4
+# its own deck (obs "deck": the 8 cards it brought, sorted by card id so they say nothing of the
+# order they come in - it knows its deck going in, not its rotation)
+DECK_N = 8
+# each side's tower troop (obs "tower_kind": its own, the opponent's - both are in plain sight): the
+# unit id of that side's princess towers, 0 for the Tower Princess (so while every deck plays her
+# the input is all 0). It stays once the towers have fallen
 N_TAG_BITS = 63                        # the game's unit tags (62 today), one bit each (unit_bits[..., 0])
 N_STATES = 16                          # unit states (unit_bits[..., 1]): 0 idle, 1 walking, 2 attacking, 3 dashing,
                                        # 4 deploying, 5 charge hit, 6 underground, 11-14 special (Fisherman's hook...)
@@ -207,7 +221,7 @@ N_STATES = 16                          # unit states (unit_bits[..., 1]): 0 idle
 # OPP_KINDS) is for training's win prediction only: the policy never reads it, a player wouldn't
 # know it. The env leaves it 0; the trainer fills it in for the learner's side
 OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars", "opp_kind", "plays", "play_ids",
-            "unit_fx", "unit_bits", "unit_state", "shots", "shot_ids", "card_live")
+            "unit_fx", "unit_bits", "unit_state", "shots", "shot_ids", "card_live", "tower_kind", "deck")
 OPP_KINDS = ("heuristic", "random", "self", "snapshot")
 
 
@@ -650,6 +664,13 @@ class Encoder:
                     unit_state[i, _US["idle_left"]] = min(1.0, max(0, waiting) / 5000.0)
                 if getattr(u, "charge", -1) >= 0:
                     unit_state[i, _US["charge"]] = min(1.0, u.charge / 10000.0)
+                lv = getattr(u, "level", -1)
+                if lv >= 0:
+                    unit_state[i, _US["level"]] = min(1.0, (lv + 1) / 16.0)
+                    base = getattr(b, "base_level", (-1, -1))[u.team]
+                    if base >= 0:
+                        unit_state[i, _US["level_up"]] = min(1.0, max(0, lv - base) / 3.0)
+                        unit_state[i, _US["level_down"]] = min(1.0, max(0, base - lv) / 3.0)
         sgn_ = 1.0 if team == 0 else -1.0
         shots = np.zeros((MAX_SHOTS, SHOT_F), np.float32)
         shot_ids = np.zeros(MAX_SHOTS, np.int64)
@@ -716,7 +737,26 @@ class Encoder:
                 "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32),
                 "plays": plays, "play_ids": play_ids, "unit_fx": unit_fx, "unit_bits": unit_bits,
                 "unit_state": unit_state, "shots": shots, "shot_ids": shot_ids,
-                "card_live": self.card_live(b, team, hand, cycle, opp)}
+                "card_live": self.card_live(b, team, hand, cycle, opp),
+                "tower_kind": self.tower_kind(b, team),
+                "deck": self.own_deck(b, team)}
+
+    def own_deck(self, b, team: int) -> np.ndarray:
+        """obs "deck": the 8 cards of its own deck as card ids, sorted (no order information)."""
+        ids = sorted(self.vocab.card_id.get(c, 0) for c in b.decks[team])[:DECK_N]
+        out = np.zeros(DECK_N, np.int64)
+        out[:len(ids)] = ids
+        return out
+
+    def tower_kind(self, b, team: int) -> np.ndarray:
+        """obs "tower_kind": [its own tower troop, the opponent's] as the unit id of that side's
+        princess towers; 0 for the Tower Princess."""
+        out = np.zeros(2, np.int64)
+        for k, t in enumerate((team, 1 - team)):
+            tw = b.towers[3 * t + 1:3 * t + 2]
+            if tw and tw[0].name != TOWER_PLAIN:
+                out[k] = self.vocab.unit(tw[0].name)
+        return out
 
     # ------------------------------------------------------------------ actions
     def decode(self, team: int, action: int):
@@ -841,6 +881,8 @@ def observation_space(enc: Encoder) -> spaces.Dict:
         "shots": spaces.Box(-np.inf, np.inf, (MAX_SHOTS, SHOT_F), np.float32),
         "shot_ids": spaces.Box(0, N_UNIT_IDS, (MAX_SHOTS,), np.int64),
         "card_live": spaces.Box(0, 1, (CARD_SLOTS, CL_F), np.float32),
+        "tower_kind": spaces.Box(0, N_UNIT_IDS, (2,), np.int64),
+        "deck": spaces.Box(0, len(enc.vocab.cards), (DECK_N,), np.int64),
     })
 
 
@@ -1053,7 +1095,8 @@ class _Base:
         # shuffle is part of setting the match up, as in the game
         order = [self.rng.sample(list(d.cards), len(d.cards)) for d in decks]
         self.battle = EngineBattle(order[0], order[1], seed=self.rng.randrange(1, 2 ** 31), level=self.level,
-                                   max_ticks=self.max_ticks, reuse=old, zones=self.enc.corner_cards())
+                                   max_ticks=self.max_ticks, reuse=old, zones=self.enc.corner_cards(),
+                                   towers=tuple(tower_row(getattr(d, "tower", "")) for d in decks))
         if not self.battle.crashed and all(z is None for t in (0, 1) for z in self.battle.zones[t]):
             self.battle.close()
             raise RuntimeError("the battle backend reports no drop zones: rebuild it (tools/parity/host/build.sh)")

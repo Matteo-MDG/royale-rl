@@ -83,6 +83,8 @@ CHANGES = {
     "card-unit-stats": "New layers: the game's numbers for every card and unit (hp, damage, range, tower damage ...)",
     "shots-idle-charge": "New inputs: shots that land where aimed (Mortar shell...), the Ghost's invisibility countdown, charge build-up",
     "evo-cycle": "New input for later: each card's evolution cycle (all 0 until decks have evolutions)",
+    "tower-troops": "New input for later: both sides' tower troops (all Tower Princess until decks have others)",
+    "own-deck-levels": "New inputs: its whole deck from the start (not the order), each unit's level and level changes",
     "calm-tile-push": "Empty-board troops: a tile holding over half of them all gets pushed down (tile only)",
     "unit-ids-all": "Every unit, evo and hero name gets an id of its own (Poison, Goblin Barrel in flight, Balloon bomb blast moved)",
     "unit-ids": "Cannon, Mega Knight and Firecracker get unit ids of their own (were shared)",
@@ -912,6 +914,10 @@ def _input_use(net, obs, mask, n: int) -> dict:
             out["use_shots"] = moved(run({**ob, "shots": zero("shots"), "shot_ids": zero("shot_ids")}))
         if "card_live" in ob:                                # the cards' evolution cycles (rl.model.CardLive)
             out["use_evo"] = moved(run({**ob, "card_live": zero("card_live")}))
+        if "tower_kind" in ob:                               # the tower troops (rl.model.TowerKind)
+            out["use_tower_troops"] = moved(run({**ob, "tower_kind": zero("tower_kind")}))
+        if "deck" in ob:                                     # its whole deck (rl.model.OwnDeck)
+            out["use_own_deck"] = moved(run({**ob, "deck": zero("deck")}))
         out["use_numbers"] = moved(run({**ob, "scalars": zero("scalars")}))
         for name, idx in INPUT_NUMBERS.items():
             sc = ob["scalars"].clone()

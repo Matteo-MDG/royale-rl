@@ -36,7 +36,7 @@ class FakeBattle:
         self.tick, self.over, self.crashed = 100, False, False
         self.decks = (list(HOG.cards), list(HOG.cards))
         self.players = [Player(elixir, list(hand), list(cost), [0, 1, 2, 3], [4, 5, 6, 7]) for _ in (0, 1)]
-        self.towers = [Unit(5000000 + i, i // 3, "Tower", x, y, 3000, 3000, tower=True)
+        self.towers = [Unit(5000000 + i, i // 3, "PrincessTower" if i % 3 else "KingTower", x, y, 3000, 3000, tower=True)
                        for i, (x, y) in enumerate([(9000, 3000), (3500, 6500), (14500, 6500),
                                                    (9000, 29000), (3500, 25500), (14500, 25500)])]
         self.tower_max = [3000] * 6
@@ -174,7 +174,7 @@ class InputUse(unittest.TestCase):
         self.assertEqual(set(got), {"use_board", "use_units", "use_cards", "use_opp_cards", "use_cycle", "use_numbers",
                                     "use_tilepos", "use_unit_tiles", "use_card_tile", "use_kind_pickers",
                                     "use_history", "use_effects", "use_timers", "use_card_stats", "use_unit_stats",
-                                    "use_shots", "use_evo",
+                                    "use_shots", "use_evo", "use_tower_troops", "use_own_deck",
                                     *train_selfplay.INPUT_NUMBERS})
         self.assertEqual(got["use_unit_tiles"], 0.0)                         # (starts as no change)
         self.assertEqual(got["use_card_stats"], 0.0)                         # (the cards' and units' numbers too)
@@ -496,9 +496,10 @@ class Encoding(unittest.TestCase):
         # added parameters come last, in the order they were added (a saved optimizer lines up):
         # the position features, then the unit attention's, then the units on tiles', then the cards' tile maps
         # ... then the play history's, then the effects on units', then the units' timers,
-        # then the cards' numbers, the units' numbers, the shots in flight, the evolution cycles
+        # then the cards' numbers, the units' numbers, the shots in flight, the evolution cycles,
+        # the tower troops
         newest = [*net2.card_stat.parameters(), *net2.unit_stat.parameters(), *net2.shots.parameters(),
-                  *net2.card_live.parameters()]
+                  *net2.card_live.parameters(), *net2.tower_kind.parameters(), *net2.own_deck.parameters()]
         n_num = len(newest)
         self.assertEqual([id(p) for p in list(net2.parameters())[-n_num:]], [id(p) for p in newest])
         before = list(net2.parameters())[:-n_num]
@@ -781,7 +782,7 @@ class Encoding(unittest.TestCase):
         self.assertAlmostEqual(float(q[I("area_age")]), 0.1, places=6)
         self.assertFalse(o["unit_bits"][row("Poison")].any())
         # the towers: nothing on them
-        self.assertFalse(o["unit_fx"][row("Tower")].any())
+        self.assertFalse(o["unit_fx"][row("PrincessTower")].any() or o["unit_fx"][row("KingTower")].any())
         # a damage ramp (Inferno Tower: stages at 2 and 4 s on one target) and a deploy running down
         self.assertEqual(fx.ramp["InfernoTower"], [2000, 4000])
         b.units += [Unit(5000020, 1, "InfernoTower", 5000, 20000, 800, 800, building=True, state=2, clock=3000),
@@ -1022,12 +1023,13 @@ class Encoding(unittest.TestCase):
             for q in net.queries:
                 q.weight.normal_(0, 0.5)
             net.unit_state.net[-1].weight.normal_(0, 0.05)               # (the timers layer already in use)
-        old = {k: v.clone() for k, v in net.state_dict().items() if not k.startswith(("shots.", "card_live."))}
-        n_new = 3                                                        # idle_prog, idle_left, charge
+        old = {k: v.clone() for k, v in net.state_dict().items()
+               if not k.startswith(("shots.", "card_live.", "tower_kind.", "own_deck."))}
+        n_new = 6                                                        # idle_prog, idle_left, charge, level x3
         old["unit_state.net.0.weight"] = old["unit_state.net.0.weight"][:, :-n_new]
         net2 = ClashNet(len(vocab.units), len(vocab.cards))
         net2.load_state_dict(old)
-        self.assertEqual(net2.added_layers, ["shots", "card_live"])
+        self.assertEqual(net2.added_layers, ["shots", "card_live", "tower_kind", "own_deck"])
         self.assertFalse(bool(net2.unit_state.net[0].weight[:, -n_new:].any()))
         # (the same moment without the new parts: no shots, no cycles, the three new timer columns 0)
         plain = {**seen, "shots": np.zeros_like(seen["shots"]), "shot_ids": np.zeros_like(seen["shot_ids"]),
@@ -1055,6 +1057,123 @@ class Encoding(unittest.TestCase):
             lf, _ = net2(ts, mask)
             self.assertFalse(torch.allclose(la, lf, atol=1e-4))
         self.assertFalse(bool(torch.isnan(ld).any() or torch.isnan(le).any() or torch.isnan(lf).any()))
+
+    def test_tower_troops(self):
+        """Each side's tower troop is an input of its own (0 for the Tower Princess); a network
+        saved before it loads with it switched off and plays as before; once the layer moves a
+        Cannoneer or a Dagger Duchess counts, and Tower Princesses still give exactly nothing."""
+        import torch
+        from rl.decks import ARCHETYPE_TOWERS, TOWER_TROOPS, DeckError, tower_row
+        from rl.env import Vocab
+        from rl.model import ClashNet, to_torch
+        self.assertIsNone(tower_row(""))
+        self.assertIsNone(tower_row("Tower Princess"))
+        self.assertEqual(tower_row("Cannoneer"), "King_CannonTowers")
+        self.assertRaises(DeckError, tower_row, "Tower Wizard")
+        self.assertEqual(HOG.tower, "")
+        self.assertTrue(set(ARCHETYPE_TOWERS.values()) <= set(TOWER_TROOPS))
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        plain = enc.observe(b, 0)
+        self.assertEqual(plain["tower_kind"].tolist(), [0, 0])
+        for tw in b.towers[1:3]:
+            tw.name = "Cannoneer"
+        for tw in b.towers[4:6]:
+            tw.name = "DaggerDuchess"
+        seen = enc.observe(b, 0)
+        self.assertEqual(seen["tower_kind"].tolist(), [vocab.unit("Cannoneer"), vocab.unit("DaggerDuchess")])
+        self.assertEqual(enc.observe(b, 1)["tower_kind"].tolist(), [vocab.unit("DaggerDuchess"), vocab.unit("Cannoneer")])
+        names = {row for row, _ in TOWER_TROOPS.values()}, {unit for _, unit in TOWER_TROOPS.values()}
+        self.assertEqual(len(names[0]), len(TOWER_TROOPS))
+        self.assertEqual(len({vocab.unit(u) for u in names[1]}), len(TOWER_TROOPS))     # an id each
+        b.towers[1].hp = 0                                               # fallen: still known
+        self.assertEqual(enc.observe(b, 0)["tower_kind"].tolist(), seen["tower_kind"].tolist())
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None]
+        torch.manual_seed(12)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)
+        old = {k: v.clone() for k, v in net.state_dict().items() if not k.startswith(("tower_kind.", "own_deck."))}
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)
+        self.assertEqual(net2.added_layers, ["tower_kind", "own_deck"])
+        # (the same moment with Tower Princesses on both sides)
+        tp, ts = to_torch({**seen, "tower_kind": np.zeros_like(seen["tower_kind"])}), to_torch(seen)
+        bare = {k: v for k, v in ts.items() if k != "tower_kind"}
+        with torch.no_grad():
+            la, va = net2(tp, mask)
+            lb, vb = net2(ts, mask)
+            self.assertTrue(torch.equal(la, lb) and torch.equal(va, vb))
+            self.assertTrue(torch.equal(la, net2(bare, mask)[0]))
+            net2.tower_kind.out.weight.normal_(0, 0.5)
+            lc, vc = net2(ts, mask)
+            self.assertFalse(torch.allclose(la, lc, atol=1e-4))
+            self.assertFalse(torch.allclose(va, vc, atol=1e-6))
+            self.assertTrue(torch.equal(net2(tp, mask)[0], la))          # Tower Princesses: exactly nothing
+            only_opp = to_torch({**seen, "tower_kind": np.array([0, seen["tower_kind"][1]], np.int64)})
+            ld, _ = net2(only_opp, mask)                                 # the opponent's alone counts too
+            self.assertFalse(torch.allclose(la, ld, atol=1e-4) or torch.allclose(lc, ld, atol=1e-4))
+        self.assertFalse(bool(torch.isnan(lc).any()))
+
+    def test_own_deck_and_levels(self):
+        """Its whole deck is an input from the start, sorted (the same whatever the cycle order);
+        each unit's level and how far above or below its side's standard; a network saved before
+        loads with both switched off and plays as before, and once they move they count."""
+        import torch
+        from rl.env import DECK_N, UNIT_STATE, Vocab
+        from rl.model import ClashNet, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        seen = enc.observe(b, 0)
+        want = sorted(vocab.card_id[c] for c in HOG.cards)
+        self.assertEqual(seen["deck"].tolist(), want)
+        self.assertEqual(len(want), DECK_N)
+        b.decks = (list(reversed(HOG.cards)), b.decks[1])
+        self.assertEqual(enc.observe(b, 0)["deck"].tolist(), want)        # (no order information)
+        us = {n: i for i, n in enumerate(UNIT_STATE)}
+        self.assertFalse(seen["unit_state"][:, us["level"]].any())        # (a backend that doesn't say: 0)
+        b.base_level = [10, 10]
+        for u in b.units:
+            u.level = 10
+        knight, minion = b.units[-2], b.units[-1]
+        knight.level, minion.level = 11, 9                               # Mirrored; de-levelled
+        o = enc.observe(b, 0)
+        rows = {int(i): k for k, i in enumerate(o["unit_ids"])}
+        k, m = o["unit_state"][rows[vocab.unit("Knight")]], o["unit_state"][rows[vocab.unit("Minion")]]
+        self.assertAlmostEqual(float(k[us["level"]]), 12 / 16, places=6)
+        self.assertAlmostEqual(float(k[us["level_up"]]), 1 / 3, places=6)
+        self.assertEqual(float(k[us["level_down"]]), 0.0)
+        self.assertAlmostEqual(float(m[us["level_down"]]), 1 / 3, places=6)
+        t = o["unit_state"][rows[vocab.unit("PrincessTower")]]
+        self.assertAlmostEqual(float(t[us["level"]]), 11 / 16, places=6)
+        self.assertEqual(float(t[us["level_up"]] + t[us["level_down"]]), 0.0)
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None]
+        torch.manual_seed(13)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)
+            net.unit_state.net[-1].weight.normal_(0, 0.05)
+        old = {k_: v.clone() for k_, v in net.state_dict().items() if not k_.startswith("own_deck.")}
+        old["unit_state.net.0.weight"] = old["unit_state.net.0.weight"][:, :-3]
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)
+        self.assertEqual(net2.added_layers, ["own_deck"])
+        plain = {**o, "deck": np.zeros_like(o["deck"]), "unit_state": o["unit_state"].copy()}
+        plain["unit_state"][:, -3:] = 0.0
+        tp, ts = to_torch(plain), to_torch(o)
+        with torch.no_grad():
+            la, va = net2(tp, mask)
+            lb, vb = net2(ts, mask)
+            self.assertTrue(torch.equal(la, lb) and torch.equal(va, vb))
+            self.assertTrue(torch.equal(la, net2({k_: v for k_, v in ts.items() if k_ != "deck"}, mask)[0]))
+            net2.own_deck.out.weight.normal_(0, 0.05)
+            lc, _ = net2(ts, mask)
+            self.assertFalse(torch.allclose(la, lc, atol=1e-4))
+            net2.own_deck.out.weight.zero_()
+            net2.unit_state.net[0].weight[:, -3:].normal_(0, 0.5)
+            ld, _ = net2(ts, mask)
+            self.assertFalse(torch.allclose(la, ld, atol=1e-4))
+        self.assertFalse(bool(torch.isnan(lc).any() or torch.isnan(ld).any()))
 
     def test_unit_timers_start_as_nothing(self):
         """A network saved before the units' timers loads with them switched off: the same play
@@ -2822,6 +2941,89 @@ class WithBackend(unittest.TestCase):
             self.assertTrue(cannon[18:20, 2:8].all() and not cannon[20:].any() and not cannon[15:, 9:].any())
         finally:
             b.close()
+
+    def test_levels_from_the_backend(self):
+        """Every unit's level comes from the battle: all at the standard level (11, index 10), a
+        Mirrored card one level up."""
+        from rl.engine import EngineBattle
+        from rl.env import UNIT_STATE
+        enc, us = Encoder(CARDS), {n: i for i, n in enumerate(UNIT_STATE)}
+        deck = ["Skeletons"] * 4 + ["Mirror"] * 4
+        b = EngineBattle(deck, ["Knight"] * 8, seed=3, zones=enc.corner_cards())
+        try:
+            b._send(["elixir 1"])
+            self.assertEqual(b.base_level, [10, 10])
+            self.assertEqual({tw.level for tw in b.towers}, {10})
+            b.advance(b.FIRST_PLAY_TICK + 5)
+            b.play(0, b.players[0].hand.index("Skeletons"), 9000, 10000)
+            b.advance(140)
+            self.assertEqual({u.level for u in b.units if u.name == "Skeleton"}, {10})
+            b.play(0, b.players[0].hand.index("Mirror"), 4000, 10000)
+            b.advance(140)
+            up = [u for u in b.units if u.name == "Skeleton" and u.level == 11]
+            self.assertTrue(up)
+            o = enc.observe(b, 0)
+            self.assertAlmostEqual(float(o["unit_state"][:, us["level_up"]].max()), 1 / 3, places=6)
+        finally:
+            b.close()
+
+    def test_tower_troops_from_the_backend(self):
+        """A deck's tower troop stands on its princess towers, with its own name, hitpoints and
+        input; the next battle in the same process is back to Tower Princesses; a battle with the
+        Tower Princess named plays out exactly as one with nothing named."""
+        from rl.decks import TOWER_TROOPS, DeckEntry, tower_row
+        from rl.engine import EngineBattle
+        from rl.env import TwoPlayerEnv, Vocab
+        enc, vocab = Encoder(CARDS), Vocab(CARDS)
+        deck = ["Knight"] * 4 + ["Archer"] * 4
+
+        def trace(b):
+            out = []
+            for _ in range(12):
+                for t in (0, 1):
+                    if b.slot_ready(t, 0):
+                        b.play(t, 0, 9000, 12000 if t == 0 else 20000)
+                b.advance(60)
+                out.append([(u.name, u.team, u.x, u.y, u.hp) for u in b.units])
+            return out
+
+        b = EngineBattle(deck, deck, seed=5, zones=enc.corner_cards())
+        try:
+            self.assertEqual([tw.name for tw in b.towers], ["KingTower", "PrincessTower", "PrincessTower"] * 2)
+            plain_hp = b.towers[1].max_hp
+            plain = trace(b)
+            hp = {}
+            for name, (row, unit) in TOWER_TROOPS.items():
+                b = EngineBattle(deck, deck, seed=5, zones=enc.corner_cards(), reuse=b,
+                                 towers=(tower_row(name), tower_row("Dagger Duchess")))
+                self.assertEqual([tw.name for tw in b.towers[1:3]], [unit, unit])
+                self.assertEqual(b.towers[4].name, "DaggerDuchess")
+                hp[name] = b.towers[1].max_hp
+                ob = enc.observe(b, 0)
+                self.assertEqual(ob["tower_kind"].tolist(), [0 if name == "Tower Princess" else vocab.unit(unit),
+                                                            vocab.unit("DaggerDuchess")])
+                self.assertIn(vocab.unit(unit), ob["unit_ids"].tolist())      # and it stands on the board
+                b.advance(40)
+            self.assertEqual(hp["Tower Princess"], plain_hp)
+            self.assertEqual(len(set(hp.values())), len(hp))                 # each its own hitpoints
+            # named in this process before: the Tower Princess is named now, and nothing changes
+            b = EngineBattle(deck, deck, seed=5, zones=enc.corner_cards(), reuse=b)
+            self.assertEqual([tw.name for tw in b.towers], ["KingTower", "PrincessTower", "PrincessTower"] * 2)
+            self.assertEqual(trace(b), plain)
+        finally:
+            b.close()
+        # through the env: each deck's own
+        env = TwoPlayerEnv(CARDS)
+        try:
+            d0 = DeckEntry(deck, "test", tower="Cannoneer")
+            d1 = DeckEntry(deck, "test", tower="Royal Chef")
+            obs, _ = env.reset(seed=3, decks=(d0, d1))
+            self.assertEqual([tw.name for tw in env.battle.towers],
+                             ["KingTower", "Cannoneer", "Cannoneer", "ChefTowerKing", "ChefTower", "ChefTower"])
+            env.reset(seed=3, decks=(HOG, HOG))
+            self.assertEqual(env.battle.towers[1].name, "PrincessTower")
+        finally:
+            env.close()
 
     def test_deterministic(self):
         from rl.agents import HeuristicAgent

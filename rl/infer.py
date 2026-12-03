@@ -287,7 +287,8 @@ class PolicyServer(threading.Thread):
                   "unit_fx": ((MAX_UNITS, FX_F), torch.float32), "unit_bits": ((MAX_UNITS, 2), torch.int64),
                   "unit_state": ((MAX_UNITS, US_F), torch.float32),
                   "shots": ((MAX_SHOTS, SHOT_F), torch.float32), "shot_ids": ((MAX_SHOTS,), torch.int64),
-                  "card_live": ((CARD_SLOTS, CL_F), torch.float32)}
+                  "card_live": ((CARD_SLOTS, CL_F), torch.float32), "tower_kind": ((2,), torch.int64),
+                  "deck": ((8,), torch.int64)}
         assert set(shapes) == set(OBS_KEYS), "a recorded graph needs the shape of every part of the observation"
         for P in self.BUCKETS:
             st = {k: torch.zeros((P, *s), dtype=d, device=self.device) for k, (s, d) in shapes.items()}
