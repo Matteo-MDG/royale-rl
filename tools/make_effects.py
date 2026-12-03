@@ -18,6 +18,11 @@ observation's "unit_fx" / "unit_bits"), from the game's own data.
                grow            1: Scale, HitpointMultiplier or LevelIncrease
              A buff with none of these is listed empty: the AI is still told the unit has it.
   area_life  how long each area effect lasts, ms (tools/effect_radius.json "life")
+  ramp       units whose damage ramps up the longer they stay on one target (Inferno Tower,
+             Inferno Dragon, Mighty Miner): the attack-clock times (ms) at which each next stage
+             starts, from VariableDamageTime1 / 2 (checked on the backend: an Inferno Tower hits
+             a Golem for 57 until its clock reads 2000, 210 until 4000, then 1122)
+  deploy     each unit's deploy time, ms (tools/unit_size.json "deploy")
 
 Sources (local game data, not in the repository): decoded/csv_logic/**/*.toml (the cards' own
 files) and archive/simulator/database/all_tables.json (the character_buffs table, whose toml has a
@@ -52,6 +57,23 @@ def resolved(name: str, buffs: dict, seen=()) -> dict:
     if parent and parent in buffs and parent not in seen:
         row = {**resolved(parent, buffs, seen + (name,)), **row}
     return row
+
+
+def ramps() -> dict:
+    out = {}
+    for f in glob.glob(str(ROOT / "decoded/csv_logic/**/*.toml"), recursive=True):
+        try:
+            d = tomllib.loads(Path(f).read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError:
+            continue
+        for sec in d.values():
+            if not isinstance(sec, dict):
+                continue
+            for name, row in sec.items():
+                if isinstance(row, dict) and row.get("VariableDamageTime1"):
+                    t1, t2 = row["VariableDamageTime1"], row.get("VariableDamageTime2") or 0
+                    out[row.get("Name") or name] = [t1, t1 + t2] if t2 else [t1]
+    return dict(sorted(out.items()))
 
 
 def what_it_does(row: dict) -> dict:
@@ -95,12 +117,14 @@ def main():
                     "tools/make_effects.py (see its notes for each field).",
            "tags": tags,
            "buffs": {n: what_it_does(resolved(n, buffs)) for n in sorted(buffs)},
-           "area_life": json.loads((ROOT / "tools/effect_radius.json").read_text(encoding="utf-8"))["life"]}
+           "area_life": json.loads((ROOT / "tools/effect_radius.json").read_text(encoding="utf-8"))["life"],
+           "ramp": ramps(),
+           "deploy": json.loads((ROOT / "tools/unit_size.json").read_text(encoding="utf-8"))["deploy"]}
     out = ROOT / "rl" / "effects.json"
     out.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
     empty = [n for n, v in doc["buffs"].items() if not v]
     print(f"{out}: {len(tags)} tags, {len(doc['buffs'])} buffs ({len(empty)} with nothing modelled), "
-          f"{len(doc['area_life'])} areas")
+          f"{len(doc['area_life'])} areas, ramps {doc['ramp']}, {len(doc['deploy'])} deploy times")
     print("nothing modelled:", ", ".join(empty))
 
 

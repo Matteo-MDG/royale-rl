@@ -42,6 +42,7 @@
   .muted { color: var(--muted); }
   .bar { position: relative; height: 14px; background: var(--line); border-radius: 7px; overflow: hidden; flex: 1; min-width: 120px; }
   .bar > i { position: absolute; inset: 0 auto 0 0; background: var(--elixir); }
+  .bar > u { position: absolute; top: 0; bottom: 0; background: var(--elixir); opacity: .38; }
   .bar > b { position: absolute; inset: 0; text-align: center; font-size: 11px; line-height: 14px; color: #fff; font-weight: 600; }
   .hand { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; margin-top: 8px; }
   .card { border: 1px solid var(--line); border-radius: 6px; padding: 3px 7px; font-size: 12px; opacity: .55;
@@ -733,12 +734,15 @@ function hud(F) {
 function panels(F) {
   for (const t of [0, 1]) {
     const p = F.players[t], info = P.info || {names: ["?", "?"], decks: ["", ""]};
-    const e = Math.max(0, Math.min(10, p.bar !== undefined ? p.bar : p.elixir));
+    // the bar: the battle's own elixir (a card takes its elixir when it lands, ~1 s after it is
+    // placed); the part already set aside for cards on their way ("bar" = what is free) is lighter
+    const e = Math.max(0, Math.min(10, p.elixir));
+    const free = Math.max(0, Math.min(e, p.bar !== undefined ? p.bar : p.elixir));
     const cards = p.hand.map((c, i) => `<span class="card ${p.ready[i] ? "ready" : ""}" data-tip="${esc(nameOf(c))}"><span class="c">${p.cost[i] ?? ""}</span>${esc(nameOf(c))}</span>`).join("");
     const next = p.next ? `<span class="card next muted" data-tip="next: ${esc(nameOf(p.next))}">${esc(nameOf(p.next))}</span>` : "";
     $("p" + t).innerHTML = `<div class="row"><span class="who t${t}">${t ? "Top" : "Bottom"}: ${esc(info.names[t])}</span>
       <span class="muted">${esc(info.decks[t])} · towers ${(p.towers * 100).toFixed(0)}%</span></div>
-      <div class="row" style="margin-top:6px"><div class="bar"><i id="eb${t}" style="width:${e * 10}%"></i><b id="et${t}">${(Math.floor(e * 100) / 100).toFixed(2)}</b></div></div>
+      <div class="row" style="margin-top:6px"><div class="bar" data-tip="Its elixir. A card takes its elixir when it lands, about 1 s after it is placed: until then the lighter part is the elixir set aside for it."><i id="eb${t}" style="width:${free * 10}%"></i><u id="ep${t}" style="left:${free * 10}%;width:${(e - free) * 10}%"></u><b id="et${t}">${(Math.floor(e * 100) / 100).toFixed(2)}</b></div></div>
       <div class="hand">${cards}${next}</div>`;
   }
   // the most recent plays, as many as the list's height holds (it runs down to the battle column's
@@ -805,18 +809,23 @@ setInterval(pull, 50);
 
 let last = performance.now(), lastPanel = 0, lastShown = -1;
 
-// elixir bars every animation frame, eased between ticks (a play's drop is shown as it happens)
+// elixir bars every animation frame, eased between ticks (a drop is shown as it happens)
 function elixirBars(F, N, frac) {
   for (const t of [0, 1]) {
     const bar = $("eb" + t), txt = $("et" + t);
     if (!bar) continue;
-    // "bar": the elixir less cards on their way (as the game's bar shows it); older recordings
-    // only have the battle's own elixir, which drops ~1 s after a play
-    const val = p => p.bar !== undefined ? p.bar : p.elixir;
-    let e = val(F.players[t]);
-    if (N) { const n = val(N.players[t]); if (n >= e) e += (n - e) * frac; }
-    e = Math.max(0, Math.min(10, e));
-    bar.style.width = e * 10 + "%";
+    // the number and the whole bar: the battle's own elixir, which drops when a card lands (~1 s
+    // after it is placed). "bar": that less the cards on their way - the solid part; the rest,
+    // set aside for them, is lighter (older recordings have no "bar": all solid)
+    const eased = val => {
+      let e = val(F.players[t]);
+      if (N) { const n = val(N.players[t]); if (n >= e) e += (n - e) * frac; }
+      return Math.max(0, Math.min(10, e));
+    };
+    const e = eased(p => p.elixir), free = Math.min(e, eased(p => p.bar !== undefined ? p.bar : p.elixir));
+    bar.style.width = free * 10 + "%";
+    const way = $("ep" + t);
+    if (way) { way.style.left = free * 10 + "%"; way.style.width = (e - free) * 10 + "%"; }
     txt.textContent = e >= 10 ? "10.00" : (Math.floor(e * 100) / 100).toFixed(2);
   }
 }
@@ -1047,35 +1056,37 @@ const METRICS = [
       "grid of tiles. Measured each update by hiding it on about 1,000 of its decisions: the share of its move " +
       "odds that moves."},
     {key: "use_units", optional: true, label: "Unit list", avg: 20, fmt: v => pct(v), desc:
-      "The same without the unit list: each unit's details (what it targets, its attack timing, how it moves, " +
+      "How much its choices change without the unit list: each unit's details (what it targets, its attack timing, how it moves, " +
       "spells in flight and their areas). The board picture shows where the units are too, so this is what " +
       "only the list adds."},
     {key: "attn_moved", optional: true, label: "— unit relations", avg: 20, fmt: v => pct(v), desc:
-      "The same without the unit relation layer, the part of the unit list that relates units to each other " +
+      "How much its choices change without the unit relation layer, the part of the unit list that relates units to each other " +
       "(which troop is attacking which). Part of the unit list above, not on top of it."},
     {key: "use_unit_tiles", optional: true, label: "\u2014 units on tiles", avg: 20, fmt: v => pct(v), desc:
-      "The same without the units on tiles: each unit's details put on the tile it stands on, so the part " +
+      "How much its choices change without the units on tiles: each unit's details put on the tile it stands on, so the part " +
       "that picks a tile sees which unit is where and what it is doing. Added at update ~10000 as no change " +
       "(0%): it rises as training finds a use for it. Part of the unit list."},
     {key: "use_effects", optional: true, label: "\u2014 effects on units", avg: 20, fmt: v => pct(v), desc:
-      "The same without the effects on units: what is frozen, stunned, slowed, raged, poisoned, healing, " +
+      "How much its choices change without the effects on units: what is frozen, stunned, slowed, raged, poisoned, healing, " +
       "invisible, cursed or pulled by a Tornado and for how long, shields and their HP, the game's own tags " +
-      "(charging, dashing, a king still asleep, untargetable...), each unit's exact state, and how long each " +
-      "spell area has left. Added as no change (0%): it rises as training finds a use for it. Part of the " +
-      "unit list."},
+      "(charging, dashing, a king still asleep, untargetable...), each unit's exact state, how long each " +
+      "spell area has left, how far an Inferno Tower or Inferno Dragon has ramped up, how much of its deploy " +
+      "time a unit still has to wait, and the time to a spawner's next spawn (Tombstone, Witch) or an Elixir " +
+      "Collector's next elixir. Added as no change (0%): it rises as training finds a use for it. Part of " +
+      "the unit list."},
     {key: "use_opp_cards", optional: true, label: "Opponent's cards seen", avg: 20, fmt: v => pct(v), desc:
-      "The same without the cards the opponent has played: their last four plays (the next one back in their " +
+      "How much its choices change without the cards the opponent has played: their last four plays (the next one back in their " +
       "hand) and the others seen, so which are in their hand now."},
     {key: "use_cycle", optional: true, label: "Its own card cycle", avg: 20, fmt: v => pct(v), desc:
-      "The same without its own cycle: the cards it played last, which come back to its hand after the next " +
+      "How much its choices change without its own cycle: the cards it played last, which come back to its hand after the next " +
       "one. Its own hand isn't hidden: it needs that to play."},
     {key: "use_history", optional: true, label: "Play history", avg: 20, fmt: v => pct(v), desc:
-      "The same without the play history: the last 32 plays of both sides as it saw them (which card, whose, " +
+      "How much its choices change without the play history: the last 32 plays of both sides as it saw them (which card, whose, " +
       "where, how long ago). Its own plays it knows as it makes them; the opponent's when the card comes out, " +
       "and a Miner or Goblin Drill only shows where once it has come up. Added as no change (0%): it rises " +
       "as training finds a use for it."},
     {key: "use_numbers", col: 2, optional: true, label: "All the numbers", avg: 20, fmt: v => pct(v), desc:
-      "The same without every number at once: the five groups below, and how many units each side has."},
+      "How much its choices change without every number at once: the five groups below, and how many units each side has."},
     {key: "use_towers", col: 2, optional: true, label: "— tower HP and crowns", avg: 20, fmt: v => pct(v), desc:
       "Part of the numbers: the crowns, each tower's HP and how much of each side's towers stands."},
     {key: "use_clock", col: 2, optional: true, label: "— clock and overtime", avg: 20, fmt: v => pct(v), desc:
@@ -1094,11 +1105,11 @@ const METRICS = [
       "is how far apart they have learnt: a lesson for one kind no longer moves the others. Measured from " +
       "update ~12081."},
     {key: "use_card_tile", col: 2, optional: true, label: "Cards' own tile maps", avg: 20, fmt: v => pct(v), desc:
-      "The same without each card's own tile map: a preference for each tile that only that card's own battles " +
+      "How much its choices change without each card's own tile map: a preference for each tile that only that card's own battles " +
       "train, so no other card's lessons move it (Miner learning the enemy tower tiles leaves the other troops " +
       "alone). Added at update ~11650 as no change (0%), with the tile pickers per kind of card."},
     {key: "use_tilepos", optional: true, label: "Tile positions", avg: 20, fmt: v => pct(v), desc:
-      "The same without the tiles' own features, which let it tell tiles apart on empty ground (\"two rows " +
+      "How much its choices change without the tiles' own features, which let it tell tiles apart on empty ground (\"two rows " +
       "before the river\"): they only change where it places a card."},
   ], "How much its choices depend on each part of what it sees: each hidden in turn, the share of its move " +
      "odds that moves. The parts overlap (the board picture and the unit list show some of the same " +

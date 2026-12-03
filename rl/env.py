@@ -125,13 +125,17 @@ FX = ("buffs",                                  # how many buffs it carries (/4)
       "stop_left", "buff_left",                 # time left: of what stops it (/5 s), of its longest buff (/10 s)
       "shield", "shield_share",                 # its shield's HP (/1000) and how much of it is left
       "area_left", "area_secs", "area_age",     # a spell area: share of its time left, seconds left / down (/10)
-      # kept free (FX_RESERVED: always 0 for now, and the network's weights on them start at 0, so
-      # filling one in later changes no play until training finds a use for it): what the battle
-      # program doesn't report yet - how far an Inferno Tower / Dragon has ramped up, a spawner's
-      # clock (Tombstone, Witch, Goblin Hut, Elixir Collector), deploy time left, a building's life left
-      "ramp", "spawn_clock", "deploy_left", "life_left", "free1", "free2", "free3", "free4")
+      # the last FX_RESERVED: the network's weights on them start at 0, so one filled in after the
+      # layer went in (they were all 0 until then) changes no play until training finds a use for it.
+      # "ramp": how far a unit whose damage builds up on one target has got (Inferno Tower / Dragon:
+      # 0.5 = its second stage, 1 = full), "deploy_left": the share of its deploy time a unit still
+      # has to wait, "spawner": 1 for a unit that keeps making troops or elixir (Tombstone, Witch,
+      # Goblin Hut, Furnace, Elixir Collector...) and "spawn_clock": the time to its next one, in
+      # 10 s (all four filled in from run3 ~13250). Still 0: "life_left" (a building's life runs
+      # down as HP, which `units` has) and three free ones
+      "ramp", "spawn_clock", "deploy_left", "life_left", "spawner", "free2", "free3", "free4")
 FX_F = len(FX)
-FX_RESERVED = 8                        # the last FX entries: not filled in yet
+FX_RESERVED = 8
 N_TAG_BITS = 63                        # the game's unit tags (62 today), one bit each (unit_bits[..., 0])
 N_STATES = 16                          # unit states (unit_bits[..., 1]): 0 idle, 1 walking, 2 attacking, 3 dashing,
                                        # 4 deploying, 5 charge hit, 6 underground, 11-14 special (Fisherman's hook...)
@@ -250,6 +254,8 @@ class Effects:
         self.tags = tuple(doc["tags"])
         self.buffs = doc["buffs"]
         self.area_life = doc["area_life"]
+        self.ramp = doc.get("ramp", {})                 # unit -> the attack-clock times its next stages start at
+        self.deploy = doc.get("deploy", {})             # unit -> its deploy time, ms
 
     @classmethod
     def shared(cls) -> "Effects":
@@ -303,6 +309,20 @@ class Effects:
             elif ar < 0:
                 up("exposed", min(1.0, -ar / 100.0))
         out[I("buffs")] = min(1.0, len(u.buffs) / 4.0)
+
+    def timers(self, out: np.ndarray, u, deploying_ms: float | None) -> None:
+        """Fill out (FX_F,) with unit u's damage ramp (from its attack clock: the game picks the
+        stage by it), its spawner's clock and, while it deploys (for deploying_ms so far), the
+        share of that left."""
+        if u.spawn >= 0:
+            out[FX.index("spawner")] = 1.0
+            out[FX.index("spawn_clock")] = min(u.spawn, 20000) / 10000.0
+        steps = self.ramp.get(u.name)
+        if steps and u.state == 2 and u.clock > 0:
+            out[FX.index("ramp")] = min(1.0, u.clock / steps[-1])
+        if deploying_ms is not None:
+            total = self.deploy.get(u.name, 1000) or 1000
+            out[FX.index("deploy_left")] = min(1.0, max(0.0, 1.0 - deploying_ms / total))
 
     def area(self, out: np.ndarray, name: str, age_ms: float) -> None:
         """Fill out (FX_F,) for a spell area that has been down age_ms."""
@@ -417,6 +437,9 @@ class Encoder:
                 unit_bits[i, 0] = u.tags
                 if u.buffs or u.shield_max > 0:
                     self.fx.unit(unit_fx[i], u)
+                if u.state == 4 or u.spawn >= 0 or u.name in self.fx.ramp:
+                    since = getattr(b, "deploy_from", {}).get(u.id) if u.state == 4 else None
+                    self.fx.timers(unit_fx[i], u, None if since is None else (b.tick - since) * TICK_MS)
         pl = b.players[team]
         hand = np.zeros(5, np.int64)
         for s, c in enumerate(pl.hand[:4]):

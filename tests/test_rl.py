@@ -737,6 +737,24 @@ class Encoding(unittest.TestCase):
         self.assertFalse(o["unit_bits"][row("Poison")].any())
         # the towers: nothing on them
         self.assertFalse(o["unit_fx"][row("Tower")].any())
+        # a damage ramp (Inferno Tower: stages at 2 and 4 s on one target) and a deploy running down
+        self.assertEqual(fx.ramp["InfernoTower"], [2000, 4000])
+        b.units += [Unit(5000020, 1, "InfernoTower", 5000, 20000, 800, 800, building=True, state=2, clock=3000),
+                    Unit(5000021, 1, "InfernoDragon", 6000, 20000, 800, 800, air=True, state=1, clock=3000),
+                    Unit(5000022, 0, "Golem", 7000, 9000, 4000, 4000, state=4),
+                    Unit(5000023, 1, "Tombstone", 8000, 21000, 400, 400, building=True, spawn=3500)]
+        b.deploy_from = {5000022: b.tick - 15}                              # 0.75 s of its 3 s
+        o = enc.observe(b, 0)
+        self.assertAlmostEqual(float(o["unit_fx"][row("InfernoTower")][I("ramp")]), 0.75, places=6)
+        self.assertEqual(float(o["unit_fx"][row("InfernoDragon")][I("ramp")]), 0.0)      # (not attacking)
+        self.assertAlmostEqual(float(o["unit_fx"][row("Golem")][I("deploy_left")]),
+                               1 - 750 / fx.deploy["Golem"], places=6)
+        self.assertEqual(float(o["unit_fx"][row("InfernoTower")][I("deploy_left")]), 0.0)
+        # a spawner and the time to its next spawn (3.5 s); the others are no spawners
+        self.assertEqual(float(o["unit_fx"][row("Tombstone")][I("spawner")]), 1.0)
+        self.assertAlmostEqual(float(o["unit_fx"][row("Tombstone")][I("spawn_clock")]), 0.35, places=6)
+        self.assertEqual(float(o["unit_fx"][row("Golem")][I("spawner")]), 0.0)
+        del b.units[-4:]
         # an enemy underground: that it is underground, nothing else (as for its HP and target)
         minion.state = UNDERGROUND
         o = enc.observe(b, 0)
@@ -2126,6 +2144,7 @@ class WithBackend(unittest.TestCase):
             b.advance(40)
             dp = next(u for u in b.units if u.name == "DarkPrince")
             self.assertTrue(dp.shield > 0 and dp.shield_max >= dp.shield and dp.tags & fx.tag("HAS_SHIELD"))
+            self.assertTrue(dp.state != 4 and dp.id not in b.deploy_from)      # (deployed by now)
             o = enc.observe(b, 1)                                              # as its opponent sees it
             row = int(np.flatnonzero(o["unit_ids"] == enc.vocab.unit("DarkPrince"))[0])
             self.assertGreater(float(o["unit_fx"][row, I("shield")]), 0.0)
@@ -2153,6 +2172,68 @@ class WithBackend(unittest.TestCase):
         finally:
             if b is not None:
                 b.close()
+
+    def test_clocks_from_the_backend(self):
+        """The backend's clocks: a Tombstone's countdown to its next Skeleton (3.5 s apart), an
+        Inferno Tower ramping up on a Golem (its second stage after 2 s on it, full after 4 s),
+        and a deploy running down."""
+        from rl.engine import EngineBattle
+        from rl.env import FX
+        enc, I = Encoder(CARDS), FX.index
+        b = EngineBattle(["Tombstone"] * 4 + ["InfernoTower"] * 4, ["Golem"] * 8, seed=3, level=11,
+                         zones=enc.corner_cards())
+        try:
+            b.advance(100)
+
+            def play(team, card, x, y):
+                for _ in range(60):
+                    b._send(["elixir 1"])
+                    b.advance(2)
+                    hand = b.players[team].hand
+                    if card in hand and b.slot_ready(team, hand.index(card)):
+                        return b.play(team, hand.index(card), x, y)
+                return False
+
+            def seen(name, team=1):
+                o = enc.observe(b, team)
+                hit = np.flatnonzero(o["unit_ids"] == enc.vocab.unit(name))
+                return o["unit_fx"][hit[0]] if len(hit) else None
+
+            self.assertTrue(play(0, "Tombstone", 4500, 9500))
+            clock, deploy = [], []
+            for _ in range(110):
+                b.advance(1)
+                ts = next((u for u in b.units if u.name == "Tombstone"), None)
+                if ts is None:
+                    continue
+                row = seen("Tombstone")
+                self.assertEqual(float(row[I("spawner")]), 1.0)
+                self.assertAlmostEqual(float(row[I("spawn_clock")]), ts.spawn / 10000.0, places=6)
+                clock.append(ts.spawn)
+                if ts.state == 4:
+                    deploy.append(float(row[I("deploy_left")]))
+            self.assertTrue(all(0 <= c <= 3500 for c in clock))
+            self.assertIn(3500, clock)                                         # (wound up again after a spawn)
+            self.assertTrue(any(a - c == 50 for a, c in zip(clock, clock[1:])))   # 50 ms a tick
+            self.assertTrue(len(deploy) > 5 and deploy[0] > deploy[-1] > 0.0)  # its deploy, running down
+            self.assertTrue(all(u.spawn == -1 for u in b.units if u.tower))    # (a tower makes nothing)
+
+            self.assertTrue(play(0, "InfernoTower", 9500, 11500))
+            self.assertTrue(play(1, "Golem", 9500, 17500))
+            ramp = []
+            for _ in range(200):
+                b.advance(1)
+                it = next((u for u in b.units if u.name == "InfernoTower"), None)
+                gl = next((u for u in b.units if u.name == "Golem"), None)
+                if it is None or gl is None or it.target != gl.id or it.state != 2:
+                    continue
+                ramp.append((it.clock, float(seen("InfernoTower")[I("ramp")])))
+            self.assertGreater(len(ramp), 60)
+            for clk, r in ramp:
+                self.assertAlmostEqual(r, min(1.0, clk / 4000.0), places=6)
+            self.assertTrue(any(r == 0.5 for _, r in ramp) and any(r == 1.0 for _, r in ramp))
+        finally:
+            b.close()
 
     def test_drop_zones_pocket(self):
         """An enemy princess tower down opens that side: a bridge tile and four rows."""

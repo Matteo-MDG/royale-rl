@@ -40,11 +40,14 @@
   network they are added to each unit's features before the units look at each other, through a
   last layer that starts at zero (`ADDED_LAYERS`). Logged as `use_effects`. Added 2026-12-02:
   until then a frozen troop, an invisible Royal Ghost or a Dark Prince's shield looked like any
-  other unit. Not included, because the battle program doesn't report them yet: how far an
-  Inferno Tower / Dragon has ramped up, spawners' clocks (Tombstone, Witch, Goblin Hut), deploy
-  time left and a building's life left. Eight inputs are kept free for them (`FX_RESERVED`:
-  zero for now, with the network's weights on them at zero), so they can be filled in later
-  without changing how the network plays.
+  other unit. Four more came a little later the same day, into inputs kept free for them
+  (`FX_RESERVED`: the network's weights on those start at zero, so filling one in changes no
+  play): how far an Inferno Tower / Dragon has ramped up on its target (from its attack clock,
+  by which the game picks the damage stage: 2 s and 4 s on one target) and the share of its
+  deploy time a unit still has to wait, whether a unit is a spawner (Tombstone, Witch, Goblin
+  Hut, Furnace, an Elixir Collector) and the time to its next spawn or elixir (the game's own
+  countdown, which the battle program now prints as a sixth field of its `F` line). A
+  building's life left needs no input: it runs down as HP, which `units` has.
 * **Play history** (`PlayHistory` in env.py, `PlayHist` in model.py): the last 32 plays of both
   sides, newest first, each with its card, whose it was, the tile it was played on (in the
   player's own view), how long ago (on a 5 s and a 60 s scale) and, for its own, whether it is

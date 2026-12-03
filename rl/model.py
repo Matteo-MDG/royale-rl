@@ -194,8 +194,9 @@ class UnitFx(nn.Module):
         self.net = nn.Sequential(nn.Linear(16 + FX_F + N_TAG_BITS + self.STATE_F, 64), nn.ReLU(), nn.Linear(64, d))
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
-        # the inputs kept free (rl.env FX_RESERVED: always 0 for now): their weights start at 0, and
-        # stay there while the input is 0, so one filled in later starts as no change
+        # the last inputs (rl.env FX_RESERVED: all 0 when the layer went in, filled in one by one
+        # since): their weights start at 0 and stay there while the input is 0, so one filled in
+        # later starts as no change
         with torch.no_grad():
             self.net[0].weight[:, 16 + FX_F - FX_RESERVED:16 + FX_F] = 0.0
 

@@ -18,7 +18,9 @@ Protocol (stdin, one command per line; stdout answers):
 State lines printed after each run:
   T tick ...
   P team mana M hand c0 c1 c2 c3 idx i0..i3 q q0.. cost k0..k3
-  F id air building clock load
+  F id air building clock load spawn     spawn: ms until a spawner's next spawn (Tombstone, Witch,
+                                         Goblin Hut...) or an Elixir Collector's next elixir,
+                                         -1 for every other unit
   O id team name x y hp max_hp state _ tags _ target   tags: the unit's game tags as one hex
                                          word, bit i = row i of the game's tag table
                                          (rl/effects.json "tags")
@@ -89,6 +91,7 @@ class Unit:
     target: int = -1          # the id of what it is attacking or walking to, -1 none
     clock: int = -1           # attack clock (ms into the current swing), -1 without an attack
     load: int = -1            # attack load (ms), -1 without an attack
+    spawn: int = -1           # ms until its next spawn / elixir, -1 when it makes neither
     dx: float = 0.0           # movement per tick since the previous state
     dy: float = 0.0
     # (with zones on) the game's tags: c charging, i inactive (a king asleep), a activating,
@@ -179,6 +182,8 @@ class EngineBattle:
         self.dig_target: dict[int, tuple[int, int]] = {}
         # area effect / projectile id -> the tick it was first seen (how long an area has been down)
         self.fx_born: dict[int, int] = {}
+        # unit id -> the tick it was first seen deploying (state 4), while it still is
+        self.deploy_from: dict[int, int] = {}
         # cards that left each hand (were played), as both players see it: (tick, card, cost)
         self.played: list[list[tuple]] = [[], []]
         # where each hand card may be dropped, by the game's own check (with zones=...): per team
@@ -270,8 +275,8 @@ class EngineBattle:
                     t, s = int(p[1]), int(p[2])
                     self.zones[t][s] = None if p[3] == "-" else _zone_grid(p[3])
             elif p[0] == "F":
-                f = [int(v) for v in p[1:]] + [-1, -1]
-                flags[f[0]] = (f[1] != 0, f[2] != 0, f[3], f[4])
+                f = [int(v) for v in p[1:]] + [-1, -1, -1]
+                flags[f[0]] = (f[1] != 0, f[2] != 0, f[3], f[4], f[5])
             elif p[0] == "O":
                 oid = int(p[1])
                 kind = oid // 1000000
@@ -283,14 +288,14 @@ class EngineBattle:
                 # (name may contain spaces: id team name... x y hp max_hp and 6 more fields)
                 name = " ".join(p[3:len(p) - 9])
                 x, y, hp, mhp = (int(v) for v in p[len(p) - 9:len(p) - 5])
-                air, bld, clk, ld = flags.get(oid, (False, False, -1, -1))
+                air, bld, clk, ld, spn = flags.get(oid, (False, False, -1, -1, -1))
                 st = status.get(oid, ("", 0, 0, ()))
                 try:                    # (the tag word, hex; 63 bits kept)
                     tags = int(p[len(p) - 3], 16) & 0x7fffffffffffffff
                 except ValueError:
                     tags = 0
                 units.append(Unit(oid, int(p[2]), name, x, y, hp, mhp, air, bld, state=int(p[len(p) - 5]),
-                                  target=int(p[-1]), clock=clk, load=ld, flags=st[0], shield=st[1],
+                                  target=int(p[-1]), clock=clk, load=ld, spawn=spn, flags=st[0], shield=st[1],
                                   shield_max=st[2], buffs=st[3], tags=tags))
         else:
             # the output ended without "# ready" / "# over": the backend process died. The battle
@@ -341,6 +346,7 @@ class EngineBattle:
                     u.dx, u.dy = (u.x - before[u.id][0]) / dt, (u.y - before[u.id][1]) / dt
             for u in self.units:
                 u.tower = u.id in {tw.id for tw in self.towers}
+            self.deploy_from = {u.id: self.deploy_from.get(u.id, self.tick) for u in self.units if u.state == 4}
         if self.tick >= self.max_ticks:
             self.over = True
 
