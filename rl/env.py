@@ -482,21 +482,28 @@ class Vocab:
         self.units = ["<pad>"] + [f"#{i}" for i in range(1, N_UNIT_IDS)]
 
     def unit(self, name: str) -> int:
-        moved = UNIT_ID_MOVED.get(name)
-        return moved if moved is not None else 1 + zlib.crc32(name.encode()) % (N_UNIT_IDS - 1)
+        """Its id: one of its own for every name in rl/unit_ids.json (see UNIT_IDS)."""
+        i = _UNIT_CACHE.get(name)
+        if i is None:
+            i = UNIT_IDS["moved"].get(name)
+            if i is None:
+                i = 1 + zlib.crc32(name.encode()) % (N_UNIT_IDS - 1)
+                if name not in _UNIT_NAMES and i in _UNIT_TAKEN:
+                    i = UNIT_IDS["unknown"]         # (a name not listed yet: never another unit's id)
+            _UNIT_CACHE[name] = i
+        return i
 
 
-# Unit names whose hash id another unit the game shows already had (two units looked the same to
-# the AI but for their numbers), moved to ids no name in the game's data hashes to (user 2026-12-03,
-# from run3 ~14400). Of the pairs in the 20 decks, the one in fewer decks moved, its id learnt anew:
-# Cannon (shared with Royal Ghost), Mega Knight (Sparky), Firecracker (Princess, and Elite Archer);
-# the rest aren't in any deck yet: Archer Queen (Musketeer), Little Prince (Barbarian), Golden Knight
-# (Electro Giant), Rascal Boy (Inferno Tower), Rune Giant (the Goblin Giant's Spear Goblins), Tower
-# Knife Thrower and the Royal Hogs evolution (Bush Goblin), Goblin Dummy (Champion Guard), Dark
-# Elixir Bottle (Goblin Party)
-UNIT_ID_MOVED = {"Cannon": 1, "MegaKnight": 2, "Firecracker": 4, "EliteArcher": 6, "ArcherQueen": 7,
-                 "LittlePrince": 8, "GoldenKnight": 9, "RascalBoy": 13, "GiantBuffer": 16,
-                 "TowerKnifeThrower": 17, "RoyalHogs_EV1": 19, "GoblinDummy": 23, "DarkElixir_Bottle": 29}
+# Unit ids by name (user 2026-12-03): every unit, spell in flight and spell area the game's data has -
+# evolutions and heroes included - has an id no other name shares. A name keeps its hash id unless it
+# is in "moved" (where two names hashed to one id, the one the AI had been seeing kept it; the rest
+# moved to free ids: from run3 ~14466 Cannon, Mega Knight, Firecracker, from ~14500 Poison, the Goblin
+# Barrel in flight, the Balloon bomb's explosion and names not in any deck yet). A name not listed
+# whose hash id a listed one holds gets the "unknown" id. When cards are added, list their names.
+UNIT_IDS = json.loads((Path(__file__).resolve().parent / "unit_ids.json").read_text(encoding="utf-8"))
+_UNIT_NAMES = frozenset(UNIT_IDS["names"])
+_UNIT_TAKEN = frozenset(UNIT_IDS["moved"].get(n, 1 + zlib.crc32(n.encode()) % (N_UNIT_IDS - 1)) for n in _UNIT_NAMES)
+_UNIT_CACHE: dict = {}
 
 
 class Encoder:

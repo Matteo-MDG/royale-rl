@@ -80,6 +80,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "unit-ids-all": "Every unit, evo and hero name gets an id of its own (Poison, Goblin Barrel in flight, Balloon bomb blast moved)",
     "unit-ids": "Cannon, Mega Knight and Firecracker get unit ids of their own (were shared)",
     "tower-rows": "Tower graphs: 3 rows above and below each princess tower (was 2)",
     "calm-one-tile": "New graph: empty-board troops on one tile (measured only)",

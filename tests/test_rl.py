@@ -99,6 +99,32 @@ class DeckEras(unittest.TestCase):
         self.assertNotIn("Miner Poison Control", ARCHETYPES)
 
 
+class UnitIds(unittest.TestCase):
+    def test_every_listed_name_has_an_id_of_its_own(self):
+        """No two names in rl/unit_ids.json share an id (units, spells in flight, spell areas,
+        evolutions and heroes); ids already in use stay as they were; a name not listed never gets
+        a listed name's id."""
+        import zlib
+        from rl.env import N_UNIT_IDS, UNIT_IDS, Vocab
+        vocab = Vocab(CARDS)
+        ids = {n: vocab.unit(n) for n in UNIT_IDS["names"]}
+        self.assertEqual(len(set(ids.values())), len(ids))
+        self.assertTrue(all(0 < i < N_UNIT_IDS for i in ids.values()))
+        self.assertNotIn(UNIT_IDS["unknown"], ids.values())
+        # (moved from run3 ~14466, and kept)
+        self.assertEqual((ids["Cannon"], ids["MegaKnight"], ids["Firecracker"]), (1, 2, 4))
+        # names the AI has long seen keep their hash id
+        for n in ("Ghost", "ZapMachine", "Princess", "Lightning", "InfernoTower", "Minion", "BalloonBomb", "Golem"):
+            self.assertEqual(ids[n], 1 + zlib.crc32(n.encode()) % (N_UNIT_IDS - 1), n)
+        # the Balloon's bomb, Rage bottle and falling barrel, evolutions and the game's newer names are listed
+        for n in ("BalloonBomb", "RageBarbarianBottle", "SkeletonContainerNew", "RoyalHogs_EV1", "BarrelGoblin"):
+            self.assertIn(n, ids)
+        taken = set(ids.values())
+        for k in range(300):                    # made-up names: their hash id, or "unknown" when it is taken
+            i = vocab.unit(f"NotACard{k}")
+            self.assertTrue(i not in taken or i == UNIT_IDS["unknown"])
+
+
 class RolePlays(unittest.TestCase):
     def test_pekka_plays_counted_by_what_was_on_its_half(self):
         import types
@@ -713,7 +739,7 @@ class Encoding(unittest.TestCase):
         minion.buffs = (("Rage", 4000), ("Invisibility", 999999), ("IceWizardSlowDown", 1000))
         minion.tags, minion.state = fx.tag("UNTARGETABLE"), 2
         b.effects = [(3000001, 3, 1, "Poison", 9000, 9000, 0.0, 0.0, None),
-                     (3000002, 3, 0, "NoSuchArea", 5000, 9000, 0.0, 0.0, None)]
+                     (3000002, 3, 0, "NotAnArea", 5000, 9000, 0.0, 0.0, None)]
         b.fx_born = {3000001: b.tick - 40, 3000002: b.tick - 20}             # 2 s and 1 s ago
         o = enc.observe(b, 0)
         row = lambda name: int(np.flatnonzero(o["unit_ids"] == enc.vocab.unit(name))[0])     # noqa: E731
@@ -733,7 +759,7 @@ class Encoding(unittest.TestCase):
         self.assertAlmostEqual(float(m[I("slowed")]), 0.3, places=6)             # and the Ice Wizard's slow
         self.assertEqual(o["unit_bits"][row("Minion")].tolist(), [fx.tag("UNTARGETABLE"), 2])
         # the areas: Poison lasts 8 s (the game's data), 2 s down; one the data doesn't know: its age only
-        p, q = o["unit_fx"][row("Poison")], o["unit_fx"][row("NoSuchArea")]
+        p, q = o["unit_fx"][row("Poison")], o["unit_fx"][row("NotAnArea")]
         life = fx.area_life["Poison"]
         self.assertAlmostEqual(float(p[I("area_left")]), (life - 2000) / life, places=6)
         self.assertAlmostEqual(float(p[I("area_secs")]), (life - 2000) / 10000, places=6)

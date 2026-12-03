@@ -1972,7 +1972,6 @@ async function pollStats(cached) {
           const e = ex[ex.length - 1];
           if (e) {
             const now = names.filter(k => at(e, k)).length;
-            tagText = `of ${names.length}`;
             note = ` Latest: snapshot ${snapOf(e)}, ${now} of ${names.length} at their mark in that exam alone.`;
           }
           if (ex.length === 1) wait = "1 exam so far";
