@@ -79,6 +79,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "xbow-reach": "Placement graphs (measured only) fixed. X-Bows / Mortars in range: every spot that reaches a tower on the real engine (the X-Bow's own size was left out, so the middle spots just before the river counted as out of range). 'At the back': the 7 back rows (was 5, which left out the rows beside the Princess Towers). Beside / on a tower (Miner, Goblin Drill, Goblin Barrel): the tower's square, corners included (circles left the corner tiles out)",
     "unit-timers": "The AI sees each unit's timers from the game's own actions: the time to its next repeat (an evolution's pulse, a hero's cube), its timed effect (a king waking up), its quest bar (the Mini P.E.K.K.A hero's), whether it is waiting to switch on (a king asleep), a champion's or hero's ability cooldown and charges, card cooldowns, charges and one-time uses (Hunter evo net, Rune Giant, Dagger Duchess daggers, Musketeer evo ammo, Goblin Drill evo), the Royal Chef's cooking bar, and the game's named per-unit counters (evolution attack counts, the Little Prince's...), and whether its ability button is live; the ability button itself (ABILITY) is now offered when the game would take the press - never in decks without a champion or hero; a new layer that starts as no change",
     "third-hit-shots": "The AI also sees the damage already flying at each unit (arrows, bolts and other homing shots: how much of its HP, and when it lands) and, for a troop enchanted by a Rune Giant, how close it is to its boosted third attack; starts as no change",
     "ramp-deploy": "The AI also sees how far an Inferno Tower or Inferno Dragon has ramped up on its target, how much of its deploy time a unit still has to wait, and the time to a spawner's next spawn (Tombstone, Witch, Goblin Hut, Furnace) or an Elixir Collector's next elixir; starts as no change",
@@ -1332,17 +1333,25 @@ def spell_aim_term(probs, grid, hand, mask, a):
     return loss, shares
 
 
+# An X-Bow's (and a Mortar's) reach, centre to centre: its range (11.5 tiles) plus its own radius
+# (0.6) plus the target tower's radius (game data). Checked on the real engine 2026-12-03: from
+# (4500, 12500), 13.04 tiles from the left princess tower's centre, it hits; from (5500, 12500),
+# 13.15, it doesn't. (Until run3 ~14100 the 0.6 was left out, so the centre spots just before the
+# river, which reach a princess tower, weren't counted as in range.)
+XBOW_RANGE = 11500 + 600
+
+
 def xbow_tiles(device):
     """(CELLS,) bool: the tiles, in a player's own view, from which an X-Bow reaches an enemy tower:
-    within its range (11.5 tiles, the game's data) plus the tower's radius (princess 1, king 1.4)
-    of a tower's centre. On the own half that is the two rows before the river, in each lane."""
+    within XBOW_RANGE plus the tower's radius (princess 1, king 1.4) of a tower's centre. On the
+    own half that is the rows before the river in each lane, the two in the middle included."""
     from rl.env import CELLS, TILE, W
     towers = [(3500, 25500, 1000), (14500, 25500, 1000), (9000, 29000, 1400)]
     out = []
     for c in range(CELLS):
         row, col = divmod(c, W)
         x, y = col * TILE + TILE // 2, row * TILE + TILE // 2
-        out.append(any(math.hypot(x - tx, y - ty) <= 11500 + r for tx, ty, r in towers))
+        out.append(any(math.hypot(x - tx, y - ty) <= XBOW_RANGE + r for tx, ty, r in towers))
     return torch.tensor(out, device=device)
 
 
@@ -1353,17 +1362,17 @@ def xbow_tiles(device):
 # the enemy towers still standing (an X-Bow in a fallen tower's lane reaches nothing; with one
 # down, spots in the opened side that reach the king count)
 PLACES = {
-    "golem_back": ("Golem", "back"),          # the 5 rows behind and beside the king tower
+    "golem_back": ("Golem", "back"),          # the 7 back rows (behind and beside its towers)
     "golem_bridge": ("Golem", "bridge"),      # the 3 rows before the river
     "hog_bridge": ("HogRider", "bridge"),
-    "barrel_tower": ("GoblinBarrel", "tower"),    # within 1.5 tiles of an enemy princess tower's centre, 2 of the king's
-    "xbow_in_range": ("Xbow", "xbow"),        # within its 11.5-tile range plus the tower's radius
+    "barrel_tower": ("GoblinBarrel", "tower"),    # on an enemy tower's square (3x3 princess, 4x4 king)
+    "xbow_in_range": ("Xbow", "xbow"),        # within its reach (XBOW_RANGE) plus the tower's radius
     # stage 4's new decks (2026-11-30)
     "lava_corner": ("LavaHound", "corner"),   # a back corner: the 5 back rows behind a Princess Tower (it
                                               # flies slowly, so it goes in the corner, not behind the king)
     "lava_bridge": ("LavaHound", "bridge"),
     "loon_bridge": ("Balloon", "bridge"),
-    "miner_tower": ("Miner", "near"),         # within a tile of an enemy tower's edge (it can't dig onto one)
+    "miner_tower": ("Miner", "near"),         # the ring of tiles around an enemy tower, corners included
     "wb_bridge": ("Wallbreakers", "bridge"),
     "ram_bridge": ("BattleRam", "bridge"),
     "rg_bridge": ("RoyalGiant", "bridge"),
@@ -1378,7 +1387,7 @@ PLACES = {
     # stage 5's new decks (2026-12-02)
     "gy_tower": ("Graveyard", "close"),       # within 3 tiles of an enemy tower's centre (its 5-tile
                                               # circle then covers the tower)
-    "mortar_in_range": ("Mortar", "xbow"),    # its 11.5-tile range, as the X-Bow's
+    "mortar_in_range": ("Mortar", "xbow"),    # its reach, the X-Bow's (same range and size)
     "giant_bridge": ("Giant", "bridge"),
     "ggiant_bridge": ("GoblinGiant", "bridge"),
     "egiant_bridge": ("ElectroGiant", "bridge"),
@@ -1456,17 +1465,25 @@ def place_tiles(kind: str, device):
     the tower ones (3, CELLS), one row per enemy tower (ENEMY_TOWERS order)."""
     from rl.env import CELLS, TILE, W
     rows_cols = [divmod(c, W) for c in range(CELLS)]
+    # the back: the 6 back rows plus one to be lenient (user 2026-12-03; until run3 ~14100 the 5
+    # back rows, which left out the rows beside the Princess Towers)
     if kind == "back":
-        return torch.tensor([r < 5 for r, _ in rows_cols], device=device)
+        return torch.tensor([r < 7 for r, _ in rows_cols], device=device)
     if kind == "corner":                        # the back rows on the outer side of each Princess Tower
-        return torch.tensor([r < 5 and (c <= 4 or c >= 13) for r, c in rows_cols], device=device)
+        return torch.tensor([r < 7 and (c <= 4 or c >= 13) for r, c in rows_cols], device=device)
     if kind == "bridge":
         return torch.tensor([12 <= r <= 14 for r, _ in rows_cols], device=device)
     if kind == "pull":
         return torch.tensor([9 <= r <= 12 and 6 <= c <= 11 for r, c in rows_cols], device=device)
-    reach = ((lambda on, rad: on) if kind == "tower" else (lambda on, rad: on + 1000) if kind == "near"
-             else (lambda on, rad: 3000) if kind == "close"
-             else (lambda on, rad: 11500 + rad))                                         # (an X-Bow's range)
+    if kind in ("tower", "near"):
+        # the tower's square (on: half its side), or that square and the ring of tiles around it,
+        # corners included (until run3 ~14100 circles, which left out the corner tiles: the King
+        # Tower's 4 corner tiles for "tower", every tower's diagonal neighbours for "near")
+        grow = 0 if kind == "tower" else 1000
+        return torch.tensor([[max(abs(c * TILE + TILE // 2 - tx), abs(r * TILE + TILE // 2 - ty)) <= on + grow
+                              for r, c in rows_cols] for tx, ty, on, rad in ENEMY_TOWERS], device=device)
+    reach = ((lambda on, rad: 3000) if kind == "close"
+             else (lambda on, rad: XBOW_RANGE + rad))                                    # (an X-Bow's reach)
     return torch.tensor([[math.hypot(c * TILE + TILE // 2 - tx, r * TILE + TILE // 2 - ty) <= reach(on, rad)
                           for r, c in rows_cols] for tx, ty, on, rad in ENEMY_TOWERS], device=device)
 

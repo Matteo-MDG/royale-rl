@@ -1241,28 +1241,32 @@ class Encoding(unittest.TestCase):
         hand = torch.tensor([[1, 9, 2, 3, 4]] * B)                            # slot 1: the Golem (id 9)
         got = train_selfplay.place_shares(probs, hand, mask, opts)
         self.assertEqual(sorted(got), ["golem_back", "golem_bridge"])          # (no Hog Rider in hand)
-        self.assertAlmostEqual(got["golem_back"], 1 / 3, places=4)
+        self.assertAlmostEqual(got["golem_back"], 7 / 15, places=4)                # the 7 back rows
         self.assertAlmostEqual(got["golem_bridge"], 1 / 5, places=4)
-        # X-Bow in range counts only the enemy towers still standing: on the own half, 32 tiles
-        # (rows 13-14) reach a princess tower; with the left one (x 3500) down, the 16 on the right
+        # X-Bow in range counts only the enemy towers still standing: on the own half, 42 tiles
+        # (rows 13-14, 6 of row 12) reach a princess tower; with the left one (x 3500) down, the 23
+        # that reach the right one (the 4 in the middle reach both)
         opts = types.SimpleNamespace(places={"xbow_in_range": (7, train_selfplay.place_tiles("xbow", "cpu"))})
         hand = torch.tensor([[1, 7, 2, 3, 4]] * B)
         scal = torch.ones(B, N_SCALARS)
-        self.assertAlmostEqual(train_selfplay.place_shares(probs, hand, mask, opts, scal)["xbow_in_range"], 32 / 270, places=4)
+        self.assertAlmostEqual(train_selfplay.place_shares(probs, hand, mask, opts, scal)["xbow_in_range"], 42 / 270, places=4)
         scal[:, 9] = 0.0
-        self.assertAlmostEqual(train_selfplay.place_shares(probs, hand, mask, opts, scal)["xbow_in_range"], 16 / 270, places=4)
+        self.assertAlmostEqual(train_selfplay.place_shares(probs, hand, mask, opts, scal)["xbow_in_range"], 23 / 270, places=4)
         self.assertEqual(train_selfplay.place_shares(probs, hand, mask, opts), {})      # (no tower HP given)
 
     def test_xbow_floor(self):
         """X-Bow plays aimed away from the tiles that reach a tower are pushed toward them; the
-        in-range tiles are the two rows before the river."""
+        in-range tiles are the two rows before the river, and in each lane the outer three of the
+        row behind them (the reach checked on the real engine: range + X-Bow's + tower's radius)."""
         import types
         import torch
         sys.path.insert(0, str(ROOT / "examples"))
         import train_selfplay
         train_selfplay.torch = torch
         tiles = train_selfplay.xbow_tiles("cpu").reshape(H, W)
-        self.assertTrue(tiles[13:15].any() and not tiles[:13].any())         # own half: rows 13-14 only
+        self.assertTrue(tiles[13:15].all() and not tiles[:12].any())         # own half: rows 13-14 all,
+        self.assertEqual([c for c in range(W) if tiles[12, c]], [2, 3, 4, 13, 14, 15])     # row 12 by the lanes
+        self.assertTrue(tiles[13, 8] and tiles[13, 9])                       # the middle (engine: hits)
         B = 30
         opts = types.SimpleNamespace(big_floor_coef=0.01, xbow_coef=0.05, xbow_floor=0.3, xbow_id=7,
                                      xbow_tile_mask=tiles.reshape(-1))
@@ -1270,7 +1274,7 @@ class Encoding(unittest.TestCase):
         mask[:, :PLAY_BASE] = True
         mask[:, PLAY_BASE:PLAY_BASE + 15 * W] = True                         # slot 0: its own half
         logits = torch.zeros(B, N_ACTIONS)
-        logits[:, PLAY_BASE + 13 * W:PLAY_BASE + 15 * W] -= 12              # never aims in range
+        logits[:, PLAY_BASE + 12 * W:PLAY_BASE + 15 * W] -= 12              # never aims in range
         logits.requires_grad_(True)
         probs = torch.softmax(logits.masked_fill(~mask, -1e9), -1)
         hand = torch.tensor([[7, 1, 2, 3, 4]] * B)                           # slot 0: the X-Bow (id 7)
