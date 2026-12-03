@@ -119,6 +119,7 @@ class RolePlays(unittest.TestCase):
         env.battle.units = [unit(0, 9000, 22000)]                 # the other side: its half is the far one
         play(1, 9000, 24000)
         self.assertEqual(TwoPlayerEnv.role_summary(env, 1), {"Pekka": [1, 1, 1]})
+        self.assertTrue({"MegaKnight", "ThreeMusketeers"} <= set(TwoPlayerEnv.ROLE_CARDS))
 
 
 class InputUse(unittest.TestCase):

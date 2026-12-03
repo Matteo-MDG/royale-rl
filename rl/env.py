@@ -821,8 +821,9 @@ class _Base:
             c[2] += int(any(math.hypot(u.x - x, u.y - y) <= self.ON_ENEMY for u in foes))
 
     # troops that can defend or lead a push, whose plays are counted by which they were (role_summary):
-    # P.E.K.K.A (2026-12-01: 71% of its plays with no enemy troop on its half, 14% placed on one)
-    ROLE_CARDS = ("Pekka",)
+    # P.E.K.K.A (2026-12-01: 71% of its plays with no enemy troop on its half, 14% placed on one); Mega
+    # Knight and Three Musketeers from 2026-12-02, to compare
+    ROLE_CARDS = ("Pekka", "MegaKnight", "ThreeMusketeers")
     ON_ENEMY = 5 * TILE                    # "placed on" an enemy troop: within this of it
 
     def role_summary(self, team) -> dict:

@@ -1044,6 +1044,10 @@ def ppo_update(net, opt, segs, a, n_actions):
             float(np.mean(xb)) if xb else -1.0, plc), n, by_deck
 
 
+# the cards counted by what was on their half when played (rl/env.py ROLE_CARDS): log key prefix
+ROLE_KEYS = {"Pekka": "pekka", "MegaKnight": "mk", "ThreeMusketeers": "musk3"}
+
+
 def card_sums(probs, hand, mask, did, n_ids: int, size: int):
     """[2, size]: each card's chance of being played added up, and its decisions, at (deck index x
     n_ids + card id) (did: each decision's deck index), over the decisions where it was in hand and
@@ -2642,13 +2646,15 @@ def main(argv=None):
                             x[1] += b[1]
                 if ans:
                     row["deck_answers"] = ans
-                # its P.E.K.K.As, all its battles: the share placed on an enemy troop on its half (a
-                # defence) and the share played with none there (the start of a push)
-                pk = [sum((e.get("roles") or {}).get("Pekka", [0, 0, 0])[i] for e in eps) for i in range(3)]
-                if pk[0]:
-                    row["pekka_n"] = pk[0]
-                    row["pekka_defend"] = round(pk[2] / pk[0], 4)
-                    row["pekka_calm"] = round(1 - pk[1] / pk[0], 4)
+                # its P.E.K.K.As (and from 2026-12-02 Mega Knights, Three Musketeers), all its battles:
+                # the share placed on an enemy troop on its half (a defence) and the share played with
+                # none there (the start of a push)
+                for card, key in ROLE_KEYS.items():
+                    pk = [sum((e.get("roles") or {}).get(card, [0, 0, 0])[i] for e in eps) for i in range(3)]
+                    if pk[0]:
+                        row[key + "_n"] = pk[0]
+                        row[key + "_defend"] = round(pk[2] / pk[0], 4)
+                        row[key + "_calm"] = round(1 - pk[1] / pk[0], 4)
                 if pairs:
                     row["pair_stats"] = pairs
                     pair_window.append(pairs)

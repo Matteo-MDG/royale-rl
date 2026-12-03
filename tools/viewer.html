@@ -1172,6 +1172,22 @@ const METRICS = [
       "Of the P.E.K.K.As it played, the share played with no enemy troop on its half at all: the start of a slow " +
       "push, the way it plays a Golem. Only measured: a 48-battle test at update ~9390 had 71%. (The rest had an " +
       "enemy on its half but were placed away from it.)"},
+    {key: "mk_defend", optional: true, card: "MegaKnight", global: true, label: "Mega Knights placed on an attacker", avg: 20, fmt: v => pct(v), desc:
+      "Of the Mega Knights it played, the share placed within 5 tiles of an enemy troop on its own half: jumped " +
+      "onto a push to defend, as the deck is meant to play it. Counted from its training battles, from update ~12400 " +
+      "(the line is an average of 20 updates). Only measured, to compare with the P.E.K.K.A."},
+    {key: "mk_calm", optional: true, card: "MegaKnight", global: true, label: "Mega Knights played with nothing to defend", avg: 20, fmt: v => pct(v), desc:
+      "Of the Mega Knights it played, the share played with no enemy troop on its half at all: the start of a push " +
+      "rather than an answer. Only measured, from update ~12400. (The rest had an enemy on its half but were placed " +
+      "away from it.)"},
+    {key: "musk3_defend", optional: true, card: "ThreeMusketeers", global: true, label: "Three Musketeers placed on an attacker", avg: 20, fmt: v => pct(v), desc:
+      "Of the Three Musketeers it played, the share placed within 5 tiles of an enemy troop on its own half: " +
+      "used to defend. Counted from its training battles, from update ~12400 (the line is an average of 20 " +
+      "updates). Only measured."},
+    {key: "musk3_calm", optional: true, card: "ThreeMusketeers", global: true, label: "Three Musketeers played with nothing to defend", avg: 20, fmt: v => pct(v), desc:
+      "Of the Three Musketeers it played, the share played with no enemy troop on its half at all: usually split " +
+      "at the back to build a push. Only measured, from update ~12400. (The rest had an enemy on its half but " +
+      "were placed away from it.)"},
     {key: "rg_bridge", optional: true, card: "RoyalGiant", label: "Royal Giants placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Royal Giant, how much of that choice went to the 3 rows before the river, from where " +
       "its range reaches a Princess Tower quickly. Only measured: about 22% at random."},
@@ -1482,20 +1498,20 @@ function deckPicker(decks, shares, pairs) {
     for (const [p, v] of Object.entries(pairs)) shares[p.split(" vs ")[0]] = (shares[p.split(" vs ")[0]] || 0) + v;
   }
   const key = decks.join("|") + JSON.stringify(shares || {}) + JSON.stringify(pairs || {});
-  // with pairing shares (training's pair_weights): each of a deck's pairings, for its tooltip
-  const pairsOf = k => !pairs ? "" : ". By opponent's deck: " + Object.entries(pairs)
-    .filter(([p]) => p.startsWith(k + " vs ")).map(([p, v]) => `${p.split(" vs ")[1]} ${(v * 100).toFixed(1)}%`).join(", ") +
-    " (the pairings furthest below their marks in recent battles against the bot get more)";
   if (box._key !== key) {
     box._key = key;
     // with --deck-focus, each deck's share of the training battles now (exams stay even)
     const share = k => shares && shares[k] !== undefined ? ` <span class="dshare">${(shares[k] * 100).toFixed(1)}%</span>` : "";
-    box.innerHTML = ["", ...decks].map(k => `<button type="button" data-deck="${esc(k)}" data-tip="${k
-      ? "Every graph that can be split by deck, for " + esc(k) + " only" +
-        (share(k) ? `. The number: its share of the training battles now (${(shares[k] * 100).toFixed(1)}%). ` +
-                    (pairs ? "The pairings furthest below their marks in recent battles get more (exams stay even)" + pairsOf(k)
-                           : "By its recent exams until every deck has enough battles against the bot; then by pairing, the furthest below their marks getting more (exams stay even).") : "")
-      : "All graphs for all decks together"}">${k ? esc(k) + share(k) : "All decks"}</button>`).join("");
+    // tooltips: only what the page doesn't show already (the share is on the button, each pairing's
+    // share under its graph with the deck picked; user 2026-12-02)
+    const tip = k => !k ? "Every deck together, and the graphs that are one number for all decks"
+      : !share(k) ? ""
+      : pairs ? "The number: its share of the training battles now, its pairings added up. A pairing further below its " +
+                "mark in recent battles gets more (exams stay even)"
+      : "The number: its share of the training battles now, by its recent exams until every deck has enough battles " +
+        "against the bot, then by pairing (exams stay even)";
+    box.innerHTML = ["", ...decks].map(k => `<button type="button" data-deck="${esc(k)}"${tip(k) ? ` data-tip="${tip(k)}"` : ""
+      }>${k ? esc(k) + share(k) : "All decks"}</button>`).join("");
     for (const b of box.querySelectorAll("button")) b.addEventListener("click", () => {
       deckSel = b.dataset.deck;
       try { localStorage.setItem("deckSel", deckSel); } catch (e) { /* not kept: fine */ }
