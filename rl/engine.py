@@ -26,6 +26,29 @@ State lines printed after each run:
                                          and the count at which one gets the extra damage (-1 -1
                                          without one); incoming / incoming_ms: damage already on
                                          its way to the unit from homing shots, and when it lands
+  R id rep rep_len dur dur_len quest quest_len stage stages wait ab_cd ab_cd_full ab_charges
+                                         (units with any; -1 = none) the unit's live timers, from
+                                         the game's action runtimes: ms to the soonest repeat of
+                                         an Interval and its interval; the longest timed effect's
+                                         ms left and full time; a quest's timer and the stage's
+                                         interval (-1 during its start delay), its stage and
+                                         stages; 1 while it waits to switch on (a king asleep...);
+                                         its ability (champions, heroes): cooldown left, full
+                                         cooldown, charges
+     ... cd cd_full chg chg_max used used_max prog   then its card-specific state: the soonest
+                                         cooldown (Hunter evo net, Rune Giant, Dagger Duchess
+                                         recharge) ms left and full; charges left and most
+                                         (Dagger Duchess daggers, Musketeer evo ammo); one-time
+                                         uses made and all (Goblin Drill evo relocations); a
+                                         build-up bar in 1/1000 (Royal Chef cooking)
+     ... ab_check ab_cost                for a unit with an ability: the game's own check of its
+                                         button (0 = it may be pressed now, else the refusal: on
+                                         cooldown, no charges left...; 9999 while a press is on its
+                                         way) and the ability's elixir cost. An older backend
+                                         stops early (the rest read as -1)
+  V id hash:value ...                    the unit's named variables (the game's per-unit
+                                         variables, e.g. evolution attack counters), keyed by the
+                                         Java hash of the name, top bit cleared; rl/env.py knows which matter
   O id team name x y hp max_hp state _ tags _ target   tags: the unit's game tags as one hex
                                          word, bit i = row i of the game's tag table
                                          (rl/effects.json "tags")
@@ -106,6 +129,8 @@ class Unit:
     enchant_n: int = -1       # the attack made with the count at enchant_n - 1 gets the extra damage
     incoming: int = 0         # damage already on its way to it from homing shots (the game's own
     incoming_ms: int = 0      # count, by which shooters skip a target about to die), and ms until it lands
+    timers: tuple = ()        # the R line's 21 numbers (rep ... ab_cost), () without one
+    variables: tuple = ()     # the V line's (hash, value) pairs, () without one
     dx: float = 0.0           # movement per tick since the previous state
     dy: float = 0.0
     # (with zones on) the game's tags: c charging, i inactive (a king asleep), a activating,
@@ -236,7 +261,7 @@ class EngineBattle:
 
     def _read_state(self):
         self.unread = [[], []]                  # the run being read took the plays sent before it
-        units, flags, validate, effects, status = [], {}, None, [], {}
+        units, flags, validate, effects, status, timers, variables = [], {}, None, [], {}, {}, {}
         before, t_before = {u.id: (u.x, u.y) for u in self.units}, self.tick
         fx_before = {e[0]: (e[4], e[5]) for e in self.effects}
         hands = [(list(pl.hand), list(pl.cost)) for pl in self.players]
@@ -292,6 +317,12 @@ class EngineBattle:
                 f = [int(v) for v in p[1:]]
                 f += F_REST[len(f):]                 # (an older backend prints fewer fields)
                 flags[f[0]] = (f[1] != 0, f[2] != 0, *f[3:10])
+            elif p[0] == "R":
+                r = [int(v) for v in p[1:23]]
+                r += [-1] * (22 - len(r))            # (an older backend prints fewer)
+                timers[r[0]] = tuple(r[1:])
+            elif p[0] == "V":
+                variables[int(p[1])] = tuple(tuple(int(v) for v in kv.split(":")) for kv in p[2:])
             elif p[0] == "O":
                 oid = int(p[1])
                 kind = oid // 1000000
@@ -312,7 +343,8 @@ class EngineBattle:
                 units.append(Unit(oid, int(p[2]), name, x, y, hp, mhp, air, bld, state=int(p[len(p) - 5]),
                                   target=int(p[-1]), clock=clk, load=ld, spawn=spn, enchant=ench,
                                   enchant_n=ench_n, incoming=inc, incoming_ms=inc_ms, flags=st[0], shield=st[1],
-                                  shield_max=st[2], buffs=st[3], tags=tags))
+                                  shield_max=st[2], buffs=st[3], tags=tags, timers=timers.get(oid, ()),
+                                  variables=variables.get(oid, ())))
         else:
             # the output ended without "# ready" / "# over": the backend process died. The battle
             # stops here without a result (crashed), it must not count as won or lost.
@@ -431,6 +463,29 @@ class EngineBattle:
         x = min(max(int(x), 0), ARENA_W - 1)
         y = min(max(int(y), 0), ARENA_H - 1)
         self._send([f"at {self.tick} play {team} {pl.hand[slot].replace(' ', '+')} {x} {y}"])
+        return True
+
+    def ability_units(self, team: int) -> list:
+        """team's units whose ability button the game would take now (its own check, no press on
+        its way) and whose elixir cost is free to spend."""
+        if self.over or self.tick < self.FIRST_PLAY_TICK:
+            return []
+        free = self.free_elixir(team)
+        return [u for u in self.units if u.team == team and len(u.timers) >= 21
+                and u.timers[19] == 0 and 0 <= u.timers[20] <= free]
+
+    def use_ability(self, team: int, unit=None) -> bool:
+        """Press the ability button of `unit` (one of ability_units), or of the first of them the
+        game takes; False when none can be pressed now. The elixir goes as for a play."""
+        ready = self.ability_units(team)
+        if unit is not None:
+            ready = [u for u in ready if u.id == unit.id]
+        if not ready:
+            return False
+        u = ready[0]
+        name = u.name if unit is not None else "-"
+        self.unread[team].append(u.timers[20])
+        self._send([f"at {self.tick} ability {team} {name.replace(' ', '+')} 0 0"])
         return True
 
     def advance(self, ticks: int):

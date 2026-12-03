@@ -36,10 +36,16 @@ Observation (dict):
                                 much of its time is left
   unit_bits int64  (64, 2)      each unit's game tags as the game's own word (63 bits: charging,
                                 dashing, asleep, untargetable, ...) and its state number
+  unit_state float32 (64, K)    each unit's timers from the game's own actions (UNIT_STATE): its
+                                next repeat, its timed effect, its quest bar, waiting to switch
+                                on, its ability's cooldown and charges, card cooldowns, charges,
+                                uses made, a build-up bar, and its named variables (counters,
+                                timers, yes/no)
 
 Action (Discrete):
   i < len(WAITS)          wait WAITS[i] ticks, then decide again (sooner if something happens)
-  ABILITY                 ability (not used yet, always masked)
+  ABILITY                 press a champion's or hero's ability button (offered when the game
+                          would take the press and its elixir is free)
   SAVE_BASE + slot        save up for hand[slot]: wait until its cost is free to spend
   SAVE_BANK               save up to BANK (9) elixir free to spend
                           While saving only threats wake it (see _woken), not a card becoming
@@ -139,6 +145,33 @@ FX = ("buffs",                                  # how many buffs it carries (/4)
       "ramp", "spawn_clock", "deploy_left", "life_left", "spawner", "third_hit", "shot_dmg", "shot_time")
 FX_F = len(FX)
 FX_RESERVED = 8
+# a unit's timers ("unit_state", from the battle program's R line: the game's own action
+# runtimes, so they work for any card that uses them). Shared by mechanism, not by card:
+#   "rep_left" / "rep_share": its soonest repeating action (Interval: the Furnace's fire spirits,
+#     the Ice Wizard hero's cube, evolutions' pulses...) - time to the next run (/10 s) and the
+#     share of its interval left
+#   "timed_left" / "timed_share": its longest timed effect (WithDuration: a king waking up, a hero
+#     ability's run, the bar timers heroes show) - time left (/10 s) and share left
+#   "quest" / "quest_stage": a quest bar (the Mini P.E.K.K.A hero's, TimerQuest) - how full this
+#     stage is, and the stage reached out of all
+#   "waiting": 1 while it waits for a condition to switch on (a king tower asleep...)
+#   "ability_cd" / "ability_charges" / "ability_ready": a champion's or hero's ability - share of
+#     its cooldown left, charges (/3), and 1 when the game would take a press of its button now
+#     (the ABILITY action; the elixir it costs is in `scalars` as the player's elixir)
+#   "cd_left" / "cd_share": its soonest card-specific cooldown (the Hunter evo's net, the Rune
+#     Giant's buff, the Dagger Duchess's next dagger) - time left (/10 s) and share left
+#   "charges": charges left out of its most (the Dagger Duchess's daggers, the Musketeer evo's ammo)
+#   "uses_made": one-time uses made out of all (the Goblin Drill evo's resurfacings)
+#   "build_up": a bar filling to an effect (the Royal Chef's cooking)
+#   "var_count" / "var_timer" / "var_flags": the game's named per-unit variables (UNIT_VARS) -
+#     a counter's share of its top (an evolution's attack count...), a variable timer's ms left
+#     (/10 s), and how many of its yes/no variables are on (/2)
+# Repeats faster than every 0.5 s (visual timers) and "timed effects" of a minute or more (the
+# game's way of saying "for good") are left out: they tell nothing.
+UNIT_STATE = ("rep_left", "rep_share", "timed_left", "timed_share", "quest", "quest_stage", "waiting",
+              "ability_cd", "ability_charges", "ability_ready", "cd_left", "cd_share", "charges", "uses_made", "build_up",
+              "var_count", "var_timer", "var_flags")
+US_F = len(UNIT_STATE)
 N_TAG_BITS = 63                        # the game's unit tags (62 today), one bit each (unit_bits[..., 0])
 N_STATES = 16                          # unit states (unit_bits[..., 1]): 0 idle, 1 walking, 2 attacking, 3 dashing,
                                        # 4 deploying, 5 charge hit, 6 underground, 11-14 special (Fisherman's hook...)
@@ -146,7 +179,7 @@ N_STATES = 16                          # unit states (unit_bits[..., 1]): 0 idle
 # OPP_KINDS) is for training's win prediction only: the policy never reads it, a player wouldn't
 # know it. The env leaves it 0; the trainer fills it in for the learner's side
 OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars", "opp_kind", "plays", "play_ids",
-            "unit_fx", "unit_bits")
+            "unit_fx", "unit_bits", "unit_state")
 OPP_KINDS = ("heuristic", "random", "self", "snapshot")
 
 
@@ -158,6 +191,103 @@ def play_action(slot: int, col: int, row: int) -> int:
 def tile_mask(mask: np.ndarray, slot: int) -> np.ndarray:
     """(CELLS,) the tiles hand[slot] may be played on, from an action mask."""
     return mask[PLAY_BASE:].reshape(N_SLOTS, CELLS)[slot]
+
+
+REP_MIN_MS = 500                       # repeats faster than this: visual timers, left out
+TIMED_MAX_MS = 60000                   # timed effects this long or longer: "for good", left out
+
+
+_US = {n: i for i, n in enumerate(UNIT_STATE)}
+
+
+def unit_timers(out: np.ndarray, r: tuple) -> None:
+    """Fill out (US_F,) (UNIT_STATE) from a unit's R-line numbers r = (rep, rep_len, dur, dur_len,
+    quest, quest_len, stage, stages, wait, ab_cd, ab_cd_full, ab_charges, cd, cd_full, chg, chg_max,
+    used, used_max, prog, ab_check, ab_cost); -1 = none (an older backend's shorter line: the rest
+    as none)."""
+    r = (tuple(r) + (-1,) * 21)[:21]
+    rep, rep_len, dur, dur_len, qt, q_len, stage, stages, wait, ab_cd, ab_full, ab_n = r[:12]
+    cd, cd_full, chg, chg_max, used, used_max, prog, ab_check, _ab_cost = r[12:21]
+    if rep >= 0 and rep_len >= REP_MIN_MS:
+        out[_US["rep_left"]] = min(1.0, rep / 10000.0)
+        out[_US["rep_share"]] = min(1.0, rep / rep_len)
+    if dur >= 0 and 0 < dur_len < TIMED_MAX_MS:
+        out[_US["timed_left"]] = min(1.0, dur / 10000.0)
+        out[_US["timed_share"]] = min(1.0, dur / dur_len)
+    if q_len > 0:
+        out[_US["quest"]] = min(1.0, max(0, qt) / q_len)
+        out[_US["quest_stage"]] = min(1.0, max(0, stage) / max(1, stages))
+    out[_US["waiting"]] = float(wait > 0)
+    if ab_full > 0 and ab_cd > 0:
+        out[_US["ability_cd"]] = min(1.0, ab_cd / ab_full)
+    if ab_n > 0:
+        out[_US["ability_charges"]] = min(1.0, ab_n / 3.0)
+    out[_US["ability_ready"]] = float(ab_check == 0)
+    if cd >= 0 and cd_full > 0:
+        out[_US["cd_left"]] = min(1.0, cd / 10000.0)
+        out[_US["cd_share"]] = min(1.0, cd / cd_full)
+    if chg_max > 0 and chg >= 0:
+        out[_US["charges"]] = min(1.0, chg / chg_max)
+    if used_max > 0 and used >= 0:
+        out[_US["uses_made"]] = min(1.0, used / used_max)
+    if prog >= 0:
+        out[_US["build_up"]] = min(1.0, prog / 1000.0)
+
+
+def _java_hash(name: str) -> int:
+    """The key the game files a unit's named variable under: the name's Java String hash with its
+    top bit cleared (seen: "LP_AttackCount" hashes to -1410922164, the game reports 736561484)."""
+    h = 0
+    for ch in name:
+        h = (31 * h + ord(ch)) & 0xFFFFFFFF
+    return h & 0x7FFFFFFF
+
+
+# the game's named per-unit variables that a player can see the effect of: name -> ("count", top),
+# ("cycle", n) (the effect comes every n-th: the count mod n, out of n - 1), ("timer", _) (ms
+# left) or ("flag", _). Purely visual ones are left out (Bowler_hero_tower_in_range_effect,
+# Furnace_EV1_Spawn_Side_Ticker, ...), and so are set-up constants (ranges, decay times)
+UNIT_VARS = {
+    "LP_AttackCount": ("count", 7), "InfernoDragon_EV1_AttackCount": ("count", 50),
+    "SkeletonKing_ResurrectCharges": ("count", 3), "giant_evo_attack_amount": ("count", 3),
+    "giant_evo_current_attack_sequence": ("count", 3), "ElectroGiant_EV1_Delevel_Counter": ("count", 5),
+    "AngryBarbarian_EV1_attack_sequence": ("count", 3), "MiniPekkaHero_levelStack": ("count", 3),
+    "BalloonHero_Skeletrooper_Speed_Rampup": ("count", 80), "MegaKnight_EV1_Do_Uppercut_Counter": ("cycle", 2),
+    "Princess_EV1_attack_count": ("cycle", 2),
+    "InfernoDragon_EV1_AttackDecayCounter": ("timer", 0), "LP_GraceTimer": ("timer", 0),
+    "ValkyrieHero_SpinDuration": ("timer", 0), "WARP_TIME": ("timer", 0),
+    "WizardHero_is_flying": ("flag", 0), "IceWizardHero_is_pending_ability": ("flag", 0),
+    "IceWizardHero_cube_inflight": ("flag", 0), "IceWizardHero_ability_from_kill": ("flag", 0),
+    "IceWizardHero_has_spawn_cube": ("flag", 0), "AngryBarbarian_EV_has_projectile": ("flag", 0),
+    "BowlerHero_is_playing_ability": ("flag", 0), "MinionHorde_EV1_has_taken_damage": ("flag", 0),
+    "BarbLog_hero_another_deploy": ("flag", 0), "BarbLog_hero_ability_played": ("flag", 0),
+    "MegaMinion_override_button": ("flag", 0), "MegaMinion_has_returned": ("flag", 0),
+    "Tombstone_Destroy_Sequence_Started": ("flag", 0), "Tombstone_Champion_Inactive": ("flag", 0),
+    "ElectroGiant_EV1_Charge_Reset": ("flag", 0), "MiniPekkaHero_ability_played": ("flag", 0),
+    "giant_evo_started_rage": ("flag", 0),
+}
+VAR_KIND = {_java_hash(n): k for n, k in UNIT_VARS.items()}
+
+
+def unit_vars(out: np.ndarray, pairs: tuple) -> None:
+    """Fill out's var_count / var_timer / var_flags from a unit's V-line
+    (hash, value) pairs; unknown names are skipped."""
+    count = timer = 0.0
+    flags = 0
+    for h, v in pairs:
+        k = VAR_KIND.get(h)
+        if k is None:
+            continue
+        kind, n = k
+        if kind == "count":
+            count = max(count, min(1.0, max(0, v) / n))
+        elif kind == "cycle":
+            count = max(count, (v % n) / (n - 1))
+        elif kind == "timer":
+            timer = max(timer, min(1.0, max(0, v) / 10000.0))
+        elif v:
+            flags += 1
+    out[_US["var_count"]], out[_US["var_timer"]], out[_US["var_flags"]] = count, timer, min(1.0, flags / 2.0)
 
 
 def wait_action(ticks: int) -> int:
@@ -382,6 +512,7 @@ class Encoder:
         ids = np.zeros(MAX_UNITS, np.int64)
         unit_fx = np.zeros((MAX_UNITS, FX_F), np.float32)
         unit_bits = np.zeros((MAX_UNITS, 2), np.int64)
+        unit_state = np.zeros((MAX_UNITS, US_F), np.float32)
         king_y = 3000
         rows = []
         for u in b.units:
@@ -449,6 +580,10 @@ class Encoder:
                         or u.name in self.fx.ramp):
                     since = getattr(b, "deploy_from", {}).get(u.id) if u.state == 4 else None
                     self.fx.timers(unit_fx[i], u, None if since is None else (b.tick - since) * TICK_MS)
+                if u.timers:
+                    unit_timers(unit_state[i], u.timers)
+                if u.variables:
+                    unit_vars(unit_state[i], u.variables)
         pl = b.players[team]
         hand = np.zeros(5, np.int64)
         for s, c in enumerate(pl.hand[:4]):
@@ -502,7 +637,8 @@ class Encoder:
                 play_ids[i] = self.vocab.card_id.get(card, 0)
         return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "cycle": cycle, "opp": opp,
                 "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32),
-                "plays": plays, "play_ids": play_ids, "unit_fx": unit_fx, "unit_bits": unit_bits}
+                "plays": plays, "play_ids": play_ids, "unit_fx": unit_fx, "unit_bits": unit_bits,
+                "unit_state": unit_state}
 
     # ------------------------------------------------------------------ actions
     def decode(self, team: int, action: int):
@@ -561,6 +697,7 @@ class Encoder:
         if b.over or self.decided(b):
             return mask
         free = b.free_elixir(team)
+        mask[ABILITY] = bool(b.ability_units(team))     # a champion's / hero's button the game would take now
         if b.tick >= b.FIRST_PLAY_TICK:
             pl = b.players[team]
             for s in range(N_SLOTS):            # for a card in hand it can't pay for yet
@@ -595,6 +732,7 @@ def observation_space(enc: Encoder) -> spaces.Dict:
         "play_ids": spaces.Box(0, len(enc.vocab.cards), (MAX_PLAYS,), np.int64),
         "unit_fx": spaces.Box(0, np.inf, (MAX_UNITS, FX_F), np.float32),
         "unit_bits": spaces.Box(0, np.iinfo(np.int64).max, (MAX_UNITS, 2), np.int64),
+        "unit_state": spaces.Box(0, 1, (MAX_UNITS, US_F), np.float32),
     })
 
 
@@ -932,7 +1070,7 @@ class _Base:
         self._track_save(team, d)
         if d[0] not in ("wait", "ability", "save"):
             self._queue_spell(team, self._slot_card(team, d[0]), d[1], d[2])
-        wait = WAITS[WAIT]                     # (the ability, not used yet: as the usual wait)
+        wait = WAITS[WAIT]
         self.save_to[team] = None
         self.save_tier[team] = 0
         if d[0] == "wait":
@@ -943,7 +1081,10 @@ class _Base:
             self.save_to[team], wait = (target, SAVE_LONG) if target else (None, WAITS[WAIT])
             if target and d[1] is not None:
                 self.save_tier[team] = SAVE_TIERS.get(self._slot_card(team, d[1]), 0)
-        elif d != ("ability",):
+        elif d == ("ability",):
+            b.use_ability(team)                # (the first of its abilities the game takes now)
+            wait = 1                           # free to follow up on the next tick
+        else:
             slot, x, y = d
             self._count_play(team, slot, x, y)
             card = self._slot_card(team, slot)

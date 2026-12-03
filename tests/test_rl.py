@@ -66,6 +66,9 @@ class FakeBattle:
     def slot_ready(self, team, slot):
         return self.players[team].cost[slot] <= self.players[team].elixir
 
+    def ability_units(self, team):
+        return []
+
 
 class DeckEras(unittest.TestCase):
     def test_exam_spec_follows_the_snapshot_era(self):
@@ -141,7 +144,7 @@ class InputUse(unittest.TestCase):
         got = train_selfplay.input_use(net, obs, mask)
         self.assertEqual(set(got), {"use_board", "use_units", "use_cards", "use_opp_cards", "use_cycle", "use_numbers",
                                     "use_tilepos", "use_unit_tiles", "use_card_tile", "use_kind_pickers",
-                                    "use_history", "use_effects", *train_selfplay.INPUT_NUMBERS})
+                                    "use_history", "use_effects", "use_timers", *train_selfplay.INPUT_NUMBERS})
         self.assertEqual(got["use_unit_tiles"], 0.0)                         # (starts as no change)
         self.assertEqual(got["use_history"], 0.0)                            # (the play history too)
         self.assertEqual(got["use_effects"], 0.0)                            # (and the effects on units)
@@ -459,10 +462,13 @@ class Encoding(unittest.TestCase):
         self.assertGreater(sum(p.numel() for p in net2.tile_pos.parameters()), 0)
         # added parameters come last, in the order they were added (a saved optimizer lines up):
         # the position features, then the unit attention's, then the units on tiles', then the cards' tile maps
-        # ... then the play history's, and then the effects on units'
+        # ... then the play history's, then the effects on units', then the units' timers
+        n_us = len(list(net2.unit_state.parameters()))
+        self.assertEqual([id(p) for p in list(net2.parameters())[-n_us:]], [id(p) for p in net2.unit_state.parameters()])
         n_fx = len(list(net2.unit_fx.parameters()))
-        self.assertEqual([id(p) for p in list(net2.parameters())[-n_fx:]], [id(p) for p in net2.unit_fx.parameters()])
-        rest = list(net2.parameters())[:-n_fx]
+        self.assertEqual([id(p) for p in list(net2.parameters())[-n_us - n_fx:-n_us]],
+                         [id(p) for p in net2.unit_fx.parameters()])
+        rest = list(net2.parameters())[:-n_us - n_fx]
         n_hist = len(list(net2.play_hist.parameters()))
         self.assertEqual([id(p) for p in rest[-n_hist:]], [id(p) for p in net2.play_hist.parameters()])
         self.assertIs(rest[-1 - n_hist], net2.card_tile.weight)
@@ -774,6 +780,98 @@ class Encoding(unittest.TestCase):
         mine = int(np.flatnonzero(o1["unit_ids"] == enc.vocab.unit("Minion"))[0])
         self.assertEqual(int(o1["unit_bits"][mine][0]), fx.tag("UNTARGETABLE"))
         self.assertEqual(float(o1["unit_fx"][mine][I("invisible")]), 1.0)
+
+    def test_unit_timers(self):
+        """The R line's numbers become UNIT_STATE: repeats and timed effects as time left (/10 s)
+        and share left, a quest bar's fill and stage, waiting, an ability's cooldown share and
+        charges; visual repeats (< 0.5 s) and "for good" effects (>= 60 s) are left out; a unit
+        without an R line reads all 0."""
+        from rl.env import UNIT_STATE, US_F, unit_timers
+        I = UNIT_STATE.index
+        out = np.zeros(US_F, np.float32)
+        unit_timers(out, (1000, 4000, 1650, 3300, 11000, 22000, 1, 3, 1, 2000, 8000, 2))
+        self.assertTrue(np.allclose(out[[I("rep_left"), I("rep_share"), I("timed_left"), I("timed_share")]],
+                                    [0.1, 0.25, 0.165, 0.5]))
+        self.assertTrue(np.allclose(out[[I("quest"), I("quest_stage"), I("waiting")]], [0.5, 1 / 3, 1.0]))
+        self.assertTrue(np.allclose(out[[I("ability_cd"), I("ability_charges")]], [0.25, 2 / 3]))
+        out = np.zeros(US_F, np.float32)
+        unit_timers(out, (50, 100, 99000, 99999, -1, 22000, 0, 3, 0, 0, 0, 1))
+        self.assertTrue(np.allclose(out, [0, 0, 0, 0, 0, 0, 0, 0, 1 / 3] + [0] * (US_F - 9)))  # (visual / for good: out; delay: 0)
+        # the card-specific part: cooldown 1000 of 5000 ms, 2 of 8 charges, 3 of 5 uses, bar 40%
+        out = np.zeros(US_F, np.float32)
+        unit_timers(out, (-1,) * 8 + (0, -1, -1, -1) + (1000, 5000, 2, 8, 3, 5, 400))
+        self.assertTrue(np.allclose(out[[I("cd_left"), I("cd_share"), I("charges"), I("uses_made"), I("build_up")]],
+                                    [0.1, 0.2, 0.25, 0.6, 0.4]))
+        self.assertEqual(float(out[:9].sum()), 0.0)
+        out = np.zeros(US_F, np.float32)                   # an ability the game would take a press of now
+        unit_timers(out, (-1,) * 8 + (0, 0, 0, 1) + (-1,) * 7 + (0, 3))
+        self.assertEqual(float(out[I("ability_ready")]), 1.0)
+        out = np.zeros(US_F, np.float32)                   # ... and one on its way (9999) / used up
+        unit_timers(out, (-1,) * 8 + (0, 0, 0, 1) + (-1,) * 7 + (9999, 3))
+        self.assertEqual(float(out[I("ability_ready")]), 0.0)
+        b = FakeBattle(elixir=10.0)
+        b.units[-1].timers = (2000, 4000, -1, -1, -1, -1, -1, -1, 0, -1, -1, -1)
+        o = Encoder(CARDS).observe(b, 0)
+        self.assertEqual(o["unit_state"].shape, (64, US_F))
+        self.assertEqual(int((o["unit_state"][:, I("rep_share")] == 0.5).sum()), 1)
+        self.assertEqual(int((o["unit_state"] != 0).any(1).sum()), 1)
+
+    def test_unit_vars(self):
+        """V-line variables by kind: a counter as its share of the top, a cycle as where it stands
+        in it, a timer as ms left (/10 s), yes/no ones counted (/2); unknown hashes skipped; the
+        keys are the game's (Java String hashCode with the top bit cleared, as the battle program
+        reports them)."""
+        from rl.env import UNIT_STATE, US_F, _java_hash, unit_vars
+        I = UNIT_STATE.index
+        self.assertEqual(_java_hash("InfernoDragon_EV1_AttackCount"), 1846274699)       # seen in the game
+        self.assertEqual(_java_hash("MegaKnight_EV1_Do_Uppercut_Counter"), 748739730)
+        out = np.zeros(US_F, np.float32)
+        unit_vars(out, ((1846274699, 25), (_java_hash("InfernoDragon_EV1_AttackDecayCounter"), 5000), (12345, 7)))
+        self.assertTrue(np.allclose(out[[I("var_count"), I("var_timer"), I("var_flags")]], [0.5, 0.5, 0.0]))
+        out = np.zeros(US_F, np.float32)
+        self.assertEqual(_java_hash("Princess_EV1_attack_count"), 285633677)          # (top bit cleared)
+        self.assertEqual(_java_hash("LP_AttackCount"), 736561484)
+        unit_vars(out, ((285633677, 3), (_java_hash("WizardHero_is_flying"), 1)))         # Princess evo: 3 % 2
+        self.assertTrue(np.allclose(out[[I("var_count"), I("var_timer"), I("var_flags")]], [1.0, 0.0, 0.5]))
+        b = FakeBattle(elixir=10.0)
+        b.units[-1].variables = ((748739730, 1),)
+        o = Encoder(CARDS).observe(b, 0)
+        self.assertEqual(int((o["unit_state"][:, I("var_count")] == 1.0).sum()), 1)
+
+    def test_unit_timers_start_as_nothing(self):
+        """A network saved before the units' timers loads with them switched off: the same play
+        whatever the timers say, and without the part too; once the layer moves, they count."""
+        import torch
+        from rl.env import Vocab
+        from rl.model import ClashNet, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        plain = to_torch(enc.observe(b, 0))
+        for u in b.units:
+            u.timers = (1500, 4000, 2000, 3300, 5000, 22000, 1, 3, 1, 1000, 8000, 1)
+        timed = to_torch(enc.observe(b, 0))
+        self.assertTrue(bool(timed["unit_state"].any()))
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None]
+        torch.manual_seed(7)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)
+        old = {k: v for k, v in net.state_dict().items() if not k.startswith("unit_state.")}
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)
+        self.assertEqual(net2.added_layers, ["unit_state"])
+        bare = {k: v for k, v in timed.items() if k != "unit_state"}
+        with torch.no_grad():
+            la, va = net(plain, mask)
+            lb, vb = net2(timed, mask)
+            lc, _ = net2(bare, mask)
+            self.assertTrue(torch.equal(la, lb) and torch.equal(va, vb))
+            self.assertTrue(torch.equal(la, lc))
+            net2.unit_state.net[-1].weight.normal_(0, 0.05)
+            ld, _ = net2(timed, mask)
+            le, _ = net2(plain, mask)
+        self.assertFalse(torch.allclose(ld, le, atol=1e-4))
+        self.assertFalse(bool(torch.isnan(ld).any()))
 
     def test_effects_start_as_nothing(self):
         """A network saved before the effects on units loads with them and plays exactly as before
@@ -2242,6 +2340,130 @@ class WithBackend(unittest.TestCase):
             for clk, r in ramp:
                 self.assertAlmostEqual(r, min(1.0, clk / 4000.0), places=6)
             self.assertTrue(any(r == 0.5 for _, r in ramp) and any(r == 1.0 for _, r in ramp))
+        finally:
+            b.close()
+
+    def test_timers_from_the_backend(self):
+        """The battle program's R line: both kings wait to switch on from the start (the princess
+        towers don't), as each player sees it."""
+        from rl.engine import EngineBattle
+        from rl.env import UNIT_STATE
+        enc, I = Encoder(CARDS), UNIT_STATE.index
+        b = EngineBattle(["Knight"] * 8, ["Golem"] * 8, seed=3, level=11, zones=enc.corner_cards())
+        try:
+            b.advance(20)
+            kings = [u for u in b.units if u.name == "KingTower"]
+            self.assertEqual(len(kings), 2)
+            for k in kings:
+                self.assertEqual(len(k.timers), 21)
+                self.assertEqual(k.timers[12:], (-1,) * 9)     # (no card state, no ability)
+                self.assertEqual(k.timers[8], 1)
+            self.assertFalse(any(u.timers for u in b.units if u.name == "PrincessTower"))
+            for team in (0, 1):
+                o = enc.observe(b, team)
+                rows = np.flatnonzero(o["unit_ids"] == enc.vocab.unit("KingTower"))
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(all(float(o["unit_state"][r, I("waiting")]) == 1.0 for r in rows))
+        finally:
+            b.close()
+
+    def test_card_state_from_the_backend(self):
+        """A Rune Giant's buff cooldown (the R line's card part) counts down from its 3 s and starts
+        over, and the Little Prince's attack count (a named variable, V line) climbs as he
+        shoots - both reach unit_state."""
+        from rl.engine import EngineBattle
+        from rl.env import UNIT_STATE, _java_hash
+        enc, I = Encoder(CARDS), UNIT_STATE.index
+        deck = ["GiantBuffer"] * 3 + ["Knight"] * 2 + ["LittlePrince"] * 3       # (any hand of 4 has two kinds)
+        b = EngineBattle(deck, ["Golem"] * 8, seed=3, level=11, zones=enc.corner_cards())
+        try:
+            b.advance(100)
+
+            def play(team, card, x, y):
+                for _ in range(60):
+                    b._send(["elixir 1"])
+                    b.advance(2)
+                    hand = b.players[team].hand
+                    if card in hand and b.slot_ready(team, hand.index(card)):
+                        return b.play(team, hand.index(card), x, y)
+                    other = next((i for i, c in enumerate(hand) if c != card and b.slot_ready(team, i)), None)
+                    if other is not None:                                  # cycle the hand towards it
+                        b.play(team, other, 14500 if hand[other] == "Knight" else 3500, 4000)
+                return False
+
+            self.assertTrue(play(0, "GiantBuffer", 9500, 4500))
+            b.advance(30)
+            self.assertTrue(play(0, "Knight", 8500, 5500))
+            self.assertTrue(play(0, "LittlePrince", 3500, 6000))
+            cds, counts, seen_cd, seen_count = [], [], 0.0, 0.0
+            lp = _java_hash("LP_AttackCount")
+            for _ in range(700):
+                b.advance(1)
+                rg = next((u for u in b.units if u.name == "GiantBuffer"), None)
+                if rg is not None and rg.timers and rg.timers[13] > 0:
+                    cds.append(rg.timers[12:14])
+                pr = next((u for u in b.units if u.name == "LittlePrince"), None)
+                if pr is not None:
+                    counts += [v for h, v in pr.variables if h == lp]
+                if b.tick % 25 == 0:
+                    o = enc.observe(b, 0)
+                    seen_cd = max(seen_cd, float(o["unit_state"][:, I("cd_share")].max()))
+                    seen_count = max(seen_count, float(o["unit_state"][:, I("var_count")].max()))
+            self.assertTrue(cds and all(full == 3000 for _, full in cds))
+            self.assertTrue(any(left == 3000 for left, _ in cds) and any(left < 1000 for left, _ in cds))
+            self.assertGreater(max(counts), 0)
+            self.assertGreater(seen_cd, 0.0)
+            self.assertGreater(seen_count, 0.0)
+        finally:
+            b.close()
+
+    def test_ability_button_from_the_backend(self):
+        """A champion's ability button, pressed through the game's own ability command: offered
+        (mask, ability_ready) once the Little Prince is down and his 3 elixir is free, then the
+        press lands about 1 s later (his one charge used up), and from the press on it is no
+        longer offered (on its way, then no charges). The elixir is taken."""
+        from rl.engine import EngineBattle
+        from rl.env import UNIT_STATE
+        enc, I = Encoder(CARDS), UNIT_STATE.index
+        deck = ["LittlePrince"] * 3 + ["Knight"] * 5
+        b = EngineBattle(deck, ["Golem"] * 8, seed=3, level=11, zones=enc.corner_cards())
+        try:
+            b.advance(100)
+            for _ in range(60):
+                b._send(["elixir 1"])
+                b.advance(2)
+                hand = b.players[0].hand
+                if "LittlePrince" in hand and b.slot_ready(0, hand.index("LittlePrince")):
+                    break
+                k = next((i for i, c in enumerate(hand) if c == "Knight" and b.slot_ready(0, i)), None)
+                if k is not None:
+                    b.play(0, k, 14500, 4000)
+            self.assertTrue(b.play(0, b.players[0].hand.index("LittlePrince"), 3500, 6000))
+            self.assertFalse(enc.action_mask(b, 0)[ABILITY])
+            for _ in range(80):
+                b.advance(1)
+                if b.ability_units(0):
+                    break
+            lp = b.ability_units(0)
+            self.assertEqual([u.name for u in lp], ["LittlePrince"])
+            self.assertEqual(lp[0].timers[20], 3)                       # his ability costs 3 elixir
+            o = enc.observe(b, 0)
+            row = int(np.flatnonzero(o["unit_ids"] == enc.vocab.unit("LittlePrince"))[0])
+            self.assertEqual(float(o["unit_state"][row, I("ability_ready")]), 1.0)
+            self.assertTrue(enc.action_mask(b, 0)[ABILITY])
+            self.assertFalse(enc.action_mask(b, 1)[ABILITY])
+            self.assertTrue(b.use_ability(0))
+            b.advance(1)
+            self.assertFalse(enc.action_mask(b, 0)[ABILITY])            # on its way
+            charges = []
+            for _ in range(40):
+                b.advance(1)
+                u = next(u for u in b.units if u.name == "LittlePrince")
+                charges.append(u.timers[11])
+                self.assertFalse(enc.action_mask(b, 0)[ABILITY])
+            self.assertEqual(charges[0], 1)
+            self.assertEqual(charges[-1], 0)                            # landed: the charge is used
+            self.assertFalse(b.use_ability(0))
         finally:
             b.close()
 

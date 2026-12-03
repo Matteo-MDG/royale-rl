@@ -23,7 +23,8 @@
   until it has played that many), `opp` (8: the opponent cards seen so far, see below), `scalars` (27: elixir, clock,
   crowns, tower HP, hand costs and readiness, unit counts, the opponent's counted elixir),
   `plays` and `play_ids` (32 x 8 and 32: the play history, see below), `unit_fx` and `unit_bits`
-  (64 x 36 and 64 x 2: the effects on each unit, see below).
+  (64 x 36 and 64 x 2: the effects on each unit, see below), `unit_state` (64 x 17: each unit's
+  timers and card state, see below).
 * **Effects on units** (`Effects` in env.py, `UnitFx` in model.py): for every unit in the list,
   what its buffs do to it - stopped (frozen, stunned, snared), slowed or sped up and by how
   much, the same for its attack speed, taking damage over time (Poison, Earthquake), healing,
@@ -54,6 +55,40 @@
   its target filter is in the game data the battle program loads (the game ships it in a
   separate asset bundle; `tools/parity/host/add_rune_giant_filter.sh`, local, adds it). A
   building's life left needs no input: it runs down as HP, which `units` has.
+* **Unit timers** (`UNIT_STATE` and `unit_timers` in env.py, `UnitState` in model.py): what the
+  game keeps in a unit's live actions, read by kind of action so it works for any card that uses
+  one (the battle program's `R` line): the time to its soonest repeat and the share of its
+  interval left (an `Interval`: an evolution's pulse, the Ice Wizard hero's cube, the Furnace's
+  fire spirits), its longest timed effect's time and share left (`WithDuration`: a king tower
+  waking up, a hero ability's run, the bar timers heroes show), a quest bar's fill and stage
+  (`TimerQuest`, the Mini P.E.K.K.A hero's), 1 while it waits to switch on (`WaitToActivate`: a
+  king asleep), and for a champion or hero its ability's cooldown share and charges (the
+  player's ability components). Then the card-specific state the game keeps in its own kinds of
+  action, still read by kind rather than by card: the soonest cooldown and its share left (the
+  Hunter evo's net, the Rune Giant's buff, the Dagger Duchess's next dagger), charges left of the
+  most (the Duchess's daggers, the Musketeer evo's ammo), one-time uses made of all (the Goblin
+  Drill evo's resurfacings) and a build-up bar (the Royal Chef's cooking). Last, the game's
+  named per-unit variables (the battle program's `V` line, keyed by the name's Java hash with the top bit cleared;
+  `UNIT_VARS` lists the ones that matter): a counter's share of its top (the Inferno Dragon
+  evo's lock-on count, the Princess evo's every-other shot, the Mega Knight evo's uppercut
+  turn, the Electro Giant evo's level drain, the Little Prince's attack count...), a variable
+  timer's time left, and how many yes/no ones are on (the Wizard hero flying...). Purely
+  visual variables are left out. Effects at an HP level (the Cannon Cart's, the Giant evo's)
+  need no input: they follow from HP, which `units` has. Repeats faster than 0.5 s (visual timers) and "timed effects" of a
+  minute or more (the game's "for good") are left out. Added at run3 ~13800 as its own layer that
+  starts at zero (`ADDED_LAYERS`), logged as `use_timers`. Run through the 20 archetypes, only
+  the king towers (asleep, then waking up) carry any of this: the rest is for champions,
+  evolutions, heroes and tower troops when their decks come in. The
+  ability button is the `ABILITY` action: the battle program sends the game's own ability command
+  (type 0xbd, the same one the client sends: no spot to aim, the game checks cooldown, charges
+  and elixir and lands the press about 1 s later, like a card), and the action is offered only
+  when the game's own check of the button passes (`R` line `ab_check` 0, with no press on its
+  way) and the ability's elixir is free (`EngineBattle.ability_units` / `use_ability`); with two
+  abilities (a player has two slots) it presses the first the game takes. The input
+  `ability_ready` says which unit's button is live. In this game version most champions' and
+  heroes' abilities have one charge per deploy (MaxCharges 1); a few have two, or a cooldown. The
+  20 training decks have no champion or hero, so the action is never offered there and nothing
+  changes for them; the bot presses an ability once an enemy is within 5 tiles of the unit.
 * **Play history** (`PlayHistory` in env.py, `PlayHist` in model.py): the last 32 plays of both
   sides, newest first, each with its card, whose it was, the tile it was played on (in the
   player's own view), how long ago (on a 5 s and a 60 s scale) and, for its own, whether it is

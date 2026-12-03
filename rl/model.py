@@ -9,6 +9,9 @@
        added to the trunk's output
   unit_fx / unit_bits (64 x the effects on each unit: buffs, shield, game tags, state) -> UnitFx,
        added to each unit's features before the units look at each other
+  unit_state (64 x each unit's timers: next repeat, timed effect, quest bar, waiting, ability,
+       card cooldowns / charges / uses / build-up, named variables)
+       -> UnitState, added the same way
   -> trunk -> value, and a factorised policy:
        type:  each wait / ability / save-up / play hand slot 0..3
        tile:  for each hand slot, a map over the 32x18 board (per-cell features from the first
@@ -33,7 +36,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as Fn
 
-from .env import (CELLS, FX_F, FX_RESERVED, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, N_STATES, N_TAG_BITS, OBS_KEYS,  # noqa: F401
+from .env import (CELLS, FX_F, FX_RESERVED, US_F, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, N_STATES, N_TAG_BITS, OBS_KEYS,  # noqa: F401
                   OPP_KINDS, PLAY_BASE, PLAY_F, SAVE_BASE, SAVES, UNIT_F, WAIT, W)
 
 N_OTHER = PLAY_BASE                       # the waits, the ability, the save-ups
@@ -44,7 +47,7 @@ KINDS = ("troop", "building", "spell")    # one tile picker each (by the card da
 # layers added to a trained network switched off (their output starts at zero, so it plays as
 # before): a network saved before one loads with this network's own starting one, and training
 # boosts its learning rate for a while (train_selfplay layer_boost). In the order they came
-ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist", "unit_fx")
+ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist", "unit_fx", "unit_state")
 POS_F = 8                                 # learned features per tile: where on the board it is
 
 
@@ -209,6 +212,25 @@ class UnitFx(nn.Module):
         return self.net(torch.cat([emb, fx.to(emb.dtype), tags, st], -1))
 
 
+class UnitState(nn.Module):
+    """Each unit's timers from the game's own actions (obs "unit_state", rl.env UNIT_STATE: its next
+    repeat, its timed effect, its quest bar, waiting to switch on, its ability's cooldown and
+    charges), added to the unit's features like UnitFx, with the unit's embedding (a repeat means
+    fire spirits on a Furnace, a pulse on an evolution). Small: these come from champions,
+    evolutions, heroes and tower troops, and a king waking up. The last layer starts at zero, so a
+    trained network loads it switched off and plays exactly as before (run3 stage 5)."""
+
+    def __init__(self, d: int = 64):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(16 + US_F, 32), nn.ReLU(), nn.Linear(32, d))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, emb: torch.Tensor, st: torch.Tensor) -> torch.Tensor:
+        """emb [B, N, 16], st [B, N, US_F] -> [B, N, d], added to the units' features."""
+        return self.net(torch.cat([emb, st.to(emb.dtype)], -1))
+
+
 class ClashNet(nn.Module):
     def __init__(self, n_unit_types: int, n_cards: int, width: int = 256):
         super().__init__()
@@ -258,7 +280,8 @@ class ClashNet(nn.Module):
         self.card_tile = nn.Embedding(n_cards + 1, CELLS)
         nn.init.zeros_(self.card_tile.weight)
         self.play_hist = PlayHist(width)        # (after card_tile)
-        self.unit_fx = UnitFx(64)               # (after play_hist: the newest addition last)
+        self.unit_fx = UnitFx(64)               # (after play_hist)
+        self.unit_state = UnitState(64)         # (after unit_fx: the newest addition last)
         # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
         self.register_buffer("card_kind", card_kinds(n_cards))
 
@@ -269,7 +292,8 @@ class ClashNet(nn.Module):
         from before the unit attention (UnitAttn) gets this network's own starting one, which
         changes nothing (its output starts at zero); the same for one from before the units on
         tiles (UnitTiles), for the per-card tile preferences (card_tile, zero), the cards' kinds
-        (card_kind), the play history (PlayHist) and the effects on units (UnitFx)."""
+        (card_kind), the play history (PlayHist), the effects on units (UnitFx) and the units' timers
+        (UnitState)."""
         sd = upgrade_state_dict(state_dict)
         self.added_layers = []                  # (the ADDED_LAYERS this load started switched off)
         for name in ADDED_LAYERS:
@@ -294,6 +318,9 @@ class ClashNet(nn.Module):
         fx = obs.get("unit_fx")                 # (an observation built without the effects: as if none)
         if fx is not None:
             u = u + self.unit_fx(emb, fx, obs["unit_bits"])
+        us = obs.get("unit_state")              # (an observation built without the timers: as if none)
+        if us is not None:
+            u = u + self.unit_state(emb, us)
         u = self.unit_attn(u, is_unit)
         present = is_unit.unsqueeze(-1).float()
         n = present.sum(1).clamp(min=1)

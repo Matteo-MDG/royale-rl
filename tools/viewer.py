@@ -280,6 +280,10 @@ class RunStats:
         self.lock = threading.Lock()
         self.offset = 0
         self.rows: list[dict] = []
+        # updates read so far (the page asks for those past the count it has) and this reading's
+        # token (a new server starts its count again: the page then takes the whole list)
+        self.count = 0
+        self.token = f"{time.time():.3f}"
         self.problems: list[dict] = []
         self.notes: list[dict] = []
         self.totals = {"updates": 0, "battles": 0, "decisions": 0, "seconds": 0.0, "refused": 0, "crashed": 0}
@@ -496,6 +500,7 @@ class RunStats:
                         self.events.append({"it": d["it"], "what": f"Entropy floor {was} → {v}"})
                 self._set[k] = v
             self.rows.append(d)
+            self.count += 1
             for k, v in d.items():
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
                     self.by_key.setdefault(k, collections.deque(maxlen=self.KEEP)).append(d)
@@ -525,7 +530,20 @@ class RunStats:
                 out.append("-")
         return ":".join(out)
 
-    def snapshot(self) -> dict:
+    # numbers the page reads from the newest update only (big per-pairing tables, ~16 KB each):
+    # left out of the older ones
+    _NEWEST_ONLY = ("pair_weights", "pair_marks")
+
+    def _rows_for(self, since, token) -> dict:
+        """The updates for the page: those after the first `since` it has when it has some of this
+        reading's (its token matches and they're still kept), else all kept ones."""
+        slim = lambda rs: [{k: v for k, v in r.items() if k not in self._NEWEST_ONLY} for r in rs[:-1]] + rs[-1:]  # noqa: E731
+        first = self.count - len(self.rows)            # (updates read before the kept ones)
+        if token == self.token and since is not None and first <= since <= self.count:
+            return {"rows": slim(self.rows[since - first:]), "append": True}
+        return {"rows": slim(self.rows)}
+
+    def snapshot(self, since=None, token=None) -> dict:
         with self.lock:
             self._read_log()
             exam = []
@@ -546,7 +564,8 @@ class RunStats:
             log = self.folder / "log.jsonl"
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
-            return {"run": self.folder.name, "rows": self.rows, "older": self._older(), "totals": self.totals, "exam": exam,
+            return {"run": self.folder.name, **self._rows_for(since, token), "seq": self.count, "token": self.token,
+                    "keep": self.KEEP, "older": self._older(), "totals": self.totals, "exam": exam,
                     "stage_starts": self.stage_starts, "events": self._events(), "deck_cards": decks_now()["cards"],
                     "deck_eras": [u for u, _, _ in decks_now()["changes"]],
                     # each learning rate's stretch and the average update size / clipped share it gave
@@ -650,11 +669,16 @@ def make_handler(rec: Recorder, a):
                 # the whole answer only when the run's logs have changed since the version the page
                 # has (?v=); otherwise just the exam's progress (the page asks every 5 s, training
                 # logs every ~20 s, and the whole answer is several MB)
+                # When it has changed, the page gets only the updates it hasn't got yet (?since= the
+                # count it has, ?run= this server's run token), not all KEEP of them again: the
+                # whole answer was ~40 MB by 2026-12-02 and reading it froze the battle for ~0.75 s
+                # every update
                 ver = stats.version() if stats else None
                 if stats and q.get("v") == ver:
                     body = json.dumps({"same": True, "exam_now": stats._exam_now(), "now": time.time()})
                 else:
-                    body = json.dumps((stats.snapshot() | {"version": ver}) if stats else {"run": None})
+                    since = int(q["since"]) if q.get("since", "").isdigit() else None
+                    body = json.dumps((stats.snapshot(since, q.get("run")) | {"version": ver}) if stats else {"run": None})
                 self._send(body.encode(), "application/json")
             elif u.path == "/index":
                 self._send(json.dumps(rec.index()).encode(), "application/json")

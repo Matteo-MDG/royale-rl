@@ -11,7 +11,7 @@ import random
 
 import numpy as np
 
-from .env import PLAY_BASE, TILE, WAIT, W, TwoPlayerEnv, play_action, tile_mask
+from .env import ABILITY, PLAY_BASE, TILE, WAIT, W, TwoPlayerEnv, play_action, tile_mask
 
 
 def _action(slot: int, col: int, row: int) -> int:
@@ -58,8 +58,11 @@ class HeuristicAgent(_Bot):
     """Simple rules a beginner would follow:
       * defend: when enemies cross onto my half, drop a card next to the closest one
                 (a spell on clumps of 3+);
-      * attack: at high elixir, play a troop at a bridge, tanks first.
+      * attack: at high elixir, play a troop at a bridge, tanks first;
+      * a champion's or hero's ability: pressed once an enemy troop or building is within
+        ABILITY_NEAR of the unit (when the game would take the press).
     """
+    ABILITY_NEAR = 5000
 
     def __init__(self, attack_at: float = 8.5, think_ms: int = 500, seed: int | None = None):
         super().__init__(seed)
@@ -74,6 +77,11 @@ class HeuristicAgent(_Bot):
         if info["t_ms"] == 0:
             self._next_ms = self.think_ms
         pl = b.players[team]
+        if mask[ABILITY]:
+            for u in b.ability_units(team):
+                if any(math.hypot(v.x - u.x, v.y - u.y) < self.ABILITY_NEAR
+                       for v in b.units if v.team != team and not v.tower):
+                    return ABILITY
         slots = [s for s in range(4) if tile_mask(mask, s).any()]
         if not slots:
             return WAIT

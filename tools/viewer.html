@@ -418,9 +418,16 @@ function alongPath(pts, k) {
   }
   return pts[pts.length - 1];
 }
+// the share of the thing being drawn that shows: a unit or shot that is gone by the next recorded
+// frame (died, hit) fades out over the gap instead of standing still until it (frames come at
+// decisions, up to ~0.5 s apart). setA sets an opacity with that applied
+let fade = 1;
+const setA = a => { ctx.globalAlpha = a * fade; };
 function draw(F, N, frac, Pv, fi = 0) {
   board();
   if (!F) return;
+  fade = 1;
+  const goneBy = N && N.tick > F.tick ? new Set(N.units.map(u => u[0])) : null;   // (ids still there next)
   // positions eased between this frame and the next. Frames are recorded at decisions, so they
   // can be many ticks apart: `now` is the game time (ticks, fractional) the picture shows
   const nextPos = new Map();
@@ -481,8 +488,12 @@ function draw(F, N, frac, Pv, fi = 0) {
   const showNames = $("names").checked;
   const order = [...F.units].sort((a, b) => (a[7] - b[7]) || (b[4] - a[4]));     // ground first, then air
   for (const u of order) {
-    const [id, team, name, , , hp, mhp, air, bld, tower, state] = u;
+    const [id, team, name, , , hp0, mhp, air, bld, tower, state] = u;
     let [x, y] = pos(u);
+    // gone by the next frame: fading out, its health running down to nothing; else its health eased
+    const gone = !!goneBy && !goneBy.has(id), nu = nextPos.get(id);
+    fade = gone ? 1 - frac : 1;
+    const hp = gone ? hp0 * (1 - frac) : nu ? hp0 + (nu[5] - hp0) * frac : hp0;
     const col = team ? red : blue;
     // a digger moves along its route to its next recorded position, not straight there
     const nx = state === UNDERGROUND && nextPos.get(id);
@@ -528,7 +539,7 @@ function draw(F, N, frac, Pv, fi = 0) {
     // invisible (Royal Ghost's cloak, an ability's or a mystery buff's: a buff named Invisibility...): see-through
     const invisible = !!(u[12] && u[12][3].some(b => /Invisib/i.test(b[0])));
     // (state 11: one of a group still waiting to come out, Spear Goblins, Bats...: faded like deploying)
-    ctx.globalAlpha = state === 4 || state === 11 ? 0.45 : invisible ? 0.3 : 1;
+    setA(state === 4 || state === 11 ? 0.45 : invisible ? 0.3 : 1);
     let half;
     if (tower) {
       half = (Math.abs(x - 9000) < 600 ? 2 : 1.5) * S;
@@ -548,7 +559,7 @@ function draw(F, N, frac, Pv, fi = 0) {
     }
     const st = u[12] || null;                                  // [tags, shield, shield max, [[buff, ms left]...]]
     const tags = st ? st[0] : "";
-    ctx.globalAlpha = 1;
+    setA(1);
     // invisible: a shimmering dashed outline over the see-through body (the dashes turn as the battle plays)
     if (invisible) {
       ctx.strokeStyle = "rgba(225,240,255,.95)"; ctx.lineWidth = 2; ctx.setLineDash([3, 4]);
@@ -620,14 +631,15 @@ function draw(F, N, frac, Pv, fi = 0) {
     }
     if (tower) {
       ctx.fillStyle = "#fff"; ctx.font = `600 ${Math.max(9, S * 0.5)}px system-ui`; ctx.textAlign = "center";
-      ctx.fillText(hp, X, Y + 4);
+      ctx.fillText(Math.round(hp), X, Y + 4);
       if (showNames) drawLabel(labelOf(name), X, Y + half + 11, 0.4);
     } else if (showNames) {
       drawLabel(labelOf(name), X, Y + half + 11, 0.45);     // official name, else the engine's
     }
-    ctx.globalAlpha = 1;
+    fade = 1; ctx.globalAlpha = 1;
   }
   if ($("fx").checked && F.fx) drawFx(F, N, frac, Pv, fi);
+  fade = 1; ctx.globalAlpha = 1;
 }
 
 // projectiles: a bright dot with a short trail along its path; spell areas: a soft ring
@@ -635,24 +647,30 @@ function drawFx(F, N, frac, Pv, fi = 0) {
   const nxt = new Map((N && N.fx || []).map(e => [e[0], e]));
   const prv = new Map((Pv && Pv.fx || []).map(e => [e[0], e]));
   const {blue, red} = colors;
+  // (gone by the next frame - a shot that hit, an area that ended: fading out over the gap)
+  const fxGone = !!N && N.tick > F.tick;
   for (const e of F.fx) {
     const [id, kind, team, name] = e;
     const n = nxt.get(id);
+    fade = fxGone && !n ? 1 - frac : 1;
+    setA(1);
     const x = n ? e[4] + (n[4] - e[4]) * frac : e[4], y = n ? e[5] + (n[5] - e[5]) * frac : e[5];
     const X = px(x), Y = py(y), col = team ? red : blue;
+    // (the tick the picture shows: F's plus the eased share of the gap to N)
+    const tNow = F.tick + (N ? frac * (N.tick - F.tick) : 0);
     if (kind === 3) {                                        // an area: explosion, freeze, poison...
-      ctx.globalAlpha = 0.22; ctx.fillStyle = col;
+      setA(0.22); ctx.fillStyle = col;
       const ar = (RADIUS[name] || 1.3) * S;                   // the area's real radius when known
       ctx.beginPath(); ctx.arc(X, Y, ar, 0, 7); ctx.fill();
-      ctx.globalAlpha = 0.8; ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]);
-      ctx.globalAlpha = 1;
+      setA(0.8); ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]);
+      setA(1);
       if ((LIFE[name] || 0) >= 1000) {
         // a lasting spell (Poison, Freeze, Rage...): the part of its time left, as an arc on its edge
         const f0 = firstFrame("f" + id, fi, f => (f.fx || []).some(v => v[0] === id));
-        const left = Math.max(0, 1 - (F.tick + frac - P.frames[f0].tick) * 50 / LIFE[name]);
-        ctx.strokeStyle = "#fff"; ctx.lineWidth = 3; ctx.globalAlpha = 0.9;
+        const left = Math.max(0, 1 - (tNow - P.frames[f0].tick) * 50 / LIFE[name]);
+        ctx.strokeStyle = "#fff"; ctx.lineWidth = 3; setA(0.9);
         ctx.beginPath(); ctx.arc(X, Y, ar, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * left); ctx.stroke();
-        ctx.globalAlpha = 1;
+        setA(1);
       }
       // a card's spell area by its name, else the engine's name
       if ($("names").checked) drawLabel(spellName(name) || labelOf(name), X, Y - ar - 3, 0.42, true);
@@ -664,8 +682,8 @@ function drawFx(F, N, frac, Pv, fi = 0) {
       const ang = (dx || dy) ? Math.atan2(-dy, dx) - Math.PI / 2 : 0;   // canvas y runs down
       ctx.save(); ctx.translate(X, Y); ctx.rotate(ang);
       const hw = box[0] * S, hd = box[1] * S;
-      ctx.globalAlpha = 0.5; ctx.fillStyle = "#a0662b"; ctx.fillRect(-hw, -hd, 2 * hw, 2 * hd);
-      ctx.globalAlpha = 1; ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.strokeRect(-hw, -hd, 2 * hw, 2 * hd);
+      setA(0.5); ctx.fillStyle = "#a0662b"; ctx.fillRect(-hw, -hd, 2 * hw, 2 * hd);
+      setA(1); ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.strokeRect(-hw, -hd, 2 * hw, 2 * hd);
       ctx.restore();
       if ($("names").checked) drawLabel(labelOf(name), X, Y - Math.max(hw, hd) * 0.6 - 4, 0.42, true);
       continue;
@@ -673,10 +691,10 @@ function drawFx(F, N, frac, Pv, fi = 0) {
     const big = /Fireball|Rocket|Log|Barrel|Snowball|Poison|Arrows|Spell/.test(name);
     if (e[8]) {                                              // where a spell from the king tower lands
       const LX = px(e[8][0]), LY = py(e[8][1]);
-      ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([3, 3]); ctx.globalAlpha = 0.85;
+      ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([3, 3]); setA(0.85);
       ctx.beginPath(); ctx.arc(LX, LY, (RADIUS[name] || 1.1) * S, 0, 7); ctx.stroke();   // its real impact radius
       ctx.beginPath(); ctx.moveTo(X, Y); ctx.lineTo(LX, LY); ctx.stroke();
-      ctx.setLineDash([]); ctx.globalAlpha = 1;
+      ctx.setLineDash([]); setA(1);
     }
     const p = prv.get(id);
     if (p) {                                                 // trail from where it was 3 ticks ago
@@ -709,11 +727,13 @@ function battleLabel(info, id) {
 
 // clock, crowns and status: every animation frame (only touching the page when the text changes)
 const setText = (id, s) => { const el = $(id); if (el.textContent !== s) el.textContent = s; };
-function hud(F) {
+function hud(F, tk = F.tick) {
+  // the clock runs on the time the picture shows (tk: eased between recorded frames, which can be
+  // up to ~0.5 s apart, so its seconds don't come unevenly)
   // past 3:00 with a crown lead there is no overtime: the clock stays at 0:00 while it winds down
   const level = !F.crowns || F.crowns[0] === F.crowns[1];
-  setText("clock", F.tick <= REG_END ? mmss(REG_END - F.tick)
-                   : level ? "OT " + mmss(Math.max(0, OT_END - F.tick)) : "0:00");
+  setText("clock", tk <= REG_END ? mmss(REG_END - tk)
+                   : level ? "OT " + mmss(Math.max(0, OT_END - tk)) : "0:00");
   // the elixir rate (the game's timeline: 2x from 2:00 in, 3x from 4:00 in)
   const rate = F.rate || (F.tick < 2400 ? 1 : F.tick < 4800 ? 2 : 3);
   setText("rate", rate > 1 ? `${rate}× elixir` : "");
@@ -734,15 +754,14 @@ function hud(F) {
 function panels(F) {
   for (const t of [0, 1]) {
     const p = F.players[t], info = P.info || {names: ["?", "?"], decks: ["", ""]};
-    // the bar: the battle's own elixir (a card takes its elixir when it lands, ~1 s after it is
-    // placed); the part already set aside for cards on their way ("bar" = what is free) is lighter
+    // the bar: the battle's own elixir, as the game shows it - a card takes its elixir when it
+    // lands, ~1 s after it is placed, so it stays full until then (user 2026-12-02)
     const e = Math.max(0, Math.min(10, p.elixir));
-    const free = Math.max(0, Math.min(e, p.bar !== undefined ? p.bar : p.elixir));
     const cards = p.hand.map((c, i) => `<span class="card ${p.ready[i] ? "ready" : ""}" data-tip="${esc(nameOf(c))}"><span class="c">${p.cost[i] ?? ""}</span>${esc(nameOf(c))}</span>`).join("");
     const next = p.next ? `<span class="card next muted" data-tip="next: ${esc(nameOf(p.next))}">${esc(nameOf(p.next))}</span>` : "";
     $("p" + t).innerHTML = `<div class="row"><span class="who t${t}">${t ? "Top" : "Bottom"}: ${esc(info.names[t])}</span>
       <span class="muted">${esc(info.decks[t])} · towers ${(p.towers * 100).toFixed(0)}%</span></div>
-      <div class="row" style="margin-top:6px"><div class="bar" data-tip="Its elixir. A card takes its elixir when it lands, about 1 s after it is placed: until then the lighter part is the elixir set aside for it."><i id="eb${t}" style="width:${free * 10}%"></i><u id="ep${t}" style="left:${free * 10}%;width:${(e - free) * 10}%"></u><b id="et${t}">${(Math.floor(e * 100) / 100).toFixed(2)}</b></div></div>
+      <div class="row" style="margin-top:6px"><div class="bar" data-tip="Its elixir. A card takes its elixir when it lands, about 1 s after it is placed, as in the game."><i id="eb${t}" style="width:${e * 10}%"></i><b id="et${t}">${(Math.floor(e * 100) / 100).toFixed(2)}</b></div></div>
       <div class="hand">${cards}${next}</div>`;
   }
   // the most recent plays, as many as the list's height holds (it runs down to the battle column's
@@ -814,18 +833,15 @@ function elixirBars(F, N, frac) {
   for (const t of [0, 1]) {
     const bar = $("eb" + t), txt = $("et" + t);
     if (!bar) continue;
-    // the number and the whole bar: the battle's own elixir, which drops when a card lands (~1 s
-    // after it is placed). "bar": that less the cards on their way - the solid part; the rest,
-    // set aside for them, is lighter (older recordings have no "bar": all solid)
+    // the number and the bar: the battle's own elixir, which drops when a card lands (~1 s after
+    // it is placed)
     const eased = val => {
       let e = val(F.players[t]);
       if (N) { const n = val(N.players[t]); if (n >= e) e += (n - e) * frac; }
       return Math.max(0, Math.min(10, e));
     };
-    const e = eased(p => p.elixir), free = Math.min(e, eased(p => p.bar !== undefined ? p.bar : p.elixir));
-    bar.style.width = free * 10 + "%";
-    const way = $("ep" + t);
-    if (way) { way.style.left = free * 10 + "%"; way.style.width = (e - free) * 10 + "%"; }
+    const e = eased(p => p.elixir);
+    bar.style.width = e * 10 + "%";
     txt.textContent = e >= 10 ? "10.00" : (Math.floor(e * 100) / 100).toFixed(2);
   }
 }
@@ -887,7 +903,8 @@ function frame(now) {
     if (key !== drawKey) { draw(F, P.frames[i + 1], P.head - i, P.frames[Math.max(0, i - 3)], i); drawKey = key; }
     if (i !== lastShown && now - lastPanel > 100) { panels(F); lastPanel = now; lastShown = i; }
     elixirBars(F, P.frames[i + 1], P.head - i);
-    hud(F);
+    const N = P.frames[i + 1];
+    hud(F, N ? F.tick + (P.head - i) * (N.tick - F.tick) : F.tick);
     // the timeline spans the whole battle as recorded so far (not just what this page has loaded)
     const tl = $("timeline"), len = Math.max(n, P.total || 0) - 1;
     if (+tl.max !== len) tl.max = len;
@@ -1075,6 +1092,15 @@ const METRICS = [
       "its boosted third attack, and the time to a spawner's next spawn (Tombstone, Witch) or an Elixir " +
       "Collector's next elixir. Added as no change (0%): it rises as training finds a use for it. Part of " +
       "the unit list."},
+    {key: "use_timers", optional: true, label: "— unit timers", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without the units' timers, read from the game's own actions: the time to a unit's " +
+      "next repeat (an evolution's pulse, the Ice Wizard hero's cube), its timed effect (a king tower waking up), its " +
+      "quest bar (the Mini P.E.K.K.A hero's), whether it is still waiting to switch on (a king asleep), a champion's " +
+      "or hero's ability cooldown, charges and whether its button is live, card cooldowns (the Hunter evo's net, the Rune Giant's buff), charges " +
+      "(the Dagger Duchess's daggers, the Musketeer evo's ammo), uses made (the Goblin Drill evo's resurfacings), the " +
+      "Royal Chef's cooking bar, and the game's named counters (an evolution's attack count, the Little Prince's...). " +
+      "Most of these come from champions, evolutions, heroes and tower troops, which the decks in training don't have " +
+      "yet, so it stays near 0% until they do. Added as no change. Part of the unit list."},
     {key: "use_opp_cards", optional: true, label: "Opponent's cards seen", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the cards the opponent has played: their last four plays (the next one back in their " +
       "hand) and the others seen, so which are in their hand now."},
@@ -1889,7 +1915,11 @@ const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600
 // statsVer: the version of the run's logs that answer was (the server sends the whole thing, ~6 MB,
 // only when the logs have grown since: training updates every ~20 s, this asks every 5 s); with
 // nothing new only the exam's progress comes, and the page is redrawn with it at most every 30 s
-let lastStats = null, fetching = false, statsVer = null, lastRender = 0;
+// With the logs grown, only the updates it doesn't have come (since: how many it has read; run:
+// the server's token), added to the ones it has; the per-pairing tables only the newest update is
+// read for are dropped from the one before. (The whole ~40 MB answer every update froze the battle
+// for ~0.75 s.) renderGen: a redraw started later stops an earlier one still drawing in slices
+let lastStats = null, fetching = false, statsVer = null, lastRender = 0, renderGen = 0;
 async function pollStats(cached) {
   try {
     let d = cached;
@@ -1897,17 +1927,32 @@ async function pollStats(cached) {
       if (fetching) return;
       fetching = true;
       try {
-        const r = await fetch("/stats" + (statsVer && lastStats ? "?v=" + encodeURIComponent(statsVer) : "")).then(r => r.json());
+        const q = statsVer && lastStats ? `?v=${encodeURIComponent(statsVer)}&since=${lastStats.seq ?? ""}&run=${encodeURIComponent(lastStats.token || "")}` : "";
+        const r = await fetch("/stats" + q).then(r => r.json());
         if (r.same) {
           Object.assign(lastStats, {exam_now: r.exam_now, now: r.now});
           if (performance.now() - lastRender < 30000) return;
           d = lastStats;
         } else {
+          if (r.append && lastStats && lastStats.rows) {
+            const had = lastStats.rows, prev = had[had.length - 1];
+            if (prev && r.rows.length) { delete prev.pair_weights; delete prev.pair_marks; }
+            r.rows = had.concat(r.rows).slice(-(r.keep || 600));
+          }
           d = lastStats = r; statsVer = r.version || null;
         }
       } finally { fetching = false; }
     }
     lastRender = performance.now();
+    // drawn in slices of ~10 ms with breaks between (the battle keeps moving while the graphs redraw)
+    const gen = ++renderGen;
+    let sliceAt = performance.now();
+    const breather = async () => {
+      if (performance.now() - sliceAt < 10) return true;
+      await new Promise(res => setTimeout(res, 0));
+      sliceAt = performance.now();
+      return gen === renderGen;
+    };
     if (!d.run) return;                                   // the viewer's own battles: no run to show
     $("trainCol").hidden = false;
     if (!trainBuilt) buildTrain();
@@ -1964,6 +2009,7 @@ async function pollStats(cached) {
     for (const [, ms] of METRICS) for (const m of ms)
       if (m.card) m.cardDecks = Object.keys(d.deck_cards || {}).filter(k => d.deck_cards[k].includes(m.card));
     for (const [group, ms] of METRICS) for (const m of ms) {
+      if (!await breather()) return;
       let v, ser, goal = m.line, note = "", what = "", wait, lineName = m.line !== undefined ? "Needs" : undefined, tagText = "";
       const deck = pick;
       let split = false;                   // (a deck is picked and this graph shows it alone)
@@ -2197,7 +2243,7 @@ async function pollStats(cached) {
       // an added layer's own learning rate (training logs it: layer_lr_x and its schedule; before
       // ~11720 only the units on tiles', as tiles_lr_x)
       const layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile", use_history: "play_hist",
-                       use_effects: "unit_fx"}[m.key];
+                       use_effects: "unit_fx", use_timers: "unit_state"}[m.key];
       const lx = layerOf && last && (last.layer_lr_x ? last.layer_lr_x[layerOf]
                                      : layerOf === "unit_tiles" ? last.tiles_lr_x : undefined);
       if (lx !== undefined) {
@@ -2253,9 +2299,13 @@ async function pollStats(cached) {
         : pick && ms.some(m => m._allOnly) ? "One number for all decks together: pick All decks above to see these."
         : pick ? `Nothing measured for ${pick} here yet.` : "Nothing measured yet.";
     });
+    if (!await breather()) return;
     renderCards(rows, pick, d.stage_starts, d.events, d.deck_cards);
+    if (!await breather()) return;
     renderSpells(rows, pick, d.stage_starts, d.events, d.deck_cards);
+    if (!await breather()) return;
     renderEnds(rows, pick, d.stage_starts, d.events);
+    if (!await breather()) return;
     renderMatchups(d, rows, pick, d.stage_starts, d.events);
     // the stage it is in, and the last stage change
     $("trainStage").hidden = !stage;

@@ -79,6 +79,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "unit-timers": "The AI sees each unit's timers from the game's own actions: the time to its next repeat (an evolution's pulse, a hero's cube), its timed effect (a king waking up), its quest bar (the Mini P.E.K.K.A hero's), whether it is waiting to switch on (a king asleep), a champion's or hero's ability cooldown and charges, card cooldowns, charges and one-time uses (Hunter evo net, Rune Giant, Dagger Duchess daggers, Musketeer evo ammo, Goblin Drill evo), the Royal Chef's cooking bar, and the game's named per-unit counters (evolution attack counts, the Little Prince's...), and whether its ability button is live; the ability button itself (ABILITY) is now offered when the game would take the press - never in decks without a champion or hero; a new layer that starts as no change",
     "third-hit-shots": "The AI also sees the damage already flying at each unit (arrows, bolts and other homing shots: how much of its HP, and when it lands) and, for a troop enchanted by a Rune Giant, how close it is to its boosted third attack; starts as no change",
     "ramp-deploy": "The AI also sees how far an Inferno Tower or Inferno Dragon has ramped up on its target, how much of its deploy time a unit still has to wait, and the time to a spawner's next spawn (Tombstone, Witch, Goblin Hut, Furnace) or an Elixir Collector's next elixir; starts as no change",
     "unit-effects": "The AI sees the effects on every unit: frozen, stunned, slowed, raged, poisoned, healing, invisible, cursed, pulled by a Tornado, shields and their HP, every game tag (charging, dashing, a king asleep, untargetable...), every unit state, and how long each spell area has left; starts as no change",
@@ -853,7 +854,8 @@ def input_use(net, obs, mask, n: int = 512) -> dict:
     share of the move odds that moves (half the summed difference), as unit_attn_effect does for
     the attention. {use_board: the grid, use_units: the unit list, use_cards: the opponent's cards
     seen and its own cycle (and each alone: use_opp_cards, use_cycle), use_history: the play
-    history, use_effects: the effects on units (rl.model.UnitFx), use_numbers: the scalars (and
+    history, use_effects: the effects on units (rl.model.UnitFx), use_timers: the units' timers
+    (rl.model.UnitState), use_numbers: the scalars (and
     their groups: INPUT_NUMBERS), use_tilepos: the tiles' own features}. The
     parts overlap (the board and the unit list show some of the same things), so they don't add
     up to 100%. Measured only (2026-12-01, a 3,587-decision test: board 69%, cards seen 29%, own
@@ -890,6 +892,8 @@ def _input_use(net, obs, mask, n: int) -> dict:
             out["use_history"] = moved(run({**ob, "plays": zero("plays"), "play_ids": zero("play_ids")}))
         if "unit_fx" in ob:                                  # the effects on units (rl.model.UnitFx)
             out["use_effects"] = moved(run({**ob, "unit_fx": zero("unit_fx"), "unit_bits": zero("unit_bits")}))
+        if "unit_state" in ob:                               # the units' timers (rl.model.UnitState)
+            out["use_timers"] = moved(run({**ob, "unit_state": zero("unit_state")}))
         out["use_numbers"] = moved(run({**ob, "scalars": zero("scalars")}))
         for name, idx in INPUT_NUMBERS.items():
             sc = ob["scalars"].clone()
