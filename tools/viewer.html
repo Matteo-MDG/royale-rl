@@ -1095,8 +1095,8 @@ const METRICS = [
     {key: "barrel_tower", optional: true, card: "GoblinBarrel", label: "Goblin Barrels on or by a tower", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Goblin Barrel, how often it went onto an enemy tower or within 2 tiles of it. About 24% at random."},
     {key: "lava_corner", optional: true, card: "LavaHound", label: "Lava Hounds placed in a back corner", avg: 20, fmt: v => pct(v), desc:
-      "When it could play a Lava Hound in a back corner, how often it did: the 5 back rows on the outer side of a Princess Tower " +
-      "(columns 0-4 or 13-17), the usual spot, where it starts a slow push. About 21% at random."},
+      "When it could play a Lava Hound in a back corner, how often it did: the 3x3 tiles in either back corner, the usual spot, " +
+      "where it starts a slow push. About 8% at random."},
     {key: "lava_back", optional: true, card: "LavaHound", label: "Lava Hounds placed at the back", avg: 20, fmt: v => pct(v), desc:
       "The same for the back as the Golem's: the 6 tiles behind the King Tower and the 2 rows right beside it. Only measured: about 4% at random."},
     {key: "lava_bridge", optional: true, card: "LavaHound", label: "Lava Hounds placed at the bridge", avg: 20, fmt: v => pct(v), desc:
@@ -1960,6 +1960,15 @@ async function pollStats(cached) {
         if (over && ex.length) {
           const lastN = ser.ys.slice(-over);
           tagText = `last ${over} averaged: ${pct(lastN.reduce((s, y) => s + y, 0) / lastN.length)}`;
+          // how many decks are at their own mark: in the newest exam, and in one of the last few (what
+          // the stage needs; user 2026-12-03). Only here, on All decks: not on the per-deck graphs
+          const each = last && last.pass_each;
+          if (!deck && each && typeof each === "object") {
+            const names = Object.keys(each), at = (x, k) => (deckScore(x, k) ?? -1) >= each[k] - 1e-9;
+            const now = names.filter(k => at(e, k)).length;
+            const any = names.filter(k => ex.slice(-over).some(x => at(x, k))).length;
+            tagText += ` · decks at their mark: ${now}/${names.length} (${any}/${names.length} in the last ${over})`;
+          }
           lineName = `Pass mark, for the last ${over} averaged`;
         }
         if (e) {

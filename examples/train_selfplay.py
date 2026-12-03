@@ -80,6 +80,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "lava-corner-3x3": "Lava Hound back corner: the 3x3 tiles in each back corner (was 5 rows x 5 columns)",
     "bridge-jumpers": "Bridge graphs: river jumpers and fliers count the whole width; new Lava Hound back graph",
     "xbow-reach": "Placement graphs redrawn: X-Bow reach, 3-column bridges, back by the king, 2 tiles round towers",
     "unit-timers": "New layer: units' timers, cooldowns, charges and counters; ability button added",
@@ -1370,8 +1371,7 @@ PLACES = {
     "barrel_tower": ("GoblinBarrel", "tower"),    # on an enemy tower or within 2 tiles of it (as "near")
     "xbow_in_range": ("Xbow", "xbow"),        # within its reach (XBOW_RANGE) plus the tower's radius
     # stage 4's new decks (2026-11-30)
-    "lava_corner": ("LavaHound", "corner"),   # a back corner: the 5 back rows on the outer side of a
-                                              # Princess Tower (columns 0-4 / 13-17)
+    "lava_corner": ("LavaHound", "corner"),   # a back corner: the 3x3 tiles in each (place_tiles)
     "lava_back": ("LavaHound", "back"),       # the back as the Golem's: behind and right beside the King Tower
     "lava_bridge": ("LavaHound", "bridge_any"),   # (flies: the whole width)
     "loon_bridge": ("Balloon", "bridge_any"),
@@ -1474,8 +1474,11 @@ def place_tiles(kind: str, device):
     if kind == "back":
         return torch.tensor([(r == 0 and 6 <= c <= 11) or (1 <= r <= 2 and c in (6, 11)) for r, c in rows_cols],
                             device=device)
-    if kind == "corner":                        # the back rows on the outer side of each Princess Tower
-        return torch.tensor([r < 5 and (c <= 4 or c >= 13) for r, c in rows_cols], device=device)
+    # a back corner (user 2026-12-03): the 3x3 tiles in each back corner, rows 1-3 (row 0 is played
+    # only behind the King Tower), columns 0-2 / 15-17. (Until run3 ~14200 the 5 back rows, columns
+    # 0-4 / 13-17.)
+    if kind == "corner":
+        return torch.tensor([1 <= r <= 3 and (c <= 2 or c >= 15) for r, c in rows_cols], device=device)
     # the bridge (user 2026-12-03): each bridge's 3 tiles across (columns 2-4 and 13-15: Knights
     # walking over on the real engine cross at x 2.3-4.8 and 13.2-15.7) in the 3 rows before the
     # river. (Until run3 ~14130 those 3 rows across the whole width, the middle included.)
