@@ -79,6 +79,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "third-hit-shots": "The AI also sees the damage already flying at each unit (arrows, bolts and other homing shots: how much of its HP, and when it lands) and, for a troop enchanted by a Rune Giant, how close it is to its boosted third attack; starts as no change",
     "ramp-deploy": "The AI also sees how far an Inferno Tower or Inferno Dragon has ramped up on its target, how much of its deploy time a unit still has to wait, and the time to a spawner's next spawn (Tombstone, Witch, Goblin Hut, Furnace) or an Elixir Collector's next elixir; starts as no change",
     "unit-effects": "The AI sees the effects on every unit: frozen, stunned, slowed, raged, poisoned, healing, invisible, cursed, pulled by a Tornado, shields and their HP, every game tag (charging, dashing, a king asleep, untargetable...), every unit state, and how long each spell area has left; starts as no change",
     "bot-mirror-20": "The pass marks allow for how well the bot plays each deck again: that needed 30 mirror battles per deck in the last 250 updates, which with 20 decks never happened, so every mark assumed the AI wins any mirror 85%. Now every deck counts, its results starting from that 85% worth 10 battles",

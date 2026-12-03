@@ -18,9 +18,14 @@ Protocol (stdin, one command per line; stdout answers):
 State lines printed after each run:
   T tick ...
   P team mana M hand c0 c1 c2 c3 idx i0..i3 q q0.. cost k0..k3
-  F id air building clock load spawn     spawn: ms until a spawner's next spawn (Tombstone, Witch,
-                                         Goblin Hut...) or an Elixir Collector's next elixir,
-                                         -1 for every other unit
+  F id air building clock load spawn enchant enchant_n incoming incoming_ms
+                                         spawn: ms until a spawner's next spawn (Tombstone, Witch,
+                                         Barbarian Hut...) or an Elixir Collector's next elixir,
+                                         -1 for every other unit; enchant / enchant_n: a Rune
+                                         Giant's enchantment on the unit - attacks counted so far
+                                         and the count at which one gets the extra damage (-1 -1
+                                         without one); incoming / incoming_ms: damage already on
+                                         its way to the unit from homing shots, and when it lands
   O id team name x y hp max_hp state _ tags _ target   tags: the unit's game tags as one hex
                                          word, bit i = row i of the game's tag table
                                          (rl/effects.json "tags")
@@ -75,6 +80,11 @@ def backend_cmd() -> list[str]:
     raise RuntimeError("no battle backend configured: set ROYALE_BATTLE_CMD or write rl/backend_local.json")
 
 
+# an F line's fields when the backend doesn't print them: id air building clock load spawn enchant
+# enchant_n incoming incoming_ms
+F_REST = [0, 0, 0, -1, -1, -1, -1, -1, 0, 0]
+
+
 @dataclass
 class Unit:
     id: int
@@ -92,6 +102,10 @@ class Unit:
     clock: int = -1           # attack clock (ms into the current swing), -1 without an attack
     load: int = -1            # attack load (ms), -1 without an attack
     spawn: int = -1           # ms until its next spawn / elixir, -1 when it makes neither
+    enchant: int = -1         # a Rune Giant's enchantment: attacks counted so far (-1: not enchanted);
+    enchant_n: int = -1       # the attack made with the count at enchant_n - 1 gets the extra damage
+    incoming: int = 0         # damage already on its way to it from homing shots (the game's own
+    incoming_ms: int = 0      # count, by which shooters skip a target about to die), and ms until it lands
     dx: float = 0.0           # movement per tick since the previous state
     dy: float = 0.0
     # (with zones on) the game's tags: c charging, i inactive (a king asleep), a activating,
@@ -275,8 +289,9 @@ class EngineBattle:
                     t, s = int(p[1]), int(p[2])
                     self.zones[t][s] = None if p[3] == "-" else _zone_grid(p[3])
             elif p[0] == "F":
-                f = [int(v) for v in p[1:]] + [-1, -1, -1]
-                flags[f[0]] = (f[1] != 0, f[2] != 0, f[3], f[4], f[5])
+                f = [int(v) for v in p[1:]]
+                f += F_REST[len(f):]                 # (an older backend prints fewer fields)
+                flags[f[0]] = (f[1] != 0, f[2] != 0, *f[3:10])
             elif p[0] == "O":
                 oid = int(p[1])
                 kind = oid // 1000000
@@ -288,14 +303,15 @@ class EngineBattle:
                 # (name may contain spaces: id team name... x y hp max_hp and 6 more fields)
                 name = " ".join(p[3:len(p) - 9])
                 x, y, hp, mhp = (int(v) for v in p[len(p) - 9:len(p) - 5])
-                air, bld, clk, ld, spn = flags.get(oid, (False, False, -1, -1, -1))
+                air, bld, clk, ld, spn, ench, ench_n, inc, inc_ms = flags.get(oid, (False, False, *F_REST[3:]))
                 st = status.get(oid, ("", 0, 0, ()))
                 try:                    # (the tag word, hex; 63 bits kept)
                     tags = int(p[len(p) - 3], 16) & 0x7fffffffffffffff
                 except ValueError:
                     tags = 0
                 units.append(Unit(oid, int(p[2]), name, x, y, hp, mhp, air, bld, state=int(p[len(p) - 5]),
-                                  target=int(p[-1]), clock=clk, load=ld, spawn=spn, flags=st[0], shield=st[1],
+                                  target=int(p[-1]), clock=clk, load=ld, spawn=spn, enchant=ench,
+                                  enchant_n=ench_n, incoming=inc, incoming_ms=inc_ms, flags=st[0], shield=st[1],
                                   shield_max=st[2], buffs=st[3], tags=tags))
         else:
             # the output ended without "# ready" / "# over": the backend process died. The battle

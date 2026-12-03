@@ -131,9 +131,12 @@ FX = ("buffs",                                  # how many buffs it carries (/4)
       # 0.5 = its second stage, 1 = full), "deploy_left": the share of its deploy time a unit still
       # has to wait, "spawner": 1 for a unit that keeps making troops or elixir (Tombstone, Witch,
       # Goblin Hut, Furnace, Elixir Collector...) and "spawn_clock": the time to its next one, in
-      # 10 s (all four filled in from run3 ~13250). Still 0: "life_left" (a building's life runs
-      # down as HP, which `units` has) and three free ones
-      "ramp", "spawn_clock", "deploy_left", "life_left", "spawner", "free2", "free3", "free4")
+      # 10 s (all four filled in from run3 13295). "third_hit": a unit enchanted by a Rune Giant -
+      # how close its next attack is to the one that gets the extra damage (1/3, 2/3, 1 = the next
+      # one), "shot_dmg" / "shot_time": the damage already on its way to the unit from homing shots,
+      # as a share of its HP (1 = it is about to die), and the time until it lands, in s. Still 0:
+      # "life_left" (a building's life runs down as HP, which `units` has)
+      "ramp", "spawn_clock", "deploy_left", "life_left", "spawner", "third_hit", "shot_dmg", "shot_time")
 FX_F = len(FX)
 FX_RESERVED = 8
 N_TAG_BITS = 63                        # the game's unit tags (62 today), one bit each (unit_bits[..., 0])
@@ -314,6 +317,11 @@ class Effects:
         """Fill out (FX_F,) with unit u's damage ramp (from its attack clock: the game picks the
         stage by it), its spawner's clock and, while it deploys (for deploying_ms so far), the
         share of that left."""
+        if u.enchant >= 0 and u.enchant_n > 0:
+            out[FX.index("third_hit")] = min(1.0, (u.enchant + 1) / u.enchant_n)
+        if u.incoming > 0 and u.incoming_ms > 0:
+            out[FX.index("shot_dmg")] = min(1.0, u.incoming / max(1, u.hp))
+            out[FX.index("shot_time")] = min(1.0, u.incoming_ms / 1000.0)
         if u.spawn >= 0:
             out[FX.index("spawner")] = 1.0
             out[FX.index("spawn_clock")] = min(u.spawn, 20000) / 10000.0
@@ -437,7 +445,8 @@ class Encoder:
                 unit_bits[i, 0] = u.tags
                 if u.buffs or u.shield_max > 0:
                     self.fx.unit(unit_fx[i], u)
-                if u.state == 4 or u.spawn >= 0 or u.name in self.fx.ramp:
+                if (u.state == 4 or u.spawn >= 0 or u.incoming_ms > 0 or u.enchant >= 0
+                        or u.name in self.fx.ramp):
                     since = getattr(b, "deploy_from", {}).get(u.id) if u.state == 4 else None
                     self.fx.timers(unit_fx[i], u, None if since is None else (b.tick - since) * TICK_MS)
         pl = b.players[team]

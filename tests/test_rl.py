@@ -742,7 +742,9 @@ class Encoding(unittest.TestCase):
         b.units += [Unit(5000020, 1, "InfernoTower", 5000, 20000, 800, 800, building=True, state=2, clock=3000),
                     Unit(5000021, 1, "InfernoDragon", 6000, 20000, 800, 800, air=True, state=1, clock=3000),
                     Unit(5000022, 0, "Golem", 7000, 9000, 4000, 4000, state=4),
-                    Unit(5000023, 1, "Tombstone", 8000, 21000, 400, 400, building=True, spawn=3500)]
+                    Unit(5000023, 1, "Tombstone", 8000, 21000, 400, 400, building=True, spawn=3500),
+                    Unit(5000024, 1, "Archer", 8000, 22000, 240, 300, enchant=2, enchant_n=3,
+                         incoming=120, incoming_ms=300)]
         b.deploy_from = {5000022: b.tick - 15}                              # 0.75 s of its 3 s
         o = enc.observe(b, 0)
         self.assertAlmostEqual(float(o["unit_fx"][row("InfernoTower")][I("ramp")]), 0.75, places=6)
@@ -754,7 +756,15 @@ class Encoding(unittest.TestCase):
         self.assertEqual(float(o["unit_fx"][row("Tombstone")][I("spawner")]), 1.0)
         self.assertAlmostEqual(float(o["unit_fx"][row("Tombstone")][I("spawn_clock")]), 0.35, places=6)
         self.assertEqual(float(o["unit_fx"][row("Golem")][I("spawner")]), 0.0)
-        del b.units[-4:]
+        # enchanted by a Rune Giant with two attacks counted: its next one gets the extra damage;
+        # and 120 damage on its way to its 240 HP, landing in 0.3 s
+        ar = o["unit_fx"][row("Archer")]
+        self.assertEqual(float(ar[I("third_hit")]), 1.0)
+        self.assertAlmostEqual(float(ar[I("shot_dmg")]), 0.5, places=6)
+        self.assertAlmostEqual(float(ar[I("shot_time")]), 0.3, places=6)
+        self.assertEqual([float(o["unit_fx"][row("Golem")][I(k)]) for k in ("third_hit", "shot_dmg", "shot_time")],
+                         [0.0, 0.0, 0.0])
+        del b.units[-5:]
         # an enemy underground: that it is underground, nothing else (as for its HP and target)
         minion.state = UNDERGROUND
         o = enc.observe(b, 0)
@@ -2232,6 +2242,57 @@ class WithBackend(unittest.TestCase):
             for clk, r in ramp:
                 self.assertAlmostEqual(r, min(1.0, clk / 4000.0), places=6)
             self.assertTrue(any(r == 0.5 for _, r in ramp) and any(r == 1.0 for _, r in ramp))
+        finally:
+            b.close()
+
+    def test_enchantment_and_shots_from_the_backend(self):
+        """A Rune Giant enchants the Knights beside it (it needs its target filter in the game
+        data: tools/parity/host/add_rune_giant_filter.sh), their attack counter runs 0, 1, 2 and
+        round again; and a tower's arrow shows on its target before it lands."""
+        from rl.engine import EngineBattle
+        from rl.env import FX, Effects
+        enc, fx, I = Encoder(CARDS), Effects.shared(), FX.index
+        b = EngineBattle(["GiantBuffer"] * 4 + ["Knight"] * 4, ["Golem"] * 8, seed=3, level=11,
+                         zones=enc.corner_cards())
+        try:
+            b.advance(100)
+
+            def play(team, card, x, y):
+                for _ in range(60):
+                    b._send(["elixir 1"])
+                    b.advance(2)
+                    hand = b.players[team].hand
+                    if card in hand and b.slot_ready(team, hand.index(card)):
+                        return b.play(team, hand.index(card), x, y)
+                return False
+
+            self.assertTrue(play(0, "GiantBuffer", 9500, 4500))
+            b.advance(30)
+            self.assertTrue(play(0, "Knight", 8500, 5500))
+            counts, third, shots = [], [], []
+            for _ in range(560):
+                b.advance(1)
+                kn = next((u for u in b.units if u.name == "Knight"), None)
+                if kn is None:
+                    continue
+                o = enc.observe(b, 1)                                          # as its opponent sees it
+                row = o["unit_fx"][int(np.flatnonzero(o["unit_ids"] == enc.vocab.unit("Knight"))[0])]
+                if kn.enchant >= 0:
+                    self.assertEqual(kn.enchant_n, 3)
+                    self.assertAlmostEqual(float(row[I("third_hit")]), (kn.enchant + 1) / 3, places=6)
+                    if not counts or counts[-1] != kn.enchant:
+                        counts.append(kn.enchant)
+                        third.append(bool(kn.tags & fx.tag("GIANTBUFFER_ENCHANTMENT")))
+                else:
+                    self.assertEqual(float(row[I("third_hit")]), 0.0)
+                if kn.incoming > 0 and kn.incoming_ms > 0:
+                    shots.append((kn.incoming, kn.incoming_ms, float(row[I("shot_dmg")]), float(row[I("shot_time")])))
+            self.assertEqual(counts[:5], [0, 1, 2, 0, 1])              # enchanted, then one step an attack
+            self.assertTrue(all(third[1:]))
+            self.assertGreater(len(shots), 10)                         # the princess tower's arrows
+            dmg, ms, share, secs = shots[0]
+            self.assertTrue(0 < dmg < 400 and 0 < ms <= 1000)
+            self.assertTrue(0.0 < share < 0.5 and abs(secs - ms / 1000.0) < 1e-6)
         finally:
             b.close()
 

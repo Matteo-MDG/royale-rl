@@ -46,7 +46,13 @@
   by which the game picks the damage stage: 2 s and 4 s on one target) and the share of its
   deploy time a unit still has to wait, whether a unit is a spawner (Tombstone, Witch, Goblin
   Hut, Furnace, an Elixir Collector) and the time to its next spawn or elixir (the game's own
-  countdown, which the battle program now prints as a sixth field of its `F` line). A
+  countdown, which the battle program now prints as a sixth field of its `F` line). Then
+  three more (from run3 ~13350): the damage already on its way to a unit from homing shots, as a
+  share of its HP, and when it lands (the game keeps this count itself, so shooters skip a
+  target that is about to die), and for a troop enchanted by a Rune Giant how close its next
+  attack is to the third one, which gets the extra damage. The Rune Giant only enchants when
+  its target filter is in the game data the battle program loads (the game ships it in a
+  separate asset bundle; `tools/parity/host/add_rune_giant_filter.sh`, local, adds it). A
   building's life left needs no input: it runs down as HP, which `units` has.
 * **Play history** (`PlayHistory` in env.py, `PlayHist` in model.py): the last 32 plays of both
   sides, newest first, each with its card, whose it was, the tile it was played on (in the
