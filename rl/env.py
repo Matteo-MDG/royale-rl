@@ -482,7 +482,21 @@ class Vocab:
         self.units = ["<pad>"] + [f"#{i}" for i in range(1, N_UNIT_IDS)]
 
     def unit(self, name: str) -> int:
-        return 1 + zlib.crc32(name.encode()) % (N_UNIT_IDS - 1)
+        moved = UNIT_ID_MOVED.get(name)
+        return moved if moved is not None else 1 + zlib.crc32(name.encode()) % (N_UNIT_IDS - 1)
+
+
+# Unit names whose hash id another unit the game shows already had (two units looked the same to
+# the AI but for their numbers), moved to ids no name in the game's data hashes to (user 2026-12-03,
+# from run3 ~14400). Of the pairs in the 20 decks, the one in fewer decks moved, its id learnt anew:
+# Cannon (shared with Royal Ghost), Mega Knight (Sparky), Firecracker (Princess, and Elite Archer);
+# the rest aren't in any deck yet: Archer Queen (Musketeer), Little Prince (Barbarian), Golden Knight
+# (Electro Giant), Rascal Boy (Inferno Tower), Rune Giant (the Goblin Giant's Spear Goblins), Tower
+# Knife Thrower and the Royal Hogs evolution (Bush Goblin), Goblin Dummy (Champion Guard), Dark
+# Elixir Bottle (Goblin Party)
+UNIT_ID_MOVED = {"Cannon": 1, "MegaKnight": 2, "Firecracker": 4, "EliteArcher": 6, "ArcherQueen": 7,
+                 "LittlePrince": 8, "GoldenKnight": 9, "RascalBoy": 13, "GiantBuffer": 16,
+                 "TowerKnifeThrower": 17, "RoyalHogs_EV1": 19, "GoblinDummy": 23, "DarkElixir_Bottle": 29}
 
 
 class Encoder:

@@ -80,6 +80,9 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "unit-ids": "Cannon, Mega Knight and Firecracker get unit ids of their own (were shared)",
+    "tower-rows": "Tower graphs: 3 rows above and below each princess tower (was 2)",
+    "calm-one-tile": "New graph: empty-board troops on one tile (measured only)",
     "bombs-seen": "The AI sees death bombs, Lumberjack rage bottles and falling barrels, with their timers",
     "lava-corner-3x3": "Lava Hound back corner: the 3x3 tiles in each back corner (was 5 rows x 5 columns)",
     "bridge-jumpers": "Bridge graphs: river jumpers and fliers count the whole width; new Lava Hound back graph",
@@ -1089,6 +1092,7 @@ def ppo_update(net, opt, segs, a, n_actions):
     sums_all = torch.zeros(5, K + 1, device=dev)     # entropy, choice entropy, value loss, policy loss, count
     sums_first = torch.zeros(3, K + 1, device=dev)   # (first pass) KL, clipped, count
     sums_place = torch.zeros(len(getattr(a, "places", None) or {}), 2, K + 1, device=dev)   # place_sums
+    sums_calm = torch.zeros(2, device=dev)                                                     # calm_tile_sums
     # (first pass) each card's chance of being played by deck, on the decisions where it was in hand and
     # playable: [play chance, decisions] x (deck, card id), for the cards under the floor by deck
     n_ids = max(getattr(a, "card_names", None) or {0: None}) + 1
@@ -1179,6 +1183,7 @@ def ppo_update(net, opt, segs, a, n_actions):
                     if a.card_floor:
                         sums_card += card_sums(d.probs, ob["hand"], mask[idx], did[idx], n_ids, (K + 1) * n_ids)
                 sums_place += place_sums(d.probs, ob["hand"], mask[idx], a, ob["scalars"], did[idx], K + 1)
+                sums_calm += calm_tile_sums(d.probs, ob["hand"], mask[idx], ob["units"], net.card_kind)
                 places = card_chances(d.probs, ob["hand"], mask[idx], a)
                 places.update(aims)
             stats.append((pg.item(), vl.item(), ent.item(), kl.item(), clipped.item(), ent_choice.item(), floor_on,
@@ -1220,6 +1225,9 @@ def ppo_update(net, opt, segs, a, n_actions):
     # where it places each PLACES card: over all decks (logged as before), and by deck (deck_places)
     sp = sums_place.cpu().numpy()
     plc = {k: float(np.mean(v)) for k, v in pl.items()}
+    sc_ = sums_calm.cpu().numpy()
+    if sc_[1] >= 5:                                         # (logged as calm_one_tile)
+        plc["calm_one_tile"] = float(sc_[0] / sc_[1])
     for j, name in enumerate(getattr(a, "places", None) or {}):
         if sp[j, 1].sum():
             plc[name] = float(sp[j, 0].sum() / sp[j, 1].sum())
@@ -1496,9 +1504,10 @@ def place_tiles(kind: str, device):
         # on or beside a tower, one area for both (user 2026-12-03): the tower's square (on: half
         # its side) and 2 tiles around it, corners included. (Until run3 ~14100 circles: 1.5 / 2
         # tiles from the centre for "tower", the edge + 1 tile for "near"; then for a few updates
-        # the square alone / the square + 1 tile.)
-        grow = 2000
-        return torch.tensor([[max(abs(c * TILE + TILE // 2 - tx), abs(r * TILE + TILE // 2 - ty)) <= on + grow
+        # the square alone / the square + 1 tile.) A princess tower's reaches 3 rows above and below it
+        # (user 2026-12-03, from run3 ~14400; was 2 like its sides and the King Tower's)
+        side, upd = 2000, lambda tx: 2000 if tx == 9000 else 3000
+        return torch.tensor([[abs(c * TILE + TILE // 2 - tx) <= on + side and abs(r * TILE + TILE // 2 - ty) <= on + upd(tx)
                               for r, c in rows_cols] for tx, ty, on, rad in ENEMY_TOWERS], device=device)
     reach = ((lambda on, rad: 3000) if kind == "close"
              else (lambda on, rad: XBOW_RANGE + rad))                                    # (an X-Bow's reach)
@@ -1559,6 +1568,24 @@ def place_sums(probs, hand, mask, a, scalars, did, k1: int):
         out[i, 0].index_add_(0, did, share)
         out[i, 1].index_add_(0, did, cnt)
     return out
+
+
+def calm_tile_sums(probs, hand, mask, units, card_kind):
+    """Measured only (user 2026-12-03): on an empty board (no troop, building or spell of either side,
+    towers aside), how much of a troop card's placement goes to its single most likely tile - the
+    share on its top tile, summed over each troop card in hand that could be played, and their
+    count: [2] on the device. 1 = every such play on one tile; spread evenly over the own half, ~0."""
+    import torch
+    from rl.env import CELLS, N_SLOTS, PLAY_BASE
+    from rl.model import KINDS
+    present, tower = units[..., 9] > 0, units[..., 7] > 0
+    empty = ~(present & ~tower).any(-1)                                         # [B]
+    legal = mask[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
+    tiles = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
+    troop = card_kind[hand[:, :N_SLOTS].long()] == KINDS.index("troop")         # [B, 4]
+    at = troop & legal.any(-1) & empty[:, None] & (hand[:, :N_SLOTS] > 0)
+    top = tiles.max(-1).values / (tiles.sum(-1) + 1e-12)
+    return torch.stack([(top * at).sum(), at.sum().to(top.dtype)])
 
 
 def place_floor_term(probs, hand, mask, a, scalars):
