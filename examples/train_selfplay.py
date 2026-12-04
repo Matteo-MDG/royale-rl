@@ -80,6 +80,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "tiles-playable-rows": "Faster learning step: tiles scored only where a card can be played (same result)",
     "older-plays-only": "Older plays layer reads only the plays before the newest 32 (was all 96)",
     "true-side-off": "Side input taken back out: a player isn't shown which side they're on",
     "true-side": "New input: which side it plays (true blue / true red): the game isn't mirror-perfect",
@@ -1265,6 +1266,11 @@ def ppo_update(net, opt, segs, a, n_actions):
     pl = {}
     for st in stats:
         for k, v in st[12].items():
+            if isinstance(v, tuple):                # (sum, count) left on the device: read now, once
+                tot, cnt = (float(x) for x in v)
+                if not cnt:
+                    continue                        # (none this minibatch: as if not measured)
+                v = tot / cnt
             pl.setdefault(k, []).append(v)
     stats = [st[:12] for st in stats]
     n_mb = min(len(stats), (n + a.minibatch - 1) // a.minibatch)
@@ -1386,6 +1392,22 @@ def spell_aim_term(probs, grid, hand, mask, a):
     tiles = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
     ids = hand[:, :N_SLOTS].long()
     loss, shares = zero, {}
+    as_loss = bool(a.spell_aim_coef and a.spell_aim_floor)
+    if not as_loss:
+        # measured only (spell_aim_coef 0): no learning graph, and each spell's share kept on the
+        # device as (sum, count), read once after the learning passes (ppo_update), not here -
+        # reading back stalled the GPU queue every minibatch (2026-12-04 profile: ~8% of an update)
+        with torch.no_grad():
+            for cid, (name, k, R) in kernels.items():
+                here = ids == cid
+                reach = (torch.nn.functional.conv2d(enemy, k, padding=R) > 0).flatten(1)
+                on_tower = (torch.nn.functional.conv2d(any_tower, k, padding=R) > 0).flatten(1) & ~reach
+                good = legal & reach[:, None, :]
+                counted = legal & ~on_tower[:, None, :]
+                at = here & good.any(-1)
+                each = (tiles * good).sum(-1) / ((tiles * counted).sum(-1) + 1e-12)
+                shares["aim_" + name] = ((each * at).sum(), at.sum())
+        return loss, shares
     for cid, (name, k, R) in kernels.items():
         here = ids == cid                                                           # [B, 4]
         if not here.any():
@@ -1470,7 +1492,7 @@ PLACES = {
     "drill_tower": ("GoblinDrill", "near"),
     "skelbarrel_bridge": ("SkeletonBalloon", "bridge_any"),
     "cage_pull": ("GoblinCage", "pull"),
-    "collector_back": ("Elixir Collector", "back"),   # (behind its towers, away from spells)
+    "collector_back": ("Elixir Collector", "pump"),   # (at least 1 row behind the Princess Towers: place_tiles)
 }
 # defensive buildings whose plays are counted by what was on its half then (TwoPlayerEnv.
 # building_summary): logged <name>_answer, the share played with an enemy troop or building there
@@ -1528,8 +1550,8 @@ def card_chances(probs, hand, mask, a) -> dict:
         for kind, ok, p in (("save", save_ok, p_save), ("play", play_ok, p_play)):
             at = here & ok
             rows = at.any(-1)
-            if rows.any():
-                out[f"{name}_{kind}_chance"] = float((p * at).sum(-1)[rows].mean().item())
+            # (sum, count) kept on the device, read once after the learning passes (ppo_update)
+            out[f"{name}_{kind}_chance"] = (((p * at).sum(-1) * rows).sum(), rows.sum())
     return out
 
 
@@ -1544,6 +1566,11 @@ def place_tiles(kind: str, device):
     if kind == "back":
         return torch.tensor([(r == 0 and 6 <= c <= 11) or (1 <= r <= 2 and c in (6, 11)) for r, c in rows_cols],
                             device=device)
+    # an Elixir Collector's back (user 2026-12-04; was "back", the Golem's, until run3 15800): a
+    # Collector is 3x3, so any tile at least 1 row farther back than the Princess Towers' center row
+    # (row 6): rows 0-5, all columns
+    if kind == "pump":
+        return torch.tensor([r <= 5 for r, _ in rows_cols], device=device)
     # a back corner (user 2026-12-03): the 3x3 tiles in each back corner, rows 1-3 (row 0 is played
     # only behind the King Tower), columns 0-2 / 15-17. (Until run3 ~14200 the 5 back rows, columns
     # 0-4 / 13-17.)
@@ -1603,10 +1630,69 @@ def place_shares(probs, hand, mask, a, scalars=None) -> dict:
     return out
 
 
+def place_matrix(places: dict, device):
+    """For place_sums: the PLACES tile sets as one (CELLS, Q) matrix, and per name its card id and
+    its column (a tower set: the first of 8 columns, one per pattern of standing enemy towers -
+    bit t set: tower t still up - each the union of those towers' tiles, as place_shares counts)."""
+    cols, info = [], []
+    for card_id, where in places.values():
+        if where.dim() == 2:
+            info.append((card_id, len(cols), True))
+            for pat in range(8):
+                on = [t for t in range(where.shape[0]) if pat >> t & 1]
+                cols.append(where[on].any(0) if on else torch.zeros_like(where[0]))
+        else:
+            info.append((card_id, len(cols), False))
+            cols.append(where)
+    return torch.stack(cols, 1).float().to(device), info
+
+
 def place_sums(probs, hand, mask, a, scalars, did, k1: int):
     """place_shares by deck, added up on the device (no reading back per minibatch): [len(a.places),
     2, k1] - for each PLACES name, each deck's summed share (as place_shares measures one decision)
-    and its count of decisions. `did`: each decision's deck index (k1 - 1: none)."""
+    and its count of decisions. `did`: each decision's deck index (k1 - 1: none). All names at once
+    through place_matrix (2026-12-04: one name at a time was ~10% of an update; same numbers up
+    to rounding)."""
+    from rl.env import CELLS, N_SLOTS, PLAY_BASE
+    places = getattr(a, "places", None) or {}
+    out = probs.new_zeros(len(places), 2, k1)
+    if not places:
+        return out
+    key = (id(places), probs.device)
+    if getattr(a, "_place_mat_key", None) != key:
+        a._place_mat, a._place_info = place_matrix(places, probs.device)
+        a._place_mat_key = key
+    M, info = a._place_mat, a._place_info
+    legal = mask[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
+    tiles = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
+    total = tiles.sum(-1) + 1e-12                                              # [B, 4]
+    lf = legal.to(M.dtype)
+    got = (tiles * lf) @ M                                                     # [B, 4, Q]: chance on each set
+    can = (lf @ M) > 0                                                         # [B, 4, Q]: a legal tile in it
+    B = probs.shape[0]
+    col = torch.tensor([c for _, c, _ in info], device=probs.device)          # [P]
+    tower = torch.tensor([t for _, _, t in info], device=probs.device)
+    if scalars is not None:
+        bits = (scalars[:, ENEMY_HP] > 0).long()                               # [B, 3]
+        pat = (bits * torch.tensor([1, 2, 4], device=probs.device)).sum(-1)    # [B]
+    else:
+        pat = torch.zeros(B, dtype=torch.long, device=probs.device)
+    cols = col[None, :] + tower[None, :].long() * pat[:, None]                 # [B, P]
+    idx = cols[:, None, :].expand(B, N_SLOTS, -1)
+    g, c = got.gather(2, idx), can.gather(2, idx)                              # [B, 4, P]
+    ids = torch.tensor([cid for cid, _, _ in info], device=probs.device)
+    at = (hand[:, :N_SLOTS].long()[:, :, None] == ids) & c                     # [B, 4, P]
+    if scalars is None:
+        at = at & ~tower.bool()                                                # (tower sets: not measured)
+    share = (g / total[:, :, None] * at).sum(1)                                # [B, P] (a card in two slots: twice)
+    cnt = at.sum(1).to(share.dtype)
+    out[:, 0].index_add_(1, did, share.T.contiguous())
+    out[:, 1].index_add_(1, did, cnt.T.contiguous())
+    return out
+
+
+def place_sums_slow(probs, hand, mask, a, scalars, did, k1: int):
+    """place_sums one name at a time (until 2026-12-04): kept to check place_sums against."""
     from rl.env import CELLS, N_SLOTS, PLAY_BASE
     places = getattr(a, "places", None) or {}
     out = probs.new_zeros(len(places), 2, k1)
@@ -2205,6 +2291,9 @@ def main(argv=None):
                          "GPU, about half the work; the losses, the weights and everything that plays stay in full "
                          "precision). Checked at the first update against full precision on one minibatch (logged "
                          "as half_check): if a number goes wrong or the learning signal differs, it stays in full")
+    ap.add_argument("--free-gpu-cache", action=argparse.BooleanOptionalAction, default=True,
+                    help="hand PyTorch's spare GPU memory back after each update (logged as gpu_cache_mb): on Windows "
+                         "the driver reserves system memory for GPU memory, so a full cache grew pagefile.sys")
     ap.add_argument("--snapshot-every", type=int, default=50,
                     help="iterations between saved versions (snap_*.pt, ~5 MB each; they join the league, the last "
                          "20 are played against). 50 iterations is about 7 minutes")
@@ -2971,9 +3060,16 @@ def main(argv=None):
             set_lrs(it)                             # (the added layers' boosts, tapering: layer_boost)
             (pg, vl, ent, kl0, clip0, ent_choice, floor_on, cards_low, save_on, big_save_low, big_play_low, xb_share, places), n, deck_learn = \
                 ppo_update(net, opt, segs, a, n_actions)
+            gpu_cache = None
+            if a.free_gpu_cache and torch.cuda.is_available():
+                # the update's spare GPU memory handed back: on Windows the driver backs GPU memory
+                # with reserved system memory, so a full GPU cache grew pagefile.sys (2026-12-03)
+                torch.cuda.empty_cache()
+                gpu_cache = round(torch.cuda.memory_reserved() / 2**20)
             t2 = time.time()
             row = {"it": it, "steps": n, "sps": round(n / (t2 - (t_prev if a.overlap else t0))),
                    "wait_s": round(t1 - t0, 2), "update_s": round(t2 - t1, 2),
+                   **({"gpu_cache_mb": gpu_cache} if gpu_cache is not None else {}),
                    "pg": round(pg, 4), "vf": round(vl, 4), "entropy": round(ent, 3),
                    "ent_choice": round(ent_choice, 3), "floor_on": round(floor_on, 3),
                    **({"save_floor": a.save_floor, "save_on": round(save_on, 3)} if a.save_floor and a.save_coef else {}),

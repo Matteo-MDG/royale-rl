@@ -211,6 +211,9 @@ function addPlays(f) {
   }
 }
 
+// canvas pixels per page pixel: the screen's own ratio (it grows with the browser's zoom) times a
+// pinch zoom, so a drawing stays sharp zoomed in; capped (a canvas's memory grows by the square)
+const pxScale = cap => Math.min(cap, (window.devicePixelRatio || 1) * (window.visualViewport ? visualViewport.scale : 1));
 function size() {
   // the board fills the window's height: what is left after the battle column's other parts (the
   // two player panels, the score bar, the timeline), its gaps and the page's padding
@@ -220,9 +223,9 @@ function size() {
   const was = S;
   // (in quarter pixels: whole ones left up to 31 px unused under the board)
   S = Math.max(10, Math.min(30, Math.floor(4 * Math.min(avail / H, (Math.min(window.innerWidth, 560) - 34) / W)) / 4));
-  if (S === was && size.done) { fitLog(); return; }    // (nothing to redo: the panels' heights didn't move it)
-  size.done = true;
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = pxScale(3);
+  if (S === was && dpr === size.dpr) { fitLog(); return; }    // (nothing to redo: the panels' heights didn't move it)
+  size.dpr = dpr;
   cv.width = W * S * dpr; cv.height = H * S * dpr;
   cv.style.width = W * S + "px"; cv.style.height = H * S + "px";
   // the battle column as wide as the board needs (a smaller board on a shorter screen), 380-560px
@@ -240,7 +243,17 @@ function fitLog() {
   const pad = parseFloat(getComputedStyle(log.parentElement).paddingBottom) || 0;
   log.style.height = beside ? Math.max(160, main.bottom - log.getBoundingClientRect().top - pad - 1) + "px" : "";
 }
-window.addEventListener("resize", size);
+// zooming (the browser's, or a pinch) changes how many screen pixels a drawing covers: the board and
+// the trend lines are drawn again at the new size (they stayed at the old one, stretched: blurry)
+function rescale() {
+  size();
+  const k = pxScale(4);
+  if (k === rescale.k) return;
+  rescale.k = k;
+  for (const c of document.querySelectorAll(".metric canvas")) if (c._data) drawSpark(c);
+}
+window.addEventListener("resize", rescale);
+if (window.visualViewport) visualViewport.addEventListener("resize", rescale);
 // the player panels and score bar settle their heights once a battle loads: fit the board again then
 if (window.ResizeObserver) {
   const ro = new ResizeObserver(() => size());
@@ -261,7 +274,7 @@ fetch("/layout").then(r => r.json()).then(d => { EDGES = d.off; }).catch(() => {
 // of a drawing's work); painted again when the board's size, the colours or the edges change
 let boardPic = null;
 function board() {
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = size.dpr || 1;
   const key = [S, dpr, colors.bg, colors.g1, colors.g2, colors.river, colors.bridge, EDGES.length].join("|");
   if (!boardPic || boardPic.key !== key) {
     const pic = document.createElement("canvas");
@@ -369,10 +382,16 @@ function spellName(n) {
 let SPELLS = new Set();
 const TOWER_NAMES = {KingTower: "King Tower", PrincessTower: "Princess Tower", Cannoneer: "Cannoneer",
                      DaggerDuchess: "Dagger Duchess", ChefTower: "Royal Chef", ChefTowerKing: "King Tower"};
+// pieces with no HP (death bombs, thrown bottles, a falling barrel): what a player calls them
+const NOHP_NAMES = {BalloonBomb: "Balloon bomb", GiantSkeletonBomb: "Giant Skeleton bomb", BombTowerBomb: "Bomb Tower bomb",
+  MightyMinerBomb: "Mighty Miner bomb", RageBarbarianBottle: "Lumberjack's Rage", RageBarbarianBottleEvo: "Lumberjack's Rage", RageBottle: "Rage bottle",
+  SkeletonContainer: "Skeleton Barrel", SkeletonContainerNew: "Skeleton Barrel", HealBottle: "Heal bottle",
+  CloneBottle: "Clone bottle", InvisibilityBottle: "Invisibility bottle", VinesBottle: "Vines bottle", VineSpellBottle: "Vines bottle"};
 function labelOf(n) {
   if (!n) return "";
   if (NAMES[n]) return NAMES[n];
   if (TOWER_NAMES[n]) return TOWER_NAMES[n];
+  if (NOHP_NAMES[n]) return NOHP_NAMES[n];
   const base = n.replace(/(ProjectileRolling|ProjectileReRolling|Projectile|Rolling|Spell|_rework|_AeO|AOE|Area)$/i, "");
   // a spell card's own projectile or area, or a spirit leaping at its target (the spirit itself)
   if (base !== n && NAMES[base] && (SPELLS.has(base) || /Spirits?$/.test(base))) return NAMES[base];
@@ -532,6 +551,21 @@ function draw(F, N, frac, Pv, fi = 0) {
       ctx.fillStyle = "#7a4e28"; ctx.strokeStyle = col; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.ellipse(X, Y, 0.45 * S, 0.3 * S, 0, 0, 7); ctx.fill(); ctx.stroke();
       if (showNames) drawLabel(labelOf(name), X, Y + 0.3 * S + 11);
+      continue;
+    }
+    // no HP at all (a death bomb on its fuse, the Lumberjack's Rage bottle, a falling Skeleton
+    // Barrel): a dark round piece in its side's colour, its fuse as a clock that empties, no bar
+    if (hp < 0 && !tower) {
+      const r = Math.max(4, (SIZE.radius[name] || 0.4) * 0.9 * S);
+      if (air) { ctx.fillStyle = "rgba(0,0,0,.22)"; ctx.beginPath(); ctx.ellipse(X + 3, Y + 6, r, r * 0.5, 0, 0, 7); ctx.fill(); }
+      ctx.fillStyle = "#23232b"; ctx.beginPath(); ctx.arc(X, Y, r, 0, 7); ctx.fill();
+      ctx.strokeStyle = col; ctx.lineWidth = 2.5; ctx.stroke();
+      if (SIZE.deploy && SIZE.deploy[name]) {
+        const f0 = firstFrame("d" + id, fi, f => f.units.some(v => v[0] === id));
+        const left = 1 - (now - P.frames[f0].tick) * 50 / SIZE.deploy[name];
+        timePie(X, Y, Math.max(3, r * 0.6), left, "rgba(255,170,60,.95)");
+      }
+      if (showNames) drawLabel(labelOf(name), X, Y + r + 11, 0.45);
       continue;
     }
     // invisible (Royal Ghost's cloak, an ability's or a mystery buff's: a buff named Invisibility...): see-through
@@ -862,6 +896,7 @@ function frame(now) {
   // at most ~60 drawings a second (a 144 Hz screen asks for more than twice that)
   if (now - last < 15) return;
   const dt = Math.min(250, now - last); last = now;
+  if (pxScale(4) !== rescale.k) rescale();      // (a zoom that came without a resize event)
   const n = P.frames.length;
   if (n) {
     if (P.want > P.head) {                    // a seek past what is loaded: go there once it is in
@@ -925,6 +960,8 @@ function frame(now) {
 
 const setPaused = v => { P.paused = v; $("pause").textContent = v ? "Resume" : "Pause"; lastShown = -1; };
 $("pause").onclick = () => setPaused(!P.paused);
+cv.onclick = () => setPaused(!P.paused);       // (a click on the battle pauses / resumes it too)
+cv.style.cursor = "pointer";
 // one recorded step forward or back (by = 1 / -1), paused there
 const stepBy = by => {
   if (!P.frames.length) return;
@@ -1220,8 +1257,8 @@ const METRICS = [
     {key: "cage_answer", optional: true, card: "GoblinCage", label: "Goblin Cages played as an answer", avg: 20, fmt: v => pct(v), desc:
       "Of the Goblin Cages it played, how many with an enemy troop or building on its half. Only measured."},
     {key: "collector_back", optional: true, card: "Elixir Collector", label: "Elixir Collectors placed at the back", avg: 20, fmt: v => pct(v), desc:
-      "When it could play an Elixir Collector, how much of that choice went to the back (behind and right beside the King Tower) " +
-      "where enemy troops and spells reach it last. Only measured."},
+      "When it could play an Elixir Collector, how much of that choice went to the back: at least 1 row " +
+      "farther back than the Princess Towers' center (a Collector is 3x3), any column. Only measured. Before update 15800, only the Golem's back tiles."},
   ], "Where and when it plays its defensive buildings, by deck: pick a deck above to see its graphs (not shown " +
      "with All decks; the decks without one show none). Measured by deck from update ~11720."],
   ["Speed", [
@@ -1327,7 +1364,7 @@ function spark(cnv, data) {
 function drawSpark(cnv, data) {
   if (data) cnv._data = data;
   const d = cnv._data;
-  const dpr = window.devicePixelRatio || 1, w = 96, h = 24;
+  const dpr = pxScale(4), w = 96, h = 24;
   cnv.width = w * dpr; cnv.height = h * dpr;
   const g = cnv.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, w, h);
   if (d && d.ys.length < 2 && d.wait) {
@@ -1523,6 +1560,16 @@ const deckOf = (r, deck) => {
 // they hold at least `min` of the count (battles, plays): with 20 decks one deck has only ~35
 // battles in 20 updates, so its lines jumped on a few results. {ys, xs, count, n: the newest
 // point's updates}
+// a trend line's part shown: the last SPAN updates up to the newest (rows' last), not the last SPAN
+// points - the Layers numbers come every 2nd update, so 300 of their points reached twice as far
+// back (user 2026-12-04). Points with no update number (exams) still count as points.
+const SPAN = 300;
+function lastSpan(s, newest) {
+  let i = Math.max(0, s.xs.length - SPAN);
+  if (typeof newest === "number")
+    while (i < s.xs.length && typeof s.xs[i].it === "number" && s.xs[i].it <= newest - SPAN) i++;
+  return {xs: s.xs.slice(i), ys: s.ys.slice(i)};
+}
 function pooled(rows, get, n, min = 0, max = n) {
   const ys = [], xs = [], buf = [], top = Math.max(n, max);
   let count = 0, used = 0;
@@ -1589,8 +1636,8 @@ function dynRows(boxId, prefix, key, items, stageStarts, events) {
     const nm = $(prefix + "d_" + i).parentElement;
     if (it.tag) nm.dataset.tag = it.tag; else delete nm.dataset.tag;
     $(prefix + "u_" + i).textContent = it.sub || "";          // (by the name: e.g. a pairing's share)
-    const xs = s.xs.slice(-300);
-    spark($(prefix + "s_" + i), {ys: s.ys.slice(-300), xs, fmt: it.fmt, what: it.what || "", marks: stageMarks(xs, stageStarts, events),
+    const {xs, ys} = lastSpan(s, rows_now.length ? rows_now[rows_now.length - 1].it : undefined);
+    spark($(prefix + "s_" + i), {ys, xs, fmt: it.fmt, what: it.what || "", marks: stageMarks(xs, stageStarts, events),
                                  goal: it.goal, line: it.goal !== undefined ? `Its mark (dashed line): ${it.fmt(it.goal)}` : "",
                                  wait: s.ys.length ? (s.ys.length < 2 ? "needs 2 updates" : "") : "none yet"});
   });
@@ -2239,8 +2286,8 @@ async function pollStats(cached) {
       el.classList.toggle("eta", typeof v === "string");
       el.classList.toggle("bad", !!(m.bad && v !== null && m.bad(v)));
       $("md_" + m.key)._desc = m.desc + note;
-      const xs = ser.xs.slice(-300);
-      spark($("ms_" + m.key), {ys: ser.ys.slice(-300), xs, goal, fmt: m.fmt, what, wait, marks: stageMarks(xs, d.stage_starts, d.events),
+      const {xs, ys} = lastSpan(ser, rows.length ? rows[rows.length - 1].it : undefined);
+      spark($("ms_" + m.key), {ys, xs, goal, fmt: m.fmt, what, wait, marks: stageMarks(xs, d.stage_starts, d.events),
                                line: goal !== undefined && lineName ? `${lineName} (dashed line): ${m.fmt(goal)}` : ""});
      }
     }

@@ -70,6 +70,21 @@ class FakeBattle:
         return []
 
 
+class ReplayFrames(unittest.TestCase):
+    def test_pieces_with_no_hp_are_recorded(self):
+        """The viewer's frames carry death bombs / bottles (battle.bombs, no HP: -1) as units."""
+        from types import SimpleNamespace
+        from rl.replay import frame_of
+        b = FakeBattle()
+        b.bombs = [Unit(5000020, 1, "BalloonBomb", 9000, 9000, -1, -1, state=4)]
+        units = frame_of(SimpleNamespace(battle=b), [])["units"]
+        self.assertEqual(len(units), len(b.units) + 1)
+        bomb = next(u for u in units if u[0] == 5000020)
+        self.assertEqual((bomb[1], bomb[2], bomb[5], bomb[9], bomb[10]), (1, "BalloonBomb", -1, 0, 4))
+        del b.bombs                              # (a battle without the list: units alone)
+        self.assertEqual(len(frame_of(SimpleNamespace(battle=b), [])["units"]), len(b.units))
+
+
 class DeckEras(unittest.TestCase):
     def test_exam_spec_follows_the_snapshot_era(self):
         """A snapshot is examined on the lists it trained with: the spec as at its update, tagged."""
@@ -590,6 +605,59 @@ class Encoding(unittest.TestCase):
             card = int(hand[0])                               # one card's map: that card's slots
             self.assertEqual(slots_moved(lambda: net.card_tile.weight[card].normal_()),
                              [int(c) == card for c in hand])
+
+    def test_tile_scores_only_for_playable_rows(self):
+        """While learning, tiles are scored only for the rows with a playable slot (ClashNet.sparse_tiles):
+        every legal move's chance, the value and every weight's learning signal come out as with every
+        row scored - also for a batch where no card can be played at all."""
+        import torch
+        from rl.env import Vocab
+        from rl.model import ClashNet, masked_dist, to_torch
+        enc, vocab = Encoder(CARDS), Vocab(CARDS)
+        bs = [FakeBattle(elixir=e, hand=h) for e, h in ((0.0, ("Knight", "Fireball", "Archer", "Cannon")),
+                                                       (10.0, ("Cannon", "Knight", "Fireball", "Archer")),
+                                                       (3.0, ("Archer", "Cannon", "Knight", "Fireball")),
+                                                       (0.5, ("Fireball", "Archer", "Cannon", "Knight")),
+                                                       (4.0, ("Knight", "Archer", "Fireball", "Cannon")))]
+        obs = to_torch([enc.observe(b, 0) for b in bs])
+        mask = torch.as_tensor(np.stack([np.asarray(enc.action_mask(b, 0)) for b in bs]))
+        playable = mask[:, PLAY_BASE:].any(1)
+        self.assertTrue(bool(playable.any()) and not bool(playable.all()))     # (rows of both sorts)
+        torch.manual_seed(4)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            for p in net.parameters():              # (every layer in play: the added ones start at zero)
+                p.add_(torch.randn_like(p) * 0.05)
+        act = torch.stack([m.nonzero()[-1, 0] for m in mask])                  # (a play where one is legal)
+
+        def run(sparse, rows):
+            net.sparse_tiles = sparse
+            net.zero_grad()
+            m = mask[rows]
+            logits, v = net({k: x[rows] for k, x in obs.items()}, m)
+            d = masked_dist(logits, m)
+            (-d.log_prob(act[rows]).mean() + v.pow(2).mean() - 0.01 * d.entropy().mean()).backward()
+            lp = torch.log_softmax(logits.masked_fill(~m, -1e9), -1).masked_fill(~m, 0.0)
+            return lp.detach(), v.detach(), [None if p.grad is None else p.grad.clone() for p in net.parameters()]
+
+        for rows in (torch.arange(len(bs)), (~playable).nonzero().squeeze(1)):
+            a, b = run(True, rows), run(False, rows)
+            self.assertTrue(torch.allclose(a[0], b[0], atol=1e-4))
+            self.assertTrue(torch.allclose(a[1], b[1], atol=1e-6))
+            moved = 0
+            for ga, gb in zip(a[2], b[2]):
+                self.assertEqual(ga is None, gb is None)
+                if ga is not None:
+                    self.assertTrue(torch.allclose(ga, gb, atol=1e-5, rtol=1e-3))
+                    moved += int(bool(gb.abs().sum() > 0))
+            self.assertGreater(moved, 10)
+        # playing (no learning signal asked for) scores every row, as the move server's fixed passes do
+        net.sparse_tiles = True
+        with torch.no_grad():
+            la, _ = net(obs, mask)
+            net.sparse_tiles = False
+            lb, _ = net(obs, mask)
+        self.assertTrue(torch.equal(la, lb))
 
     def test_unit_attention_starts_as_nothing(self):
         """A network saved before the unit attention loads with it and plays exactly as before
@@ -1434,6 +1502,98 @@ class Encoding(unittest.TestCase):
             self.assertTrue(same(server.spare, server._net(paths[0])))
         self.assertIsNone(server.own_stream())                               # (no GPU here: the default stream)
 
+    def test_networks_answered_on_their_own_streams(self):
+        """A round asking the playing policy and 4 saved ones: the playing policy and 3 saved ones
+        are answered on their own streams (each saved one in a slot), the 4th left for the one-
+        after-another way; each answer is what its network gives (value, the move's log-chance, a
+        legal move). Asked again, no weights are copied; new weights for one empty its slot."""
+        import tempfile
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest("needs a GPU (the tests usually run without one: CUDA_VISIBLE_DEVICES empty)")
+        from rl.env import Vocab
+        from rl.infer import PolicyServer
+        from rl.model import ClashNet
+        vocab = Vocab(CARDS)
+        enc = Encoder(CARDS)
+        make = lambda: ClashNet(len(vocab.units), len(vocab.cards))                 # noqa: E731
+        server = PolicyServer(lambda: [], make, device="cuda")
+        torch.manual_seed(3)
+        server.set_net("play", make().state_dict())
+        self.assertEqual(len(server.slots), server.SLOTS)
+        b = FakeBattle()
+        o, m = enc.observe(b, 0), enc.action_mask(b, 0)
+        views = {k: np.repeat(np.asarray(v)[None, None], 6, axis=1) for k, v in o.items()}
+        views["mask"] = np.repeat(np.asarray(m)[None, None], 6, axis=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            keys = []
+            for i in range(4):
+                torch.manual_seed(30 + i)
+                keys.append(str(Path(tmp) / f"snap{i}.pt"))
+                torch.save({"net": make().state_dict()}, keys[-1])
+            groups = {(k, False): [(0, 0, (views, 0, 0, 2 + j))] for j, k in enumerate(["play"] + keys)}
+            with server.lock:
+                done, rest = server._answer_streams(groups)
+            self.assertEqual(len(done), 4)
+            self.assertEqual(list(rest), [(keys[3], False)])
+            ob = {k: torch.as_tensor(np.asarray(v)[None], device="cuda") for k, v in o.items()}
+            mk = torch.as_tensor(np.asarray(m)[None], device="cuda")
+            for (k, _), (a, lp, val) in done.items():
+                net = server.nets["play"] if k == "play" else server._net(k)
+                with torch.inference_mode():
+                    logits, v = net(ob, mk)
+                    logp = torch.log_softmax(logits.masked_fill(~mk, -1e9), -1)[0]
+                for x, y in zip(a, lp):
+                    self.assertTrue(bool(m[x]))
+                    self.assertAlmostEqual(y, float(logp[x]), places=4)
+                for y in val:
+                    self.assertAlmostEqual(y, float(v.reshape(-1)[0]), places=4)
+            copies = server.slot_copies
+            self.assertEqual(copies, 3)
+            with server.lock:
+                server._answer_streams({g: groups[g] for g in list(groups)[:4]})
+            self.assertEqual(server.slot_copies, copies)                    # (each still in its slot)
+            server.set_net(keys[0], make().state_dict())                     # new weights: copied again
+            with server.lock:
+                server._answer_streams({g: groups[g] for g in list(groups)[:4]})
+            self.assertEqual(server.slot_copies, copies + 1)
+
+    def test_graph_batch_of_different_positions(self):
+        """A recorded graph's batch (all inputs in one block, one copy): each row's answer is its own
+        position's, rows differing (elixir, hand), padded up to the batch size."""
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest("needs a GPU (the tests usually run without one: CUDA_VISIBLE_DEVICES empty)")
+        from rl.env import Vocab
+        from rl.infer import PolicyServer
+        from rl.model import ClashNet
+        vocab, enc = Vocab(CARDS), Encoder(CARDS)
+        make = lambda: ClashNet(len(vocab.units), len(vocab.cards))                 # noqa: E731
+        server = PolicyServer(lambda: [], make, device="cuda")
+        torch.manual_seed(5)
+        server.set_net("play", make().state_dict())
+        bs = [FakeBattle(elixir=e, hand=h) for e, h in ((2.0, ("Knight", "Fireball", "Archer", "Cannon")),
+                                                       (6.0, ("Cannon", "Knight", "Fireball", "Archer")),
+                                                       (9.0, ("Archer", "Cannon", "Knight", "Fireball")))]
+        bs[2].units = bs[2].units[:-1]                                  # (one without the Minion)
+        obs = [enc.observe(b, 0) for b in bs]
+        masks = [enc.action_mask(b, 0) for b in bs]
+        views = {k: np.stack([np.asarray(o[k]) for o in obs])[None] for k in obs[0]}
+        views["mask"] = np.stack([np.asarray(m) for m in masks])[None]
+        with server.lock:
+            a, lp, val = server._answer_graph("play", [(views, 0, 0, 3)], 3)
+        net = server.nets["play"]
+        for i in range(3):
+            ob = {k: torch.as_tensor(np.asarray(v)[None], device="cuda") for k, v in obs[i].items()}
+            mk = torch.as_tensor(np.asarray(masks[i])[None], device="cuda")
+            with torch.inference_mode():
+                logits, v = net(ob, mk)
+                logp = torch.log_softmax(logits.masked_fill(~mk, -1e9), -1)[0]
+            self.assertTrue(bool(masks[i][a[i]]))
+            self.assertAlmostEqual(lp[i], float(logp[a[i]]), places=4)
+            self.assertAlmostEqual(val[i], float(v.reshape(-1)[0]), places=4)
+        self.assertNotAlmostEqual(val[0], val[2], places=6)            # (the rows really differ)
+
     def test_learning_by_deck(self):
         """An update also reports its learning numbers per deck (each decision tagged with its
         battle's deck, a segment may hold two); each deck's numbers average its own decisions."""
@@ -1789,6 +1949,32 @@ class Encoding(unittest.TestCase):
         self.assertAlmostEqual(train_selfplay.place_shares(probs, hand, mask, opts, scal)["xbow_in_range"], 23 / 270, places=4)
         self.assertEqual(train_selfplay.place_shares(probs, hand, mask, opts), {})      # (no tower HP given)
 
+    def test_place_sums_at_once(self):
+        """place_sums (every PLACES name in one matrix product) gives the one-name-at-a-time sums,
+        with random chances, hands, legal tiles, decks and standing towers (and none given)."""
+        import types
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        g = torch.Generator().manual_seed(4)
+        kinds = sorted({k for _, k in train_selfplay.PLACES.values()})
+        places = {f"p{i}_{k}": (5 + i % 4, train_selfplay.place_tiles(k, "cpu")) for i, k in enumerate(kinds * 2)}
+        opts = types.SimpleNamespace(places=places)
+        B, k1 = 64, 6
+        mask = torch.rand(B, N_ACTIONS, generator=g) < 0.4
+        mask[:, 0] = True
+        probs = torch.softmax(torch.randn(B, N_ACTIONS, generator=g).masked_fill(~mask, -1e9), -1)
+        hand = torch.randint(5, 9, (B, 5), generator=g)
+        did = torch.randint(0, k1, (B,), generator=g)
+        scal = torch.ones(B, N_SCALARS)
+        scal[:, 8:11] = (torch.rand(B, 3, generator=g) < 0.6).float()
+        for sc in (scal, None):
+            new = train_selfplay.place_sums(probs, hand, mask, opts, sc, did, k1)
+            old = train_selfplay.place_sums_slow(probs, hand, mask, opts, sc, did, k1)
+            self.assertTrue(old[:, 1].sum() > 0)
+            self.assertTrue(torch.allclose(new, old, rtol=1e-5, atol=1e-6), (new - old).abs().max())
+
     def test_xbow_floor(self):
         """X-Bow plays aimed away from the tiles that reach a tower are pushed toward them; the
         in-range tiles are the two rows before the river, and in each lane the outer three of the
@@ -2037,6 +2223,13 @@ class Encoding(unittest.TestCase):
         _, s3 = train_selfplay.spell_aim_term(probs.detach(), both, hand_fb, mask, opts)
         n_tower = sum(1 for r in range(H) for c in range(W) if (r - 5) ** 2 + (c - 15) ** 2 <= 9)
         self.assertAlmostEqual(s3["aim_Fireball"], n_reach / (CELLS - n_tower), places=4)
+        # measured only (no coefficient): the same share, kept as (sum, count) to read later
+        off = types.SimpleNamespace(spell_kernels=k, spell_aim_floor=0.5, spell_aim_coef=0.0)
+        l0, s0 = train_selfplay.spell_aim_term(probs, both, hand_fb, mask, off)
+        tot, cnt = (float(x) for x in s0["aim_Fireball"])
+        self.assertAlmostEqual(tot / cnt, s3["aim_Fireball"], places=6)
+        self.assertFalse(l0.requires_grad)
+        self.assertEqual(float(train_selfplay.spell_aim_term(probs, tower * 0, hand_fb, mask, off)[1]["aim_Fireball"][1]), 0)
         # and the floor's push leaves a tower-only tile alone (no gradient toward or away from it)
         lg = torch.zeros(B, N_ACTIONS, requires_grad=True)
         pr = torch.softmax(lg.masked_fill(~mask, -1e9), -1)
@@ -3223,6 +3416,50 @@ class WithBackend(unittest.TestCase):
             runs.append((env.battle.tick, [(u.name, u.x, u.y, u.hp) for u in env.battle.units]))
             env.close()
         self.assertEqual(runs[0], runs[1])
+
+    def test_engine_host_connection_same_as_a_process(self):
+        """With "tcp" in rl/backend_local.json, battles play on a connection to the engine host:
+        the same battles (two in a row, the second after a reset) as a battle process started for
+        them, and a connection closed mid-battle reads as a crash."""
+        import rl.engine as E
+        from rl.cards import CardTable
+        from rl.engine import EngineBattle
+        from rl.env import Encoder
+        if not E.backend_tcp():
+            self.skipTest("no engine host configured (rl/backend_local.json \"tcp\")")
+        zones = Encoder(CardTable()).corner_cards()
+        decks = (HOG.cards, to_internal(CARDS, ARCHETYPES["Golem Beatdown"]))
+
+        def play(cmd):
+            seen, prev = [], None
+            for seed in (3, 4):
+                b = EngineBattle(*decks, seed=seed, reuse=prev, cmd=cmd, zones=zones)
+                b._send(["elixir 1"])
+                b.advance(100)
+                self.assertFalse(b.over)
+                self.assertEqual(sum(u.tower for u in b.units), 6)
+                for step in range(60):
+                    for t in (0, 1):
+                        for s in range(4):
+                            if b.slot_ready(t, s):
+                                b.play(t, s, 3500 if step % 2 else 14500, 9000 if t == 0 else 23000)
+                                break
+                    b.advance(6)
+                    seen.append((b.tick, sorted((u.name, u.x, u.y, u.hp) for u in b.units)))
+                self.assertFalse(b.crashed)
+                self.assertGreater(len({u.name for u in b.units if not u.tower}), 3)   # (plays went in)
+                prev = b
+            return seen, prev
+
+        by_host, b = play(None)
+        self.assertIsInstance(b.proc, E._SockProc)
+        b.proc.kill()
+        b.advance(6)
+        self.assertTrue(b.over and b.crashed)
+        b.close()
+        by_process, b = play(E.backend_cmd())
+        b.close()
+        self.assertEqual(by_host, by_process)
 
 
 if __name__ == "__main__":

@@ -76,7 +76,9 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import shlex
+import socket
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -114,6 +116,134 @@ def backend_cmd() -> list[str]:
     if LOCAL_CFG.exists():
         return list(json.loads(LOCAL_CFG.read_text(encoding="utf-8"))["cmd"])
     raise RuntimeError("no battle backend configured: set ROYALE_BATTLE_CMD or write rl/backend_local.json")
+
+
+def backend_tcp() -> dict | None:
+    """The engine host's TCP setting, rl/backend_local.json "tcp": {"start": [...], "port": N} - "start"
+    makes sure the host runs and prints "TAG ADDRESS" (tools/parity/host crconnect BINARY --tcp N);
+    battles then connect straight to ADDRESS:N, no launcher process per battle. None: start a
+    process per battle ("cmd"). ROYALE_BATTLE_CMD set, or ROYALE_BATTLE_TCP=0, turns it off."""
+    if os.environ.get("ROYALE_BATTLE_CMD") or os.environ.get("ROYALE_BATTLE_TCP") == "0":
+        return None
+    if LOCAL_CFG.exists():
+        return json.loads(LOCAL_CFG.read_text(encoding="utf-8")).get("tcp")
+    return None
+
+
+_TCP_HOST: tuple[str, str, int] | None = None     # (tag, address, port) of the running engine host
+
+
+def _tcp_open(cfg: dict) -> "_SockProc":
+    """A battle engine on a new connection to the engine host (started first if it isn't running)."""
+    global _TCP_HOST
+    for attempt in range(3):
+        if _TCP_HOST is None or attempt > 0:
+            r = subprocess.run(cfg["start"], capture_output=True, text=True, timeout=180)
+            p = r.stdout.split()
+            if r.returncode != 0 or len(p) < 2:
+                if attempt == 2:
+                    raise RuntimeError(f"engine host didn't start ({r.returncode}): {r.stderr.strip()[-300:]}")
+                continue
+            _TCP_HOST = (p[0], p[1], int(cfg["port"]))
+        tag, addr, port = _TCP_HOST
+        try:
+            s = socket.create_connection((addr, port), timeout=20)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            proc = _SockProc(s)
+            hello = proc._r.readline().split()
+            if hello[:3] == ["#", "zyg", tag]:
+                s.settimeout(None)
+                return proc
+            proc.kill()                     # (another host on the port: start ours again)
+        except OSError:
+            pass
+    raise RuntimeError(f"engine host on {_TCP_HOST} doesn't answer")
+
+
+class _SockLines:
+    """An engine connection's output lines; a broken connection reads as the end (like a pipe)."""
+
+    def __init__(self, proc: "_SockProc"):
+        self.proc = proc
+
+    def __iter__(self):
+        r = self.proc._r
+        while True:
+            try:
+                line = r.readline()
+            except (OSError, ValueError):
+                line = ""
+            if not line:
+                self.proc._gone()
+                return
+            yield line
+
+    def readline(self):
+        try:
+            line = self.proc._r.readline()
+        except (OSError, ValueError):
+            line = ""
+        if not line:
+            self.proc._gone()
+        return line
+
+
+class _SockProc:
+    """An engine copy playing on a TCP connection to the engine host, in the shape of the
+    subprocess.Popen this file otherwise uses: stdin, stdout, poll, kill, wait. The copy ends when
+    the connection closes, from either side."""
+
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+        self.returncode = None
+        self.stdin = sock.makefile("w", encoding="utf-8", newline="\n")
+        self._r = sock.makefile("r", encoding="utf-8", newline="\n")
+        self.stdout = _SockLines(self)
+
+    def _gone(self):
+        if self.returncode is None:
+            self.returncode = 0
+
+    def poll(self):
+        if self.returncode is None:
+            try:
+                ready, _, _ = select.select([self.sock], [], [], 0)
+                if ready and not self.sock.recv(1, socket.MSG_PEEK):
+                    self.returncode = 0
+            except (OSError, ValueError):
+                self.returncode = -1
+        return self.returncode
+
+    def _close(self):
+        for f in (self.stdin, self._r):
+            try:
+                f.close()
+            except Exception:
+                pass
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+    def kill(self):
+        if self.returncode is None:
+            self.returncode = -9
+        self._close()
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            self.sock.settimeout(timeout)
+            try:
+                while self.sock.recv(65536):
+                    pass
+                self.returncode = 0
+            except socket.timeout:
+                raise subprocess.TimeoutExpired("engine", timeout)
+            except OSError:
+                self.returncode = 0
+        self._close()
+        return self.returncode
 
 
 # an F line's fields when the backend doesn't print them: id air building clock load spawn enchant
@@ -216,8 +346,12 @@ class EngineBattle:
             _end(proc)
             proc = None
         if proc is None:
-            proc = subprocess.Popen(cmd or backend_cmd(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+            tcp = None if cmd else backend_tcp()
+            if tcp:
+                proc = _tcp_open(tcp)
+            else:
+                proc = subprocess.Popen(cmd or backend_cmd(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True, bufsize=1)
             proc.battles = 0
             proc.tower_named = False            # a tower troop was named in this process (it stays set there)
         reset = proc.battles > 0

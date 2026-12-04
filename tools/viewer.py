@@ -351,6 +351,7 @@ class RunStats:
                "pair_window": lambda a, b: f"Pairing shares and the bot check judged on the last {a} → {b} updates"}
     _NOT_TRAINING = {"name", "iterations", "watch", "smoke", "stall_timeout", "timing", "exam_workers", "exam_games",
                      "device", "max_engines", "overlap", "tf32", "seed",
+                     "free_gpu_cache", "snapshot_keep_every", "snapshot_keep_last",
                      "move_to",       # (a stage moved to by hand: the stage's own line marks it)
                      "roll_back"}     # (a roll back: its CHANGES entry marks it, once)
 
@@ -506,7 +507,14 @@ class RunStats:
             row = (d["it"], d["at_s"], d["at_battles"])
             for k, v in d.items():
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
-                    self.by_key.setdefault(k, collections.deque(maxlen=self.KEEP)).append((row, v))
+                    q = self.by_key.setdefault(k, collections.deque(maxlen=self.KEEP))
+                    q.append((row, v))
+                    # the Layers numbers (use_*, attn_*), measured every 2nd update, keep the same span
+                    # of updates as the graphs measured every update instead of reaching twice as far
+                    # back (user 2026-12-04; not the exams, which come from exam.jsonl)
+                    if k.startswith(("use_", "attn_")):
+                        while q[0][0][0] <= d["it"] - self.KEEP:
+                            q.popleft()
         self.rows = self.rows[-self.KEEP:]
 
     def _new_lines(self, path):

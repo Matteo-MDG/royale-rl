@@ -29,6 +29,7 @@ This module imports PyTorch only inside PolicyServer, so workers can import it f
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import sys
 import threading
@@ -172,6 +173,9 @@ class PolicyServer(threading.Thread):
     (read each round, so a replaced worker's new pipe is picked up). make_net(): a fresh network."""
 
     CACHE = 24                      # saved policies kept loaded (league snapshots, ~7 MB each)
+    # Saved policies kept in networks of their own, each with its graphs and GPU stream (see
+    # _answer_streams): a round answers each network asked on its own stream, all at once.
+    SLOTS = 3
 
     def __init__(self, connections, make_net, device: str = "cpu"):
         super().__init__(daemon=True)
@@ -201,6 +205,15 @@ class PolicyServer(threading.Thread):
                        "n_play": 0, "s_play": 0.0, "n_spare": 0, "s_spare": 0.0, "n_copied": 0, "s_copied": 0.0,
                        "n_plain": 0, "s_plain": 0.0, "fill": 0.0, "obs": 0, "rows": 0}
         self.timing_print = bool(os.environ.get("CRTIMING"))
+        # the saved-policy slots (prepare): each {"net", "graphs", "stream", "key", "holds", "last"};
+        # "key"/"holds" the saved policy whose weights it has (as spare_key/spare_holds)
+        self.slots: list = []
+        self.slot_copies = 0        # times a saved policy's weights were copied into a slot
+        self.streams_on = self._graphs_on() and not os.environ.get("CRNOSTREAMS")
+        self.round_no = 0
+        # (per round answered on several streams: n_streams rounds, b_streams networks in them,
+        # s_streams seconds)
+        self.timing.update({"n_streams": 0, "b_streams": 0, "s_streams": 0.0, "n_slot": 0, "n_slot_copied": 0})
 
     def set_net(self, key: str, state_dict):
         """Put (or replace) network `key` with these weights (copied into the same memory, so the
@@ -212,6 +225,9 @@ class PolicyServer(threading.Thread):
             net.load_state_dict(state_dict)
             if net is self.spare_holds:
                 self.spare_key = self.spare_holds = None        # (the spare has its old weights)
+            for sl in self.slots:
+                if net is sl["holds"]:
+                    sl["key"] = sl["holds"] = None              # (that slot has its old weights)
             if key == "play" and "play" not in self.graphs and self._graphs_on():
                 try:
                     self.graphs["play"] = self._record_graphs(net)
@@ -266,6 +282,16 @@ class PolicyServer(threading.Thread):
                 print(f"policy server: no CUDA graphs for saved policies ({type(e).__name__}: {e})",
                       file=sys.stderr, flush=True)
                 self.graphs.pop("spare", None)
+            if self.streams_on and self.stream is not None and "spare" in self.graphs:
+                try:
+                    for _ in range(self.SLOTS):
+                        net = self.make_net().to(self.device).eval()
+                        self._one_block(net)
+                        self.slots.append({"net": net, "graphs": self._record_graphs(net), "key": None, "holds": None,
+                                           "stream": self.torch.cuda.Stream(device=self.device, priority=-1), "last": -1})
+                except Exception as e:              # noqa: BLE001 (one network after another still works)
+                    print(f"policy server: no saved-policy slots ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+                    self.slots = []
             self._settle()
 
     # Batch sizes with a recorded graph of "play": a request batch is padded up to the next one.
@@ -291,12 +317,26 @@ class PolicyServer(threading.Thread):
                   "deck": ((8,), torch.int64), "card_level": ((CARD_SLOTS, 2), torch.float32)}
         assert set(shapes) == set(OBS_KEYS), "a recorded graph needs the shape of every part of the observation"
         for P in self.BUCKETS:
-            st = {k: torch.zeros((P, *s), dtype=d, device=self.device) for k, (s, d) in shapes.items()}
-            st_m = torch.zeros((P, N_ACTIONS), dtype=torch.bool, device=self.device)
+            # every input and the mask in one block of memory, on the GPU and pinned on the host, so a
+            # batch goes over in one copy instead of one per part (~20). Each copy is a driver call
+            # that queues behind the learning step's (run3 16200, py-spy: the per-part copies were
+            # ~30% of the server's time while learning ran)
+            lay, off = {}, 0
+            for k, (s, d) in list(shapes.items()) + [("mask", ((N_ACTIONS,), torch.bool))]:
+                nb = P * math.prod(s) * torch.empty((), dtype=d).element_size()
+                lay[k] = (off, nb, s, d)
+                off += (nb + 255) // 256 * 256      # (each part aligned)
+            dev_b = torch.zeros(off, dtype=torch.uint8, device=self.device)
+            host_b = torch.zeros(off, dtype=torch.uint8).pin_memory()
+
+            def part(buf, k):
+                o, nb, s, d = lay[k]
+                return buf[o:o + nb].view(d).view(P, *s)
+            st = {k: part(dev_b, k) for k in shapes}
+            st_m = part(dev_b, "mask")
             st_m[:, 0] = True                       # (a legal move in every row while recording)
             st_u = torch.rand((P, N_ACTIONS), device=self.device)
-            host = {k: torch.zeros(st[k].shape, dtype=st[k].dtype).pin_memory() for k in shapes}
-            host_m = torch.zeros(st_m.shape, dtype=torch.bool).pin_memory()
+            host_np = {k: part(host_b, k).numpy() for k in list(shapes) + ["mask"]}
 
             def body():
                 logits, v = net(st, st_m)
@@ -315,35 +355,40 @@ class PolicyServer(threading.Thread):
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, capture_error_mode="thread_local"):
                     out = body()
-            graphs[P] = {"g": g, "in": st, "m": st_m, "u": st_u, "host": host, "host_m": host_m, "out": out}
+            graphs[P] = {"g": g, "in": st, "m": st_m, "u": st_u, "dev_b": dev_b, "host_b": host_b, "host_np": host_np,
+                         "out": out}
         return graphs
 
     def _answer_graph(self, name, parts, n):
         """An answer through a recorded graph of network `name`: -> flat (acts, logps, vals)."""
+        return self._collect(self._launch(self.graphs[name], parts, n), n)
+
+    @staticmethod
+    def _collect(gr, n):
+        """The answer of a graph replayed by _launch (waits for it): -> flat (acts, logps, vals)."""
+        a, lp, val = (x[:n].cpu() for x in gr["out"])
+        return a.tolist(), lp.tolist(), val.tolist()
+
+    def _launch(self, graphs, parts, n):
+        """The inputs into one of `graphs` (batch size -> recorded graph) and its replay queued on
+        the current stream, not waited for: -> that graph (_collect reads its answer)."""
         torch = self.torch
         P = next(p for p in self.BUCKETS if p >= n)
-        gr = self.graphs[name][P]
-        t_fill = 0.0
+        gr = graphs[P]
+        hn = gr["host_np"]
         with torch.inference_mode():
-            for k in OBS_KEYS:
-                t0 = time.perf_counter()
-                h = gr["host"][k].numpy()
+            t0 = time.perf_counter()
+            for k in OBS_KEYS + ("mask",):
+                h = hn[k]
                 np.concatenate([v[k][s, i:i + c] for v, s, i, c in parts], out=h[:n])
                 h[n:] = h[0]                        # padding rows: copies of a real one
-                t_fill += time.perf_counter() - t0
-                gr["in"][k].copy_(gr["host"][k], non_blocking=True)
-            t0 = time.perf_counter()
-            hm = gr["host_m"].numpy()
-            np.concatenate([v["mask"][s, i:i + c] for v, s, i, c in parts], out=hm[:n])
-            hm[n:] = hm[0]
-            self.timing["fill"] += t_fill + time.perf_counter() - t0
+            self.timing["fill"] += time.perf_counter() - t0
             self.timing["obs"] += n
             self.timing["rows"] += P
-            gr["m"].copy_(gr["host_m"], non_blocking=True)
+            gr["dev_b"].copy_(gr["host_b"], non_blocking=True)      # (all the parts at once)
             gr["u"].uniform_()
             gr["g"].replay()
-            a, lp, val = (x[:n].cpu() for x in gr["out"])
-        return a.tolist(), lp.tolist(), val.tolist()
+        return gr
 
     def _graph_moves(self, name, key, src, parts, n):
         """_answer_graph on the server's own stream (own_stream), a saved policy's weights (`src`)
@@ -441,12 +486,90 @@ class PolicyServer(threading.Thread):
 
     def _fits(self, name, parts) -> bool:
         """Do these observations have the shapes and types the graphs were recorded with?"""
-        gr = self.graphs[name][self.BUCKETS[0]]
-        v = parts[0][0]
+        gr = (self.graphs[name] if isinstance(name, str) else name)[self.BUCKETS[0]]
+        v, hn = parts[0][0], gr["host_np"]
         for k in OBS_KEYS:
-            if v[k].shape[2:] != tuple(gr["host"][k].shape[1:]) or v[k].dtype != gr["host"][k].numpy().dtype:
+            if v[k].shape[2:] != hn[k].shape[1:] or v[k].dtype != hn[k].dtype:
                 return False
-        return v["mask"].shape[2:] == tuple(gr["host_m"].shape[1:])
+        return v["mask"].shape[2:] == hn["mask"].shape[1:]
+
+    def _to_slot(self, sl, key, net):
+        """A saved policy's weights into slot `sl` (as _to_spare, on the current stream)."""
+        a, b = sl["net"].__dict__.get("_block"), net.__dict__.get("_block")
+        with self.torch.inference_mode():
+            if a is not None and b is not None and a.shape == b.shape:
+                a.copy_(b)
+                for x, y in zip(sl["net"].__dict__["_block_rest"], net.__dict__["_block_rest"]):
+                    x.copy_(y)
+            else:
+                self.torch._foreach_copy_(self._weights(sl["net"]), self._weights(net))
+        sl["key"], sl["holds"] = key, net
+        self.slot_copies += 1
+
+    def _answer_streams(self, groups) -> tuple:
+        """The groups ((key, greedy) -> items, as run() makes them) that recorded graphs can answer,
+        each network on its own GPU stream, all queued before any is waited for: "play" on the
+        server's stream, each saved policy in a slot of its own (its weights copied in only when the
+        slot held another). The networks' GPU work overlaps: a round of 3 networks took ~15-30%
+        less time than one after another (measured 2026-12-04 with training running; the network
+        is small, so each pass leaves most of the GPU idle). -> ({(key, greedy): flat answers},
+        the groups left for _answer: greedy ones, too many rows, more saved policies than slots)."""
+        torch = self.torch
+        done, rest, plan, want = {}, {}, [], []
+        for (key, greedy), items in groups.items():
+            parts = [it[2] for it in items]
+            n = sum(p[3] for p in parts)
+            if greedy or n > self.BUCKETS[-1]:
+                rest[(key, greedy)] = items
+            elif key == "play":
+                if "play" in self.graphs and self._fits("play", parts):
+                    plan.append(((key, greedy), parts, n, self.graphs["play"], self.stream, None, None))
+                else:
+                    rest[(key, greedy)] = items
+            elif self._fits(self.slots[0]["graphs"], parts):
+                want.append(((key, greedy), parts, n, self._net(key), items))
+            else:
+                rest[(key, greedy)] = items
+        # saved policies: first those a slot holds already, then the others into the slots left
+        # (the one used longest ago first); any beyond the slots go one after another (_answer)
+        taken = set()
+        for w in sorted(want, key=lambda w: not any(x["holds"] is w[3] and x["key"] == w[0][0] for x in self.slots)):
+            g, parts, n, net, items = w
+            sl = next((x for x in self.slots if x["holds"] is net and x["key"] == g[0] and id(x) not in taken), None)
+            if sl is None:
+                free = [x for x in self.slots if id(x) not in taken
+                        and not any(v[3] is x["holds"] and v[0][0] == x["key"] for v in want)]
+                sl = min(free, key=lambda x: x["last"]) if free else None
+            if sl is None:
+                rest[g] = items
+                continue
+            taken.add(id(sl))
+            plan.append((g, parts, n, sl["graphs"], sl["stream"], sl, net))
+        if not plan:
+            return done, rest
+        t0 = time.perf_counter()
+        self.round_no += 1
+        launched = []
+        # (no stream waits for the default one, where the learning step runs: weights loaded or
+        # set there are waited for in full where they are (_net, set_net: _settle))
+        for g, parts, n, graphs, stream, sl, net in plan:
+            with torch.cuda.stream(stream):
+                if sl is not None:
+                    self.timing["n_slot"] += 1
+                    if not (sl["holds"] is net and sl["key"] == g[0]):
+                        self._to_slot(sl, g[0], net)
+                        self.timing["n_slot_copied"] += 1
+                    sl["last"] = self.round_no
+                else:
+                    self.timing["n_play"] += 1
+                launched.append((g, stream, self._launch(graphs, parts, n), n))
+        for g, stream, gr, n in launched:
+            with torch.cuda.stream(stream):
+                done[g] = self._collect(gr, n)
+        self.timing["n_streams"] += 1
+        self.timing["b_streams"] += len(plan)
+        self.timing["s_streams"] += time.perf_counter() - t0
+        return done, rest
 
     def _answer(self, key, greedy, parts):
         """One forward pass for every part asking network `key`. parts: (views, slot, start, n).
@@ -552,6 +675,22 @@ class PolicyServer(threading.Thread):
                         groups.setdefault((key, greedy), []).append((r, j, (views, slot, start, n)))
             answers = [[None] * len(msg) for _, msg in reqs]
             failed: dict = {}                       # request -> why one of its networks failed
+            if self.slots and self.stream is not None:
+                try:
+                    with self.lock:
+                        flat, groups_left = self._answer_streams(groups)
+                    for g, (a, lp, val) in flat.items():
+                        j = 0
+                        for r, jj, part in groups[g]:
+                            n = part[3]
+                            answers[r][jj] = (a[j:j + n], lp[j:j + n], val[j:j + n])
+                            self.served += n
+                            j += n
+                    groups = groups_left
+                except Exception as e:              # noqa: BLE001 (one network after another still works)
+                    print(f"policy server: answering on several streams failed ({type(e).__name__}: {e}); "
+                          "one network after another from now on", file=sys.stderr, flush=True)
+                    self.slots = []
             # (the saved policy the spare network holds first: no copy for it, see _to_spare)
             for (key, greedy), items in sorted(groups.items(), key=lambda g: g[0][0] != self.spare_key):
                 try:

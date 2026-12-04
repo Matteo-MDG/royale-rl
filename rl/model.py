@@ -554,6 +554,17 @@ class ClashNet(nn.Module):
             sd["card_kind"] = self.card_kind.detach().clone()
         return super().load_state_dict(sd, strict, assign)
 
+    # while learning, score tiles only for the rows that have a playable slot (see forward); False:
+    # every row, as when playing (the tests compare the two)
+    sparse_tiles = True
+
+    @staticmethod
+    def _rows(need: torch.Tensor) -> torch.Tensor:
+        """The row numbers where `need` [B] is set; row 0 when none is, so every layer still takes
+        part in the pass (its share of the learning signal an exact 0, as when all rows are done)."""
+        rows = need.nonzero().squeeze(1)
+        return rows if rows.numel() else rows.new_zeros(1)
+
     def forward(self, obs: dict, mask: torch.Tensor | None = None):
         """-> (flat logits [B, N_ACTIONS], value [B]). mask: [B, N_ACTIONS] bool legal actions."""
         f1 = self.conv1(obs["grid"])
@@ -611,7 +622,23 @@ class ClashNet(nn.Module):
         if dk is not None:
             x = x + self.own_deck(cards(dk), dk)
         B = x.shape[0]
-        units_on = self.unit_tiles(u, is_unit, obs["units"][..., :2]).flatten(2)   # [B, CELL_F, CELLS] (shared)
+        hand = obs["hand"][:, :N_SLOTS]
+        slot_kind = self.card_kind[hand]                                          # [B, 4]
+        # While learning, the tile scores are worked out only for the decisions that can use them:
+        # a slot with no legal tile (its card can't be played now - ~71% of decisions have none that
+        # can, 2026-12-04) has all its tiles masked, so its scores change no chance and get no
+        # learning signal, yet scoring them for every decision was about half of a learning step
+        # (the three pickers' maps, forward and back). Each kind's picker runs on the rows with a
+        # playable slot of that kind, the units-on-tiles map on the rows with any; the rest stay 0
+        # under the mask. Same chances for every legal move, same learning signal (to rounding).
+        # Playing (no learning) keeps every row: the move server's recorded passes are fixed-size.
+        sparse = self.sparse_tiles and mask is not None and torch.is_grad_enabled()
+        if sparse:
+            playable = mask[:, PLAY_BASE:].reshape(B, N_SLOTS, CELLS).to(x.device).any(-1)   # [B, 4]
+            rows = self._rows(playable.any(1))
+            units_on = self.unit_tiles(u[rows], is_unit[rows], obs["units"][rows][..., :2]).flatten(2)
+        else:
+            units_on = self.unit_tiles(u, is_unit, obs["units"][..., :2]).flatten(2)   # [B, CELL_F, CELLS] (shared)
         # From here in full precision, whatever precision the caller runs the rest in (the learning
         # step's --half): the tile scores reach the tens of thousands (run3 ~12750: up to 172,000
         # before the scale), more than a 16-bit number holds, and they magnify small errors in what
@@ -625,28 +652,37 @@ class ClashNet(nn.Module):
             ctx = self.cell_ctx(x)                                                # [B, 32]
             pos = self.tile_pos.pos[None].to(f1.dtype)                            # [1, POS_F, H, W]
             slot_in = torch.cat([x[:, None].expand(-1, N_SLOTS, -1), h[:, :N_SLOTS]], -1)        # [B, 4, width + 16]
-            hand = obs["hand"][:, :N_SLOTS]
-            slot_kind = self.card_kind[hand]                                      # [B, 4]
             # Each slot's tile scores: its kind's query . (cells_k(f1, ctx, pos) + units on the tile),
             # cells_k a 1x1 conv, ReLU, 1x1 conv. Worked out in a cheaper order with the same result:
             # the first conv split by input (the context is one vector a battle and the positions one
             # map for all, so only f1 is done per tile), and the query taken back through the second
             # conv instead of the second conv run on every tile (run3 ~11720: 3 pickers done the plain
             # way made training ~2x slower)
-            q_sel = None
-            tile = None
+            q_sel = x.new_zeros(B, N_SLOTS, CELL_F) if sparse else None
+            tile = x.new_zeros(B, N_SLOTS, CELLS) if sparse else None
             for k in range(len(KINDS)):                                           # each slot by its card's kind
                 c1, c2 = self.cells[k][0], self.cells[k][2]
                 w1 = c1.weight
-                pre = (Fn.conv2d(f1, w1[:, :32]) + Fn.conv2d(pos, w1[:, 64:])
-                       + Fn.linear(ctx, w1[:, 32:64, 0, 0], c1.bias)[:, :, None, None])
-                hid = torch.relu(pre).flatten(2)                                  # [B, 64, CELLS]
                 on = (slot_kind == k).unsqueeze(-1)                               # [B, 4, 1]
-                q = self.queries[k](slot_in) * on.to(slot_in.dtype)               # [B, 4, CELL_F] (other kinds' slots: 0)
+                f1_k, ctx_k, slot_k = f1, ctx, slot_in
+                if sparse:                                                        # (this kind's rows only)
+                    rk = self._rows((on.squeeze(-1) & playable).any(1))
+                    f1_k, ctx_k, slot_k, on = f1[rk], ctx[rk], slot_in[rk], on[rk]
+                pre = (Fn.conv2d(f1_k, w1[:, :32]) + Fn.conv2d(pos, w1[:, 64:])
+                       + Fn.linear(ctx_k, w1[:, 32:64, 0, 0], c1.bias)[:, :, None, None])
+                hid = torch.relu(pre).flatten(2)                                  # [rows, 64, CELLS]
+                q = self.queries[k](slot_k) * on.to(slot_k.dtype)                 # [rows, 4, CELL_F] (other kinds' slots: 0)
                 tk = torch.einsum("bsh,bhc->bsc", q @ c2.weight[:, :, 0, 0].to(q.dtype), hid) + (q @ c2.bias.to(q.dtype))[..., None]
-                tile = tk if tile is None else tile + tk
-                q_sel = q if q_sel is None else q_sel + q
-            tile = tile + torch.einsum("bsf,bfc->bsc", q_sel, units_on)           # (the units on tiles: one map for all kinds)
+                if sparse:
+                    tile, q_sel = tile.index_add(0, rk, tk), q_sel.index_add(0, rk, q)
+                else:
+                    tile = tk if tile is None else tile + tk
+                    q_sel = q if q_sel is None else q_sel + q
+            # (the units on tiles: one map for all kinds)
+            if sparse:
+                tile = tile.index_add(0, rows, torch.einsum("bsf,bfc->bsc", q_sel[rows], units_on))
+            else:
+                tile = tile + torch.einsum("bsf,bfc->bsc", q_sel, units_on)
             tile = tile / TILE_SCALE + self.card_tile(hand).to(tile.dtype)        # [B, 4, CELLS]
             if mask is not None:
                 tm = mask[:, PLAY_BASE:].reshape(B, N_SLOTS, CELLS).to(tile.device)

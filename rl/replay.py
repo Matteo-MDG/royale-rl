@@ -31,11 +31,13 @@ def _status(u):
 
 def frame_of(env, plays: list) -> dict:
     """units: [id, team, name, x, y, hp, max_hp, air, building, tower, state, target, status]
-    (status: _status), sent: the plays sent in the last 40 ticks as [tick, team, card, x, y]."""
+    (status: _status), sent: the plays sent in the last 40 ticks as [tick, team, card, x, y].
+    Pieces with no HP at all (death bombs on their fuse, the Lumberjack's Rage bottle, a falling
+    Skeleton Barrel: battle.bombs) are units too, with hp -1 (from run3 ~16150)."""
     b = env.battle
     tower_ids = {tw.id for tw in b.towers}
     units = [[u.id, u.team, u.name, u.x, u.y, u.hp, u.max_hp, int(u.air), int(u.building),
-              int(u.id in tower_ids), u.state, u.target, _status(u)] for u in b.units]
+              int(u.id in tower_ids), u.state, u.target, _status(u)] for u in b.units + getattr(b, "bombs", [])]
     sent = [[s[0], t, s[1], s[2], s[3]] for t in (0, 1) for s in getattr(b, "sent", [[], []])[t]
             if b.tick - s[0] <= 40]
     players = []
