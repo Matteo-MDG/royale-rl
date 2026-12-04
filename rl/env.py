@@ -25,11 +25,11 @@ Observation (dict):
   opp      int64   (8,)         opponent cards seen: [0..3] their last four plays, most recent
                                 first ([3] returns to their hand next), [4..7] the others seen
                                 (in their hand); 0 = not seen yet
-  scalars  float32 (S,)         elixir, clock, crowns, tower HP, hand costs/affordability and the
-                                opponent's counted elixir
-  plays    float32 (32, P)      the last plays of both sides as this player saw them, newest first
-                                (PlayHistory): whose, where (in its own view), how long ago
-  play_ids int64   (32,)        the card of each of those plays (0 = no play)
+  scalars  float32 (S,)         elixir, clock, crowns, tower HP, hand costs/affordability, the
+                                opponent's counted elixir and which side it plays (true blue / red)
+  plays    float32 (96, P)      the last plays of both sides as this player saw them, newest first
+                                (PlayHistory): whose, where (in its own view), how long ago (3 scales)
+  play_ids int64   (96,)        the card of each of those plays (0 = no play)
   unit_fx  float32 (64, X)      the effects on each unit (FX): what its buffs do to it (stopped,
                                 slowed, raged, poisoned, healing, invisible, cursed, pulled, ...
                                 and how long they last), its shield, and for a spell area how
@@ -121,13 +121,16 @@ MAX_UNITS = 64
 UNDERGROUND = 6                        # unit state while travelling underground (Miner, Goblin Drill)
 GRID_C = 10
 UNIT_F = 25
-N_SCALARS = 27
+N_SCALARS = 28
 N_UNIT_IDS = 1024
 # the play history (PlayHistory): the last MAX_PLAYS plays of both sides, PLAY_F numbers each.
-# A battle has ~25-35 plays a side, so 32 reach back a minute or two
-MAX_PLAYS = 32
-PLAY_F = 8
-PLAY_AGES = (100, 1200)                # a play's age on two scales (ticks: 5 s and 60 s), each capped at 1
+# A battle has ~25-35 plays a side, so the newest RECENT_PLAYS (32) reach back a minute or two
+# (rl.model.PlayHist reads those) and all 96 the whole battle, overtime included (PlayLong;
+# 2026-12-03 stall plan step 1, was 32)
+MAX_PLAYS = 96
+RECENT_PLAYS = 32
+PLAY_F = 9
+PLAY_AGES = (100, 1200, 6000)          # a play's age on three scales (ticks: 5 s, 60 s, 5 min), each capped at 1
 PLAY_EXPIRES = 60                      # ticks after which a play that never landed is forgotten
 # the effects on a unit ("unit_fx", filled by Effects from rl/effects.json: the game's own buff
 # data). Everything a buff can do to the unit carrying it, by what it does and not by its name, so
@@ -741,6 +744,11 @@ class Encoder:
             sc[24] = view.elixir / 10.0
             sc[25] = len(view.order) / 8.0
         sc[26] = float(b.tick >= b.FIRST_PLAY_TICK)
+        # which side it plays: 0 the bottom (true blue), 1 the top (true red). Its view mirrors the
+        # rows, but the game isn't mirror-perfect (a top Goblin Drill tunnels out of a different spot
+        # by its King Tower and lands 2 ticks sooner; a card that doesn't fit is moved another way),
+        # so a player who knows its side can tell (2026-12-03)
+        sc[27] = float(team == 1)
         # the last plays of both sides as this player saw them, newest first (PlayHistory.seen_by)
         plays = np.zeros((MAX_PLAYS, PLAY_F), np.float32)
         play_ids = np.zeros(MAX_PLAYS, np.int64)
@@ -749,7 +757,8 @@ class Encoder:
                 where = x is not None
                 plays[i] = [1.0, float(mine), x / ARENA_W if where else 0.0,
                             self.view_y(team, y) / ARENA_H if where else 0.0, float(where),
-                            min(1.0, age / PLAY_AGES[0]), min(1.0, age / PLAY_AGES[1]), float(on_way)]
+                            min(1.0, age / PLAY_AGES[0]), min(1.0, age / PLAY_AGES[1]), float(on_way),
+                            min(1.0, age / PLAY_AGES[2])]       # (the 5-minute scale last: added later)
                 play_ids[i] = self.vocab.card_id.get(card, 0)
         return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "cycle": cycle, "opp": opp,
                 "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32),

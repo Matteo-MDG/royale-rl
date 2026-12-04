@@ -5,8 +5,8 @@
        (UnitAttn: one attention layer) -> mean+max pool
   hand (5 card ids), own cycle (3), opp (8 card ids seen from the opponent) -> embeddings
   scalars
-  plays (32 x [card embedding + PLAY_F features]: the last plays of both sides) -> PlayHist,
-       added to the trunk's output
+  plays (96 x [card embedding + PLAY_F features]: the last plays of both sides) -> PlayHist (the
+       newest 32) and PlayLong (all 96), each added to the trunk's output
   unit_fx / unit_bits (64 x the effects on each unit: buffs, shield, game tags, state) -> UnitFx,
        added to each unit's features before the units look at each other
   unit_state (64 x each unit's timers: next repeat, timed effect, quest bar, waiting, ability,
@@ -41,9 +41,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as Fn
+import torch.utils.checkpoint
 
 from .env import (CELLS, FX_F, FX_RESERVED, US_F, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, N_STATES, N_TAG_BITS, OBS_KEYS,  # noqa: F401
-                  OPP_KINDS, PLAY_BASE, PLAY_F, SAVE_BASE, SAVES, UNIT_F, WAIT, W, SHOT_F, CL_F, CLV_F)
+                  OPP_KINDS, PLAY_BASE, PLAY_F, RECENT_PLAYS, SAVE_BASE, SAVES, UNIT_F, WAIT, W, SHOT_F, CL_F, CLV_F)
 
 N_OTHER = PLAY_BASE                       # the waits, the ability, the save-ups
 N_TYPES = N_OTHER + N_SLOTS
@@ -54,7 +55,7 @@ KINDS = ("troop", "building", "spell")    # one tile picker each (by the card da
 # before): a network saved before one loads with this network's own starting one, and training
 # boosts its learning rate for a while (train_selfplay layer_boost). In the order they came
 ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist", "unit_fx", "unit_state", "card_stat", "unit_stat",
-                "shots", "card_live", "tower_kind", "own_deck", "card_level")
+                "shots", "card_live", "tower_kind", "own_deck", "card_level", "play_long")
 STATS_FILE = Path(__file__).resolve().parent / "card_stats.json"      # (tools/make_card_stats.py)
 POS_F = 8                                 # learned features per tile: where on the board it is
 
@@ -501,7 +502,10 @@ class ClashNet(nn.Module):
         self.card_live = CardLive()             # (after shots)
         self.tower_kind = TowerKind(width)      # (after card_live)
         self.own_deck = OwnDeck(width)          # (after tower_kind)
-        self.card_level = CardLevel()           # (after own_deck: the newest addition last)
+        self.card_level = CardLevel()           # (after own_deck)
+        # the whole battle's plays (all 96; play_hist reads the newest 32): a PlayHist of its own,
+        # started from play_hist's trained layers when added to a trained network (load_state_dict)
+        self.play_long = PlayHist(width)        # (after card_level: the newest addition last)
         # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
         self.register_buffer("card_kind", card_kinds(n_cards))
 
@@ -517,8 +521,10 @@ class ClashNet(nn.Module):
         than the data has now, the new columns' weights start at zero)."""
         sd = upgrade_state_dict(state_dict)
         # (and the units' timers: inputs added after the layer went in - idle_prog, idle_left, charge)
+        # (and the play history's 5-minute age, added with the longer history; the trunk: its side,
+        # the last of the numbers, from 2026-12-03)
         for k in ("card_stat.own.weight", "card_stat.a.weight", "card_stat.b.weight", "unit_stat.inp.weight",
-                  "unit_state.net.0.weight"):
+                  "unit_state.net.0.weight", "play_hist.inp.0.weight", "trunk.0.weight"):
             mod, _, par = k.rpartition(".")
             want = self.get_submodule(mod).weight.shape[1]
             if k in sd and sd[k].shape[1] < want:
@@ -531,6 +537,13 @@ class ClashNet(nn.Module):
                 sd = dict(sd)
                 for k, v in getattr(self, name).state_dict().items():
                     sd[name + "." + k] = v.detach().clone()
+        # the whole battle's plays (PlayLong) start as a copy of the newest 32's trained layers (it
+        # knows already what a play means) with its own output at zero, so nothing changes at the
+        # switch; a network from before the play history has nothing to copy
+        if "play_long" in self.added_layers and "play_hist" not in self.added_layers:
+            for k in list(sd):
+                if k.startswith("play_hist.") and not k.startswith("play_hist.out."):
+                    sd["play_long." + k[len("play_hist."):]] = sd[k].detach().clone()
         if "card_kind" not in sd:
             sd = dict(sd)
             sd["card_kind"] = self.card_kind.detach().clone()
@@ -569,7 +582,14 @@ class ClashNet(nn.Module):
         x = self.trunk(torch.cat([g, u_mean, u_max, h.flatten(1), obs["scalars"]], -1))
         past = obs.get("plays")                 # (an observation built without the history: as if no plays)
         if past is not None:
-            x = x + self.play_hist(x, cards(obs["play_ids"]), past)
+            pc = cards(obs["play_ids"])
+            x = x + self.play_hist(x, pc[:, :RECENT_PLAYS], past[:, :RECENT_PLAYS])
+            # (while learning, its in-between results are worked out again on the way back instead of
+            # kept: 96 plays of them per decision would not fit next to the rest in the GPU's 4 GB)
+            if torch.is_grad_enabled():
+                x = x + torch.utils.checkpoint.checkpoint(self.play_long, x, pc, past, use_reentrant=False)
+            else:
+                x = x + self.play_long(x, pc, past)
         flying = obs.get("shots")               # (an observation built without the shots in flight: as if none)
         if flying is not None:
             sid = obs["shot_ids"]

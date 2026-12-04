@@ -1049,26 +1049,35 @@ const METRICS = [
       "How much its choices change without the units' timers and counters: ability cooldowns and charges, repeat timers, a king waking up, evolution counters, the Royal Chef's bar, each unit's level and level changes (Mirror, the Royal Chef's pancakes). Mostly champions, evolutions, heroes and tower troops, so near 0% until the decks have them. Part of the unit list."},
     {key: "use_unit_stats", optional: true, label: "— unit numbers", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the game's own numbers for each unit on the board: hitpoints, damage, time between hits, range, speed, what it can hit, damage to crown towers and buildings, what its hits, its landing and its death do. Starts at 0% (the layer goes in switched off) and grows as it learns to use them. Part of the unit list."},
-    {key: "use_card_stats", optional: true, label: "Card numbers", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change without the game's own numbers for each card: its cost, how many units it brings and their numbers (or its spell's damage, radius and tower damage), wherever a card is read - its hand, its cycle, the opponent's cards seen and the play history. Starts at 0% and grows as it learns to use them."},
     {key: "use_shots", optional: true, label: "Shots in flight", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the shots that land where they were aimed (a Mortar's shell, a Bowler's rock, a Magic Archer's arrow): where each is, where and when it lands. Starts at 0% and grows only if training finds a use for them."},
-    {key: "use_evo", optional: true, label: "Evolution cycles", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change without each card's evolution cycle (evolved on its next play, plays to go). 0% while no deck has evolutions: it is there for when they are added."},
-    {key: "use_own_deck", optional: true, label: "Its own deck", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change without knowing its whole deck (all 8 cards, not their order) from the start of the battle. Starts at 0% and grows as it learns to use it."},
-    {key: "use_card_levels", optional: true, label: "Card levels", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change without each card's level against the others in the battle. 0% while every card is at one level (tournament standard): it is there for games with mixed levels."},
     {key: "use_tower_troops", optional: true, label: "Tower troops", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without knowing each side's tower troop (Cannoneer, Dagger Duchess, Royal Chef). 0% while every deck plays the Tower Princess: it is there for when other tower troops are added."},
-    {key: "use_opp_cards", optional: true, label: "Opponent's cards seen", avg: 20, fmt: v => pct(v), desc:
+    {key: "use_evo", optional: true, label: "Evolution cycles", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without each card's evolution cycle (evolved on its next play, plays to go). 0% while no deck has evolutions: it is there for when they are added."},
+    {key: "use_card_levels", optional: true, label: "Card levels", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without each card's level against the others in the battle. 0% while every card is at one level (tournament standard): it is there for games with mixed levels."},
+    {key: "use_tilepos", optional: true, label: "Tile positions", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without the tiles' own features, which let it tell tiles apart on empty ground (\"two rows " +
+      "before the river\"): they only change where it places a card."},
+    {key: "use_kind_pickers", optional: true, label: "Tile pickers by kind", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change if troops, buildings and spells share one tile picker instead of their own: how far the three have learnt apart."},
+    {key: "use_card_tile", optional: true, label: "Cards' own tile maps", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without each card's own tile map: a tile preference per card that only that card's battles train, so one card's lessons don't move the others."},
+    {key: "use_opp_cards", col: 2, optional: true, label: "Opponent's cards seen", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the cards the opponent has played: their last four plays (the next one back in their " +
       "hand) and the others seen, so which are in their hand now."},
-    {key: "use_cycle", optional: true, label: "Its own card cycle", avg: 20, fmt: v => pct(v), desc:
+    {key: "use_cycle", col: 2, optional: true, label: "Its own card cycle", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without its own cycle: the cards it played last, which come back to its hand after the next " +
       "one. Its own hand isn't hidden: it needs that to play."},
-    {key: "use_history", optional: true, label: "Play history", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change without the play history: the last 32 plays of both sides (which card, whose, where, how long ago), as a player would have seen them."},
+    {key: "use_own_deck", col: 2, optional: true, label: "Its own deck", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without knowing its whole deck (all 8 cards, not their order) from the start of the battle. Starts at 0% and grows as it learns to use it."},
+    {key: "use_card_stats", col: 2, optional: true, label: "Card numbers", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without the game's own numbers for each card: its cost, how many units it brings and their numbers (or its spell's damage, radius and tower damage), wherever a card is read - its hand, its cycle, the opponent's cards seen and the play history. Starts at 0% and grows as it learns to use them."},
+    {key: "use_history", col: 2, optional: true, label: "Play history", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without the play history: the plays of both sides (which card, whose, where, how long ago), as a player would have seen them. The last 32 until the longer history went in (its purple line), the whole battle (up to 96) since."},
+    {key: "use_old_plays", col: 2, optional: true, label: "— older plays", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without the plays older than the newest 32 (a minute or two back): the start of the battle, what they opened with, how they answered a push long ago. Starts at 0% (the layer goes in switched off) and grows as it learns to use them. Part of the play history."},
     {key: "use_numbers", col: 2, optional: true, label: "All the numbers", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without every number at once: the five groups below, and how many units each side has."},
     {key: "use_towers", col: 2, optional: true, label: "— tower HP and crowns", avg: 20, fmt: v => pct(v), desc:
@@ -1083,13 +1092,8 @@ const METRICS = [
     {key: "use_elixir", col: 2, optional: true, label: "— its own elixir", avg: 20, fmt: v => pct(v), desc:
       "Part of the numbers: its own elixir. Low because the list of legal moves already rules out cards it " +
       "can't afford."},
-    {key: "use_kind_pickers", col: 2, optional: true, label: "Tile pickers by kind", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change if troops, buildings and spells share one tile picker instead of their own: how far the three have learnt apart."},
-    {key: "use_card_tile", col: 2, optional: true, label: "Cards' own tile maps", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change without each card's own tile map: a tile preference per card that only that card's battles train, so one card's lessons don't move the others."},
-    {key: "use_tilepos", optional: true, label: "Tile positions", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change without the tiles' own features, which let it tell tiles apart on empty ground (\"two rows " +
-      "before the river\"): they only change where it places a card."},
+    {key: "use_side", col: 2, optional: true, label: "— its side (true red / blue)", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without knowing which side it plays: the bottom (true blue) or the top (true red). Its view always has its own side at the bottom, but the game isn't mirror-perfect (a top side's Goblin Drill lands a little sooner; a card that doesn't fit is moved another way). Starts at 0% and grows only if training finds a use for it."},
   ], "How much its choices depend on each part of what it sees: each hidden in turn, the share of its move " +
      "odds that moves. The parts overlap (the board picture and the unit list show some of the same " +
      "things), so they don't add up to 100%. A row starting with — is part of the nearest row above it without one. Measured from " +
@@ -2205,7 +2209,8 @@ async function pollStats(cached) {
       const layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile", use_history: "play_hist",
                        use_effects: "unit_fx", use_timers: "unit_state",
                        use_unit_stats: "unit_stat", use_card_stats: "card_stat",
-                       use_shots: "shots", use_evo: "card_live", use_tower_troops: "tower_kind", use_own_deck: "own_deck", use_card_levels: "card_level"}[m.key];
+                       use_shots: "shots", use_evo: "card_live", use_tower_troops: "tower_kind", use_own_deck: "own_deck", use_card_levels: "card_level",
+                       use_old_plays: "play_long"}[m.key];
       const lx = layerOf && last && (last.layer_lr_x ? last.layer_lr_x[layerOf]
                                      : layerOf === "unit_tiles" ? last.tiles_lr_x : undefined);
       if (lx !== undefined && last.layer_waiting && last.layer_waiting.includes(layerOf)) {

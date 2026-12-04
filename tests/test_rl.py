@@ -174,11 +174,12 @@ class InputUse(unittest.TestCase):
         self.assertEqual(set(got), {"use_board", "use_units", "use_cards", "use_opp_cards", "use_cycle", "use_numbers",
                                     "use_tilepos", "use_unit_tiles", "use_card_tile", "use_kind_pickers",
                                     "use_history", "use_effects", "use_timers", "use_card_stats", "use_unit_stats",
-                                    "use_shots", "use_evo", "use_tower_troops", "use_own_deck", "use_card_levels",
+                                    "use_shots", "use_evo", "use_tower_troops", "use_own_deck", "use_card_levels", "use_old_plays",
                                     *train_selfplay.INPUT_NUMBERS})
         self.assertEqual(got["use_unit_tiles"], 0.0)                         # (starts as no change)
         self.assertEqual(got["use_card_stats"], 0.0)                         # (the cards' and units' numbers too)
         self.assertEqual(got["use_unit_stats"], 0.0)
+        self.assertEqual(got["use_old_plays"], 0.0)                          # (the older plays too)
         self.assertEqual(got["use_history"], 0.0)                            # (the play history too)
         self.assertEqual(got["use_effects"], 0.0)                            # (and the effects on units)
         self.assertTrue(all(0.0 <= v <= 1.0 for v in got.values()))
@@ -497,10 +498,10 @@ class Encoding(unittest.TestCase):
         # the position features, then the unit attention's, then the units on tiles', then the cards' tile maps
         # ... then the play history's, then the effects on units', then the units' timers,
         # then the cards' numbers, the units' numbers, the shots in flight, the evolution cycles,
-        # the tower troops
+        # the tower troops, its deck, the card levels, the older plays
         newest = [*net2.card_stat.parameters(), *net2.unit_stat.parameters(), *net2.shots.parameters(),
                   *net2.card_live.parameters(), *net2.tower_kind.parameters(), *net2.own_deck.parameters(),
-                  *net2.card_level.parameters()]
+                  *net2.card_level.parameters(), *net2.play_long.parameters()]
         n_num = len(newest)
         self.assertEqual([id(p) for p in list(net2.parameters())[-n_num:]], [id(p) for p in newest])
         before = list(net2.parameters())[:-n_num]
@@ -682,7 +683,8 @@ class Encoding(unittest.TestCase):
         self.assertAlmostEqual(float(knight0[3]), 8500 / ARENA_H, places=5)
         self.assertAlmostEqual(float(knight1[3]), (ARENA_H - 8500) / ARENA_H, places=5)
         self.assertEqual(float(o1["plays"][0, 4]), 0.0)                                   # the Archer: no place
-        self.assertTrue(0.0 < float(knight0[6]) < float(knight0[5]) <= 1.0)               # its age on both scales
+        self.assertTrue(0.0 < float(knight0[6]) < float(knight0[5]) <= 1.0)               # its age on the scales
+        self.assertTrue(0.0 < float(knight0[8]) < float(knight0[6]))                      # (the 5-minute one last)
         for k in range(MAX_PLAYS + 5):                         # more plays than the list holds: the newest kept
             h.sent(b, 0, "Knight", "Knight", 500 + 1000 * (k % 18), 8500)
         o = enc.observe(fb, 0, None, h)
@@ -734,6 +736,94 @@ class Encoding(unittest.TestCase):
         with torch.no_grad():
             lf, _ = net2(bare, mask)
         self.assertTrue(torch.allclose(lf, le, atol=1e-6))
+
+    def test_true_side(self):
+        """Which side it plays is its last number (0 bottom / true blue, 1 top / true red), and a
+        network saved before it loads with a zero weight for it: the same choices on both sides."""
+        import torch
+        from rl.env import N_SCALARS, Vocab
+        from rl.model import ClashNet, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        o0, o1 = enc.observe(b, 0), enc.observe(b, 1)
+        self.assertEqual((N_SCALARS, float(o0["scalars"][27]), float(o1["scalars"][27])), (28, 0.0, 1.0))
+        top = to_torch(o1)
+        bottom = {**top, "scalars": top["scalars"].clone()}
+        bottom["scalars"][:, 27] = 0
+        mask = torch.as_tensor(enc.action_mask(b, 1))[None]
+        torch.manual_seed(6)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)
+        old = dict(net.state_dict())
+        old["trunk.0.weight"] = old["trunk.0.weight"][:, :-1]
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)
+        self.assertFalse(bool(net2.trunk[0].weight[:, -1].any()))
+        with torch.no_grad():
+            la, va = net2(top, mask)
+            lb, vb = net2(bottom, mask)
+            self.assertTrue(torch.equal(la, lb) and torch.equal(va, vb))
+            net2.trunk[0].weight[:, -1].normal_(0, 0.5)
+            lc, vc = net2(top, mask)
+            ld, vd = net2(bottom, mask)
+        self.assertFalse(torch.allclose(lc, ld, atol=1e-4) or torch.allclose(vc, vd, atol=1e-5))
+
+    def test_older_plays_start_as_nothing(self):
+        """The whole battle's plays (96, was 32: stall plan step 1, 2026-12-03). A network saved
+        with the 32-play history loads with PlayLong copied from its trained PlayHist (its output at
+        zero) and a zero weight for the 5-minute age, and plays exactly as before: PlayHist still
+        reads the newest 32 only. Once PlayLong's output moves, the older plays change its choices."""
+        import types
+        import torch
+        from rl.env import MAX_PLAYS, RECENT_PLAYS, PlayHistory, Vocab
+        from rl.model import ClashNet, to_torch
+        self.assertEqual((MAX_PLAYS, RECENT_PLAYS), (96, 32))
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        h = PlayHistory(CARDS)
+        fake = types.SimpleNamespace(tick=60, played=[[], []], refused=[], units=[])
+        cards = ("Knight", "Fireball", "Hog Rider", "Musketeer", "Cannon", "Zap")
+        for k in range(50):
+            fake.tick = 60 + 40 * k
+            h.sent(fake, k % 2, cards[k % 6], cards[k % 6], 500 + 1000 * (k % 18), 8500 + 1000 * (k % 7))
+            fake.played[k % 2].append((fake.tick, cards[k % 6], 4))
+            h.update(fake)
+        b.tick = fake.tick
+        obs = to_torch(enc.observe(b, 0, None, h))
+        self.assertEqual(int(obs["plays"][0, :, 0].sum()), 50)
+        recent = {**obs, "plays": obs["plays"].clone(), "play_ids": obs["play_ids"].clone()}
+        recent["plays"][:, RECENT_PLAYS:], recent["play_ids"][:, RECENT_PLAYS:] = 0, 0
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None]
+        torch.manual_seed(5)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)
+            net.play_hist.out.weight.normal_(0, 0.05)              # (a trained history that matters)
+            net.play_hist.inp[0].weight[:, -1] = 0                 # (a 32-play network has no 5-minute age)
+        old = {k: v for k, v in net.state_dict().items() if not k.startswith("play_long.")}
+        old["play_hist.inp.0.weight"] = old["play_hist.inp.0.weight"][:, :-1]
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)
+        self.assertEqual(net2.added_layers, ["play_long"])
+        p2 = dict(net2.named_parameters())
+        for k, v in net2.play_hist.named_parameters():
+            if not k.startswith("out."):
+                self.assertTrue(torch.equal(p2["play_long." + k], v), k)
+        self.assertFalse(bool(net2.play_long.out.weight.any() or net2.play_long.out.bias.any()))
+        with torch.no_grad():
+            la, va = net2(obs, mask)
+            lb, vb = net2(recent, mask)
+            lr = la.clone()
+            self.assertTrue(torch.allclose(la, lb, atol=1e-6) and torch.allclose(va, vb, atol=1e-6))
+            net.play_long.load_state_dict(net2.play_long.state_dict())
+            lc, vc = net(recent, mask)                              # (the 32-play network's own choices)
+            self.assertTrue(torch.allclose(la, lc, atol=1e-5) and torch.allclose(va, vc, atol=1e-5))
+            net2.play_long.out.weight.normal_(0, 0.05)
+            ld, _ = net2(obs, mask)
+            le, _ = net2(recent, mask)
+        self.assertFalse(torch.allclose(ld, le, atol=1e-4))          # now the older plays count
+        self.assertFalse(bool(torch.isnan(lr).any() or torch.isnan(ld).any()))
 
     def test_effects_on_units(self):
         """What the observation says about the effects on each unit: its buffs by what they do,

@@ -46,7 +46,7 @@ sys.path.insert(0, str(ROOT))
 from rl.agents import HeuristicAgent, RandomAgent  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.decks import DeckStage  # noqa: E402
-from rl.env import (ABILITY, N_ACTIONS, OBS_KEYS, OPP_KINDS, PLAY_BASE, SAVE_BASE, WAIT, RewardConfig,  # noqa: E402
+from rl.env import (ABILITY, N_ACTIONS, OBS_KEYS, OPP_KINDS, PLAY_BASE, RECENT_PLAYS, SAVE_BASE, WAIT, RewardConfig,  # noqa: E402
                     TwoPlayerEnv, Vocab)
 from rl.infer import PolicyClient  # noqa: E402
 
@@ -80,6 +80,8 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "true-side": "New input: which side it plays (true blue / true red): the game isn't mirror-perfect",
+    "play-history-96": "Play history: the whole battle's plays (96, was 32) in a new layer, ages up to 5 min",
     "card-unit-stats": "New layers: the game's numbers for every card and unit (hp, damage, range, tower damage ...)",
     "shots-idle-charge": "New inputs: shots that land where aimed (Mortar shell...), the Ghost's invisibility countdown, charge build-up",
     "evo-cycle": "New input for later: each card's evolution cycle (all 0 until decks have evolutions)",
@@ -861,7 +863,8 @@ INPUT_NUMBERS = {"use_towers": list(range(3, 13)),        # crowns, each tower's
                  "use_clock": [1, 2, 26],                 # time, overtime, plays allowed yet
                  "use_hand_costs": list(range(13, 22)),   # its cards' costs, which are ready, the next card's cost
                  "use_opp_elixir": [24, 25],              # the opponent's counted elixir, cards seen so far
-                 "use_elixir": [0]}                       # its own elixir
+                 "use_elixir": [0],                       # its own elixir
+                 "use_side": [27]}                        # which side it plays (true blue / red)
 
 
 def input_use(net, obs, mask, n: int = 512) -> dict:
@@ -870,7 +873,7 @@ def input_use(net, obs, mask, n: int = 512) -> dict:
     share of the move odds that moves (half the summed difference), as unit_attn_effect does for
     the attention. {use_board: the grid, use_units: the unit list, use_cards: the opponent's cards
     seen and its own cycle (and each alone: use_opp_cards, use_cycle), use_history: the play
-    history, use_effects: the effects on units (rl.model.UnitFx), use_timers: the units' timers
+    history (use_old_plays: only the plays older than the newest 32, rl.model.PlayLong), use_effects: the effects on units (rl.model.UnitFx), use_timers: the units' timers
     (rl.model.UnitState), use_card_stats / use_unit_stats: the game's numbers for cards / units
     (rl.model.CardStat / UnitStat, switched off), use_numbers: the scalars (and
     their groups: INPUT_NUMBERS), use_tilepos: the tiles' own features}. The
@@ -907,6 +910,10 @@ def _input_use(net, obs, mask, n: int) -> dict:
         out["use_cycle"] = moved(run({**ob, "cycle": zero("cycle")}))
         if "plays" in ob:                                    # the play history (rl.model.PlayHist)
             out["use_history"] = moved(run({**ob, "plays": zero("plays"), "play_ids": zero("play_ids")}))
+            if ob["plays"].shape[1] > RECENT_PLAYS:          # the plays older than the newest 32 (PlayLong)
+                old_p, old_i = ob["plays"].clone(), ob["play_ids"].clone()
+                old_p[:, RECENT_PLAYS:], old_i[:, RECENT_PLAYS:] = 0, 0
+                out["use_old_plays"] = moved(run({**ob, "plays": old_p, "play_ids": old_i}))
         if "unit_fx" in ob:                                  # the effects on units (rl.model.UnitFx)
             out["use_effects"] = moved(run({**ob, "unit_fx": zero("unit_fx"), "unit_bits": zero("unit_bits")}))
         if "unit_state" in ob:                               # the units' timers (rl.model.UnitState)
