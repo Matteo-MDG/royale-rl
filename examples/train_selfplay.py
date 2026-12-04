@@ -80,6 +80,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "stage-6": "Stage 6: self-play on the 20 decks vs its frozen stage 5 winner, from snapshot 16550",
     "tiles-playable-rows": "Faster learning step: tiles scored only where a card can be played (same result)",
     "older-plays-only": "Older plays layer reads only the plays before the newest 32 (was all 96)",
     "true-side-off": "Side input taken back out: a player isn't shown which side they're on",
@@ -2045,6 +2046,59 @@ def prune_snapshots(run: Path, every: int, last: int, keep=()) -> list:
     return gone
 
 
+
+
+def bot_check(window, labels: list) -> tuple:
+    """-> (score, battles): training battles against the heuristic bot (`window`: per-update
+    {"mine vs theirs": [wins, battles]}), each pairing's win rate counted equally (as a balanced exam
+    scores), or (None, battles) while one of the AI's decks (`labels`) has none. A pairing with none
+    is left out: with 20 decks (400 pairings) a fifth of the battles gives ~5 a pairing in 250
+    updates and a few always had none (stage 3's rule, every pairing, would never have passed)."""
+    tot: dict = {}
+    for ps in window:
+        for k, (w, n) in ps.items():
+            t = tot.setdefault(k, [0.0, 0])
+            t[0] += w
+            t[1] += n
+    keys = [k for k in ([f"{x} vs {y}" for x in labels for y in labels] or list(tot)) if tot.get(k, [0, 0])[1]]
+    n = sum(t[1] for t in tot.values())
+    if not keys or any(not any(k.startswith(x + " vs ") for k in keys) for x in labels):
+        return None, n
+    return sum(tot[k][0] / tot[k][1] for k in keys) / len(keys), n
+
+STAGE_SETS = ("with-1.5", "with-3", "with-4", "with-5", "with-6")
+
+
+def expand_stages(spec: str) -> str:
+    """A --stages shorthand ("with-5", "with-6"...) as the full curriculum; any other spec as it is."""
+    if spec not in STAGE_SETS:
+        return spec
+    four = "Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0"
+    # stage 4: 4 more archetypes, learnt against the bot first as stage 2 did (user 2026-11-30: stage 3's
+    # self-play had levelled off at ~58-62% against its stage 2 self, moved on by hand)
+    # (2026-11-30: Miner Poison Control swapped for WB Miner Poison at 8732; at the next start Golem Beatdown,
+    # LavaLoon and Royal Giant Fisherman took the game's Classic Decks lists and WB Miner Poison its Knight
+    # version - see rl/decks.py)
+    # (2026-12-02: WB Miner Poison renamed Miner WB with its pre-evolution list; era_spec gives its
+    # older names back for older snapshots)
+    eight = four + "|LavaLoon|Miner WB|PEKKA Bridge Spam|Royal Giant Fisherman"
+    # stage 5: all 20 archetypes against the bot (user 2026-12-02: straight to 20, then self-play;
+    # stage 4 moved on from by hand with PEKKA Bridge Spam stuck ~69% against its 80% line)
+    from rl.decks import ARCHETYPES
+    twenty = "|".join(ARCHETYPES)
+    # stage 6: self-play on the 20 decks, against itself as it passed stage 5 frozen, as stage 3 was
+    # on 4 (user 2026-12-04; started from that winner, snap_016550: the 114 updates after it drifted
+    # into waiting more and lost 46.6% to it head to head)
+    upto = STAGE_SETS.index(spec)
+    return ("0.5=random@0.2:0.95,1=heuristic:0.95,"
+            f"1.5=heuristic:0.9;mirror:{four},"
+            f"2=heuristic:0.9;archetypes:{four}"
+            + (f",3=winner@2:0.7;archetypes:{four}" if upto >= 1 else "")
+            + (f",4=heuristic:0.9;archetypes:{eight}" if upto >= 2 else "")
+            + (f",5=heuristic:0.9;archetypes:{twenty}" if upto >= 3 else "")
+            + (f",6=winner@5:0.7;archetypes:{twenty}" if upto >= 4 else ""))
+
+
 def stage_winner(run: Path, stage: str) -> Path:
     """The kept copy of the snapshot of `run` that passed `stage` (keep_milestones), for an opponent
     spec "winner@2": a stage's fixed opponent, the AI as it was when it passed stage 2."""
@@ -2222,14 +2276,17 @@ def main(argv=None):
                          "exam, as until update ~9400). With 8 decks an AI truly at every goal had all eight above "
                          "their marks in one exam about half the time (simulated 2026-12-01: passes 38%% -> 53%% of "
                          "exams at goal, 2%% -> 3%% four points under; user OK)")
-    ap.add_argument("--stage-opponents", default="3=stage:0.2,heuristic:0.2,self:0.5,snapshot:0.1",
+    ap.add_argument("--stage-opponents", default="3=stage:0.2,heuristic:0.2,self:0.5,snapshot:0.1;"
+                                                 "6=stage:0.2,heuristic:0.2,self:0.5,snapshot:0.1",
                     help="league mixes for chosen stages, NAME=kind:weight,...;NAME=... (as --opponents, which the "
-                         "other stages keep). Stage 3 (self-play): 20%% its stage 2 winner frozen ('stage'), 20%% the "
-                         "heuristic bot (so what beats it isn't forgotten), 50%% itself, 10%% its recent snapshots")
+                         "other stages keep). Stages 3 and 6 (self-play): 20%% the stage before's winner frozen "
+                         "('stage'), 20%% the heuristic bot (so what beats it isn't forgotten), 50%% itself, 10%% its "
+                         "recent snapshots")
     ap.add_argument("--bot-guard", type=float, default=0.75,
-                    help="in a stage whose opponent is a frozen AI (stage 3), an exam passes only while the AI also "
-                         "still beats the heuristic bot this often in its training battles (the last --pair-window "
-                         "updates, each pairing counted equally, as the exam scores; logged as vs_bot). 0 = off")
+                    help="in a stage whose opponent is a frozen AI (stages 3, 6), an exam passes only while the AI "
+                         "also still beats the heuristic bot this often in its training battles (the last --pair-window "
+                         "updates, each pairing that had any counted equally, as the exam scores; logged as vs_bot). "
+                         "0 = off")
     ap.add_argument("--save-floors", default="",      # run3 4928-5104: Golem:0.06; off once idle (8.7%, ~1 Golem/battle)
                     help="save floors for chosen cards, CARD:FLOOR,... (see card_save_term): the smallest chance of "
                          "saving up for that card when it is in hand and not affordable. '' = none")
@@ -2421,26 +2478,7 @@ def main(argv=None):
     start = 0
     # the curriculum: [(name, opponent, pass score, decks)]; cur: the stage now and the first update in it
     stages = []
-    four = "Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0"
-    # stage 4: 4 more archetypes, learnt against the bot first as stage 2 did (user 2026-11-30: stage 3's
-    # self-play had levelled off at ~58-62% against its stage 2 self, moved on by hand)
-    # (2026-11-30: Miner Poison Control swapped for WB Miner Poison at 8732; at the next start Golem Beatdown,
-    # LavaLoon and Royal Giant Fisherman took the game's Classic Decks lists and WB Miner Poison its Knight
-    # version - see rl/decks.py)
-    # (2026-12-02: WB Miner Poison renamed Miner WB with its pre-evolution list; era_spec gives its
-    # older names back for older snapshots)
-    eight = four + "|LavaLoon|Miner WB|PEKKA Bridge Spam|Royal Giant Fisherman"
-    # stage 5: all 20 archetypes against the bot (user 2026-12-02: straight to 20, then self-play;
-    # stage 4 moved on from by hand with PEKKA Bridge Spam stuck ~69% against its 80% line)
-    from rl.decks import ARCHETYPES
-    twenty = "|".join(ARCHETYPES)
-    if a.stages in ("with-1.5", "with-3", "with-4", "with-5"):
-        a.stages = ("0.5=random@0.2:0.95,1=heuristic:0.95,"
-                    f"1.5=heuristic:0.9;mirror:{four},"
-                    f"2=heuristic:0.9;archetypes:{four}"
-                    + (f",3=winner@2:0.7;archetypes:{four}" if a.stages in ("with-3", "with-4", "with-5") else "")
-                    + (f",4=heuristic:0.9;archetypes:{eight}" if a.stages in ("with-4", "with-5") else "")
-                    + (f",5=heuristic:0.9;archetypes:{twenty}" if a.stages == "with-5" else ""))
+    a.stages = expand_stages(a.stages)
     for item in a.stages.split(","):
         name, rest = item.split("=", 1)
         rest, _, decks = rest.partition(";")
@@ -2453,6 +2491,7 @@ def main(argv=None):
     cur = {"stage": 0, "since": 0}
     moved_on = None
     roll_note = [None]                  # (--roll-back done at this start: logged as a note below)
+    roll_from = [None]                  # (and the update its snapshot is from)
     rolled_back = None
     ckpt = run / "trainer.pt"
     if ckpt.exists() and not a.smoke:
@@ -2525,6 +2564,7 @@ def main(argv=None):
             set_lrs(start)
             rolled_back = a.roll_back
             roll_note[0] = a.roll_back
+            roll_from[0] = int(snap_at.group(1)) if snap_at else None
         cur = {"stage": min(st.get("stage", 0), len(stages) - 1), "since": st.get("stage_since", 0)}
         names = [s[0] for s in stages]
         if st.get("stage_name") in names:           # by name: a stage added before it doesn't shift it
@@ -2660,7 +2700,8 @@ def main(argv=None):
 
     if roll_note[0]:
         note(f"network rolled back to {Path(roll_note[0]).name} by hand (fresh optimizer history); the update "
-             f"count and stage carry on", rolled_back=Path(roll_note[0]).name, at_update=start)
+             f"count and stage carry on", rolled_back=Path(roll_note[0]).name, at_update=start,
+             **({"from_update": roll_from[0]} if roll_from[0] is not None else {}))
     if moved_on is not None:
         nxt = stages[cur["stage"]]
         why = (f"moved on by hand from stage {moved_on[1]} (not passed)" if isinstance(moved_on, tuple)
@@ -2819,16 +2860,27 @@ def main(argv=None):
         return {stages[i][0] for i in range(first, k + 1)}
     carry = carried(cur["stage"])
     self_from = cur["since"] if len(carry) == 1 else 0
+    # (a roll back that logged the update its snapshot is from - since 2026-12-04, the one to the stage 5
+    # winner - drops only the battles between that snapshot and the roll back: the line it went back to
+    # played the ones before. Older ones dropped every battle before them)
+    self_gaps: list = []
     if (run / "log.jsonl").exists() and not a.smoke:
         lines = (run / "log.jsonl").read_text(encoding="utf-8").splitlines()
         for ln in lines:
             if '"rolled_back"' in ln and '"note"' in ln:
                 try:
-                    self_from = max(self_from, int(json.loads(ln).get("at_update", 0)))
+                    rb = json.loads(ln)
                 except ValueError:
-                    pass
+                    continue
+                if rb.get("from_update") is not None:
+                    self_gaps.append((int(rb["from_update"]), int(rb.get("at_update", 0))))
+                else:
+                    self_from = max(self_from, int(rb.get("at_update", 0)))
         if roll_note[0]:
-            self_from = max(self_from, start)
+            if roll_from[0] is not None:
+                self_gaps.append((roll_from[0], start))
+            else:
+                self_from = max(self_from, start)
         # a pairing counts its battles only from the last change to either deck's list (rl.decks.
         # DECK_CHANGES: the battles before were played with other cards; user 2026-12-01)
         from rl.decks import DECK_CHANGES
@@ -2844,7 +2896,8 @@ def main(argv=None):
                 r = json.loads(ln)
             except ValueError:
                 continue
-            if r.get("it", -1) >= self_from and r.get("stage") in carry:
+            if (r.get("it", -1) >= self_from and r.get("stage") in carry
+                    and not any(g0 <= r["it"] < g1 for g0, g1 in self_gaps)):
                 add_self({k: v for k, v in r["pair_self"].items()
                           if r["it"] >= max(changed_at.get(x, 0) for x in k.split(" vs "))})
     draws_cache: dict = {}
@@ -2956,21 +3009,8 @@ def main(argv=None):
                 bot_window.append(r["pair_bot"])
 
     def vs_bot_now():
-        """-> (score, battles): its recent training battles against the heuristic bot (bot_window),
-        each pairing's win rate counted equally (as a balanced exam scores), or (None, battles) while
-        a pairing has none."""
-        tot = {}
-        for ps in bot_window:
-            for k, (w, n) in ps.items():
-                t = tot.setdefault(k, [0.0, 0])
-                t[0] += w
-                t[1] += n
-        labels = [x.strip() for x in decks_now().partition(":")[2].split("|") if x.strip()]
-        keys = [f"{x} vs {y}" for x in labels for y in labels] or list(tot)
-        n = sum(t[1] for t in tot.values())
-        if not keys or any(tot.get(k, [0, 0])[1] == 0 for k in keys):
-            return None, n
-        return sum(tot[k][0] / tot[k][1] for k in keys) / len(keys), n
+        """-> (score, battles): bot_check over the last --pair-window updates' battles against the bot."""
+        return bot_check(bot_window, [x.strip() for x in decks_now().partition(":")[2].split("|") if x.strip()])
 
     def pair_weights_now():
         """How often each pairing (AI's deck, opponent's deck) is drawn in training battles, by how

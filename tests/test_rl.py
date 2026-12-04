@@ -2659,6 +2659,27 @@ class WithBackend(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 stage_winner(Path(tmp) / "run3", "1")          # (listed, but the file isn't there)
 
+    def test_stage6_setup(self):
+        """Stage 6: 'with-6' adds self-play on the 20 decks against the frozen stage 5 winner after
+        stage 5 (the shorter sets unchanged); the bot check leaves out pairings without battles but
+        waits for every deck; its exam is balanced at 800 games (2 a pairing)."""
+        from examples.train_selfplay import bot_check, exam_draws, expand_stages
+        from rl.decks import ARCHETYPES
+        five, six = expand_stages("with-5"), expand_stages("with-6")
+        twenty = "|".join(ARCHETYPES)
+        self.assertEqual(six, five + f",6=winner@5:0.7;archetypes:{twenty}")
+        self.assertEqual([x.split("=")[0] for x in expand_stages("with-3").split(",")], ["0.5", "1", "1.5", "2", "3"])
+        self.assertTrue(five.endswith(f",5=heuristic:0.9;archetypes:{twenty}"))
+        self.assertEqual(expand_stages("1=heuristic:0.95"), "1=heuristic:0.95")
+        even = exam_draws(f"archetypes:{twenty}", 800, CardTable(), balanced=True)
+        self.assertEqual((len(even), set(even.values())), (400, {2}))
+        D = ["A", "B"]
+        self.assertEqual(bot_check([{"A vs A": [1, 1]}], D), (None, 1))          # (B has no battle yet)
+        score, n = bot_check([{"A vs A": [1, 2], "B vs A": [1, 1]}, {"A vs A": [1, 2], "B vs B": [0, 3]}], D)
+        self.assertEqual(n, 8)
+        self.assertAlmostEqual(score, (0.5 + 1.0 + 0.0) / 3)                     # (A vs B: none, left out)
+        self.assertEqual(bot_check([], D), (None, 0))
+
     def test_self_odds(self):
         """Matchup odds from the AI against itself: both directions of a pairing count, a mirror is
         even, few battles stay near the guides' odds, many follow the battles; the marks built on
