@@ -737,37 +737,46 @@ class Encoding(unittest.TestCase):
             lf, _ = net2(bare, mask)
         self.assertTrue(torch.allclose(lf, le, atol=1e-6))
 
-    def test_true_side(self):
-        """Which side it plays is its last number (0 bottom / true blue, 1 top / true red), and a
-        network saved before it loads with a zero weight for it: the same choices on both sides."""
+    def test_number_lookup_as_embedding(self):
+        """The card/unit number tables looked up as embeddings: the same as indexing them, the same
+        learning signal for the layers that make them (row 0, padding, is 0 and takes none)."""
+        import torch
+        import torch.nn.functional as Fn
+        torch.manual_seed(7)
+        table = torch.randn(30, 16, requires_grad=True)
+        real = torch.ones(30, 1); real[0] = 0
+        ids = torch.randint(0, 30, (8, 96)); ids[:, 50:] = 0
+        a = (table * real)[ids]
+        b = Fn.embedding(ids, table * real, padding_idx=0)
+        self.assertTrue(torch.equal(a, b))
+        w = torch.randn(8, 96, 16)
+        ga, = torch.autograd.grad((a * w).sum(), table)
+        gb, = torch.autograd.grad((b * w).sum(), table)
+        self.assertTrue(torch.allclose(ga, gb, atol=1e-5))
+
+    def test_side_input_taken_out(self):
+        """The side input (true blue / red, the last number, updates 15395-~15400) is gone: a network
+        saved with it loads without that column and chooses as it did on the bottom side (0)."""
         import torch
         from rl.env import N_SCALARS, Vocab
         from rl.model import ClashNet, to_torch
         enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
-        o0, o1 = enc.observe(b, 0), enc.observe(b, 1)
-        self.assertEqual((N_SCALARS, float(o0["scalars"][27]), float(o1["scalars"][27])), (28, 0.0, 1.0))
-        top = to_torch(o1)
-        bottom = {**top, "scalars": top["scalars"].clone()}
-        bottom["scalars"][:, 27] = 0
+        self.assertEqual(N_SCALARS, 27)
+        o = to_torch(enc.observe(b, 1))
         mask = torch.as_tensor(enc.action_mask(b, 1))[None]
         torch.manual_seed(6)
         net = ClashNet(len(vocab.units), len(vocab.cards))
         with torch.no_grad():
             for q in net.queries:
                 q.weight.normal_(0, 0.5)
-        old = dict(net.state_dict())
-        old["trunk.0.weight"] = old["trunk.0.weight"][:, :-1]
+        saved = dict(net.state_dict())
+        saved["trunk.0.weight"] = torch.cat([saved["trunk.0.weight"], torch.randn(saved["trunk.0.weight"].shape[0], 1)], 1)
         net2 = ClashNet(len(vocab.units), len(vocab.cards))
-        net2.load_state_dict(old)
-        self.assertFalse(bool(net2.trunk[0].weight[:, -1].any()))
+        net2.load_state_dict(saved)
         with torch.no_grad():
-            la, va = net2(top, mask)
-            lb, vb = net2(bottom, mask)
-            self.assertTrue(torch.equal(la, lb) and torch.equal(va, vb))
-            net2.trunk[0].weight[:, -1].normal_(0, 0.5)
-            lc, vc = net2(top, mask)
-            ld, vd = net2(bottom, mask)
-        self.assertFalse(torch.allclose(lc, ld, atol=1e-4) or torch.allclose(vc, vd, atol=1e-5))
+            la, va = net(o, mask)
+            lb, vb = net2(o, mask)
+        self.assertTrue(torch.equal(la, lb) and torch.equal(va, vb))
 
     def test_older_plays_start_as_nothing(self):
         """The whole battle's plays (96, was 32: stall plan step 1, 2026-12-03). A network saved

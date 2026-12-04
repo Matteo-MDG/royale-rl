@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
 import random
 import re
 import sys
@@ -34,6 +35,10 @@ from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+# numpy's maths library sets aside working memory for every core when it loads (~500 MB on 16
+# cores); the viewer's numpy work is tiny. Before the first numpy import (rl.* below). Torch's own
+# threads (a policy played on the CPU) are left alone.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 from rl.agents import HeuristicAgent, RandomAgent  # noqa: E402
 from rl.decks import ARCHETYPES, DECK_CHANGES, DeckEntry, to_internal, validate  # noqa: E402
@@ -290,7 +295,8 @@ class RunStats:
         self.at: dict = {}          # update -> (training seconds, battles) by its end
         # each number's own last KEEP updates that had it: a graph whose numbers stopped coming
         # (wins vs the random bot after stage 0.5) keeps its line instead of emptying once those
-        # updates are older than the last KEEP
+        # updates are older than the last KEEP. Kept as (update, value, at_s, at_battles), not the
+        # update's whole line (~64 KB of JSON each): whole lines held ~1.5 GB on a 15,000-update run
         self.by_key: dict = {}
         self.stage_starts: list[dict] = []      # [{"it", "stage"}]: the first update of each stage
         self._stage = None
@@ -389,18 +395,7 @@ class RunStats:
                 if not (e.get("added") and "dropped" not in e["what"] and all(began(st, e["it"]) for st in e["added"]))]
 
     def _read_log(self):
-        path = self.folder / "log.jsonl"
-        try:
-            with path.open("rb") as fh:
-                fh.seek(self.offset)
-                chunk = fh.read()
-        except OSError:
-            return
-        end = chunk.rfind(b"\n")
-        if end < 0:
-            return
-        self.offset += end + 1
-        for ln in chunk[:end].decode("utf-8", "replace").splitlines():
+        for ln in self._new_lines(self.folder / "log.jsonl"):
             try:
                 d = json.loads(ln)
             except ValueError:
@@ -501,12 +496,33 @@ class RunStats:
                     else:
                         self.events.append({"it": d["it"], "what": f"Entropy floor {was} → {v}"})
                 self._set[k] = v
+            if self.rows:                           # (the page reads these from the newest update only)
+                for k in self._NEWEST_ONLY:
+                    self.rows[-1].pop(k, None)
             self.rows.append(d)
+            if len(self.rows) > 2 * self.KEEP:      # (a long log read at once: don't hold all of it)
+                del self.rows[:-self.KEEP]
             self.count += 1
+            row = (d["it"], d["at_s"], d["at_battles"])
             for k, v in d.items():
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
-                    self.by_key.setdefault(k, collections.deque(maxlen=self.KEEP)).append(d)
+                    self.by_key.setdefault(k, collections.deque(maxlen=self.KEEP)).append((row, v))
         self.rows = self.rows[-self.KEEP:]
+
+    def _new_lines(self, path):
+        """The log's whole lines past self.offset, one at a time (a line still being written is
+        left for the next read), moving self.offset past each."""
+        try:
+            fh = path.open("rb")
+        except OSError:
+            return
+        with fh:
+            fh.seek(self.offset)
+            for raw in fh:
+                if not raw.endswith(b"\n"):
+                    return
+                self.offset += len(raw)
+                yield raw.decode("utf-8", "replace")
 
     def _older(self) -> dict:
         """For each number, its updates from before the kept rows (only numbers that stopped
@@ -516,8 +532,7 @@ class RunStats:
         first = self.rows[0]["it"]
         out = {}
         for k, rows in self.by_key.items():
-            old = [{"it": r["it"], k: r[k], "at_s": r["at_s"], "at_battles": r["at_battles"]}
-                   for r in rows if r["it"] < first]
+            old = [{"it": it, k: v, "at_s": s, "at_battles": n} for (it, s, n), v in rows if it < first]
             if old:
                 out[k] = old
         return out
@@ -705,7 +720,9 @@ def main(argv=None):
     ap.add_argument("--run", help="runs/<name>: show the battles that training run plays (train_selfplay.py --watch) "
                                   "instead of playing its own")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--keep", type=int, default=KEEP, help=f"battles kept in memory (default {KEEP}; ~1-5 MB each)")
     a = ap.parse_args(argv)
+    globals()["KEEP"] = max(1, a.keep)
     a.speed = a.speed or ("pace" if a.run else "4")
     a.speed = "pace" if a.speed == "pace" else float(a.speed)
     rec = Recorder()

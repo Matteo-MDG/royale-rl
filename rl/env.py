@@ -25,8 +25,8 @@ Observation (dict):
   opp      int64   (8,)         opponent cards seen: [0..3] their last four plays, most recent
                                 first ([3] returns to their hand next), [4..7] the others seen
                                 (in their hand); 0 = not seen yet
-  scalars  float32 (S,)         elixir, clock, crowns, tower HP, hand costs/affordability, the
-                                opponent's counted elixir and which side it plays (true blue / red)
+  scalars  float32 (S,)         elixir, clock, crowns, tower HP, hand costs/affordability and the
+                                opponent's counted elixir
   plays    float32 (96, P)      the last plays of both sides as this player saw them, newest first
                                 (PlayHistory): whose, where (in its own view), how long ago (3 scales)
   play_ids int64   (96,)        the card of each of those plays (0 = no play)
@@ -121,11 +121,11 @@ MAX_UNITS = 64
 UNDERGROUND = 6                        # unit state while travelling underground (Miner, Goblin Drill)
 GRID_C = 10
 UNIT_F = 25
-N_SCALARS = 28
+N_SCALARS = 27
 N_UNIT_IDS = 1024
 # the play history (PlayHistory): the last MAX_PLAYS plays of both sides, PLAY_F numbers each.
 # A battle has ~25-35 plays a side, so the newest RECENT_PLAYS (32) reach back a minute or two
-# (rl.model.PlayHist reads those) and all 96 the whole battle, overtime included (PlayLong;
+# (rl.model.PlayHist reads those) and the older ones, to 96, the rest of the battle, overtime included (PlayLong;
 # 2026-12-03 stall plan step 1, was 32)
 MAX_PLAYS = 96
 RECENT_PLAYS = 32
@@ -744,11 +744,9 @@ class Encoder:
             sc[24] = view.elixir / 10.0
             sc[25] = len(view.order) / 8.0
         sc[26] = float(b.tick >= b.FIRST_PLAY_TICK)
-        # which side it plays: 0 the bottom (true blue), 1 the top (true red). Its view mirrors the
-        # rows, but the game isn't mirror-perfect (a top Goblin Drill tunnels out of a different spot
-        # by its King Tower and lands 2 ticks sooner; a card that doesn't fit is moved another way),
-        # so a player who knows its side can tell (2026-12-03)
-        sc[27] = float(team == 1)
+        # (not which side it plays, true blue / red: a player isn't shown that - it was an input from
+        # update 15395 to ~15400 and was taken out, user 2026-12-03. The game isn't mirror-perfect, so
+        # it can still work it out from what it sees, as a player does)
         # the last plays of both sides as this player saw them, newest first (PlayHistory.seen_by)
         plays = np.zeros((MAX_PLAYS, PLAY_F), np.float32)
         play_ids = np.zeros(MAX_PLAYS, np.int64)

@@ -44,11 +44,16 @@ def frame_of(env, plays: list) -> dict:
         deck = b.decks[t]
         nxt = deck[pl.queue[0]] if pl.queue and 0 <= pl.queue[0] < len(deck) else None
         ready = [b.slot_ready(t, s) for s in range(4)]       # (also drops pending plays that landed)
+        # slots that can't be played whatever the elixir (before the first play, empty, still landing):
+        # the viewer lights the rest as the bar fills between frames
+        pend = {p[0] for p in getattr(b, "pending", [[], []])[t]}
+        blocked = [int(b.tick < b.FIRST_PLAY_TICK or s >= len(pl.hand) or pl.hand[s] in ("-", "") or s in pend)
+                   for s in range(4)]
         # the bar as a player sees it: the battle takes a card's cost when it lands, ~1 s after it
         # is played, but the game's bar drops at once (the cost is set aside)
         on_way = sum(p[2] for p in getattr(b, "pending", [[], []])[t])
         players.append({"elixir": pl.elixir, "bar": max(0.0, pl.elixir - on_way), "hand": pl.hand[:4],
-                        "cost": pl.cost[:4], "next": nxt, "ready": ready, "towers": round(b.tower_fraction(t), 4)})
+                        "cost": pl.cost[:4], "next": nxt, "ready": ready, "blocked": blocked, "towers": round(b.tower_fraction(t), 4)})
     w = b.winner() if b.over else None
     fx = [list(e) for e in getattr(b, "effects", [])]
     return {"tick": b.tick, "units": units, "fx": fx, "players": players, "crowns": b.crowns(), "plays": plays,

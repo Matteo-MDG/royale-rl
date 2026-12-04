@@ -80,6 +80,8 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "older-plays-only": "Older plays layer reads only the plays before the newest 32 (was all 96)",
+    "true-side-off": "Side input taken back out: a player isn't shown which side they're on",
     "true-side": "New input: which side it plays (true blue / true red): the game isn't mirror-perfect",
     "play-history-96": "Play history: the whole battle's plays (96, was 32) in a new layer, ages up to 5 min",
     "card-unit-stats": "New layers: the game's numbers for every card and unit (hp, damage, range, tower damage ...)",
@@ -87,7 +89,7 @@ CHANGES = {
     "evo-cycle": "New input for later: each card's evolution cycle (all 0 until decks have evolutions)",
     "tower-troops": "New input for later: both sides' tower troops (all Tower Princess until decks have others)",
     "own-deck-levels": "New inputs: its whole deck from the start (not the order), each unit's level and level changes",
-    "card-levels": "Card levels in hand; unit levels vs the known cards' average, not the King Tower; waiting layers' boost starts with their input",
+    "card-levels": "Card levels in hand; unit levels vs the battle's cards; idle layers' boost waits for input",
     "calm-tile-push": "Empty-board troops: a tile holding over half of them all gets pushed down (tile only)",
     "unit-ids-all": "Every unit, evo and hero name gets an id of its own (Poison, Goblin Barrel in flight, Balloon bomb blast moved)",
     "unit-ids": "Cannon, Mega Knight and Firecracker get unit ids of their own (were shared)",
@@ -863,8 +865,7 @@ INPUT_NUMBERS = {"use_towers": list(range(3, 13)),        # crowns, each tower's
                  "use_clock": [1, 2, 26],                 # time, overtime, plays allowed yet
                  "use_hand_costs": list(range(13, 22)),   # its cards' costs, which are ready, the next card's cost
                  "use_opp_elixir": [24, 25],              # the opponent's counted elixir, cards seen so far
-                 "use_elixir": [0],                       # its own elixir
-                 "use_side": [27]}                        # which side it plays (true blue / red)
+                 "use_elixir": [0]}                       # its own elixir
 
 
 def input_use(net, obs, mask, n: int = 512) -> dict:
@@ -1240,10 +1241,18 @@ def ppo_update(net, opt, segs, a, n_actions):
                 too_far = True              # the policy has moved far enough from the one that played
                 break
     t_learn = lap()                             # (the learning passes themselves)
-    a._attn_effect = unit_attn_effect(net, obs, mask)
-    a._input_use = input_use(net, obs, mask)
+    # the Layers numbers (measured only) every a.measure_every updates: ~2.6 s each time (2026-12-03),
+    # and the viewer averages 20 of them anyway
+    every = max(1, getattr(a, "measure_every", 1))
+    a._measure_n = getattr(a, "_measure_n", -1) + 1
+    if a._measure_n % every == 0:
+        a._attn_effect = unit_attn_effect(net, obs, mask)
+        a._input_use = input_use(net, obs, mask)
+    else:
+        a._attn_effect = a._input_use = None
     # (logged: the update's parts; measure = the Layers numbers, which change nothing)
-    a._times = {"prep_s": round(t_prep, 2), "learn_s": round(t_learn, 2), "measure_s": round(lap(), 2)}
+    a._times = {"prep_s": round(t_prep, 2), "learn_s": round(t_learn, 2), "measure_s": round(lap(), 2),
+                "measure_every": every}
     if getattr(a, "half", 0):
         # (logged: half precision in use this update, and the scale its gradients are worked out at -
         # it falls each time a step is skipped for a number gone wrong)
@@ -1930,6 +1939,26 @@ def keep_milestones(run: Path) -> list:
     return made
 
 
+def prune_snapshots(run: Path, every: int, last: int, keep=()) -> list:
+    """Delete the run's older snapshots: kept are every `every`-th update's (snap_000500, ...), the
+    newest `last` (the league and the exams of the last while), the names in `keep` (the stage's best
+    exam, a --roll-back), and any with a half-done exam. Returns the names deleted."""
+    snaps = sorted(run.glob("snap_*.pt"))
+    pdir = run / "exam_partial"
+    busy = {"_".join(f.name.split("_")[:2]) + ".pt" for f in pdir.glob("snap_*.jsonl")} if pdir.exists() else set()
+    gone = []
+    for s in (snaps[:-last] if last > 0 else snaps):
+        m = re.match(r"snap_0*(\d+)\.pt$", s.name)
+        if not m or int(m.group(1)) % every == 0 or s.name in keep or s.name in busy:
+            continue
+        try:
+            s.unlink()
+            gone.append(s.name)
+        except OSError:
+            pass                                     # (in use: tried again next time)
+    return gone
+
+
 def stage_winner(run: Path, stage: str) -> Path:
     """The kept copy of the snapshot of `run` that passed `stage` (keep_milestones), for an opponent
     spec "winner@2": a stage's fixed opponent, the AI as it was when it passed stage 2."""
@@ -2168,6 +2197,9 @@ def main(argv=None):
     ap.add_argument("--big-fade", type=int, default=400, help="updates over which it fades to 0")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--minibatch", type=int, default=1024)
+    ap.add_argument("--measure-every", type=int, default=2,
+                    help="measure how much the AI uses each input (the viewer's Layers) every this many updates "
+                         "(1: every update; each time ~2.6 s, 2026-12-03)")
     ap.add_argument("--half", type=int, default=0,
                     help="1: the learning step's pass through the network in half precision (16-bit numbers on the "
                          "GPU, about half the work; the losses, the weights and everything that plays stay in full "
@@ -2176,6 +2208,11 @@ def main(argv=None):
     ap.add_argument("--snapshot-every", type=int, default=50,
                     help="iterations between saved versions (snap_*.pt, ~5 MB each; they join the league, the last "
                          "20 are played against). 50 iterations is about 7 minutes")
+    ap.add_argument("--snapshot-keep-every", type=int, default=500,
+                    help="older snapshots are deleted except every this many updates' (snap_000500, ...), the stage's "
+                         "best exam and a --roll-back one (0 = keep all; added 2026-12-03, run3 had 194, 1.4 GB)")
+    ap.add_argument("--snapshot-keep-last", type=int, default=20,
+                    help="the newest this many snapshots are always kept (the league, exams still to do)")
     ap.add_argument("--eval-every", type=int, default=0,
                     help="iterations between in-run checks against the heuristic (0 = off: the log already has "
                          "win_vs_heuristic from the league's battles, and tools/exam.py scores snapshots on fixed "
@@ -2356,6 +2393,10 @@ def main(argv=None):
                         and v.shape[1] < p.shape[1]):
                     pad = v.new_zeros((v.shape[0], p.shape[1] - v.shape[1]) + tuple(v.shape[2:]))
                     opt.state[p][k] = torch.cat([v, pad], 1)
+                # (and the trunk saved with the side input, one column more: that column's history dropped)
+                elif (torch.is_tensor(v) and v.dim() == 2 and v.shape[0] == p.shape[0] and v.shape[1] == p.shape[1] + 1
+                      and p is net.trunk[0].weight):
+                    opt.state[p][k] = v[:, :p.shape[1]].contiguous()
         # the optimizer's running averages for the save-up rows (from no save-ups, or the old
         # fixed ones): none yet (zeros), like a new parameter's
         from rl.env import SAVE_BASE, SAVES
@@ -3149,6 +3190,15 @@ def main(argv=None):
                 snap = run / f"snap_{it + 1:06d}.pt"
                 save_atomic(cpu_state(), snap)
                 league = (league + [str(snap)])[-20:]
+                if a.snapshot_keep_every:
+                    _, s_opp, _, s_decks = stages[cur["stage"]]
+                    ex = stage_exams(it + 1, s_opp, s_decks)
+                    keep = {Path(a.roll_back).name} if a.roll_back else set()
+                    if ex:
+                        keep.add(f"snap_{max(ex, key=lambda k: ex[k][0]):06d}.pt")
+                    gone = prune_snapshots(run, a.snapshot_keep_every, max(a.snapshot_keep_last, len(league)), keep)
+                    if gone:
+                        print(f"deleted {len(gone)} older snapshots ({gone[0]} .. {gone[-1]})", flush=True)
             if a.eval_every and (it + 1) % a.eval_every == 0:
                 from rl.agents import evaluate
                 from rl.model import TorchAgent

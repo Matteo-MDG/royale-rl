@@ -6,7 +6,7 @@
   hand (5 card ids), own cycle (3), opp (8 card ids seen from the opponent) -> embeddings
   scalars
   plays (96 x [card embedding + PLAY_F features]: the last plays of both sides) -> PlayHist (the
-       newest 32) and PlayLong (all 96), each added to the trunk's output
+       newest 32) and PlayLong (the older ones, 33-96), each added to the trunk's output
   unit_fx / unit_bits (64 x the effects on each unit: buffs, shield, game tags, state) -> UnitFx,
        added to each unit's features before the units look at each other
   unit_state (64 x each unit's timers: next repeat, timed effect, quest bar, waiting, ability,
@@ -503,7 +503,7 @@ class ClashNet(nn.Module):
         self.tower_kind = TowerKind(width)      # (after card_live)
         self.own_deck = OwnDeck(width)          # (after tower_kind)
         self.card_level = CardLevel()           # (after own_deck)
-        # the whole battle's plays (all 96; play_hist reads the newest 32): a PlayHist of its own,
+        # the older plays (33-96; play_hist reads the newest 32): a PlayHist of its own,
         # started from play_hist's trained layers when added to a trained network (load_state_dict)
         self.play_long = PlayHist(width)        # (after card_level: the newest addition last)
         # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
@@ -521,15 +521,20 @@ class ClashNet(nn.Module):
         than the data has now, the new columns' weights start at zero)."""
         sd = upgrade_state_dict(state_dict)
         # (and the units' timers: inputs added after the layer went in - idle_prog, idle_left, charge)
-        # (and the play history's 5-minute age, added with the longer history; the trunk: its side,
-        # the last of the numbers, from 2026-12-03)
+        # (and the play history's 5-minute age, added with the longer history)
         for k in ("card_stat.own.weight", "card_stat.a.weight", "card_stat.b.weight", "unit_stat.inp.weight",
-                  "unit_state.net.0.weight", "play_hist.inp.0.weight", "trunk.0.weight"):
+                  "unit_state.net.0.weight", "play_hist.inp.0.weight"):
             mod, _, par = k.rpartition(".")
             want = self.get_submodule(mod).weight.shape[1]
             if k in sd and sd[k].shape[1] < want:
                 sd = dict(sd)
                 sd[k] = torch.cat([sd[k], sd[k].new_zeros(sd[k].shape[0], want - sd[k].shape[1])], 1)
+        # the trunk saved with the side input (true blue / red, the last of the numbers, updates
+        # 15395-~15400): that column dropped - as if it read the bottom side, 0
+        want = self.trunk[0].weight.shape[1]
+        if "trunk.0.weight" in sd and sd["trunk.0.weight"].shape[1] == want + 1:
+            sd = dict(sd)
+            sd["trunk.0.weight"] = sd["trunk.0.weight"][:, :want]
         self.added_layers = []                  # (the ADDED_LAYERS this load started switched off)
         for name in ADDED_LAYERS:
             if not any(k.startswith(name + ".") for k in sd):
@@ -555,9 +560,13 @@ class ClashNet(nn.Module):
         g = self.cnn(f1)
         # each unit's and each card's code: its learned embedding plus its numbers from the game's data
         unit_num = self.unit_stat(self.stats_unit, self.stats_unit_real)
-        emb = self.unit_emb(obs["unit_ids"]) + unit_num[obs["unit_ids"]]
+        # (looked up as an embedding: the same numbers, but its learning pass adds up each row's share in
+        # one go - the plain index added them one by one, ~18% of a learning step, 2026-12-03 profile;
+        # id 0 is padding, its row 0, so it takes no share)
+        u_num = lambda ids: Fn.embedding(ids, unit_num, padding_idx=0)            # noqa: E731
+        emb = self.unit_emb(obs["unit_ids"]) + u_num(obs["unit_ids"])
         card_num = self.card_stat(self.stats_card_own, self.stats_card_a, self.stats_card_b, self.stats_card_real)
-        cards = lambda ids: self.card_emb(ids) + card_num[ids]                    # noqa: E731
+        cards = lambda ids: self.card_emb(ids) + Fn.embedding(ids, card_num, padding_idx=0)   # noqa: E731
         e = torch.cat([emb, obs["units"]], -1)
         is_unit = obs["unit_ids"] > 0
         u = self.unit_mlp(e)
@@ -587,16 +596,17 @@ class ClashNet(nn.Module):
             # (while learning, its in-between results are worked out again on the way back instead of
             # kept: 96 plays of them per decision would not fit next to the rest in the GPU's 4 GB)
             if torch.is_grad_enabled():
-                x = x + torch.utils.checkpoint.checkpoint(self.play_long, x, pc, past, use_reentrant=False)
+                x = x + torch.utils.checkpoint.checkpoint(self.play_long, x, pc[:, RECENT_PLAYS:], past[:, RECENT_PLAYS:],
+                                                          use_reentrant=False)
             else:
-                x = x + self.play_long(x, pc, past)
+                x = x + self.play_long(x, pc[:, RECENT_PLAYS:], past[:, RECENT_PLAYS:])
         flying = obs.get("shots")               # (an observation built without the shots in flight: as if none)
         if flying is not None:
             sid = obs["shot_ids"]
-            x = x + self.shots(self.unit_emb(sid) + unit_num[sid], flying)
+            x = x + self.shots(self.unit_emb(sid) + u_num(sid), flying)
         tk = obs.get("tower_kind")              # (an observation built without the tower troops: Tower Princesses)
         if tk is not None:
-            x = x + self.tower_kind(self.unit_emb(tk) + unit_num[tk], tk)
+            x = x + self.tower_kind(self.unit_emb(tk) + u_num(tk), tk)
         dk = obs.get("deck")                    # (an observation built without its deck: as if unknown)
         if dk is not None:
             x = x + self.own_deck(cards(dk), dk)
