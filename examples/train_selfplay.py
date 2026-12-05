@@ -93,6 +93,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "aim-first-pass": "Faster learning step: spell-aim and placement numbers measured on the first pass only",
     "ability-wake": "Waits end when a champion's ability comes off cooldown (no champions in the decks yet)",
     "server-side-by-side":"Move server answers its networks side by side again, now exact (own capture stream each)",
     "server-rounded-inputs":"Move server sees inputs rounded as the learning step stores them",
@@ -1382,7 +1383,12 @@ def ppo_update(net, opt, segs, a, n_actions):
             save_loss, save_on = save_term(d.probs, mask[idx], a)
             bigf_loss, big_save_low, big_play_low = big_floor_term(d.probs, ob["hand"], mask[idx], a)
             xb_loss, xb_share = xbow_floor_term(d.probs, ob["hand"], mask[idx], a)
-            aim_loss, aims = spell_aim_term(d.probs, ob["grid"], ob["hand"], mask[idx], a)
+            # (measured only while its push is 0: then worked out on the first pass alone, ~11% of a
+            # minibatch's time, 2026-12-05; its shares are averages, the same from 1 pass as from 3)
+            if epoch == 0 or (getattr(a, "spell_aim_coef", 0.0) and a.spell_aim_floor):
+                aim_loss, aims = spell_aim_term(d.probs, ob["grid"], ob["hand"], mask[idx], a)
+            else:
+                aim_loss, aims = d.probs.new_zeros(()), {}
             csave_loss = card_save_term(d.probs, ob["hand"], mask[idx], a)
             place_loss = place_floor_term(d.probs, ob["hand"], mask[idx], a, ob.get("scalars"))
             calm_loss, calm_on = calm_tile_term(d.probs, ob["hand"], mask[idx], ob["units"], net.card_kind, a)
@@ -1417,10 +1423,13 @@ def ppo_update(net, opt, segs, a, n_actions):
                     sums_first.index_add_(1, did[idx], torch.stack([kl_each, clip_each, one]))
                     if a.card_floor:
                         sums_card += card_sums(d.probs, ob["hand"], mask[idx], did[idx], n_ids, (K + 1) * n_ids)
-                sums_place += place_sums(d.probs, ob["hand"], mask[idx], a, ob["scalars"], did[idx], K + 1)
-                sums_calm += calm_tile_sums(d.probs, ob["hand"], mask[idx], ob["units"], net.card_kind)
-                places = card_chances(d.probs, ob["hand"], mask[idx], a)
-                places.update(aims)
+                    # (where it places cards, logged only: the first pass, each decision once)
+                    sums_place += place_sums(d.probs, ob["hand"], mask[idx], a, ob["scalars"], did[idx], K + 1)
+                    sums_calm += calm_tile_sums(d.probs, ob["hand"], mask[idx], ob["units"], net.card_kind)
+                    places = card_chances(d.probs, ob["hand"], mask[idx], a)
+                    places.update(aims)
+                else:
+                    places = {}
             stats.append((pg.item(), vl.item(), ent.item(), kl.item(), clipped.item(), ent_choice.item(), floor_on,
                           cards_low, save_on, big_save_low, big_play_low, xb_share, places))
             if epoch > 0 and a.target_kl and stats[-1][3] > a.target_kl:

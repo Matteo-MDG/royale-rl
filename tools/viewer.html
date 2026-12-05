@@ -1471,13 +1471,18 @@ function sparkHover(cnv, e) {
   const where = placeOf(d.xs[k]);
   // on the amber line (within 3 px of it: a graph has up to 300 points in 96 px): which stage began there
   const n = d.ys.length, mx = e.clientX - r.left, lx = i => 1 + (r.width - 2) * (i - 0.5) / (n - 1);
-  // (a stage first, then the nearest; at most 2, so lines bunched together keep the box small)
+  // (a stage first, then the nearest; at most 2, so lines bunched together keep the box small.
+  // Lines that fall on the same point can't be told apart by moving: a click lists them all, until
+  // the mouse moves to other lines or leaves the graph)
   const near = (d.marks || []).filter(m => Math.abs(mx - lx(m.i)) <= 3)
     .sort((a, b) => (b.color === STAGE_LINE) - (a.color === STAGE_LINE) || Math.abs(mx - lx(a.i)) - Math.abs(mx - lx(b.i)));
-  const more = near.length - 2;
+  const key = near.map(m => m.i + m.label).join("|");
+  if (cnv._allKey !== key) cnv._all = false;
+  cnv._allKey = key;
+  const shown = cnv._all ? near : near.slice(0, 2), more = near.length - shown.length;
   tip.innerHTML = `<div class="where">${esc(d.what + (where || "earlier"))}</div><div class="v">${esc(d.fmt(d.ys[k]))}</div>` +
-                  near.slice(0, 2).map(m => `<div class="where mark" style="color:${m.color};opacity:1">${esc(m.label)}</div>`).join("") +
-                  (more > 0 ? `<div class="where">+${more} more line${more > 1 ? "s" : ""} here: move along to see ${more > 1 ? "them" : "it"}</div>` : "") +
+                  shown.map(m => `<div class="where mark" style="color:${m.color};opacity:1">${esc(m.label)}</div>`).join("") +
+                  (more > 0 ? `<div class="where">+${more} more line${more > 1 ? "s" : ""} here: click to see ${more > 1 ? "them all" : "it"}</div>` : "") +
                   (d.line ? `<div class="where">${esc(d.line)}</div>` : "");
   tip.classList.remove("text");
   tip.hidden = false;
@@ -1504,8 +1509,14 @@ document.addEventListener("mouseout", e => {
   const el = e.target.closest && e.target.closest("[data-tip]");
   if (el && !(e.relatedTarget && el.contains(e.relatedTarget))) $("tip").hidden = true;
 });
+// a click on a graph: every line at that point in the box (again: back to 2)
+function sparkClick(cnv, e) {
+  cnv._all = !cnv._all;
+  sparkHover(cnv, e);
+}
 function sparkLeave(cnv) {
   cnv._hover = undefined;
+  cnv._all = false;
   spark(cnv);
   $("tip").hidden = true;
 }
@@ -1543,6 +1554,7 @@ function buildTrain() {
   $("train").innerHTML = html;
   for (const c of document.querySelectorAll(".metric canvas")) {
     c.addEventListener("mousemove", e => sparkHover(c, e));
+    c.addEventListener("click", e => sparkClick(c, e));
     c.addEventListener("mouseleave", () => sparkLeave(c));
   }
   for (const [, ms] of METRICS) for (const m of ms) {
@@ -1681,6 +1693,7 @@ function dynRows(boxId, prefix, key, items, stageStarts, events) {
     items.forEach((it, i) => {
       const cnv = $(prefix + "s_" + i), q = $(prefix + "d_" + i);
       cnv.addEventListener("mousemove", ev => sparkHover(cnv, ev));
+      cnv.addEventListener("click", ev => sparkClick(cnv, ev));
       cnv.addEventListener("mouseleave", () => sparkLeave(cnv));
       q.addEventListener("mouseenter", () => infoShow(q));
       q.addEventListener("focus", () => infoShow(q));
