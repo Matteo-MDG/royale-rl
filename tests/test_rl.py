@@ -1692,11 +1692,23 @@ class Encoding(unittest.TestCase):
         # the recorded chances are this network's own: all explained by it, nothing to compare yet
         self.assertEqual((t1["gap_fresh"], t1["gap_old"], t1["gap_unexpl"], t1["gap_versions"]), (1.0, 0.0, 0.0, 0))
         self.assertAlmostEqual(t1["gap_start"], 0.0, places=4)
-        train_selfplay.ppo_update(net, opt, [seg], a, N_ACTIONS)            # (every 2nd update: not probed)
+        self.assertNotIn("at_quiet", t1["gap_by"])                         # (no ask times in this batch)
+        self.assertEqual([t1["gap_by"][k] for k in ("t_0_60", "t_60_120", "t_over")], [[0, n], [0, 0], [0, 0]])
+        a._gap_n = 6                                                        # (past the first 6: every 2nd update)
+        train_selfplay.ppo_update(net, opt, [seg], a, N_ACTIONS)            # (not probed)
         self.assertNotIn("gap_fresh", a._times)
         self.assertIn("wait_can", a._times)
+        # what ran beside each decision (beside_update): by the workers' clock at the ask
+        times, marks = (100.0, 110.0, 112.0), (102.0, 108.0)
+        wall = np.array([99.0, 100.0, 101.9, 102.0, 107.0, 108.0, 109.9, 110.0, 111.0, 112.0, 150.0, 99.5])
+        self.assertEqual(list(train_selfplay.beside_update(wall, times, marks)), [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 0])
+        self.assertEqual(list(train_selfplay.beside_update(wall, times)), [0, 2, 2, 2, 2, 2, 2, 4, 4, 5, 5, 0])
+        self.assertEqual(set(train_selfplay.beside_update(wall, None)), {5})
+        seg = dict(seg, wall=wall)
+        a._batch_times, a._upd_marks = times, marks
         # two updates on, the same battles: the weights the first update started from explain them
         train_selfplay.ppo_update(net, opt, [seg], a, N_ACTIONS)
+        self.assertEqual([a._times["gap_by"]["at_" + k][1] for k in train_selfplay.BESIDE], [2, 2, 2, 2, 2, 2])
         t3 = a._times
         self.assertEqual(t3["gap_versions"], 2)
         self.assertLess(t3["gap_fresh"], 1.0)
@@ -1704,15 +1716,15 @@ class Encoding(unittest.TestCase):
         self.assertAlmostEqual(t3["gap_fresh"] + t3["gap_old"], 1.0, places=3)
         self.assertEqual(t3["gap_age"], 2.0)
         # chances no weights gave: unexplained
-        bad = dict(seg, logp=np.full(n, -9.0, np.float32))
+        bad = dict(seg, logp=np.full(n, -40.0, np.float32))    # (far below any real chance)
         a._gap_n = 1
         train_selfplay.ppo_update(net, opt, [bad], a, N_ACTIONS)
-        self.assertEqual(a._times["gap_unexpl"], 1.0)
+        self.assertEqual(a._times["gap_unexpl"], 1.0, str({k: a._times[k] for k in ("gap_by", "gap_who", "gap_fresh", "gap_old", "gap_age", "gap_unexpl_by")}))
         by, who = a._times["gap_by"], a._times["gap_who"]
         self.assertEqual((by["wait"], by["play"], by["save"], by["idle"]), ([10, 10], [2, 2], [0, 0], [4, 4]))
         self.assertEqual(by["opp_none"], [n, n])                           # (no opponent kind set here)
         self.assertEqual(who["unexpl"], who["all"])
-        self.assertEqual((len(who["all"]), who["all"][0]), (4, -9.0))
+        self.assertEqual((len(who["all"]), who["all"][0]), (4, -40.0))
         self.assertLess(a._times["gap_sign"], 0.0)                         # (recorded lower than any weights give)
         self.assertGreater(a._times["gap_unexpl_by"], 1.0)
         self.assertEqual(len(a._past_nets), train_selfplay.GAP_VERSIONS)
@@ -2419,6 +2431,28 @@ class Encoding(unittest.TestCase):
             rs._read_log()
         self.assertEqual([e["what"] for e in rs.events], ["Learning rate 0.0003 → 0.0001 (smaller, steadier steps)", "B"])
         self.assertTrue(all(e["it"] == 1 for e in rs.events))
+
+    def test_viewer_rollback_time(self):
+        """A roll back sets the training time, battles and decisions back to what the snapshot it went
+        back to had (snap_N: after update N-1), past ones too; the update count carries on."""
+        import json
+        import tempfile
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        upd = lambda it: {"it": it, "episodes": 2, "steps": 100, "sps": 10}            # noqa: E731 (10 s each)
+        rows = ([upd(i) for i in range(6)]
+                + [{"note": "network rolled back to snap_000003.pt by hand", "rolled_back": "snap_000003.pt", "at_update": 6}]
+                + [upd(i) for i in range(6, 9)]
+                + [{"note": "network rolled back to snap_000008.pt by hand", "rolled_back": "snap_000008.pt", "at_update": 9}]
+                + [upd(9)])
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            rs = viewer.RunStats(Path(tmp))
+            rs._read_log()
+        t = rs.totals
+        # updates 0-2 (snap 3), then 6-7 (snap 8, on top of them), then 9: 6 updates of training behind it
+        self.assertEqual((t["updates"], t["seconds"], t["battles"], t["decisions"]), (10, 60.0, 12, 600))
+        self.assertEqual(rs.at[9], (60, 12))
 
     def test_keep_milestones(self):
         """A stage pass in a run's log copies that snapshot to runs/snapshots once, with an index line."""

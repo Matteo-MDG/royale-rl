@@ -314,6 +314,7 @@ class RunStats:
         self.notes: list[dict] = []
         self.totals = {"updates": 0, "battles": 0, "decisions": 0, "seconds": 0.0, "refused": 0, "crashed": 0}
         self.at: dict = {}          # update -> (training seconds, battles) by its end
+        self.at_dec: dict = {}      # update -> decisions by its end (for a roll back: _rolled_back)
         # each number's own last KEEP updates that had it: a graph whose numbers stopped coming
         # (wins vs the random bot after stage 0.5) keeps its line instead of emptying once those
         # updates are older than the last KEEP. Kept as (update, value, at_s, at_battles), not the
@@ -417,6 +418,22 @@ class RunStats:
         return [{"it": e["it"], "what": self._change_text.get(e.get("cid"), e["what"])} for e in self.events
                 if not (e.get("added") and "dropped" not in e["what"] and all(began(st, e["it"]) for st in e["added"]))]
 
+    def _rolled_back(self, d: dict):
+        """A roll back (train_selfplay --roll-back logs a note: rolled_back snap_N.pt): the training
+        time, battles and decisions go back to what the weights it went back to had (snap_N is saved
+        after update N-1), so they count only the training behind the network in use; the updates
+        dropped no longer count (user 2026-12-04). The update count carries on, as in training."""
+        m = re.search(r"snap_0*(\d+)", str(d["rolled_back"]))
+        if not m:
+            return
+        done = [k for k in self.at if k <= int(m.group(1)) - 1]
+        if not done:
+            return
+        k = max(done)
+        t = self.totals
+        t["seconds"], t["battles"] = float(self.at[k][0]), self.at[k][1]
+        t["decisions"] = self.at_dec.get(k, t["decisions"])
+
     def _read_log(self):
         for ln in self._new_lines(self.folder / "log.jsonl"):
             try:
@@ -429,6 +446,8 @@ class RunStats:
                     self.problems = (self.problems + [d | {"after_update": self.totals["updates"]}])[-5:]
                 elif "note" in d:           # a stage passed, and the like
                     self.notes = (self.notes + [d | {"after_update": self.totals["updates"]}])[-5:]
+                    if d.get("rolled_back"):
+                        self._rolled_back(d)
                 elif "settings" in d:       # a training start: what changed since the start before
                     self._started(d)
                 continue
@@ -448,6 +467,7 @@ class RunStats:
             # where in the run this update ends: training time (pauses don't count) and battles
             d["at_s"], d["at_battles"] = round(t["seconds"]), t["battles"]
             self.at[d["it"]] = (d["at_s"], d["at_battles"])
+            self.at_dec[d["it"]] = t["decisions"]
             if d.get("stage") is not None and d["stage"] != self._stage:
                 if self._stage is not None:         # (not the stage the run began in)
                     self.stage_starts.append({"it": d["it"], "stage": d["stage"]})

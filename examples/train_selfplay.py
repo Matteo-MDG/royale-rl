@@ -82,6 +82,8 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "stage5-again": "Back to stage 5 from snapshot 16000, the last trained before the move-server bug",
+    "server-one-net": "Move server answers one network at a time (live 17676): together they gave wrong odds since 15996",
     "decided-one-wait": "Once the battle is decided only the 2 s wait is offered",
     "idle-one-wait": "With nothing playable only the 2 s wait is offered (and the save-ups)",
     "quick-waits-playable": "Waits under 0.25 s offered only while a card or ability can be played",
@@ -507,7 +509,7 @@ def _rollout(args):
         if s["obs"] is None:
             _new_episode(s, league, mix)
         s["buf"] = {k: [] for k in OBS_KEYS}
-        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck")}
+        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck", "wall")}
     finished, crashed = [], 0
     client = _W["client"]
     t_ask, t_all = [0.0], time.perf_counter()
@@ -542,6 +544,7 @@ def _rollout(args):
             asked_free.append(i)        # nothing to ask (only the bot moves, or nobody): it can step now
         t_ask[0] += time.perf_counter() - t_s
         s["asked"] = (mask, acting, play, snap)
+        s["asked_wall"] = time.time()   # (measured only: when it was asked, see beside_update)
 
     # Pipelined: every battle has its next step asked for at all times - a request out at the move
     # server (asked_out, answered in that order), or nothing to ask (asked_free). Each turn steps
@@ -598,6 +601,7 @@ def _rollout(args):
                     s["buf"][k].append(x.astype(np.float16) if x.dtype == np.float32 else x)
                 tr["act"].append(a); tr["logp"].append(lp); tr["val"].append(v)
                 tr["t_ms"].append(s["info"][me]["t_ms"])        # battle time of this decision
+                tr["wall"].append(s.get("asked_wall", 0.0))
                 dk = s["env"].decks[me]
                 tr["deck"].append(dk.label or dk.source)            # (its learning numbers per deck)
                 tr["rew"].append(r[me] + s.pop("carry", 0.0)); tr["done"].append(done)
@@ -675,7 +679,7 @@ def _rollout(args):
                      "rew": np.array(tr["rew"], np.float32), "done": np.array(tr["done"]),
                      "mask": np.stack(tr["mask"]), "last_val": float(lv),
                      "t_ms": np.array(tr["t_ms"], np.int64), "t_end": int(s["info"][s["side"]]["t_ms"]),
-                     "deck": tr["deck"]})
+                     "deck": tr["deck"], "wall": np.array(tr["wall"], np.float64)})
     # where this worker's time went (WORKER_PARTS; seconds): the steps' battle-program, reading and
     # observation time, less what starting new battles took of them
     eng, par, ob = (x - b - n for x, b, n in zip(spent(), base, t_x["new_in"]))
@@ -883,7 +887,32 @@ def wait_counts(act, mask) -> dict:
             "dec_save": int(((act > ABILITY) & (act < PLAY_BASE)).sum())}
 
 
-def gap_probe(net, past, obs, mask, act, old_logp, n: int = 1024, tol: float = 0.02, spare=None) -> dict:
+# where the main process was when a decision was asked for (beside_update)
+BESIDE = ("carried", "upd_prep", "upd_learn", "upd_measure", "after", "quiet")
+
+
+def beside_update(wall, times, marks=None):
+    """What the main process was doing when each decision of a batch was asked for (wall: the
+    workers' clock at the ask, seconds) -> BESIDE's index for each. A batch is handed out just
+    before the update on the batch before it, so it is played beside that update: times = (handed
+    out, that update and its measuring over, the main process waiting for the batch again), marks
+    = (that update's batch on the GPU, its passes done) or None. carried: asked before the batch
+    was handed out (each battle's request still out when the batch before ended); upd_prep / _learn
+    / _measure: while the update put its batch on the GPU / probed and learned / measured the
+    Layers numbers; after: its logging and saving; quiet: nothing beside it. No times (the first
+    batch after a start): all quiet. Measured only (2026-12-04: are the decisions no weights
+    explain, gap_probe, the ones answered while an update shares the GPU?)."""
+    wall = np.asarray(wall, np.float64)
+    if not times or times[0] is None:
+        return np.full(len(wall), len(BESIDE) - 1)
+    t_out, t_upd, t_idle = times
+    a, b = marks if marks and t_out <= marks[0] <= marks[1] <= t_upd else (t_out, t_upd)
+    edges = np.maximum.accumulate(np.array([t_out, a, b, t_upd, t_idle], np.float64))
+    return np.searchsorted(edges, wall, side="right")
+
+
+def gap_probe(net, past, obs, mask, act, old_logp, n: int = 1024, tol: float = 0.02, spare=None,
+              when=None, t_ms=None) -> dict:
     """How far the policy about to learn is from the one that played the batch, before any step,
     on n of its decisions, and why: each decision's recorded log chance against the chance this
     network gives its move now, and against what each of `past` gives it (the weights the last
@@ -904,7 +933,9 @@ def gap_probe(net, past, obs, mask, act, old_logp, n: int = 1024, tol: float = 0
     idle (no card or ability to use) and only_waits (nothing legal but waits); gap_who: for the
     unexplained and for all n, [recorded log chance, legal moves, units on the board, battle
     time 0-1] on average; gap_sign: recorded minus closest on the unexplained (above 0: the
-    move server gave the move a higher chance than the learning step works out)"""
+    move server gave the move a higher chance than the learning step works out). With `when`
+    (beside_update's index per decision) gap_by also has at_<BESIDE name>, and with `t_ms` (battle
+    time) t_0_60 / t_60_120 / t_120_180 / t_over (seconds; over: overtime)."""
     from rl.model import masked_dist
     idx = torch.randperm(len(act), device=act.device)[:n]
     ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
@@ -933,7 +964,15 @@ def gap_probe(net, past, obs, mask, act, old_logp, n: int = 1024, tol: float = 0
               "only_waits": pair(~m[:, ABILITY:].any(1)), "opp_none": pair(ok.sum(1) == 0)}
         for j, name in enumerate(OPP_KINDS):
             by["opp_" + name] = pair(ok[:, j] > 0)
-        signed = (old[None] - torch.stack(lp)).gather(0, which[None])[0]
+        if when is not None:
+            for j, name in enumerate(BESIDE):
+                by["at_" + name] = pair(when[idx] == j)
+        if t_ms is not None:
+            ts = t_ms[idx]
+            for name, lo, hi in (("t_0_60", 0, 60000), ("t_60_120", 60000, 120000), ("t_120_180", 120000, 180000),
+                                 ("t_over", 180000, 1 << 40)):
+                by[name] = pair((ts >= lo) & (ts < hi))
+        signed =(old[None] - torch.stack(lp)).gather(0, which[None])[0]
         who = torch.stack([old, m.sum(1).float(), (ob["unit_ids"] > 0).sum(1).float(), ob["scalars"][:, 1].float()])
         avg = lambda sel: [round(float(x), 3) for x in who[:, sel].mean(1)] if bool(sel.any()) else []   # noqa: E731
         out.update({"gap_by": by, "gap_who": {"unexpl": avg(unexpl), "all": avg(torch.ones_like(unexpl))},
@@ -1279,16 +1318,26 @@ def ppo_update(net, opt, segs, a, n_actions):
         probe.update(wait_counts(act, mask))
         past = a.__dict__.setdefault("_past_nets", collections.deque(maxlen=GAP_VERSIONS))
         a._gap_n = getattr(a, "_gap_n", -1) + 1
-        if a._gap_n % 2 == 0 and not getattr(a, "_gap_off", False):
+        # (every update for the first 6 after a start: the first batch has no update beside it, the
+        # second has one but is played with the same weights)
+        if (a._gap_n < 6 or a._gap_n % 2 == 0) and not getattr(a, "_gap_off", False):
             if past and getattr(a, "_gap_net", None) is None:
                 a._gap_net = copy.deepcopy(net)         # (its own weights: see gap_probe)
-            probe.update(gap_probe(net, past, obs, mask, act, old_logp, spare=getattr(a, "_gap_net", None)))
+            when = None
+            if all("wall" in s for s in segs):
+                when = torch.as_tensor(beside_update(np.concatenate([s["wall"] for s in segs]),
+                                                     getattr(a, "_batch_times", None), getattr(a, "_upd_marks", None)),
+                                       device=dev)
+            t_dec = torch.as_tensor(np.concatenate([s["t_ms"] for s in segs]), device=dev)
+            probe.update(gap_probe(net, past, obs, mask, act, old_logp, spare=getattr(a, "_gap_net", None),
+                                   when=when, t_ms=t_dec))
         # (the weights this update starts from: the ones the battles are played with until it ends)
         past.appendleft({k: v.detach().clone() for k, v in net.state_dict().items()})
     except Exception as e:                      # noqa: BLE001 (a measurement must never stop training)
         a._gap_off = True
         print(f"gap probe off ({type(e).__name__}: {e})"[:300], file=sys.stderr, flush=True)
     t_probe = lap()
+    m_prep = time.time() - t_probe              # (beside_update's marks: this update's batch was on the GPU then)
     for epoch in range(a.epochs):
         if too_far:
             break
@@ -1364,6 +1413,7 @@ def ppo_update(net, opt, segs, a, n_actions):
                 too_far = True              # the policy has moved far enough from the one that played
                 break
     t_learn = lap()                             # (the learning passes themselves)
+    a._upd_marks = (m_prep, time.time())        # (read by the next update's probe: beside_update)
     # the Layers numbers (measured only) every a.measure_every updates: ~2.6 s each time (2026-12-03),
     # and the viewer averages 20 of them anyway
     every = max(1, getattr(a, "measure_every", 1))
@@ -2603,6 +2653,7 @@ def main(argv=None):
     start = 0
     # the curriculum: [(name, opponent, pass score, decks)]; cur: the stage now and the first update in it
     stages = []
+    winner_of: dict = {}                # stage index -> the stage whose winner it plays ("winner@5": "5")
     a.stages = expand_stages(a.stages)
     for item in a.stages.split(","):
         name, rest = item.split("=", 1)
@@ -2610,7 +2661,8 @@ def main(argv=None):
         opp, score = rest.split(":")
         decks = decks.strip() or a.decks
         if opp.strip().startswith("winner@"):
-            opp = str(stage_winner(run, opp.strip().split("@", 1)[1]))
+            winner_of[len(stages)] = opp.strip().split("@", 1)[1]
+            opp = str(stage_winner(run, winner_of[len(stages)]))
         DeckStage.parse(decks, CardTable())         # (fails early on a bad deck spec)
         stages.append((name.strip(), opp.strip(), float(score), decks))
     cur = {"stage": 0, "since": 0}
@@ -2618,6 +2670,7 @@ def main(argv=None):
     roll_note = [None]                  # (--roll-back done at this start: logged as a note below)
     roll_from = [None]                  # (and the update its snapshot is from)
     rolled_back = None
+    moved_to = None                     # (the last --move-to done: one is done once, as --roll-back)
     ckpt = run / "trainer.pt"
     if ckpt.exists() and not a.smoke:
         st = torch.load(ckpt, map_location="cpu", weights_only=False)
@@ -2710,22 +2763,28 @@ def main(argv=None):
         print(f"resumed from iteration {start}")
         for f in keep_milestones(run):              # stage passes not kept yet (e.g. from before this existed)
             print(f"  kept {f}", flush=True)
-        # a stage the log says was passed while it was the last one (a stage added since): on to the next
+        # a stage the log says was passed while it was the last one (a stage added since): on to the next.
+        # Only a pass since the run last entered the stage counts (2026-12-04: a stage gone back to by
+        # hand, --move-to, is passed again before the run moves on - its earlier pass is history)
         passed = set()
         for ln in (run / "log.jsonl").read_text(encoding="utf-8").splitlines() if (run / "log.jsonl").exists() else []:
             try:
-                passed.add(json.loads(ln).get("passed"))
+                row = json.loads(ln)
             except ValueError:
-                pass
+                continue
+            if row.get("passed") is not None and (row.get("at_update") is None or row["at_update"] >= cur["since"]):
+                passed.add(row["passed"])
         while stages[cur["stage"]][0] in passed and cur["stage"] + 1 < len(stages):
             moved_on = stages[cur["stage"]][0]
             cur = {"stage": cur["stage"] + 1, "since": start}
-        if a.move_to:
+        moved_to = st.get("moved_to")
+        if a.move_to and a.move_to != moved_to:     # (done once: the same --move-to again does nothing)
             if a.move_to not in names:
                 raise SystemExit(f"--move-to {a.move_to}: no such stage (stages: {', '.join(names)})")
             if names[cur["stage"]] != a.move_to:
                 moved_on = ("by hand", names[cur["stage"]])
                 cur = {"stage": names.index(a.move_to), "since": start}
+            moved_to = a.move_to
     league = sorted(str(p) for p in run.glob("snap_*.pt"))[-20:]      # as while running: the last 20
 
     per_stage = dict(part.split("=", 1) for part in a.stage_opponents.split(";") if part.strip())
@@ -2908,6 +2967,16 @@ def main(argv=None):
                 continue
             for f in keep_milestones(run):          # a copy of the AI that passed, kept for good
                 print(f"  kept {f}", flush=True)
+            # a stage that plays this one's winner ("winner@5") plays the AI that just passed (its newest
+            # kept copy), not the one it was looked up as at the start (2026-12-04: stage 5 passed again)
+            for k, of in winner_of.items():
+                if of == name:
+                    new = str(stage_winner(run, of))
+                    if new != stages[k][1]:
+                        stages[k] = (stages[k][0], new, stages[k][2], stages[k][3])
+                        if k == cur["stage"]:
+                            mix = mix_for(k)
+                        note(f"stage {stages[k][0]} now plays {opp_text(new)}")
 
     from rl.infer import PolicyServer, raise_priority, worker_environment
     worker_environment()                # before the workers start: they inherit it
@@ -3198,6 +3267,7 @@ def main(argv=None):
     try:
         pending = collect(start) if a.overlap else None
         t_prev = time.time()
+        t1_prev = None                          # when the batch before was in (and this one handed out: overlap)
         srv_prev: dict = {}                     # the move server's counters at the last update (rl/infer.py timing)
         srv_served = 0                          # and the moves it had answered then
         for it in range(start, start + a.iterations):
@@ -3209,7 +3279,9 @@ def main(argv=None):
             worker_time = time_shares([r[3] if len(r) > 3 else None for r in res])
             battles_done[0] += len(eps)
             t1 = time.time()
-            srv_mid = (server.served, dict(getattr(server, "timing", None) or {}))     # (logged below)
+            # (measured only: what ran beside this batch while it was played, see beside_update)
+            a._batch_times, t1_prev = ((t1_prev, t_prev, t0) if t1_prev and a.overlap else None), t1
+            srv_mid =(server.served, dict(getattr(server, "timing", None) or {}))     # (logged below)
             pending = None
             if a.overlap and it + 1 < start + a.iterations:
                 pending = collect(it + 1)       # the next batch plays with the weights from before this update
@@ -3472,7 +3544,7 @@ def main(argv=None):
             save_atomic({"net": cpu_state(), "opt": opt.state_dict(), "opt_layout": opt_layout(opt, net),
                          "layer_born": layer_born, "iteration": it,
                          "stage": cur["stage"], "stage_name": stages[cur["stage"]][0], "stage_since": cur["since"],
-                         "rolled_back": rolled_back}, ckpt)
+                         "rolled_back": rolled_back, "moved_to": moved_to}, ckpt)
             print(json.dumps(row), flush=True)
             log.write(json.dumps(row) + "\n")
             log.flush()
