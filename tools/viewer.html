@@ -246,15 +246,33 @@ function fitLog() {
 }
 // zooming (the browser's, or a pinch) changes how many screen pixels a drawing covers: the board and
 // the trend lines are drawn again at the new size (they stayed at the old one, stretched: blurry)
+// Once the zooming stops (RESCALE_MS without another step): a pinch on a trackpad sends ~60 steps a
+// second, and redrawing ~110 graphs at the new size took 50-300 ms a step (more the further in),
+// so the zoom stuttered. Meanwhile the browser stretches the old drawings. The graphs on screen
+// are drawn first, the rest a few at a time after.
+const RESCALE_MS = 150;
 function rescale() {
   size();
   const k = pxScale(4);
   if (k === rescale.k) return;
   rescale.k = k;
-  for (const c of document.querySelectorAll(".metric canvas")) if (c._data) drawSpark(c);
+  const gen = rescale.gen = (rescale.gen || 0) + 1;
+  const vh = window.innerHeight;
+  const all = [...document.querySelectorAll(".metric canvas")].filter(c => c._data);
+  const shown = c => { const r = c.getBoundingClientRect(); return r.bottom > 0 && r.top < vh && r.width > 0; };
+  const later = [];
+  for (const c of all) (shown(c) ? drawSpark(c) : later.push(c));
+  const next = () => {
+    if (gen !== rescale.gen) return;                  // (zoomed again: that rescale draws them)
+    for (const c of later.splice(0, 12)) drawSpark(c);
+    if (later.length) requestAnimationFrame(next);
+  };
+  if (later.length) requestAnimationFrame(next);
 }
-window.addEventListener("resize", rescale);
-if (window.visualViewport) visualViewport.addEventListener("resize", rescale);
+let rescaleTimer = 0;
+const rescaleSoon = () => { clearTimeout(rescaleTimer); rescaleTimer = setTimeout(rescale, RESCALE_MS); };
+window.addEventListener("resize", rescaleSoon);
+if (window.visualViewport) visualViewport.addEventListener("resize", rescaleSoon);
 // the player panels and score bar settle their heights once a battle loads: fit the board again then
 if (window.ResizeObserver) {
   const ro = new ResizeObserver(() => size());

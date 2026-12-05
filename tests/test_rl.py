@@ -2186,7 +2186,7 @@ class Encoding(unittest.TestCase):
         enemy = Unit(id=7, team=0, name="Knight", x=3500, y=15000, hp=1000, max_hp=1000)
         mine = Unit(id=8, team=1, name="Skeleton", x=9000, y=20000, hp=50, max_hp=50)
         b = types.SimpleNamespace(players=[pl, pl], played=[[], []], FIRST_PLAY_TICK=90, tick=500,
-                                  free_elixir=lambda t: 3.0, units=towers + [enemy, mine])
+                                  free_elixir=lambda t: 3.0, units=towers + [enemy, mine], ability_units=lambda t: [])
         env.battle, env.views = b, [types.SimpleNamespace(arrived=False)] * 2
 
         def woken(save, move=None, kill=False, tier=1):
@@ -2212,6 +2212,40 @@ class Encoding(unittest.TestCase):
         from rl.env import SAVE_TIERS
         self.assertEqual((SAVE_TIERS["Golem"], SAVE_TIERS["Xbow"], SAVE_TIERS["Rocket"], SAVE_TIERS.get("InfernoTower", 0)),
                          (1, 1, 2, 0))
+
+    def test_ability_ready_ends_a_wait(self):
+        """A champion's ability coming off cooldown ends a normal wait on that tick (the run stops
+        there: _ability_cd_ticks; the button pressable now: _woken), not a save-up; one off
+        cooldown that only lacks elixir is woken at that elixir (_afford_at)."""
+        import types
+        from rl.engine import EngineBattle, Unit
+        from rl.env import TwoPlayerEnv
+
+        def champ(cd_ms, check, cost):
+            t = [-1] * 21
+            t[9], t[10], t[19], t[20] = cd_ms, 10000, check, cost
+            return Unit(id=9, team=1, name="ArcherQueen", x=9000, y=25000, hp=1000, max_hp=1000, timers=tuple(t))
+        env = object.__new__(TwoPlayerEnv)
+        pl = types.SimpleNamespace(elixir=4.0, cost=[8, 8, 8, 8])
+        b = types.SimpleNamespace(players=[pl, pl], played=[[], []], FIRST_PLAY_TICK=90, tick=500, over=False,
+                                  free_elixir=lambda t: 4.0, units=[champ(730, 3, 1)])
+        b.ability_units = lambda t: EngineBattle.ability_units(b, t)
+        env.battle, env.views = b, [types.SimpleNamespace(arrived=False)] * 2
+        self.assertEqual(TwoPlayerEnv._ability_cd_ticks(b, 1), 15)          # 730 ms: 15 ticks
+        self.assertIsNone(TwoPlayerEnv._ability_cd_ticks(b, 0))             # (no champion of its own)
+
+        def woken(save):
+            env.save_to, env.save_tier = [None, save], [0, 0]
+            b.units = [champ(730, 3, 1)]
+            before = env._snapshot()
+            b.units = [champ(0, 0, 1)]                                      # off cooldown
+            return env._woken(1, before)
+        self.assertTrue(woken(None))
+        self.assertFalse(woken(9))                                          # (saving up: only threats)
+        env.save_to, env.save_tier = [None, None], [0, 0]
+        b.units = [champ(0, 0, 6)]                                          # ready, 6 elixir, 4 free
+        self.assertEqual(env._afford_at(1), 6.0)
+        self.assertEqual(b.ability_units(1), [])
 
     def test_big_save_tracking(self):
         """Save-ups for big cards are counted: started, how they ended (reached / interrupted /

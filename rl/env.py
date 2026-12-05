@@ -106,8 +106,9 @@ WAITS = (1, 2, 3, 5, 10, 20, 40)
 # the battle is decided and no more plays are taken, that wait alone): the
 # shorter ones time nothing then (every way a card becomes playable - its cost reached, its own
 # last play landing, the first tick plays are taken - ends any wait on that tick, as does anything
-# to answer: see _woken; an ability's cooldown ending has no wake, so a press can come up to 40
-# ticks late then - no champion in run3's decks). Run3 stage 6 (16700-17250) had turned ~300-360
+# to answer: see _woken; an ability's button becoming pressable too since 2026-12-05 - its
+# cooldown ending stops the run there, its elixir is in _afford_at - before that a press could
+# come up to 40 ticks late; no champion in run3's decks then). Run3 stage 6 (16700-17250) had turned ~300-360
 # decisions a battle into 0.15 s re-checks; with only the waits under 5 ticks taken away (17295)
 # it moved to the 5-tick one within 100 updates (waits 205 -> 360 a battle)
 IDLE_WAIT = len(WAITS) - 1
@@ -1544,7 +1545,18 @@ class _Base:
     def _snapshot(self):
         b = self.battle
         return ({u.id: (u.team, u.hp, u.y, u.tower, u.state, u.x) for u in b.units}, [b.players[t].elixir for t in (0, 1)],
-                [len(b.played[t]) for t in (0, 1)], [b.free_elixir(t) for t in (0, 1)])
+                [len(b.played[t]) for t in (0, 1)], [b.free_elixir(t) for t in (0, 1)],
+                [bool(b.ability_units(t)) for t in (0, 1)])
+
+    @staticmethod
+    def _ability_cd_ticks(b, team) -> int | None:
+        """Ticks until the soonest of `team`'s abilities on cooldown comes off it (None: none on
+        cooldown). Its timers: [9] the cooldown left in ms, [19] the game's own check (0: it may
+        be pressed). A run of the battle stops there (_advance), so a wait ends on that tick:
+        the backend's own wake list has no cooldown in it."""
+        left = [u.timers[9] for u in b.units if u.team == team and len(u.timers) >= 21
+                and u.timers[19] != 0 and u.timers[9] > 0]
+        return max(1, -(-min(left) // TICK_MS)) if left else None
 
     TOWER_REACH = 7500                     # a princess tower's range (7.5 tiles): an enemy this close threatens it
 
@@ -1573,9 +1585,11 @@ class _Base:
         A normal wait ends for a card played on either side, any new enemy unit, one crossing
         onto its half, one of its units dying, a spell of theirs arriving, a card becoming
         affordable, 9 elixir (FULL_WAKE: a play takes its elixir only when it lands ~1 s later,
-        so waking at 10 wastes what the bar gains meanwhile) and the first tick plays are taken."""
+        so waking at 10 wastes what the bar gains meanwhile), the first tick plays are taken and
+        an ability button becoming pressable (its cooldown over: _advance stops the run there; its
+        elixir reached: _afford_at)."""
         b = self.battle
-        units, elixir, played, free = before
+        units, elixir, played, free = before[:4]
         pl = b.players[team]
         save = self.save_to[team]
         mine = (lambda y: y < ARENA_H // 2) if team == 0 else (lambda y: y >= ARENA_H // 2)
@@ -1597,6 +1611,8 @@ class _Base:
                 f = b.free_elixir(team)
                 if any(free[team] < c <= f for c in pl.cost[:4]):
                     return True                                   # a card became affordable
+            if len(before) > 4 and not before[4][team] and b.ability_units(team):
+                return True                                       # an ability button may be pressed now
         now = set()
         tier = self.save_tier[team] if save is not None else 0
         towers_then = [_Pos(*v) for v in units.values() if v[3] and v[0] == team]
@@ -1640,6 +1656,9 @@ class _Base:
             # (+100 x its tier: the backend wakes it by the tier's list, see _woken)
             return -float(self.save_to[team] + 100 * self.save_tier[team]) if self.save_to[team] > free else 0.0
         above = [c for c in b.players[team].cost[:4] if c > free]
+        # (and an ability off cooldown waiting only for its elixir: the backend wakes it there)
+        above += [u.timers[20] for u in b.units if u.team == team and len(u.timers) >= 21
+                  and u.timers[19] == 0 and u.timers[20] > free]
         return min(above) + (b.players[team].elixir - free) if above else 0.0
 
     def _advance(self, ticks) -> int:
@@ -1658,6 +1677,9 @@ class _Base:
                 # can't see that, so the run also stops there and the check below sees it
                 expiries = [p[3] for t in (0, 1) if waiting[t] for p in b.pending[t] if p[3] > b.tick]
                 expiries += [e for t in (0, 1) if waiting[t] for e in b.hold_expiries(t)]
+                # (an ability coming off cooldown: no backend wake for it, so the run stops there)
+                expiries += [b.tick + n for t in (0, 1) if waiting[t] and self.save_to[t] is None
+                             for n in [self._ability_cd_ticks(b, t)] if n]
                 if expiries:
                     run = min(run, min(expiries) - b.tick)
                 # (a player saving up isn't woken by their spells arriving: only by what they hit)
