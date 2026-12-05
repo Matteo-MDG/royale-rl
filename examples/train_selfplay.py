@@ -93,7 +93,8 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
-    "server-rounded-inputs": "Move server sees inputs rounded as the learning step stores them",
+    "server-side-by-side": "Move server answers its networks side by side again, now exact (own capture stream each)",
+    "server-rounded-inputs":"Move server sees inputs rounded as the learning step stores them",
     "stage5-again":"Back to stage 5 from snapshot 16000, the last trained before the move-server bug",
     "server-one-net": "Move server answers one network at a time (live 17676): together they gave wrong odds since 15996",
     "decided-one-wait": "Once the battle is decided only the 2 s wait is offered",

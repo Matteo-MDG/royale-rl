@@ -1037,7 +1037,8 @@ const METRICS = [
     {key: "exam", until: "1", exam: "heuristic", decks: "mirror:Hog 2.6 Cycle", exact: true, starts: "1", label: "Exam vs heuristic, Hog mirror", fmt: v => pct(v), desc:
       "Stage 1's score: each saved AI plays the same 200 battles against the rule-based bot, both with Hog 2.6 " +
       "Cycle, choosing its moves as it does in training, so scores compare fairly. At 95% training moves on to stage 2."},
-    // (the wins and the reward: the right-hand column, col: 2; the exams on the left)
+    // (the wins: the right-hand column, col: 2; the exams and the reward on the left - the reward
+    // under the exam's own graphs, user 2026-12-04)
     {key: "win_vs_random", col: 2, until: "0.5", label: "Wins vs random bot", avg: 20, fmt: v => pct(v), desc:
       "Training battles against the random bot (stage 0.5): only a few per update and different " +
       "every time, so noisier than the exam."},
@@ -1052,7 +1053,7 @@ const METRICS = [
       "so it is still improving."},
     {key: "win_vs_self", col: 2, label: "Wins vs itself", avg: 20, fmt: v => pct(v), desc:
       "Battles against itself as it is now. Under 50% with all decks, as its weakest decks and pairings play more often. With a deck picked: that deck's wins between equal players."},
-    {key: "ep_return", col: 2, label: "Reward per battle", avg: 20, fmt: v => sgn(v, 2), desc:
+    {key: "ep_return", label: "Reward per battle", avg: 20, fmt: v => sgn(v, 2), desc:
       "Its average result: +1 a win, −1 a loss, −0.5 a draw. This is all it is trained on."},
   ]],
   ["Learning", [

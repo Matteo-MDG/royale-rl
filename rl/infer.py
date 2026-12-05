@@ -209,14 +209,15 @@ class PolicyServer(threading.Thread):
         # "key"/"holds" the saved policy whose weights it has (as spare_key/spare_holds)
         self.slots: list = []
         self.slot_copies = 0        # times a saved policy's weights were copied into a slot
-        # Several networks of a round each on its own stream (slots, _answer_streams): OFF unless
-        # CRSTREAMS=1. Measured 2026-12-04 (run3 15996-17675 ran with it): replayed side by side, the
-        # recorded graphs gave the playing policy wrong odds for 14-18% of its answers when a saved
-        # policy was answered in the same round (up to 33 nats off; likely the graphs sharing one
-        # cuBLAS workspace), so ~6% of training moves and their recorded chances were wrong. One
-        # network after another: exact. Don't turn it back on without a fix that passes the
-        # side-by-side check (tests: test_networks_answered_on_their_own_streams)
-        self.streams_on = self._graphs_on() and os.environ.get("CRSTREAMS") == "1"
+        # Several networks of a round each on its own stream (slots, _answer_streams); CRSTREAMS=0:
+        # one after another. Run3 15996-17675 ran side by side with every graph recorded on torch's
+        # one capture stream: the playing policy got wrong odds for 14-18% of its answers when a
+        # saved policy was answered in the same round (up to 33 nats off), ~6% of training moves.
+        # Off from 17676 (exact, but the learning step ran at ~68% of its speed beside the server
+        # against ~79% side by side: measured 2026-12-04); back on once each network's graphs had a
+        # capture stream of their own (_record_graphs) and the side-by-side checks were exact
+        # (tests: test_networks_answered_on_their_own_streams; scratchpad gpu_server_probe)
+        self.streams_on = self._graphs_on() and os.environ.get("CRSTREAMS", "1") != "0"
         self.round_no = 0
         # (per round answered on several streams: n_streams rounds, b_streams networks in them,
         # s_streams seconds)
@@ -323,6 +324,12 @@ class PolicyServer(threading.Thread):
                   "card_live": ((CARD_SLOTS, CL_F), torch.float32), "tower_kind": ((2,), torch.int64),
                   "deck": ((8,), torch.int64), "card_level": ((CARD_SLOTS, 2), torch.float32)}
         assert set(shapes) == set(OBS_KEYS), "a recorded graph needs the shape of every part of the observation"
+        # Each network's graphs are recorded on a capture stream of its own. torch.cuda.graph's
+        # default is one capture stream for the whole process, and cuBLAS keeps its scratch memory
+        # (workspace) per stream, so every recorded graph had the same scratch memory baked in:
+        # replayed side by side (_answer_streams) they wrote over each other's half-done numbers -
+        # the wrong odds of 2026-12-04. A network's own buckets are never replayed at once.
+        cap = torch.cuda.Stream(device=self.device)
         for P in self.BUCKETS:
             # every input and the mask in one block of memory, on the GPU and pinned on the host, so a
             # batch goes over in one copy instead of one per part (~20). Each copy is a driver call
@@ -353,14 +360,13 @@ class PolicyServer(threading.Thread):
                 return a, torch.log_softmax(lg, -1).gather(1, a[:, None])[:, 0], v.reshape(-1)
 
             with torch.inference_mode():
-                side = torch.cuda.Stream()
-                side.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(side):
+                cap.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(cap):       # (warmed up where it is recorded)
                     for _ in range(3):
                         body()
-                torch.cuda.current_stream().wait_stream(side)
+                torch.cuda.current_stream().wait_stream(cap)
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, capture_error_mode="thread_local"):
+                with torch.cuda.graph(g, stream=cap, capture_error_mode="thread_local"):
                     out = body()
             graphs[P] = {"g": g, "in": st, "m": st_m, "u": st_u, "dev_b": dev_b, "host_b": host_b, "host_np": host_np,
                          "out": out}

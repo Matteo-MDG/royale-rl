@@ -1522,10 +1522,10 @@ class Encoding(unittest.TestCase):
         import torch
         if not torch.cuda.is_available():
             self.skipTest("needs a GPU (the tests usually run without one: CUDA_VISIBLE_DEVICES=-1)")
-        if os.environ.get("CRSTREAMS") != "1":
-            # (the side-by-side way is off: it gave wrong answers, 2026-12-04 - this test failed about
-            # half its runs on that. Run it with CRSTREAMS=1 to check a fix of it)
-            self.skipTest("networks side by side are off (rl/infer.py streams_on); CRSTREAMS=1 checks them")
+        if os.environ.get("CRSTREAMS") == "0":
+            # (until each network's graphs had their own capture stream this test failed about half
+            # its runs: the side-by-side answers were wrong, 2026-12-04)
+            self.skipTest("networks side by side are off (CRSTREAMS=0)")
         from rl.env import Vocab
         from rl.infer import PolicyServer
         from rl.model import ClashNet
@@ -1574,8 +1574,8 @@ class Encoding(unittest.TestCase):
             self.assertEqual(server.slot_copies, copies + 1)
 
     def test_server_answers_one_network_at_a_time(self):
-        """By default the move server answers the networks of a round one after another (no slots:
-        side by side they gave wrong answers, 2026-12-04), and every answer - the playing policy's and
+        """The one-after-another way (_answer: CRSTREAMS=0, and what side by side leaves over): every
+        answer - the playing policy's and
         each saved one's, sampled or greedy, mixed sizes, saved policies taking turns in the spare - is
         what a plain pass of that network gives: the move's log-chance, the value, a legal move."""
         import os
@@ -1587,14 +1587,13 @@ class Encoding(unittest.TestCase):
         vocab = Vocab(CARDS)
         enc = Encoder(CARDS)
         make = lambda: ClashNet(len(vocab.units), len(vocab.cards))                 # noqa: E731
-        if os.environ.get("CRSTREAMS") != "1":
-            self.assertFalse(PolicyServer(lambda: [], make, device="cpu").streams_on)
+        self.assertFalse(PolicyServer(lambda: [], make, device="cpu").streams_on)     # (no graphs on the CPU)
         if not torch.cuda.is_available():
             self.skipTest("the answers need a GPU (the tests usually run without one: CUDA_VISIBLE_DEVICES=-1)")
         server = PolicyServer(lambda: [], make, device="cuda")
         torch.manual_seed(5)
         server.set_net("play", make().state_dict())
-        if os.environ.get("CRSTREAMS") != "1":
+        if os.environ.get("CRSTREAMS") == "0":
             self.assertEqual(server.slots, [])
         rng = np.random.default_rng(0)
         obs = []
