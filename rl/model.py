@@ -565,8 +565,23 @@ class ClashNet(nn.Module):
         rows = need.nonzero().squeeze(1)
         return rows if rows.numel() else rows.new_zeros(1)
 
+    # the learning step's recorded body (graph_body): used in place of _body for a batch of its
+    # size while learning in half precision; None: _body every time
+    _graphed = None
+
     def forward(self, obs: dict, mask: torch.Tensor | None = None):
         """-> (flat logits [B, N_ACTIONS], value [B]). mask: [B, N_ACTIONS] bool legal actions."""
+        gb = self._graphed
+        if (gb is not None and torch.is_grad_enabled() and torch.is_autocast_enabled(obs["grid"].device.type)
+                and obs["grid"].shape[0] == gb.rows):
+            x, f1, u, h = gb(*(obs[k] for k in gb.keys))
+        else:
+            x, f1, u, h = self._body(obs)
+        return self._head(obs, mask, x, f1, u, h)
+
+    def _body(self, obs: dict):
+        """Everything before the tile scores, the same shapes whatever the decisions: -> (x the
+        decision's vector, f1 the board's first layer, u each unit's vector, h each card's vector)."""
         f1 = self.conv1(obs["grid"])
         g = self.cnn(f1)
         # each unit's and each card's code: its learned embedding plus its numbers from the game's data
@@ -607,8 +622,9 @@ class ClashNet(nn.Module):
             # (while learning, its in-between results are worked out again on the way back instead of
             # kept: 96 plays of them per decision would not fit next to the rest in the GPU's 4 GB)
             if torch.is_grad_enabled():
+                # (nothing random in it, so no random state kept: that read would stop a recording)
                 x = x + torch.utils.checkpoint.checkpoint(self.play_long, x, pc[:, RECENT_PLAYS:], past[:, RECENT_PLAYS:],
-                                                          use_reentrant=False)
+                                                          use_reentrant=False, preserve_rng_state=False)
             else:
                 x = x + self.play_long(x, pc[:, RECENT_PLAYS:], past[:, RECENT_PLAYS:])
         flying = obs.get("shots")               # (an observation built without the shots in flight: as if none)
@@ -621,6 +637,11 @@ class ClashNet(nn.Module):
         dk = obs.get("deck")                    # (an observation built without its deck: as if unknown)
         if dk is not None:
             x = x + self.own_deck(cards(dk), dk)
+        return x, f1, u, h
+
+    def _head(self, obs: dict, mask, x, f1, u, h):
+        """The action chances and the value from _body's vectors."""
+        is_unit = obs["unit_ids"] > 0
         B = x.shape[0]
         hand = obs["hand"][:, :N_SLOTS]
         slot_kind = self.card_kind[hand]                                          # [B, 4]
@@ -694,6 +715,96 @@ class ClashNet(nn.Module):
             if kind is None:
                 kind = x.new_zeros(B, len(OPP_KINDS))
             return logits, self.v(torch.cat([x, kind.float()], -1)).squeeze(-1)
+
+
+# the observation parts ClashNet._body reads (the optional ones only when there)
+BODY_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars", "plays", "play_ids", "unit_fx", "unit_bits",
+             "unit_state", "shots", "shot_ids", "card_live", "card_level", "tower_kind", "deck")
+
+
+class _Replay(torch.autograd.Function):
+    """The recorded body as one step of the learning graph: forward = copy the inputs in, replay
+    the forward recording; backward = copy the incoming gradients in, replay the backward one."""
+
+    @staticmethod
+    def forward(ctx, gb, *xs_and_params):
+        xs = xs_and_params[:len(gb.static_in)]
+        for s, x in zip(gb.static_in, xs):
+            if s.data_ptr() != x.data_ptr():
+                s.copy_(x)
+        gb.fwd.replay()
+        ctx.gb = gb
+        return tuple(o.detach() for o in gb.static_out)
+
+    @staticmethod
+    def backward(ctx, *gouts):
+        gb = ctx.gb
+        for s, g in zip(gb.static_gout, gouts):
+            if g is None:
+                s.zero_()
+            elif s.data_ptr() != g.data_ptr():
+                s.copy_(g)
+        gb.bwd.replay()
+        return (None,) + (None,) * len(gb.static_in) + tuple(
+            None if g is None else g.detach() for g in gb.static_grads)
+
+
+class GraphedBody:
+    """A recorded learning pass through ClashNet._body, forward and back, for batches of `rows`
+    decisions in half precision. Its ~1,000 GPU jobs a minibatch go as one each way, so a busy CPU
+    (the battle workers) slows the learning step less (2026-12-05: a busy CPU made it ~1.8x slower;
+    recorded: ~10% faster under that load). Same maths, same weights (it reads them where they are).
+    A plain object, so the network doesn't count it as one of its layers."""
+
+    def __init__(self, net, obs: dict):
+        self.keys = tuple(k for k in BODY_KEYS if obs.get(k) is not None)
+        self.static_in = tuple(obs[k].detach().clone(memory_format=torch.preserve_format) for k in self.keys)
+        self.rows = self.static_in[0].shape[0]
+        self.params = [p for p in net.parameters() if p.requires_grad]
+        dev = self.static_in[0].device
+        body = lambda: net._body(dict(zip(self.keys, self.static_in)))        # noqa: E731
+        amp = lambda: torch.autocast(dev.type, dtype=torch.float16, cache_enabled=False)   # noqa: E731
+        grads = lambda out, gout: torch.autograd.grad(out, self.params, gout, allow_unused=True)  # noqa: E731
+        # ("thread_local": the move server's thread keeps its own GPU work going meanwhile)
+        cap = torch.cuda.Stream(device=dev)
+        cap.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(cap):
+            for _ in range(3):                  # (warm-up off the record: cuDNN / cuBLAS choices)
+                with amp():
+                    out = body()
+                grads(out, [torch.ones_like(o) for o in out])
+        torch.cuda.current_stream().wait_stream(cap)
+        torch.cuda.synchronize()
+        self.fwd, self.bwd = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.fwd, stream=cap, capture_error_mode="thread_local"), amp():
+            out = body()
+        self.static_out = tuple(out)
+        self.static_gout = tuple(torch.empty_like(o) for o in out)
+        with torch.cuda.graph(self.bwd, pool=self.fwd.pool(), stream=cap, capture_error_mode="thread_local"):
+            self.static_grads = grads(self.static_out, self.static_gout)
+        torch.cuda.synchronize()
+
+    def __call__(self, *xs):
+        return _Replay.apply(self, *xs, *self.params)
+
+    def __deepcopy__(self, memo):
+        return None                             # (a copied network - the probe's - plays plain passes)
+
+
+def graph_body(net, obs: dict) -> GraphedBody:
+    """Record net._body for batches like `obs` (each part's size, kind and layout as the learning
+    step passes them) and put it in use (net._graphed). In half precision, as --half learns; the
+    network's weights may change in place afterwards (the optimizer), not be replaced. A failed
+    recording leaves nothing in use and its memory given back."""
+    net._graphed = None
+    try:
+        net._graphed = GraphedBody(net, obs)
+    except BaseException:
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
+        raise
+    return net._graphed
 
 
 OLD_SAVES = 3                              # the 6 / 8 / 10 elixir save-ups (run3 updates ~1625-1940)

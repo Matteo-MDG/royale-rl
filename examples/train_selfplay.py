@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import copy
 import json
 import math
@@ -93,6 +94,8 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "graph-learn-off": "Recorded learning pass off again: no real gain (--graph-learn 1 turns it on)",
+    "graph-learn": "Learning pass through the network recorded once and replayed (same maths, less CPU work)",
     "aim-first-pass": "Faster learning step: spell-aim and placement numbers measured on the first pass only",
     "ability-wake": "Waits end when a champion's ability comes off cooldown (no champions in the decks yet)",
     "server-side-by-side":"Move server answers its networks side by side again, now exact (own capture stream each)",
@@ -1261,6 +1264,53 @@ def half_check(net, scaler, ob, m, act, old_logp, adv, ret, a) -> dict:
     return out
 
 
+def graph_check(net, scaler, ob, m, act, old_logp, adv, ret, a) -> dict:
+    """Record the network's body for the learning step (rl.model.graph_body, --graph-learn) and
+    check it on one minibatch against the plain pass, both in half precision, nothing learned:
+    -> {ms_plain, ms_graph: each one's time there and back (the best of 3), grad_cos: how alike the
+    two learning signals are (1 = the same), grad_diff: their largest difference over the largest
+    value, logp_diff_max: the log chance of the move played, largest difference}. The recording is
+    left in use (net._graphed); the caller takes it out when the check fails."""
+    from rl.model import masked_dist, graph_body
+    out, grads, logps = {}, {}, {}
+    kind = act.device.type
+    # (recorded first: a pass whose learning graph is still alive keeps each weight's gradient step
+    # tied to the stream it ran on, the default one, and a recording may not wait on that stream)
+    gb = graph_body(net, ob)
+    for name in ("graph", "plain"):
+        net._graphed = gb if name == "graph" else None
+        best = None
+        for _ in range(3):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            with torch.autocast(kind, dtype=torch.float16):
+                logits, v = net(ob, m)
+            logits, v = logits.float(), v.float()
+            logp = masked_dist(logits, m).log_prob(act)
+            ratio = torch.exp(logp - old_logp)
+            loss = (-torch.min(ratio * adv, ratio.clamp(1 - a.clip, 1 + a.clip) * adv).mean()
+                    + a.vf * 0.5 * (v - ret).pow(2).mean())
+            net.zero_grad()
+            scaler.scale(loss).backward()
+            torch.cuda.synchronize()
+            dt = time.perf_counter() - t0
+            best = dt if best is None else min(best, dt)
+        grads[name] = torch.cat([p.grad.reshape(-1).float() if p.grad is not None else p.new_zeros(p.numel()).float()
+                                 for p in net.parameters()])
+        logps[name] = logp.detach()
+        out["ms_" + name] = round(1000 * best, 1)
+    net._graphed = gb
+    del logits, v, logp, ratio, loss
+    net.zero_grad()
+    g0, g1 = grads["plain"], grads["graph"]
+    out["finite"] = bool(torch.isfinite(g1).all() and torch.isfinite(logps["graph"]).all())
+    if out["finite"]:
+        out["grad_cos"] = round(float(torch.nn.functional.cosine_similarity(g0, g1, dim=0)), 6)
+        out["grad_diff"] = float(f"{float((g0 - g1).abs().max() / g0.abs().max().clamp_min(1e-30)):.3g}")
+        out["logp_diff_max"] = float(f"{float((logps['plain'] - logps['graph']).abs().max()):.3g}")
+    return out
+
+
 def ppo_update(net, opt, segs, a, n_actions):
     """PPO epochs on the device the net is on (the whole batch is copied there once)."""
     from rl.model import masked_dist
@@ -1324,6 +1374,25 @@ def ppo_update(net, opt, segs, a, n_actions):
             a._half_off, half = True, False
         a._half_check = chk
         print(f"half precision check: {chk}" + ("" if half else " -> staying in full precision"), flush=True)
+    # --graph-learn: the network's body recorded for a full minibatch (rl.model.graph_body), once, and
+    # checked against the plain pass (graph_check); a learning signal that differs and it is taken out
+    if (half and dev.type == "cuda" and getattr(a, "graph_learn", 0) and n >= a.minibatch
+            and getattr(net, "_graphed", None) is None and not getattr(a, "_graph_off", False)):
+        idx = torch.arange(a.minibatch, device=dev)
+        ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
+        ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
+        try:
+            # (the move server paused for the ~2 s of the recording: nothing else on the GPU meanwhile)
+            with getattr(a, "_move_lock", None) or contextlib.nullcontext():
+                chk = graph_check(net, scaler, ob, mask[idx], act[idx], old_logp[idx], adv[idx], ret[idx], a)
+        except Exception as e:                  # noqa: BLE001 (the plain pass still works)
+            chk = {"finite": False, "error": f"{type(e).__name__}: {e}"[:300]}
+        opt.zero_grad()
+        if not chk.get("finite") or chk.get("grad_cos", 0.0) < 0.9999:
+            net._graphed, a._graph_off = None, True
+        a._graph_check = chk
+        print(f"recorded learning pass check: {chk}" + ("" if net._graphed is not None else " -> plain passes"),
+              flush=True)
     t_prep = lap()                              # (the batch put together and copied to the device)
     # (measured only, 2026-12-04) which waits it took, with a card or ability to use and without
     # (wait_counts: every update), and how far the policy about to learn is from the one that
@@ -1461,6 +1530,9 @@ def ppo_update(net, opt, segs, a, n_actions):
             a._times["half_scale"] = scaler.get_scale()
         if getattr(a, "_half_check", None):
             a._times["half_check"], a._half_check = a._half_check, None
+        if getattr(a, "_graph_check", None):
+            a._times["graph_check"], a._graph_check = a._graph_check, None
+        a._times["graph_on"] = int(getattr(net, "_graphed", None) is not None)
     # where it places some cards (PLACES): each averaged over the minibatches that had one
     pl = {}
     for st in stats:
@@ -2541,6 +2613,13 @@ def main(argv=None):
     ap.add_argument("--measure-every", type=int, default=2,
                     help="measure how much the AI uses each input (the viewer's Layers) every this many updates "
                          "(1: every update; each time ~2.6 s, 2026-12-03)")
+    ap.add_argument("--graph-learn", type=int, default=0,
+                    help="1: with --half on the GPU, the learning pass through the network's body is recorded once "
+                         "(a CUDA graph) and replayed for every full minibatch: its ~1,000 GPU jobs go as one, so "
+                         "the busy CPU slows it less. Same maths; checked at the first update against the plain "
+                         "pass (logged as graph_check), plain passes if it differs. ~0.5 GB more GPU memory. Off "
+                         "by default: run3 18574-18636 it gave no real gain (13.02 -> 12.95 s a step; the GPU, not "
+                         "the CPU, paced it), but -22% in a test with the CPU the limit. 0: plain passes")
     ap.add_argument("--half", type=int, default=0,
                     help="1: the learning step's pass through the network in half precision (16-bit numbers on the "
                          "GPU, about half the work; the losses, the weights and everything that plays stay in full "
@@ -3014,6 +3093,7 @@ def main(argv=None):
     exam_pipes: list = []               # the exam's workers' pipes, served alongside the training workers'
     server = PolicyServer(lambda: pool.infer_connections() + exam_pipes, lambda: _make_net(vocab), device=a.device)
     server.start()
+    a._move_lock = server.lock          # (held while the learning pass is recorded: --graph-learn)
     exam_stop = threading.Event()
     exam_thread = None
     exam_results: list = []             # exam results not looked at yet by the stage check
