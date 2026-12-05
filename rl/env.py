@@ -102,7 +102,8 @@ N_SLOTS = 4
 # ticks a wait runs before the player decides again (an event ends it sooner). Any later tick is
 # reached by waiting again, so a play on any tick is a wait (or a few) and a play
 WAITS = (1, 2, 3, 5, 10, 20, 40)
-# With no card and no ability to use now, only the longest wait is offered (and the save-ups): the
+# With no card and no ability to use now, only the longest wait is offered (and the save-ups; once
+# the battle is decided and no more plays are taken, that wait alone): the
 # shorter ones time nothing then (every way a card becomes playable - its cost reached, its own
 # last play landing, the first tick plays are taken - ends any wait on that tick, as does anything
 # to answer: see _woken; an ability's cooldown ending has no wake, so a press can come up to 40
@@ -917,6 +918,9 @@ class Encoder:
         mask = np.zeros(N_ACTIONS, bool)
         mask[:ABILITY] = True                   # the waits
         if b.over or self.decided(b):
+            # no more plays are taken: nothing left to choose, so one wait (as with nothing to
+            # use, IDLE_WAIT). Run3 17478-17500 spent ~28 decisions a battle, 8% of a batch, here
+            mask[:IDLE_WAIT] = False
             return mask
         free = b.free_elixir(team)
         mask[ABILITY] = bool(b.ability_units(team))     # a champion's / hero's button the game would take now

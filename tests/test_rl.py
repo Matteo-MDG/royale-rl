@@ -442,6 +442,10 @@ class Encoding(unittest.TestCase):
         self.assertFalse(m0[:IDLE_WAIT].any())
         self.assertTrue(m0[IDLE_WAIT] and IDLE_WAIT == ABILITY - 1 and WAITS[IDLE_WAIT] == max(WAITS))
         self.assertTrue(m0[SAVE_BASE:PLAY_BASE].any())                    # (the save-ups stay)
+        bd = FakeBattle(elixir=10.0)                                      # the battle decided: that wait alone
+        bd.towers[3].hp = 0
+        md = enc.action_mask(bd, 0)
+        self.assertTrue(Encoder.decided(bd) and md[IDLE_WAIT] and md.sum() == 1)
         knight = tile_mask(m, 0).reshape(H, W)
         self.assertTrue((knight == b.zones[0][0]).all())                  # exactly the zone
         self.assertTrue(m[play_action(0, 9, 9)] and not m[play_action(0, 9, 20)])
@@ -1704,6 +1708,12 @@ class Encoding(unittest.TestCase):
         a._gap_n = 1
         train_selfplay.ppo_update(net, opt, [bad], a, N_ACTIONS)
         self.assertEqual(a._times["gap_unexpl"], 1.0)
+        by, who = a._times["gap_by"], a._times["gap_who"]
+        self.assertEqual((by["wait"], by["play"], by["save"], by["idle"]), ([10, 10], [2, 2], [0, 0], [4, 4]))
+        self.assertEqual(by["opp_none"], [n, n])                           # (no opponent kind set here)
+        self.assertEqual(who["unexpl"], who["all"])
+        self.assertEqual((len(who["all"]), who["all"][0]), (4, -9.0))
+        self.assertLess(a._times["gap_sign"], 0.0)                         # (recorded lower than any weights give)
         self.assertGreater(a._times["gap_unexpl_by"], 1.0)
         self.assertEqual(len(a._past_nets), train_selfplay.GAP_VERSIONS)
         # the network's weights are still the very ones the optimizer holds (the probe works on a copy)

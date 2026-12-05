@@ -82,6 +82,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "decided-one-wait": "Once the battle is decided only the 2 s wait is offered",
     "idle-one-wait": "With nothing playable only the 2 s wait is offered (and the save-ups)",
     "quick-waits-playable": "Waits under 0.25 s offered only while a card or ability can be played",
     "stage-6": "Stage 6: self-play on the 20 decks vs its frozen stage 5 winner, from snapshot 16550",
@@ -897,7 +898,13 @@ def gap_probe(net, past, obs, mask, act, old_logp, n: int = 1024, tol: float = 0
     gone from 0.007 to 0.03-0.16 at update 15996). `spare`: a copy of the network the earlier
     weights are loaded into - never `net` itself, whose weights the optimizer holds by identity
     (torch.func.functional_call on `net` swapped its tied weights for new objects: the first run
-    with it stopped at its third update, saving)"""
+    with it stopped at its third update, saving).
+    gap_by: where the unexplained ones are, each [unexplained, decisions] of the n - by kind of
+    move (wait / save / ability / play), by opponent (rl.env.OPP_KINDS, none: the frozen one),
+    idle (no card or ability to use) and only_waits (nothing legal but waits); gap_who: for the
+    unexplained and for all n, [recorded log chance, legal moves, units on the board, battle
+    time 0-1] on average; gap_sign: recorded minus closest on the unexplained (above 0: the
+    move server gave the move a higher chance than the learning step works out)"""
     from rl.model import masked_dist
     idx = torch.randperm(len(act), device=act.device)[:n]
     ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
@@ -918,6 +925,19 @@ def gap_probe(net, past, obs, mask, act, old_logp, n: int = 1024, tol: float = 0
                "gap_age": round(float(which[aged].float().mean()), 2) if bool(aged.any()) else 0.0,
                "gap_unexpl_by": round(float(best[unexpl].mean()), 4) if bool(unexpl.any()) else 0.0,
                "gap_med": round(float(best.median()), 5), "gap_versions": len(lp) - 1}
+        pair = lambda sel: [int((unexpl & sel).sum()), int(sel.sum())]     # noqa: E731
+        can = m[:, PLAY_BASE:].any(1) | m[:, ABILITY]
+        ok = ob["opp_kind"]
+        by = {"wait": pair(ac < ABILITY), "save": pair((ac > ABILITY) & (ac < PLAY_BASE)),
+              "ability": pair(ac == ABILITY), "play": pair(ac >= PLAY_BASE), "idle": pair(~can),
+              "only_waits": pair(~m[:, ABILITY:].any(1)), "opp_none": pair(ok.sum(1) == 0)}
+        for j, name in enumerate(OPP_KINDS):
+            by["opp_" + name] = pair(ok[:, j] > 0)
+        signed = (old[None] - torch.stack(lp)).gather(0, which[None])[0]
+        who = torch.stack([old, m.sum(1).float(), (ob["unit_ids"] > 0).sum(1).float(), ob["scalars"][:, 1].float()])
+        avg = lambda sel: [round(float(x), 3) for x in who[:, sel].mean(1)] if bool(sel.any()) else []   # noqa: E731
+        out.update({"gap_by": by, "gap_who": {"unexpl": avg(unexpl), "all": avg(torch.ones_like(unexpl))},
+                    "gap_sign": round(float(signed[unexpl].mean()), 4) if bool(unexpl.any()) else 0.0})
     return out
 
 
