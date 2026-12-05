@@ -275,6 +275,26 @@ def _stages_added(a, b) -> list:
     return [x for x in names(b) if x not in names(a)]
 
 
+_MIX_WHO = {"stage": "the stage's opponent", "heuristic": "the bot", "self": "itself", "snapshot": "older snapshots",
+            "random": "the random bot"}
+
+
+def _mixes_line(a, b) -> str:
+    """A --stage-opponents change in words: each stage whose battle mix was added or changed."""
+    def parse(v):
+        out = {}
+        for part in str(v or "").split(";"):
+            if "=" in part:
+                name, mix = part.split("=", 1)
+                out[name.strip()] = [kv.split(":") for kv in mix.split(",") if kv.count(":") == 1]
+        return out
+    old, new = parse(a), parse(b)
+    words = lambda m: ", ".join(f"{float(w):.0%} {_MIX_WHO.get(k.strip(), k.strip())}" for k, w in m)  # noqa: E731
+    parts = [f"Stage {n} battle mix{'' if n in old else ' added'}: {words(m)}" for n, m in new.items() if old.get(n) != m]
+    parts += [f"stage {n}'s own battle mix dropped" for n in old if n not in new]
+    return "; ".join(parts) or "Battle mixes changed"
+
+
 class RunStats:
     """A training run's numbers for the page (--run): its log (one line per update, read as it
     grows) and its exam results."""
@@ -349,7 +369,8 @@ class RunStats:
                # (the stages by name: a stage added at the end gets its own amber line when it begins)
                "stages": lambda a, b: _stages_line(a, b),
                "lr": lambda a, b: f"Learning rate {a:g} → {b:g}" + (" (smaller, steadier steps)" if b < a else " (bigger steps)"),
-               "pair_window": lambda a, b: f"Pairing shares and the bot check judged on the last {a} → {b} updates"}
+               "pair_window": lambda a, b: f"Pairing shares and the bot check judged on the last {a} → {b} updates",
+               "stage_opponents": lambda a, b: _mixes_line(a, b)}
     _NOT_TRAINING = {"name", "iterations", "watch", "smoke", "stall_timeout", "timing", "exam_workers", "exam_games",
                      "device", "max_engines", "overlap", "tf32", "seed",
                      "free_gpu_cache", "snapshot_keep_every", "snapshot_keep_last",

@@ -87,7 +87,8 @@
                     font-size: 12px; line-height: 1.4; }
   .train .problem b { display: block; margin-bottom: 2px; }
   .train .stage { margin-top: 8px; padding: 6px 8px; border-radius: 4px; background: var(--blue-soft); font-size: 12.5px; }
-  .train .stage .since { margin-top: 4px; font-size: 11.5px; color: var(--muted); }
+  /* (the box is tinted blue: grey text on it was hard to read, user 2026-12-04) */
+  .train .stage .since { margin-top: 4px; font-size: 12px; color: var(--ink); opacity: .85; }
   .train .note { margin-top: 8px; padding: 6px 8px; border: 1px solid var(--ok); border-left-width: 4px; border-radius: 4px;
                  font-size: 12px; line-height: 1.4; }
   .train .note b { display: block; margin-bottom: 2px; }
@@ -119,7 +120,7 @@
   .metric .msub { font-weight: 600; color: var(--muted); margin-left: 4px; font-size: 11.5px; }
   .train h3 .h3sub { text-transform: none; font-weight: 600; color: var(--ink); margin-left: 6px; }
   .metric .info:hover, .metric .info:focus, .train h3 .info:hover, .train h3 .info:focus { color: var(--ink); border-color: var(--ink); }
-  #tip.text { white-space: normal; width: max-content; max-width: 320px; line-height: 1.4; padding: 6px 9px; }
+  #tip.text { white-space: normal; width: max-content; max-width: 320px; line-height: 1.4; padding: 6px 9px; overflow-wrap: anywhere; }
   .train .head { font-size: 12px; color: var(--muted); }
   .metric canvas { cursor: crosshair; }
   #tip { position: fixed; z-index: 10; pointer-events: none; padding: 4px 8px; border-radius: 6px; font-size: 12px;
@@ -127,7 +128,7 @@
          box-shadow: 0 2px 8px rgba(0,0,0,.3); }
   #tip .where { font-size: 11px; opacity: .75; }
   /* a line's note (a setting changed, a stage began): wrapped at a fixed width, however long */
-  #tip .mark { white-space: normal; width: max-content; max-width: 300px; line-height: 1.35; margin-top: 2px; }
+  #tip .mark { white-space: normal; width: max-content; max-width: 300px; line-height: 1.35; margin-top: 2px; overflow-wrap: anywhere; }
   #tip .v { font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; }
 </style>
 </head>
@@ -1017,7 +1018,7 @@ const METRICS = [
       "Stage 2's score: 200 battles against the rule-based bot, each side with one of 4 archetypes. Each pairing's mark allows for the matchup; it passes at the average, with each deck at its own mark less a margin for luck."},
     {key: "exam6", exam: "frozen", vs: "stage5", decks: "archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0|LavaLoon",
      n: 20, starts: "6", label: "Exam vs its stage 5 self", fmt: v => pct(v), desc:
-      "Stage 6's score against itself as it passed stage 5 (snapshot 16550, frozen): every pairing of the 20 decks once a side. Marks allow for the matchup; passes when the last 3 exams average the dashed line, each deck reaches its own mark in one, and the Bot check holds."},
+      "Stage 6's score against its frozen stage 5 self (snapshot 16550): every pairing of the 20 decks once a side. Passes when the last 3 exams average the dashed line, each deck reaches its mark in one, and the Bot check holds."},
     {key: "exam5", exam: "heuristic", decks: "archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0|LavaLoon",
      n: 20, starts: "5", label: "Exam vs heuristic, 20 decks", fmt: v => pct(v), desc:
       "Stage 5's score against the rule-based bot: every pairing of the 20 decks once a side. Passes when the last 3 exams average the dashed line and each deck reaches its own mark in one."},
@@ -1030,7 +1031,7 @@ const METRICS = [
     {key: "decks_reached", reached: true, optional: true, label: "Decks at their mark", fmt: v => v.toFixed(0), desc:
       "At each exam: how many decks reached their own mark (the dashed line on each deck's exam graph) in one of the stage's last 3 exams. The stage needs all of them (dashed line). Measured against today's marks."},
     {key: "vs_bot", optional: true, starts: "3", only: ["3", "6"], line: 0.75, label: "Bot check", avg: 1, fmt: v => pct(v), desc:
-      "Self-play stages (3, 6): its training wins against the rule-based bot (a fifth of the battles) over the pairing window, each pairing counted equally as in the exam. The stage passes only while this is at the dashed line, so beating itself doesn't cost what it learnt. Pick a deck for its own pairings."},
+      "Self-play stages: its training wins against the rule-based bot (a fifth of the battles), pairings counted equally as in the exam. The stage passes only while this is at the dashed line."},
     {key: "exam_random", until: "0.5", exam: "random", decks: "mirror:Hog 2.6 Cycle", exact: true, label: "Exam vs random bot", fmt: v => pct(v), desc:
       "Stage 0.5's score: 200 battles against the random bot (a random card now and then, otherwise it waits). Passing it moved training on to stage 1."},
     {key: "exam", until: "1", exam: "heuristic", decks: "mirror:Hog 2.6 Cycle", exact: true, starts: "1", label: "Exam vs heuristic, Hog mirror", fmt: v => pct(v), desc:
@@ -1044,8 +1045,8 @@ const METRICS = [
       "Training battles against the rule-based bot (stage 1): only a few per update and different " +
       "every time, so noisier than the exam."},
     {key: "win_vs_frozen", col: 2, starts: "3", only: ["3", "6"], label: "Wins vs its frozen self", avg: 20, fmt: v => pct(v), desc:
-      "Training battles against itself as it was when it passed the stage before (stage 3: snapshot 7050; stage 6: " +
-      "snapshot 16550), a fifth of the battles: only a few per update and different every time, so noisier than the exam."},
+      "Training battles against its frozen earlier self (stage 3: snapshot 7050; stage 6: 16550), a fifth of the " +
+      "battles: few per update, so noisier than the exam."},
     {key: "win_vs_snapshot", col: 2, label: "Wins vs old selves", avg: 20, fmt: v => pct(v), desc:
       "Battles against earlier saved versions of itself. Above 50% means it beats its past self, " +
       "so it is still improving."},
@@ -2188,8 +2189,8 @@ async function pollStats(cached) {
         ser = {ys, xs};
         v = ys.length ? ys[ys.length - 1] : null;
         goal = undefined;
-        note = ` Showing ${deck} only: its ${Object.keys(tot).filter(k => tot[k][1] > 0).length} pairings with battles, counted equally, last ${WIN} updates` +
-          (n ? ` (${n} battles)` : "") + `. The line is on the total only.`;
+        note = ` Showing ${deck} only: its ${Object.keys(tot).filter(k => tot[k][1] > 0).length} pairings with battles, last ${WIN} updates` +
+          (n ? ` (${n} battles)` : "") + `; the line is for all decks.`;
         if (!ys.length) wait = "no battles yet";
         split = true;
       } else if (deck && m.cardDecks && !m.global) {

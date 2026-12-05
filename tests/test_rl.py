@@ -14,7 +14,7 @@ from rl.cards import CardTable  # noqa: E402
 from rl.decks import ARCHETYPES, DeckEntry, to_internal  # noqa: E402
 from rl.engine import Player, Unit, backend_cmd  # noqa: E402
 from rl.env import (CELLS, GRID_C, H, MAX_UNITS, N_ACTIONS, N_SCALARS, UNIT_F, W,  # noqa: E402
-                    ABILITY, PLAY_BASE, WAIT, WAITS, Encoder, play_action, tile_mask, wait_action)
+                    ABILITY, PLAY_BASE, QUICK_WAITS, WAIT, WAITS, Encoder, play_action, tile_mask, wait_action)
 
 CARDS = CardTable()
 HOG = DeckEntry(to_internal(CARDS, ARCHETYPES["Hog 2.6 Cycle"]), "archetype", "hog")
@@ -434,8 +434,13 @@ class Encoding(unittest.TestCase):
         b, enc = FakeBattle(elixir=3.0), Encoder(CARDS)
         m = enc.action_mask(b, 0)
         self.assertEqual(m.shape, (N_ACTIONS,))
-        self.assertTrue(m[:ABILITY].all() and ABILITY == len(WAITS))     # the waits: always
+        self.assertTrue(m[:ABILITY].all() and ABILITY == len(WAITS))     # the waits: all, a card is playable
         self.assertFalse(m[ABILITY])
+        b0 = FakeBattle(elixir=0.0)                                       # nothing playable: no quick waits
+        m0 = enc.action_mask(b0, 0)
+        self.assertFalse(m0[PLAY_BASE:].any())
+        self.assertFalse(m0[:QUICK_WAITS].any())
+        self.assertTrue(m0[QUICK_WAITS:ABILITY].all() and WAITS[QUICK_WAITS] == 5)
         knight = tile_mask(m, 0).reshape(H, W)
         self.assertTrue((knight == b.zones[0][0]).all())                  # exactly the zone
         self.assertTrue(m[play_action(0, 9, 9)] and not m[play_action(0, 9, 20)])

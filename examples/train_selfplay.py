@@ -80,6 +80,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "quick-waits-playable": "Waits under 0.25 s offered only while a card or ability can be played",
     "stage-6": "Stage 6: self-play on the 20 decks vs its frozen stage 5 winner, from snapshot 16550",
     "tiles-playable-rows": "Faster learning step: tiles scored only where a card can be played (same result)",
     "older-plays-only": "Older plays layer reads only the plays before the newest 32 (was all 96)",

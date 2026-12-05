@@ -53,7 +53,8 @@ Observation (dict):
                                 at one level for all, tournament standard)
 
 Action (Discrete):
-  i < len(WAITS)          wait WAITS[i] ticks, then decide again (sooner if something happens)
+  i < len(WAITS)          wait WAITS[i] ticks, then decide again (sooner if something happens);
+                          the shortest QUICK_WAITS only while a card or ability can be used
   ABILITY                 press a champion's or hero's ability button (offered when the game
                           would take the press and its elixir is free)
   SAVE_BASE + slot        save up for hand[slot]: wait until its cost is free to spend
@@ -101,6 +102,12 @@ N_SLOTS = 4
 # ticks a wait runs before the player decides again (an event ends it sooner). Any later tick is
 # reached by waiting again, so a play on any tick is a wait (or a few) and a play
 WAITS = (1, 2, 3, 5, 10, 20, 40)
+# the waits shorter than 5 ticks are offered only while a card or ability can be used now: with
+# nothing to play they time nothing (every way a card becomes playable - its cost reached, its own
+# last play landing, the first tick plays are taken - ends any wait on that tick; an ability's
+# cooldown ending has no wake, so a press can come up to 5 ticks late then). Run3 stage 6 (16700-17250) had turned
+# ~300-360 decisions a battle into such 0.15 s re-checks
+QUICK_WAITS = 3
 ABILITY = len(WAITS)
 # save up to this much elixir free to spend: one decision instead of saying "not yet" every time a
 # card becomes affordable (which is how a player who spends at ~3 elixir never gets to an 8-elixir
@@ -928,6 +935,8 @@ class Encoder:
             p = zones[team][s]
             if p is not None:
                 plays[s] = p.reshape(-1)
+        if not (mask[ABILITY] or plays.any()):
+            mask[:QUICK_WAITS] = False          # nothing to time: see QUICK_WAITS
         return mask
 
 

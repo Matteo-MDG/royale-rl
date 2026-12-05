@@ -138,7 +138,10 @@ def _tcp_open(cfg: dict) -> "_SockProc":
     global _TCP_HOST
     for attempt in range(3):
         if _TCP_HOST is None or attempt > 0:
-            r = subprocess.run(cfg["start"], capture_output=True, text=True, timeout=180)
+            # (stdin off the console: wsl.exe puts the console it reads into raw input while it runs, and
+            # with many workers starting at once one put back another's raw mode - Ctrl-C then reached
+            # nobody in the training window, 2026-12-04)
+            r = subprocess.run(cfg["start"], capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
             p = r.stdout.split()
             if r.returncode != 0 or len(p) < 2:
                 if attempt == 2:
