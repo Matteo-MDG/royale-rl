@@ -320,6 +320,14 @@ def area_cols(d: Data, name) -> dict:
     up(v, "area_life", num(a.get("LifeDuration")) / 10000.0)
     up(v, "area_every", max(0.0, num(a.get("HitSpeed"))) / 5000.0)
     up(v, "targets", num(a.get("MaximumTargets")) / 5.0)
+    # who it hits, from its target filter (game_object_filters): an area against enemy troops hits
+    # the ground, and the air unless the filter leaves flying things out (Earthquake, The Log's
+    # kin). Areas for one's own troops (Rage, Graveyard's spawner), buildings-only ones and ones
+    # with no filter set neither. (Until 2026-12-05 areas set neither, so Earthquake looked like Zap.)
+    f = d.row("game_object_filters", a.get("Filter"))
+    if f.get("MatchTeamEnemy") and f.get("MatchTypeCharacters"):
+        up(v, "gnd", 1.0)
+        up(v, "air", 0.0 if "Flying" in (f.get("Filters") or []) else 1.0)
     put_fx(v, fx, "hit_", ("stop", "slow", "dot", "heal", "pull", "haste", "curse", "clone", "time"))
     put_fx(v, fx, "", ("spawn_n", "spawn_hp", "spawn_dps"))
     return v

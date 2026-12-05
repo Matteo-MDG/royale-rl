@@ -94,6 +94,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "spell-targets": "Spell data: Earthquake ground-only, area spells hit air + ground; aim graphs count real targets",
     "graph-learn-off": "Recorded learning pass off again: no real gain (--graph-learn 1 turns it on)",
     "graph-learn": "Learning pass through the network recorded once and replayed (same maths, less CPU work)",
     "aim-first-pass": "Faster learning step: spell-aim and placement numbers measured on the first pass only",
@@ -1608,12 +1609,16 @@ def card_sums(probs, hand, mask, did, n_ids: int, size: int):
 
 
 def spell_kernels(vocab, device) -> dict:
-    """{card id: (name, conv weight [1, 1, k, k], pad)}: for each spell (TwoPlayerEnv.SPELL_AREA),
-    the tile offsets from where it is cast that its area reaches (a circle, or The Log's /
-    Barbarian Barrel's strip rolling forward: up the rows in a player's own view), half a tile
-    wider for the units' size. Convolved with where enemies are, it gives the tiles from which
-    the spell would reach one."""
+    """{card id: (name, conv weight [1, 1, k, k], pad, ground only)}: for each spell
+    (TwoPlayerEnv.SPELL_AREA), the tile offsets from where it is cast that its area reaches (a
+    circle, or The Log's / Barbarian Barrel's strip rolling forward: up the rows in a player's own
+    view), half a tile wider for the units' size. Convolved with where enemies are, it gives the
+    tiles from which the spell would reach one. Ground only: the game's data says its area hits
+    the ground and not the air (rl/card_stats.json a_gnd / a_air: Earthquake, The Log, Barbarian
+    Barrel), so flying enemies are no target for it. (Until 2026-12-05 every spell counted them.)"""
     from rl.env import TwoPlayerEnv
+    from rl.model import STATS_FILE
+    stats = json.loads(STATS_FILE.read_text(encoding="utf-8"))["cards"]
     out = {}
     for card, area in TwoPlayerEnv.SPELL_AREA.items():
         if card not in vocab.card_id:
@@ -1629,7 +1634,8 @@ def spell_kernels(vocab, device) -> dict:
         k = torch.zeros(1, 1, 2 * R + 1, 2 * R + 1, device=device)
         for dr, dc in offs:
             k[0, 0, R + dr, R + dc] = 1.0
-        out[vocab.card_id[card]] = (card, k, R)
+        s = stats.get(card, {})
+        out[vocab.card_id[card]] = (card, k, R, bool(s.get("a_gnd") and not s.get("a_air")))
     return out
 
 
@@ -1654,10 +1660,12 @@ def spell_aim_term(probs, grid, hand, mask, a):
         return zero, {}
     from rl.env import CELLS, N_SLOTS, PLAY_BASE
     g = grid.float()
-    troops = g[:, 4:7].sum(1, keepdim=True) > 0                                      # enemy troops / buildings
+    ground = (g[:, 4:5] + g[:, 6:7]) > 0                                            # enemy ground troops / buildings
+    troops = ground | (g[:, 5:6] > 0)                                               # ... and flying ones
     tower_hp = g[:, 7:8]                                                            # enemy towers, King included
     low_tower = (tower_hp > 0) & (tower_hp <= getattr(a, "spell_aim_tower_hp", 1000) / 1000.0)
     enemy = (troops | low_tower).float()                                            # [B, 1, H, W]
+    enemy_ground = (ground | low_tower).float()                                     # (for ground-only spells)
     any_tower = (tower_hp > 0).float()
     legal = mask[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
     tiles = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS)
@@ -1669,9 +1677,9 @@ def spell_aim_term(probs, grid, hand, mask, a):
         # device as (sum, count), read once after the learning passes (ppo_update), not here -
         # reading back stalled the GPU queue every minibatch (2026-12-04 profile: ~8% of an update)
         with torch.no_grad():
-            for cid, (name, k, R) in kernels.items():
+            for cid, (name, k, R, gnd_only) in kernels.items():
                 here = ids == cid
-                reach = (torch.nn.functional.conv2d(enemy, k, padding=R) > 0).flatten(1)
+                reach = (torch.nn.functional.conv2d(enemy_ground if gnd_only else enemy, k, padding=R) > 0).flatten(1)
                 on_tower = (torch.nn.functional.conv2d(any_tower, k, padding=R) > 0).flatten(1) & ~reach
                 good = legal & reach[:, None, :]
                 counted = legal & ~on_tower[:, None, :]
@@ -1679,11 +1687,11 @@ def spell_aim_term(probs, grid, hand, mask, a):
                 each = (tiles * good).sum(-1) / ((tiles * counted).sum(-1) + 1e-12)
                 shares["aim_" + name] = ((each * at).sum(), at.sum())
         return loss, shares
-    for cid, (name, k, R) in kernels.items():
+    for cid, (name, k, R, gnd_only) in kernels.items():
         here = ids == cid                                                           # [B, 4]
         if not here.any():
             continue
-        reach = (torch.nn.functional.conv2d(enemy, k, padding=R) > 0).flatten(1)     # [B, CELLS]
+        reach = (torch.nn.functional.conv2d(enemy_ground if gnd_only else enemy, k, padding=R) > 0).flatten(1)  # [B, CELLS]
         # tiles where all it would hit is a healthy tower: neutral, left out of the share
         # altogether (a chip on a tower is neither aimed nor wasted: wins decide those)
         on_tower = (torch.nn.functional.conv2d(any_tower, k, padding=R) > 0).flatten(1) & ~reach

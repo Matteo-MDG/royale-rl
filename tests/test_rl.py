@@ -1080,6 +1080,10 @@ class Encoding(unittest.TestCase):
         # Earthquake hits buildings harder, a Royal Ghost goes invisible 2 s after its last hit,
         # a Goblin Gang brings a second kind of goblin, a Miner does a fifth to towers
         self.assertGreater(float(tabs["unit"][vocab.unit("Earthquake"), col("bld_bonus")]), 0.5)
+        # who an area hits, from its target filter: Earthquake the ground only, Zap air + ground
+        quake, zap = vocab.unit("Earthquake"), vocab.card_id["Zap"]
+        self.assertEqual((float(tabs["unit"][quake, col("gnd")]), float(tabs["unit"][quake, col("air")])), (1.0, 0.0))
+        self.assertEqual((float(tabs["card_a"][zap, col("gnd")]), float(tabs["card_a"][zap, col("air")])), (1.0, 1.0))
         self.assertAlmostEqual(float(tabs["unit"][vocab.unit("Ghost"), col("idle_after")]), 0.2, places=3)
         self.assertEqual(float(tabs["unit"][vocab.unit("Ghost"), col("idle_invis")]), 1.0)
         self.assertGreater(float(tabs["card_b"][vocab.card_id["GoblinGang"], col("range")]), 0.3)
@@ -2404,9 +2408,21 @@ class Encoding(unittest.TestCase):
         # The Log cast at row 12 rolls up to row ~22: it reaches the enemy at row 20; cast at row 21 it doesn't
         _, s2 = train_selfplay.spell_aim_term(probs.detach(), grid, torch.tensor([[log, 0, 0, 0, 0]] * B), mask, opts)
         self.assertIn("aim_Log", s2)
-        _, kk, R = k[log]
+        _, kk, R, gnd_only = k[log]
         self.assertEqual(kk[0, 0, R + 8, R].item(), 1.0)          # 8 rows ahead: in its strip
         self.assertEqual(kk[0, 0, R - 1, R].item(), 0.0)          # behind it: not
+        # ground-only spells (from the game's data): The Log and Earthquake, not Fireball or Zap
+        self.assertTrue(gnd_only)
+        self.assertTrue(k[vocab.card_id["Earthquake"]][3])
+        self.assertFalse(k[fb][3] or k[vocab.card_id["Zap"]][3])
+        # a flying enemy is a target for Fireball but not for The Log (the decision is left out)
+        air = torch.zeros(B, GRID_C, H, W)
+        air[:, 5, 20, 5] = 0.6
+        hand_log = torch.tensor([[log, 0, 0, 0, 0]] * B)
+        self.assertIn("aim_Fireball", train_selfplay.spell_aim_term(probs.detach(), air, torch.tensor([[fb, 0, 0, 0, 0]] * B), mask, opts)[1])
+        self.assertEqual(train_selfplay.spell_aim_term(probs.detach(), air, hand_log, mask, opts)[1], {})
+        air[:, 4, 20, 5] = 0.6                                     # and with a ground troop there too, it is
+        self.assertIn("aim_Log", train_selfplay.spell_aim_term(probs.detach(), air, hand_log, mask, opts)[1])
         # a healthy tower is no target (the decision is left out); a low one (<= 1000 HP) is
         tower = torch.zeros(B, GRID_C, H, W)
         tower[:, 7, 25, 3] = 3.0                                   # 3000 HP

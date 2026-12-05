@@ -648,6 +648,8 @@
   },
   "BabyDragon_EV1_wind_aeo": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "area_life": 0.6,
    "area_every": 0.01
   },
@@ -713,6 +715,8 @@
   "BalloonBombExplosion": {
    "is_area": 1.0,
    "dmg": 0.2406,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3
   },
   "BalloonProjectile": {
@@ -814,6 +818,8 @@
   "BarbarianRageDamage": {
    "is_area": 1.0,
    "dmg": 0.1792,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 0.7429,
    "area_life": 0.0001
@@ -1005,18 +1011,24 @@
   },
   "BlowDartPoisonAeO_baseDamage": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.15,
    "area_life": 0.1,
    "area_every": 0.05
   },
   "BlowDartPoisonAeO_fullDamage": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.15,
    "area_life": 0.1,
    "area_every": 0.05
   },
   "BlowDartPoisonAeO_midDamage": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.15,
    "area_life": 0.1,
    "area_every": 0.05
@@ -1141,6 +1153,8 @@
   "BombTowerExplosion": {
    "is_area": 1.0,
    "dmg": 0.2227,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3
   },
   "BombTowerProjectile": {
@@ -1221,6 +1235,8 @@
   },
   "BoostAOE_Event_LoveBuff": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.1,
    "area_life": 1.5,
    "area_every": 0.06
@@ -1626,6 +1642,7 @@
   "ChampionGuardCleave": {
    "is_area": 1.0,
    "dmg": 0.32,
+   "gnd": 1.0,
    "splash": 0.25,
    "push": 0.8333,
    "area_life": 9.9999,
@@ -1768,6 +1785,8 @@
   },
   "DarkElixirAOE": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.35,
    "hit_haste": 1.0,
    "hit_time": 1.2,
@@ -1788,6 +1807,8 @@
   },
   "DarkMagicAOE": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.25,
    "hit_dot": 6.9632,
    "hit_time": 0.01,
@@ -1867,6 +1888,8 @@
   },
   "Deflect": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.15,
    "area_life": 0.4
   },
@@ -1939,6 +1962,7 @@
   "Earthquake": {
    "is_area": 1.0,
    "dmg": 0.2867,
+   "gnd": 1.0,
    "splash": 0.35,
    "tower_cut": 0.4,
    "bld_bonus": 0.7,
@@ -2027,6 +2051,8 @@
   },
   "ElectroGiant_EV1_Pulse_AEO": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.0001,
    "area_life": 0.055,
    "area_every": 0.01
@@ -2084,6 +2110,8 @@
   "ElectroWizardZap": {
    "is_area": 1.0,
    "dmg": 0.192,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 1.0,
    "hit_stop": 1.0,
@@ -2260,6 +2288,8 @@
   },
   "Event_Global_Freeze": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 4.0,
    "hit_stop": 1.0,
    "hit_time": 0.6,
@@ -2304,6 +2334,8 @@
   "Event_Global_Lightning": {
    "is_area": 1.0,
    "dmg": 1.0573,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 4.0,
    "tower_cut": 0.75,
    "hit_stop": 1.0,
@@ -2342,6 +2374,8 @@
   "Event_Global_Lightning_Strike": {
    "is_area": 1.0,
    "dmg": 1.0573,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 4.0,
    "targets": 0.2,
    "tower_cut": 0.75,
@@ -2385,6 +2419,7 @@
   "EvoRoyalGiantPush_EV1": {
    "is_area": 1.0,
    "dmg": 0.0819,
+   "gnd": 1.0,
    "splash": 0.3,
    "push": 0.3333,
    "tower_cut": 1.0,
@@ -2500,6 +2535,8 @@
   },
   "FirecrackerFireworksBig_EV1": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.25,
    "tower_cut": 0.7,
    "hit_slow": 0.15,
@@ -2510,6 +2547,8 @@
   },
   "FirecrackerFireworksSmall_EV1": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.12,
    "tower_cut": 0.7,
    "hit_slow": 0.15,
@@ -2622,6 +2661,8 @@
   "Freeze": {
    "is_area": 1.0,
    "dmg": 0.1485,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 0.7414,
    "hit_stop": 1.0,
@@ -2630,6 +2671,8 @@
   },
   "FreezeIceGolemite": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.2,
    "hit_slow": 0.3,
    "hit_time": 0.25,
@@ -2793,6 +2836,7 @@
   "Ghost_EV1_Summon_Damage_Area": {
    "is_area": 1.0,
    "dmg": 0.0819,
+   "gnd": 1.0,
    "splash": 0.1,
    "area_life": 0.025
   },
@@ -2950,6 +2994,8 @@
   "GiantSkeletonExplosion": {
    "is_area": 1.0,
    "dmg": 0.6886,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "push": 0.6
   },
@@ -3137,6 +3183,8 @@
   },
   "GoblinCurseBase": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "hit_slow": 0.15,
    "hit_dot": 0.0358,
@@ -3230,6 +3278,7 @@
   "GoblinDrillDamageArea": {
    "is_area": 1.0,
    "dmg": 0.0845,
+   "gnd": 1.0,
    "splash": 0.2,
    "push": 0.3333,
    "tower_cut": 0.7576,
@@ -3419,6 +3468,8 @@
   "GoblinMorphAOEDamage": {
    "is_area": 1.0,
    "dmg": 20.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.4,
    "tower_cut": 1.0,
    "area_life": 0.0001
@@ -3426,6 +3477,8 @@
   "GoblinMorphAOEFoe": {
    "is_area": 1.0,
    "dmg": 20.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.4,
    "tower_cut": 1.0,
    "hit_curse": 1.0,
@@ -3610,6 +3663,8 @@
   "GolemDeathExplosion": {
    "is_area": 1.0,
    "dmg": 0.2253,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.2,
    "push": 0.6
   },
@@ -3636,6 +3691,8 @@
   "GolemiteDeathExplosion": {
    "is_area": 1.0,
    "dmg": 0.0998,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.2,
    "push": 0.3
   },
@@ -3845,6 +3902,8 @@
   "IceGolemiteDeathArea": {
    "is_area": 1.0,
    "dmg": 0.0845,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.2
   },
   "IceSpirits": {
@@ -3871,6 +3930,8 @@
   "IceSpiritsAOE_EV1": {
    "is_area": 1.0,
    "dmg": 0.1101,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.2,
    "hit_stop": 1.0,
    "hit_time": 0.3,
@@ -3942,6 +4003,8 @@
   "IceWizardCold": {
    "is_area": 1.0,
    "dmg": 0.0845,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 1.0,
    "hit_slow": 0.3,
@@ -4233,6 +4296,8 @@
   "Lightning": {
    "is_area": 1.0,
    "dmg": 1.0573,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.35,
    "targets": 0.2,
    "tower_cut": 0.75,
@@ -4293,6 +4358,8 @@
   },
   "LoveBuffAOE": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "area_life": 1.5,
    "area_every": 0.6
@@ -4315,6 +4382,8 @@
   },
   "MegaDeflect": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.4,
    "area_life": 0.4
   },
@@ -4503,6 +4572,8 @@
   "MightyMinerExplosion": {
    "is_area": 1.0,
    "dmg": 0.3328,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "push": 0.6
   },
@@ -4663,6 +4734,8 @@
   "Morph_SkeletonsDamage_AOE": {
    "is_area": 1.0,
    "dmg": 20.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 1.0,
    "area_life": 0.0001
@@ -4670,6 +4743,8 @@
   "Morph_SkeletonsFoe_AOE": {
    "is_area": 1.0,
    "dmg": 20.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 1.0,
    "hit_curse": 1.0,
@@ -5029,6 +5104,8 @@
   },
   "Poison": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.35,
    "tower_cut": 0.78,
    "hit_slow": 0.15,
@@ -5261,6 +5338,8 @@
   "Princess_EV1_DeathFreeze": {
    "is_area": 1.0,
    "dmg": 0.169,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "hit_slow": 0.3,
    "hit_time": 0.35,
@@ -5270,6 +5349,8 @@
   "Princess_EV1_DeathFreeze_Damage": {
    "is_area": 1.0,
    "dmg": 0.169,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "area_life": 0.0001
   },
@@ -5305,6 +5386,8 @@
   },
   "Princess_EV1_projectile_aeo": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "hit_slow": 0.3,
    "hit_time": 0.55,
@@ -5420,6 +5503,8 @@
   "RageDamage": {
    "is_area": 1.0,
    "dmg": 0.1792,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 0.7429,
    "area_life": 0.0001
@@ -5604,6 +5689,8 @@
   "RoyalDeliveryArea": {
    "is_area": 1.0,
    "dmg": 0.384,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "spawn_n": 0.1,
    "spawn_hp": 0.5478,
@@ -5732,6 +5819,7 @@
   "RoyalHog_EV1_Landing_Damage_Area": {
    "is_area": 1.0,
    "dmg": 0.0435,
+   "gnd": 1.0,
    "splash": 0.2,
    "area_life": 0.01
   },
@@ -5863,6 +5951,8 @@
   "SkeletonBalloonEvoDummyAeO": {
    "is_area": 1.0,
    "dmg": 0.1638,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.2,
    "push": 0.3333,
    "area_life": 0.06
@@ -5870,6 +5960,8 @@
   "SkeletonBalloonEvoDummyAeO_DEATH": {
    "is_area": 1.0,
    "dmg": 0.1638,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.2,
    "push": 0.3333,
    "spawn_n": 0.1,
@@ -5880,6 +5972,8 @@
   "SkeletonBalloonEvoDummyAeO_EXTRA": {
    "is_area": 1.0,
    "dmg": 0.1638,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.2,
    "push": 0.3333,
    "spawn_n": 0.1,
@@ -5890,6 +5984,8 @@
   "SkeletonBalloonExplosion": {
    "is_area": 1.0,
    "dmg": 0.1638,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.2,
    "push": 0.3333
   },
@@ -6237,6 +6333,8 @@
   },
   "SuperArcherChargePull": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 0.5,
    "hit_dot": 0.512,
@@ -6275,6 +6373,8 @@
   "SuperFreezeIceGolemite": {
    "is_area": 1.0,
    "dmg": 0.1843,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 4.0,
    "tower_cut": 0.6944,
    "hit_stop": 1.0,
@@ -6344,6 +6444,8 @@
   "SuperIceGolemiteDeathArea": {
    "is_area": 1.0,
    "dmg": 0.1024,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.2
   },
   "SuperLavaHound": {
@@ -6470,6 +6572,8 @@
   "SuperWitchCurse": {
    "is_area": 1.0,
    "dmg": 0.128,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.25,
    "hit_curse": 1.0,
    "hit_time": 0.5,
@@ -6689,6 +6793,8 @@
   },
   "Tornado": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.55,
    "tower_cut": 0.7,
    "hit_dot": 0.1536,
@@ -6806,6 +6912,8 @@
   "TrickOrTreat_Bomb_AOE": {
    "is_area": 1.0,
    "dmg": 1.024,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "push": 0.6667,
    "area_life": 0.0001
@@ -6866,6 +6974,8 @@
   },
   "Vines_AeO": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.25,
    "targets": 0.2,
    "hit_stop": 1.0,
@@ -7156,6 +7266,8 @@
   "Wizard_EV1_ShieldLostExplosion": {
    "is_area": 1.0,
    "dmg": 0.2816,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "push": 1.0,
    "area_life": 0.0001
@@ -7210,6 +7322,8 @@
   "Zap": {
    "is_area": 1.0,
    "dmg": 0.192,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.25,
    "tower_cut": 0.7467,
    "hit_stop": 1.0,
@@ -7285,6 +7399,8 @@
   "Zap_EV1": {
    "is_area": 1.0,
    "dmg": 0.192,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 0.7467,
    "hit_stop": 1.0,
@@ -8563,6 +8679,8 @@
    "enemy_side": 1.0,
    "radius": 0.25,
    "a_is_area": 1.0,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.25,
    "a_hit_dot": 6.9632,
    "a_hit_time": 0.01,
@@ -8576,6 +8694,8 @@
    "radius": 0.25,
    "hero": 1.0,
    "a_is_area": 1.0,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.25,
    "a_hit_dot": 6.9632,
    "a_hit_time": 0.01,
@@ -8740,6 +8860,7 @@
    "radius": 0.35,
    "a_is_area": 1.0,
    "a_dmg": 0.2867,
+   "a_gnd": 1.0,
    "a_splash": 0.35,
    "a_tower_cut": 0.4,
    "a_bld_bonus": 0.7,
@@ -8758,6 +8879,7 @@
    "hero": 1.0,
    "a_is_area": 1.0,
    "a_dmg": 0.2867,
+   "a_gnd": 1.0,
    "a_splash": 0.35,
    "a_tower_cut": 0.4,
    "a_bld_bonus": 0.7,
@@ -8982,6 +9104,8 @@
    "a_hit_time": 0.05,
    "b_is_area": 1.0,
    "b_dmg": 0.192,
+   "b_gnd": 1.0,
+   "b_air": 1.0,
    "b_splash": 0.3,
    "b_tower_cut": 1.0,
    "b_hit_stop": 1.0,
@@ -9015,6 +9139,8 @@
    "a_ability_cost": 0.4,
    "b_is_area": 1.0,
    "b_dmg": 0.192,
+   "b_gnd": 1.0,
+   "b_air": 1.0,
    "b_splash": 0.3,
    "b_tower_cut": 1.0,
    "b_hit_stop": 1.0,
@@ -9401,6 +9527,8 @@
    "enemy_side": 1.0,
    "a_is_area": 1.0,
    "a_dmg": 0.1485,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.3,
    "a_tower_cut": 0.7414,
    "a_hit_stop": 1.0,
@@ -9415,6 +9543,8 @@
    "hero": 1.0,
    "a_is_area": 1.0,
    "a_dmg": 0.1485,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.3,
    "a_tower_cut": 0.7414,
    "a_hit_stop": 1.0,
@@ -10670,6 +10800,8 @@
    "a_hit_time": 0.25,
    "b_is_area": 1.0,
    "b_dmg": 0.0845,
+   "b_gnd": 1.0,
+   "b_air": 1.0,
    "b_splash": 0.3,
    "b_tower_cut": 1.0,
    "b_hit_slow": 0.3,
@@ -10707,6 +10839,8 @@
    "a_spawn_hp": 0.6886,
    "b_is_area": 1.0,
    "b_dmg": 0.0845,
+   "b_gnd": 1.0,
+   "b_air": 1.0,
    "b_splash": 0.3,
    "b_tower_cut": 1.0,
    "b_hit_slow": 0.3,
@@ -10940,6 +11074,8 @@
    "radius": 0.35,
    "a_is_area": 1.0,
    "a_dmg": 1.0573,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.35,
    "a_targets": 0.2,
    "a_tower_cut": 0.75,
@@ -10957,6 +11093,8 @@
    "hero": 1.0,
    "a_is_area": 1.0,
    "a_dmg": 1.0573,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.35,
    "a_targets": 0.2,
    "a_tower_cut": 0.75,
@@ -11860,6 +11998,8 @@
    "enemy_side": 1.0,
    "radius": 0.35,
    "a_is_area": 1.0,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.35,
    "a_tower_cut": 0.78,
    "a_hit_slow": 0.15,
@@ -11876,6 +12016,8 @@
    "radius": 0.35,
    "hero": 1.0,
    "a_is_area": 1.0,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.35,
    "a_tower_cut": 0.78,
    "a_hit_slow": 0.15,
@@ -12293,6 +12435,8 @@
    "radius": 0.3,
    "a_is_area": 1.0,
    "a_dmg": 0.384,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.3,
    "a_spawn_n": 0.1,
    "a_spawn_hp": 0.5478,
@@ -12307,6 +12451,8 @@
    "hero": 1.0,
    "a_is_area": 1.0,
    "a_dmg": 0.384,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.3,
    "a_spawn_n": 0.1,
    "a_spawn_hp": 0.5478,
@@ -13341,6 +13487,8 @@
    "enemy_side": 1.0,
    "radius": 0.55,
    "a_is_area": 1.0,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.55,
    "a_tower_cut": 0.7,
    "a_hit_dot": 0.1536,
@@ -13357,6 +13505,8 @@
    "radius": 0.55,
    "hero": 1.0,
    "a_is_area": 1.0,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.55,
    "a_tower_cut": 0.7,
    "a_hit_dot": 0.1536,
@@ -13456,6 +13606,8 @@
    "enemy_side": 1.0,
    "radius": 0.25,
    "a_is_area": 1.0,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.25,
    "a_targets": 0.2,
    "a_hit_stop": 1.0,
@@ -13472,6 +13624,8 @@
    "radius": 0.25,
    "hero": 1.0,
    "a_is_area": 1.0,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.25,
    "a_targets": 0.2,
    "a_hit_stop": 1.0,
@@ -13809,6 +13963,8 @@
    "radius": 0.25,
    "a_is_area": 1.0,
    "a_dmg": 0.192,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.25,
    "a_tower_cut": 0.7467,
    "a_hit_stop": 1.0,
@@ -13871,6 +14027,8 @@
    "evo": 1.0,
    "a_is_area": 1.0,
    "a_dmg": 0.192,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.3,
    "a_tower_cut": 0.7467,
    "a_hit_stop": 1.0,
@@ -13886,6 +14044,8 @@
    "hero": 1.0,
    "a_is_area": 1.0,
    "a_dmg": 0.192,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.25,
    "a_tower_cut": 0.7467,
    "a_hit_stop": 1.0,
