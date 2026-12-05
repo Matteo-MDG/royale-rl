@@ -322,6 +322,10 @@ class RunStats:
         self.by_key: dict = {}
         self.stage_starts: list[dict] = []      # [{"it", "stage"}]: the first update of each stage
         self._stage = None
+        # {stage: snapshot number}: the frozen earlier self each stage plays now (from the trainer's
+        # notes "stage 6 begins: against the frozen ..._snap016550" / "stage 6 now plays the frozen
+        # ..._snap017900"), for the page's texts: a stage that began again plays a new winner
+        self.frozen: dict = {}
         # [{"it", "what"}]: the first update after a training setting changed (from what each
         # update logs: the card floor is on when cards_low is logged; the entropy floor's value)
         self.events: list[dict] = []
@@ -376,6 +380,7 @@ class RunStats:
                      "device", "max_engines", "overlap", "tf32", "seed",
                      "free_gpu_cache", "snapshot_keep_every", "snapshot_keep_last",
                      "move_to",       # (a stage moved to by hand: the stage's own line marks it)
+                     "stop_after_pass",   # (when training stops by itself: changes nothing it learns)
                      "roll_back"}     # (a roll back: its CHANGES entry marks it, once)
 
     def _started(self, d: dict):
@@ -448,6 +453,9 @@ class RunStats:
                     self.notes = (self.notes + [d | {"after_update": self.totals["updates"]}])[-5:]
                     if d.get("rolled_back"):
                         self._rolled_back(d)
+                    m = re.search(r"stage (\S+) (?:begins: against|now plays) the frozen \S*?snap0*(\d+)", d["note"])
+                    if m:
+                        self.frozen[m.group(1)] = int(m.group(2))
                 elif "settings" in d:       # a training start: what changed since the start before
                     self._started(d)
                 continue
@@ -633,7 +641,7 @@ class RunStats:
             updated = log.stat().st_mtime if log.exists() else None
             return {"run": self.folder.name, **self._rows_for(since, token), "seq": self.count, "token": self.token,
                     "keep": self.KEEP, "older": self._older(), "totals": self.totals, "exam": exam,
-                    "stage_starts": self.stage_starts, "events": self._events(), "deck_cards": decks_now()["cards"],
+                    "stage_starts": self.stage_starts, "frozen": self.frozen, "events": self._events(), "deck_cards": decks_now()["cards"],
                     "deck_eras": [u for u, _, _ in decks_now()["changes"]],
                     # each learning rate's stretch and the average update size / clipped share it gave
                     "lr_periods": [{"from": p["from"], "to": p["to"], "lr": p["lr"], "n": p["n"],

@@ -64,6 +64,17 @@ _ONE_HOT[None] = np.zeros(len(OPP_KINDS), np.float32)
 _ONE_HOT["frozen"] = _ONE_HOT["snapshot"]        # (a fixed saved AI: to the win prediction, a snapshot)
 
 
+def _as_kept(ob: dict) -> dict:
+    """An observation as the learning step will see it: decimals rounded to half precision, the way
+    each decision is stored (see the "buf" append in the battle loop), so the move server picks the
+    move from exactly the inputs it is later learned from. Until 2026-12-04 the server saw the full
+    values: ~1.2% of the card placements' recorded chances didn't match what the learning step
+    works out (waits and saves never: few choices); a CPU test rounding 1610 decisions gave the
+    same picture (placements 5.4% off by more than 0.02, the rest 0%). A copy: the battle's own
+    arrays stay as they are."""
+    return {k: x.astype(np.float16).astype(np.float32) if x.dtype == np.float32 else x for k, x in ob.items()}
+
+
 def opp_kind(spec: str) -> str:
     """How battles against an opponent spec are logged: "frozen" for a saved AI given by its path
     (.pt: a stage's fixed opponent, e.g. stage 3's stage 2 winner), else its kind (random@0.2 ->
@@ -82,7 +93,8 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
-    "stage5-again": "Back to stage 5 from snapshot 16000, the last trained before the move-server bug",
+    "server-rounded-inputs": "Move server sees inputs rounded as the learning step stores them",
+    "stage5-again":"Back to stage 5 from snapshot 16000, the last trained before the move-server bug",
     "server-one-net": "Move server answers one network at a time (live 17676): together they gave wrong odds since 15996",
     "decided-one-wait": "Once the battle is decided only the 2 s wait is offered",
     "idle-one-wait": "With nothing playable only the 2 s wait is offered (and the save-ups)",
@@ -533,7 +545,7 @@ def _rollout(args):
         s["obs"][op]["opp_kind"] = _ONE_HOT["self"] if s["opp_kind"] == "self" else _ONE_HOT[None]
         play = [t for t in (me, op) if acting[t] and (t == me or s["opp_kind"] == "self")]
         snap = [op] if s["opp_kind"] in ("snapshot", "frozen") and acting[op] else []
-        parts = [("play", [s["obs"][t] for t in play], [mask[t] for t in play])]
+        parts = [("play", [_as_kept(s["obs"][t]) for t in play], [mask[t] for t in play])]
         if snap:
             parts.append((s["opp"], [s["obs"][op]], [mask[op]]))
         t_s = time.perf_counter()
@@ -2574,6 +2586,9 @@ def main(argv=None):
                          "~6590: back to snap_006200.pt - from 6230 the spell-aim floor had moved every card's "
                          "placement forward through the shared tile scoring, Golem at the back 35%% -> 2%%, and the "
                          "stage 2 exams fell 76%% -> 61%%; user OK)")
+    ap.add_argument("--stop-after-pass", default="",
+                    help="stop training once this stage (by name, e.g. 5) is passed: after its winner is kept "
+                         "(runs/snapshots) and the next stage's start is saved, so resuming begins that stage")
     ap.add_argument("--move-to", default="",
                     help="on resuming, move to this stage now (by name, e.g. 2) without passing the one the run is "
                          "in; logged as a note. Saved in trainer.pt, so later restarts need not repeat it. (run3 "
@@ -2967,6 +2982,8 @@ def main(argv=None):
                 continue
             for f in keep_milestones(run):          # a copy of the AI that passed, kept for good
                 print(f"  kept {f}", flush=True)
+            if a.stop_after_pass and name == a.stop_after_pass:
+                stop_now[0] = name                  # (--stop-after-pass: the loop ends after this update)
             # a stage that plays this one's winner ("winner@5") plays the AI that just passed (its newest
             # kept copy), not the one it was looked up as at the start (2026-12-04: stage 5 passed again)
             for k, of in winner_of.items():
@@ -2989,6 +3006,9 @@ def main(argv=None):
     exam_stop = threading.Event()
     exam_thread = None
     exam_results: list = []             # exam results not looked at yet by the stage check
+    stop_now = [None]                   # (--stop-after-pass: the stage just passed, the loop then ends)
+    gap_alarm = collections.deque(maxlen=3)     # (the last probes' unexplained share, see the loop's end)
+    gap_alarm_on = [False]
     if a.exam_workers > 0:
         from rl.exam import watch_run
 
@@ -3548,6 +3568,23 @@ def main(argv=None):
             print(json.dumps(row), flush=True)
             log.write(json.dumps(row) + "\n")
             log.flush()
+            # moves the learning step can't explain by any recent weights (gap_probe): ~0 when the move
+            # server answers right; 4-7% while it gave wrong odds (run3 15996-17675). 3 probes in a row
+            # over 2%: a problem line (the viewer shows it), once until it is back under
+            ux = (getattr(a, "_times", None) or {}).get("gap_unexpl")
+            if ux is not None:
+                gap_alarm.append(ux)
+                if len(gap_alarm) >= 3 and min(list(gap_alarm)[-3:]) > 0.02:
+                    if not gap_alarm_on[0]:
+                        gap_alarm_on[0] = True
+                        problem(f"{min(list(gap_alarm)[-3:]):.1%}+ of the moves played match no recent weights "
+                                f"(3 probes in a row, update {it}): the move server and the learning step disagree")
+                elif ux < 0.01:
+                    gap_alarm_on[0] = False
+            if stop_now[0]:
+                note(f"training stopped: stage {stop_now[0]} passed (--stop-after-pass); resuming begins "
+                     f"stage {stages[cur['stage']][0]}", at_update=it)
+                break
     except KeyboardInterrupt:
         print("stopped by the user; resume with the same command", flush=True)
     finally:

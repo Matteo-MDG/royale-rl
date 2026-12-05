@@ -1018,7 +1018,7 @@ const METRICS = [
       "Stage 2's score: 200 battles against the rule-based bot, each side with one of 4 archetypes. Each pairing's mark allows for the matchup; it passes at the average, with each deck at its own mark less a margin for luck."},
     {key: "exam6", exam: "frozen", vs: "stage5", decks: "archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0|LavaLoon",
      n: 20, starts: "6", label: "Exam vs its stage 5 self", fmt: v => pct(v), desc:
-      "Stage 6's score against its frozen stage 5 self (snapshot 16550): every pairing of the 20 decks once a side. Passes when the last 3 exams average the dashed line, each deck reaches its mark in one, and the Bot check holds."},
+      "Stage 6's score against its frozen stage 5 self (snapshot {snap6}): every pairing of the 20 decks once a side. Passes when the last 3 exams average the dashed line, each deck reaches its mark in one, and the Bot check holds."},
     {key: "exam5", exam: "heuristic", decks: "archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0|LavaLoon",
      n: 20, starts: "5", label: "Exam vs heuristic, 20 decks", fmt: v => pct(v), desc:
       "Stage 5's score against the rule-based bot: every pairing of the 20 decks once a side. Passes when the last 3 exams average the dashed line and each deck reaches its own mark in one."},
@@ -1045,7 +1045,7 @@ const METRICS = [
       "Training battles against the rule-based bot (stage 1): only a few per update and different " +
       "every time, so noisier than the exam."},
     {key: "win_vs_frozen", col: 2, starts: "3", only: ["3", "6"], label: "Wins vs its frozen self", avg: 20, fmt: v => pct(v), desc:
-      "Training battles against its frozen earlier self (stage 3: snapshot 7050; stage 6: 16550), a fifth of the " +
+      "Training battles against its frozen earlier self (stage 3: snapshot {snap3}; stage 6: {snap6}), a fifth of the " +
       "battles: few per update, so noisier than the exam."},
     {key: "win_vs_snapshot", col: 2, label: "Wins vs old selves", avg: 20, fmt: v => pct(v), desc:
       "Battles against earlier saved versions of itself. Above 50% means it beats its past self, " +
@@ -1299,8 +1299,29 @@ function stageMarks(xs, starts, events) {
     if (i > 0 && itOf(xs[i - 1]) < it) out.push({i, label, color});
   };
   for (const e of events || []) add(e.it, `${e.what} here`, SETTING_LINE);
-  // (the stage lines after: drawn last, so where one falls on a setting line the amber shows)
-  for (const s of starts || []) add(s.it, `Stage ${s.stage} began here`, STAGE_LINE);
+  // (the stage lines after: drawn last, so where one falls on a setting line the amber shows).
+  // Several stages that began between two points of the graph (an exam graph only has its own
+  // stage's exams: stage 6's has none from the stage 5 stretch 17766-17913 between its two runs)
+  // give one line, the last stage's: the one the next point belongs to
+  for (const s of starts || []) {
+    const n = out.length;
+    add(s.it, `Stage ${s.stage} began here`, STAGE_LINE);
+    if (out.length > n) {
+      const j = out.findIndex(o => o.color === STAGE_LINE && o.i === out[n].i);
+      if (j < n) out.splice(j, 1);
+    }
+  }
+  // an exam graph whose frozen opponent changed (stage 6 began again against a new stage 5 winner):
+  // that line says which snapshot the exams are against from there
+  const foe = x => x.player !== undefined && (String(x.opponent || "").match(/snap0*(\d+)\.pt$/) || [])[1];
+  for (let i = 1; i < xs.length; i++) {
+    const a = foe(xs[i - 1]), b = foe(xs[i]);
+    if (a && b && a !== b) {
+      const o = out.find(o => o.color === STAGE_LINE && o.i === i), now = `against snapshot ${+b} from here (was ${+a})`;
+      if (o) o.label += `, ${now}`;
+      else out.push({i, label: `Frozen opponent: ${now}`, color: STAGE_LINE});
+    }
+  }
   return out;
 }
 const STAGE_TEXT = {
@@ -1319,10 +1340,24 @@ const STAGE_TEXT = {
        "a snapshot's exam reaches the matchup marks (a mirror 85%)",
   "5": "all 20 archetypes against the rule-based bot (stage 4 moved on from by hand with every deck at its line but " +
        "PEKKA Bridge Spam; from its best snapshot, 11550); done once the last 3 exams reach the matchup marks",
-  "6": "self-play on all 20 archetypes, from the stage 5 winner (snapshot 16550): against itself, its frozen stage 5 " +
+  "6": "self-play on all 20 archetypes, from the stage 5 winner (snapshot {snap6}): against itself, its frozen stage 5 " +
        "winner, the rule-based bot and its recent snapshots; done once the last 3 exams beat the frozen winner by the " +
        "matchup marks while it still beats the bot (Bot check)",
 };
+// {snapN} in the texts above and the graphs' descriptions: the snapshot stage N's frozen opponent
+// is now (the trainer's notes, d.frozen; a stage that began again plays a new winner), else the one
+// it played first (logs from before the notes named it)
+const FROZEN_FIRST = {"3": 7050, "6": 16550};
+const FROZEN_TPL = [];
+function fillFrozen(fz) {
+  if (!FROZEN_TPL.length) {
+    for (const k of Object.keys(STAGE_TEXT)) if (STAGE_TEXT[k].includes("{snap")) FROZEN_TPL.push([STAGE_TEXT, k, STAGE_TEXT[k]]);
+    for (const [, ms] of METRICS) for (const m of ms)
+      if (typeof m.desc === "string" && m.desc.includes("{snap")) FROZEN_TPL.push([m, "desc", m.desc]);
+  }
+  for (const [o, k, t] of FROZEN_TPL)
+    o[k] = t.replace(/\{snap([\d.]+)\}/g, (_, st) => String((fz && fz[st]) ?? FROZEN_FIRST[st] ?? "?"));
+}
 // the self-play stages' frozen opponent: the AI as it passed the stage before
 const FROZEN_FOE = {"3": "its frozen stage 2 self", "6": "its frozen stage 5 self"};
 // an exam result (or the exam in progress) belongs to graph m when its opponent and decks match
@@ -1924,6 +1959,7 @@ async function pollStats(cached) {
     };
     if (!d.run) return;                                   // the viewer's own battles: no run to show
     $("trainCol").hidden = false;
+    fillFrozen(d.frozen);
     if (!trainBuilt) buildTrain();
     $("trainName").textContent = "· " + d.run;
     // (wt_moves: the share of the workers' time spent waiting for their moves, from worker_time)

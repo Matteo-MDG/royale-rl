@@ -1517,10 +1517,15 @@ class Encoding(unittest.TestCase):
         are answered on their own streams (each saved one in a slot), the 4th left for the one-
         after-another way; each answer is what its network gives (value, the move's log-chance, a
         legal move). Asked again, no weights are copied; new weights for one empty its slot."""
+        import os
         import tempfile
         import torch
         if not torch.cuda.is_available():
-            self.skipTest("needs a GPU (the tests usually run without one: CUDA_VISIBLE_DEVICES empty)")
+            self.skipTest("needs a GPU (the tests usually run without one: CUDA_VISIBLE_DEVICES=-1)")
+        if os.environ.get("CRSTREAMS") != "1":
+            # (the side-by-side way is off: it gave wrong answers, 2026-12-04 - this test failed about
+            # half its runs on that. Run it with CRSTREAMS=1 to check a fix of it)
+            self.skipTest("networks side by side are off (rl/infer.py streams_on); CRSTREAMS=1 checks them")
         from rl.env import Vocab
         from rl.infer import PolicyServer
         from rl.model import ClashNet
@@ -1567,6 +1572,61 @@ class Encoding(unittest.TestCase):
             with server.lock:
                 server._answer_streams({g: groups[g] for g in list(groups)[:4]})
             self.assertEqual(server.slot_copies, copies + 1)
+
+    def test_server_answers_one_network_at_a_time(self):
+        """By default the move server answers the networks of a round one after another (no slots:
+        side by side they gave wrong answers, 2026-12-04), and every answer - the playing policy's and
+        each saved one's, sampled or greedy, mixed sizes, saved policies taking turns in the spare - is
+        what a plain pass of that network gives: the move's log-chance, the value, a legal move."""
+        import os
+        import tempfile
+        import torch
+        from rl.env import Vocab
+        from rl.infer import PolicyServer
+        from rl.model import ClashNet
+        vocab = Vocab(CARDS)
+        enc = Encoder(CARDS)
+        make = lambda: ClashNet(len(vocab.units), len(vocab.cards))                 # noqa: E731
+        if os.environ.get("CRSTREAMS") != "1":
+            self.assertFalse(PolicyServer(lambda: [], make, device="cpu").streams_on)
+        if not torch.cuda.is_available():
+            self.skipTest("the answers need a GPU (the tests usually run without one: CUDA_VISIBLE_DEVICES=-1)")
+        server = PolicyServer(lambda: [], make, device="cuda")
+        torch.manual_seed(5)
+        server.set_net("play", make().state_dict())
+        if os.environ.get("CRSTREAMS") != "1":
+            self.assertEqual(server.slots, [])
+        rng = np.random.default_rng(0)
+        obs = []
+        for i in range(12):                                          # (different positions)
+            b = FakeBattle(elixir=float(i % 11))
+            obs.append((enc.observe(b, 0), enc.action_mask(b, 0)))
+        views = {k: np.stack([np.stack([o[k] for o, _ in obs])] * 2) for k in obs[0][0]}
+        views["mask"] = np.stack([np.stack([m for _, m in obs])] * 2)
+        ob = {k: torch.as_tensor(np.stack([o[k] for o, _ in obs]), device="cuda") for k in obs[0][0]}
+        mk = torch.as_tensor(np.stack([m for _, m in obs]), device="cuda")
+        with tempfile.TemporaryDirectory() as tmp:
+            keys = []
+            for i in range(3):
+                torch.manual_seed(50 + i)
+                keys.append(str(Path(tmp) / f"snap{i}.pt"))
+                torch.save({"net": make().state_dict()}, keys[-1])
+            for r in range(24):
+                key = (["play"] + keys)[r % 4]
+                greedy = bool(r % 3 == 2)
+                n = int(rng.integers(1, 13))
+                (a, lp, val), = server._answer(key, greedy, [(views, r % 2, 0, n)])
+                net = server.nets["play"] if key == "play" else server._net(key)
+                with torch.inference_mode():
+                    logits, v = net({k: x[:n] for k, x in ob.items()}, mk[:n])
+                    logp = torch.log_softmax(logits.float().masked_fill(~mk[:n], -1e9), -1)
+                for j in range(n):
+                    self.assertTrue(bool(obs[j][1][a[j]]))
+                    self.assertAlmostEqual(val[j], float(v.reshape(-1)[j]), places=4)
+                    if greedy:
+                        self.assertEqual(a[j], int(logp[j].argmax()))
+                    else:
+                        self.assertAlmostEqual(lp[j], float(logp[j, a[j]]), places=4)
 
     def test_graph_batch_of_different_positions(self):
         """A recorded graph's batch (all inputs in one block, one copy): each row's answer is its own
@@ -2742,6 +2802,21 @@ class WithBackend(unittest.TestCase):
         w = deck_weights([{d: per_deck[d] for d in per_deck} | {"Hog 2.6 Cycle": 0.4}], list(per_deck), per_deck, 0.1, 1.0)
         self.assertEqual(max(w, key=w.get), "Hog 2.6 Cycle")
         self.assertEqual(sorted(w.values())[:3], [0.1, 0.1, 0.1])     # the others are at their own marks
+
+    def test_server_sees_inputs_as_kept(self):
+        """The move server is asked with the observation rounded exactly as the learning step
+        stores it (float32 -> float16), whole numbers untouched, and the battle's own arrays
+        unchanged."""
+        from examples.train_selfplay import _as_kept
+        x = np.array([0.1, 1 / 3, 11.775, 1e-5], np.float32)
+        ids = np.array([3, 7], np.int64)
+        ob = {"a": x, "ids": ids}
+        k = _as_kept(ob)
+        self.assertEqual(k["a"].dtype, np.float32)
+        self.assertTrue(np.array_equal(k["a"], x.astype(np.float16).astype(np.float32)))
+        self.assertTrue(np.array_equal(k["a"].astype(np.float16), x.astype(np.float16)))    # as stored
+        self.assertIs(k["ids"], ids)
+        self.assertEqual(float(ob["a"][1]), float(np.float32(1 / 3)))                       # original kept
 
     def test_stage3_setup(self):
         """Stage 3's pieces: a balanced exam gives every pairing the same games (6 a side of 192),

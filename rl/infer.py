@@ -209,7 +209,14 @@ class PolicyServer(threading.Thread):
         # "key"/"holds" the saved policy whose weights it has (as spare_key/spare_holds)
         self.slots: list = []
         self.slot_copies = 0        # times a saved policy's weights were copied into a slot
-        self.streams_on = self._graphs_on() and not os.environ.get("CRNOSTREAMS")
+        # Several networks of a round each on its own stream (slots, _answer_streams): OFF unless
+        # CRSTREAMS=1. Measured 2026-12-04 (run3 15996-17675 ran with it): replayed side by side, the
+        # recorded graphs gave the playing policy wrong odds for 14-18% of its answers when a saved
+        # policy was answered in the same round (up to 33 nats off; likely the graphs sharing one
+        # cuBLAS workspace), so ~6% of training moves and their recorded chances were wrong. One
+        # network after another: exact. Don't turn it back on without a fix that passes the
+        # side-by-side check (tests: test_networks_answered_on_their_own_streams)
+        self.streams_on = self._graphs_on() and os.environ.get("CRSTREAMS") == "1"
         self.round_no = 0
         # (per round answered on several streams: n_streams rounds, b_streams networks in them,
         # s_streams seconds)
