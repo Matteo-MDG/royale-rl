@@ -14,7 +14,7 @@ from rl.cards import CardTable  # noqa: E402
 from rl.decks import ARCHETYPES, DeckEntry, to_internal  # noqa: E402
 from rl.engine import Player, Unit, backend_cmd  # noqa: E402
 from rl.env import (CELLS, GRID_C, H, MAX_UNITS, N_ACTIONS, N_SCALARS, UNIT_F, W,  # noqa: E402
-                    ABILITY, PLAY_BASE, QUICK_WAITS, WAIT, WAITS, Encoder, play_action, tile_mask, wait_action)
+                    ABILITY, IDLE_WAIT, PLAY_BASE, SAVE_BASE, WAIT, WAITS, Encoder, play_action, tile_mask, wait_action)
 
 CARDS = CardTable()
 HOG = DeckEntry(to_internal(CARDS, ARCHETYPES["Hog 2.6 Cycle"]), "archetype", "hog")
@@ -436,11 +436,12 @@ class Encoding(unittest.TestCase):
         self.assertEqual(m.shape, (N_ACTIONS,))
         self.assertTrue(m[:ABILITY].all() and ABILITY == len(WAITS))     # the waits: all, a card is playable
         self.assertFalse(m[ABILITY])
-        b0 = FakeBattle(elixir=0.0)                                       # nothing playable: no quick waits
+        b0 = FakeBattle(elixir=0.0)                                       # nothing playable: one wait, the longest
         m0 = enc.action_mask(b0, 0)
         self.assertFalse(m0[PLAY_BASE:].any())
-        self.assertFalse(m0[:QUICK_WAITS].any())
-        self.assertTrue(m0[QUICK_WAITS:ABILITY].all() and WAITS[QUICK_WAITS] == 5)
+        self.assertFalse(m0[:IDLE_WAIT].any())
+        self.assertTrue(m0[IDLE_WAIT] and IDLE_WAIT == ABILITY - 1 and WAITS[IDLE_WAIT] == max(WAITS))
+        self.assertTrue(m0[SAVE_BASE:PLAY_BASE].any())                    # (the save-ups stay)
         knight = tile_mask(m, 0).reshape(H, W)
         self.assertTrue((knight == b.zones[0][0]).all())                  # exactly the zone
         self.assertTrue(m[play_action(0, 9, 9)] and not m[play_action(0, 9, 20)])
@@ -1641,6 +1642,83 @@ class Encoding(unittest.TestCase):
         self.assertEqual(by_deck["Golem"]["cards_low"], 0)                  # (4 decisions: too few to judge)
         self.assertGreater(by_deck["Hog"]["cards_low"], 0)
         self.assertTrue(set(by_deck["Hog"]["cards_low_names"]) <= set(hand))
+
+    def test_update_probes(self):
+        """An update's measured-only numbers: the passes it made, the waits it took with and without
+        something to use, how far the policy is from the one that played before any step and which
+        earlier weights explain that (gap_probe), and the Layers numbers by kind of decision."""
+        import types
+        import torch
+        from rl.env import Vocab
+        from rl.model import ClashNet, masked_dist, to_torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        torch.manual_seed(0)
+        enc, vocab = Encoder(CARDS), Vocab(CARDS)
+        b, b0 = FakeBattle(elixir=10.0), FakeBattle(elixir=0.0)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        rows = [(enc.observe(b, 0), enc.action_mask(b, 0), a_) for a_ in (0, 4, IDLE_WAIT, play_action(0, 9, 9))] * 2 \
+            + [(enc.observe(b0, 0), enc.action_mask(b0, 0), IDLE_WAIT)] * 4
+        obs = {k: np.stack([o[k] for o, _, _ in rows]) for k in rows[0][0]}
+        masks, acts = np.stack([m for _, m, _ in rows]), np.array([x for _, _, x in rows])
+        n = len(rows)
+        with torch.no_grad():
+            t = to_torch([o for o, _, _ in rows])
+            mk = torch.as_tensor(masks)
+            logp0 = masked_dist(net(t, mk)[0], mk).log_prob(torch.as_tensor(acts)).numpy()
+        seg = {"obs": obs, "act": acts, "logp": logp0.astype(np.float32), "val": np.zeros(n, np.float32),
+               "rew": np.resize(np.array([1.0, -1.0, 0.5], np.float32), n), "done": np.zeros(n, bool),
+               "mask": np.stack([np.packbits(m) for m in masks]), "last_val": 0.0,
+               "t_ms": np.arange(n, dtype=np.int64) * 1000, "t_end": n * 1000, "deck": ["Hog"] * n}
+        a = types.SimpleNamespace(epochs=2, minibatch=6, clip=0.2, vf=0.5, ent=0.0, ent_floor=None, card_coef=0.0,
+                                  card_floor=0.0, save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0,
+                                  xbow_floor=0.0, xbow_id=None, card_cost=None, big_card_cost=5, gamma=0.996,
+                                  lam=0.98, target_kl=None)
+        opt = torch.optim.Adam(net.parameters(), lr=3e-3)
+        ids = [id(p) for p in net.parameters()]
+        train_selfplay.ppo_update(net, opt, [seg], a, N_ACTIONS)
+        t1 = a._times
+        self.assertFalse(getattr(a, "_gap_off", False))
+        self.assertEqual((t1["passes"], t1["stopped_early"]), (2.0, 0))
+        can, idle = [0] * ABILITY, [0] * ABILITY
+        can[0], can[4], can[IDLE_WAIT], idle[IDLE_WAIT] = 2, 2, 2, 4
+        self.assertEqual((t1["wait_can"], t1["wait_idle"]), (can, idle))
+        self.assertEqual((t1["dec_idle"], t1["dec_play"], t1["dec_save"], t1["dec_ability"]), (4, 2, 0, 0))
+        # the recorded chances are this network's own: all explained by it, nothing to compare yet
+        self.assertEqual((t1["gap_fresh"], t1["gap_old"], t1["gap_unexpl"], t1["gap_versions"]), (1.0, 0.0, 0.0, 0))
+        self.assertAlmostEqual(t1["gap_start"], 0.0, places=4)
+        train_selfplay.ppo_update(net, opt, [seg], a, N_ACTIONS)            # (every 2nd update: not probed)
+        self.assertNotIn("gap_fresh", a._times)
+        self.assertIn("wait_can", a._times)
+        # two updates on, the same battles: the weights the first update started from explain them
+        train_selfplay.ppo_update(net, opt, [seg], a, N_ACTIONS)
+        t3 = a._times
+        self.assertEqual(t3["gap_versions"], 2)
+        self.assertLess(t3["gap_fresh"], 1.0)
+        self.assertEqual(t3["gap_unexpl"], 0.0)
+        self.assertAlmostEqual(t3["gap_fresh"] + t3["gap_old"], 1.0, places=3)
+        self.assertEqual(t3["gap_age"], 2.0)
+        # chances no weights gave: unexplained
+        bad = dict(seg, logp=np.full(n, -9.0, np.float32))
+        a._gap_n = 1
+        train_selfplay.ppo_update(net, opt, [bad], a, N_ACTIONS)
+        self.assertEqual(a._times["gap_unexpl"], 1.0)
+        self.assertGreater(a._times["gap_unexpl_by"], 1.0)
+        self.assertEqual(len(a._past_nets), train_selfplay.GAP_VERSIONS)
+        # the network's weights are still the very ones the optimizer holds (the probe works on a copy)
+        self.assertEqual([id(p) for p in net.parameters()], ids)
+        self.assertTrue({id(p) for g in opt.param_groups for p in g["params"]} <= set(ids))
+        self.assertEqual(len(train_selfplay.opt_layout(opt, net)), len(opt.param_groups))
+        # the Layers numbers by kind of decision: plays and the rest apart, the usual ones their mix
+        tt, act_t = {k: torch.as_tensor(v) for k, v in obs.items()}, torch.as_tensor(acts)
+        got = train_selfplay.input_use(net, tt, mk, act=act_t)
+        names = {k[4:] for k in got if k.startswith("use_")}
+        self.assertEqual((set(got["layers_play"]), set(got["layers_hold"])), (names, names))
+        w = 2 / n
+        for k in names:
+            self.assertAlmostEqual(got["use_" + k], w * got["layers_play"][k] + (1 - w) * got["layers_hold"][k], places=3)
+        self.assertNotIn("layers_play", train_selfplay.input_use(net, tt, mk, act=torch.zeros_like(act_t)))
 
     def test_half_precision_update(self):
         """--half: an update with the pass through the network in half precision learns (finite

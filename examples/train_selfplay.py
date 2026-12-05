@@ -23,6 +23,8 @@ regular-match and ladder decks if data/decks/*.json exist, plus random decks).
 from __future__ import annotations
 
 import argparse
+import collections
+import copy
 import json
 import math
 import os
@@ -80,6 +82,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "idle-one-wait": "With nothing playable only the 2 s wait is offered (and the save-ups)",
     "quick-waits-playable": "Waits under 0.25 s offered only while a card or ability can be played",
     "stage-6": "Stage 6: self-play on the 20 decks vs its frozen stage 5 winner, from snapshot 16550",
     "tiles-playable-rows": "Faster learning step: tiles scored only where a card can be played (same result)",
@@ -863,6 +866,61 @@ def unit_attn_effect(net, obs, mask, n: int = 1024):
     return moved, top
 
 
+GAP_VERSIONS = 4                        # (gap_probe: the earlier updates' weights kept, ~7 MB each)
+
+
+def wait_counts(act, mask) -> dict:
+    """The batch's decisions by kind, measured only: {wait_can: how many times each wait (in
+    rl.env.WAITS order) was taken with a card or ability to use, wait_idle: the same with nothing
+    to use, dec_idle: decisions with nothing to use, dec_play / dec_save / dec_ability: the
+    others' counts}. Per update, of its own decisions (the row's "steps")."""
+    can = mask[:, PLAY_BASE:].any(1) | mask[:, ABILITY]
+    wait = act < ABILITY
+    cnt = lambda sel: torch.bincount(act[sel], minlength=ABILITY)[:ABILITY].tolist()   # noqa: E731
+    return {"wait_can": cnt(wait & can), "wait_idle": cnt(wait & ~can), "dec_idle": int((~can).sum()),
+            "dec_play": int((act >= PLAY_BASE).sum()), "dec_ability": int((act == ABILITY).sum()),
+            "dec_save": int(((act > ABILITY) & (act < PLAY_BASE)).sum())}
+
+
+def gap_probe(net, past, obs, mask, act, old_logp, n: int = 1024, tol: float = 0.02, spare=None) -> dict:
+    """How far the policy about to learn is from the one that played the batch, before any step,
+    on n of its decisions, and why: each decision's recorded log chance against the chance this
+    network gives its move now, and against what each of `past` gives it (the weights the last
+    updates started from, newest first: the battles are played with those while an update runs).
+    {gap_start: the average gap (recorded - now); gap_fresh: the share this network explains
+    (within tol); gap_old: the share one of the earlier ones explains instead (battles played
+    before the last update ended); gap_age: how many updates old those are on average;
+    gap_unexpl: the share none explains - the move server and the learning step disagreeing;
+    gap_unexpl_by: how far off the closest is on those; gap_med: the median distance to the
+    closest (the rounding between the two); gap_versions: earlier weights compared}. In full
+    precision, as the move server plays. Measured only (2026-12-04: the first-pass gap kl0 had
+    gone from 0.007 to 0.03-0.16 at update 15996). `spare`: a copy of the network the earlier
+    weights are loaded into - never `net` itself, whose weights the optimizer holds by identity
+    (torch.func.functional_call on `net` swapped its tied weights for new objects: the first run
+    with it stopped at its third update, saving)"""
+    from rl.model import masked_dist
+    idx = torch.randperm(len(act), device=act.device)[:n]
+    ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
+    ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
+    m, ac, old = mask[idx], act[idx], old_logp[idx]
+    with torch.no_grad():
+        lp = [masked_dist(net(ob, m)[0].float(), m).log_prob(ac)]
+        for sd in (past if spare is not None else ()):
+            spare.load_state_dict(sd)
+            lp.append(masked_dist(spare(ob, m)[0].float(), m).log_prob(ac))
+        d = (old[None] - torch.stack(lp)).abs()                 # [versions, n]
+        best, which = d.min(0)
+        fresh = d[0] < tol
+        aged = ~fresh & (best < tol)
+        unexpl = ~fresh & ~aged
+        out = {"gap_start": round(float((old - lp[0]).mean()), 5), "gap_fresh": round(float(fresh.float().mean()), 4),
+               "gap_old": round(float(aged.float().mean()), 4), "gap_unexpl": round(float(unexpl.float().mean()), 4),
+               "gap_age": round(float(which[aged].float().mean()), 2) if bool(aged.any()) else 0.0,
+               "gap_unexpl_by": round(float(best[unexpl].mean()), 4) if bool(unexpl.any()) else 0.0,
+               "gap_med": round(float(best.median()), 5), "gap_versions": len(lp) - 1}
+    return out
+
+
 # the groups of numbers (rl.env observe: scalars) input_use measures one at a time
 INPUT_NUMBERS = {"use_towers": list(range(3, 13)),        # crowns, each tower's HP, the share standing
                  "use_clock": [1, 2, 26],                 # time, overtime, plays allowed yet
@@ -871,7 +929,7 @@ INPUT_NUMBERS = {"use_towers": list(range(3, 13)),        # crowns, each tower's
                  "use_elixir": [0]}                       # its own elixir
 
 
-def input_use(net, obs, mask, n: int = 512) -> dict:
+def input_use(net, obs, mask, n: int = 512, act=None) -> dict:
     """How much the AI's choices depend on each part of what it sees, on n of the batch's
     decisions: each part knocked out in turn (set to what it reads with nothing there) and the
     share of the move odds that moves (half the summed difference), as unit_attn_effect does for
@@ -886,18 +944,32 @@ def input_use(net, obs, mask, n: int = 512) -> dict:
     cycle 20%, numbers 17%, units 12%, tile positions 11%, attention 4%).
     Its ~16 full-precision passes took ~6.8 s of a ~11 s update on 1024 decisions (2026-12-02), so
     it runs on 512 (the viewer averages 20 updates anyway) with TF32 on while it runs: the same
-    numbers to ~0.0002 in half the time (bf16 is no good here: it moves them by up to 0.5)."""
+    numbers to ~0.0002 in half the time (bf16 is no good here: it moves them by up to 0.5).
+    With `act` (the batch's moves, 2026-12-04): half of the n are card plays and half the rest
+    (waits, save-ups, the ability), each number weighted back to the batch's own mix, and the
+    two halves' own numbers go out as layers_play / layers_hold ({name without use_: share}) -
+    run3 stage 6 had ~94% waits and save-ups in a batch, where the board matters less."""
     tf32 = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     try:
-        return _input_use(net, obs, mask, n)
+        return _input_use(net, obs, mask, n, act)
     finally:
         torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = tf32
 
 
-def _input_use(net, obs, mask, n: int) -> dict:
+def _input_use(net, obs, mask, n: int, act=None) -> dict:
     from rl.model import masked_dist
     idx = torch.randperm(len(mask), device=mask.device)[:n]
+    grp, w_play, parts = None, 0.0, []
+    if act is not None:
+        is_play = act >= PLAY_BASE
+        pi, hi = is_play.nonzero()[:, 0], (~is_play).nonzero()[:, 0]
+        if len(pi) and len(hi):
+            pi = pi[torch.randperm(len(pi), device=pi.device)[:n // 2]]
+            hi = hi[torch.randperm(len(hi), device=hi.device)[:n - len(pi)]]
+            idx = torch.cat([pi, hi])
+            grp = torch.arange(len(idx), device=idx.device) < len(pi)      # (the plays first)
+            w_play = float(is_play.float().mean())
     ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
     ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
     m = mask[idx]
@@ -906,7 +978,13 @@ def _input_use(net, obs, mask, n: int) -> dict:
     with torch.no_grad():
         run = lambda o: masked_dist(net(o, m)[0], m).probs                       # noqa: E731
         p1 = run(ob)
-        moved = lambda p: round(float(0.5 * (p1 - p).abs().sum(-1).mean()), 5)  # noqa: E731
+        def moved(p):
+            d = 0.5 * (p1 - p).abs().sum(-1)
+            if grp is None:
+                return round(float(d.mean()), 5)
+            dp, dh = float(d[grp].mean()), float(d[~grp].mean())
+            parts.append((dp, dh))                  # (one per number, in the order they go into out)
+            return round(w_play * dp + (1 - w_play) * dh, 5)
         out["use_board"] = moved(run({**ob, "grid": zero("grid").contiguous(memory_format=torch.channels_last)}))
         out["use_units"] = moved(run({**ob, "units": zero("units"), "unit_ids": zero("unit_ids")}))
         out["use_cards"] = moved(run({**ob, "opp": zero("opp"), "cycle": zero("cycle")}))
@@ -991,6 +1069,10 @@ def _input_use(net, obs, mask, n: int) -> dict:
                 out["use_tilepos"] = moved(run(ob))
             finally:
                 tp.pos.data.copy_(keep)
+    if grp is not None and len(parts) == len(out):
+        names = [k[4:] if k.startswith("use_") else k for k in out]
+        out["layers_play"] = {k: round(dp, 4) for k, (dp, _) in zip(names, parts)}
+        out["layers_hold"] = {k: round(dh, 4) for k, (_, dh) in zip(names, parts)}
     return out
 
 
@@ -1169,6 +1251,24 @@ def ppo_update(net, opt, segs, a, n_actions):
         a._half_check = chk
         print(f"half precision check: {chk}" + ("" if half else " -> staying in full precision"), flush=True)
     t_prep = lap()                              # (the batch put together and copied to the device)
+    # (measured only, 2026-12-04) which waits it took, with a card or ability to use and without
+    # (wait_counts: every update), and how far the policy about to learn is from the one that
+    # played these battles before any step is taken (gap_probe: every 2nd update)
+    probe = {}
+    try:
+        probe.update(wait_counts(act, mask))
+        past = a.__dict__.setdefault("_past_nets", collections.deque(maxlen=GAP_VERSIONS))
+        a._gap_n = getattr(a, "_gap_n", -1) + 1
+        if a._gap_n % 2 == 0 and not getattr(a, "_gap_off", False):
+            if past and getattr(a, "_gap_net", None) is None:
+                a._gap_net = copy.deepcopy(net)         # (its own weights: see gap_probe)
+            probe.update(gap_probe(net, past, obs, mask, act, old_logp, spare=getattr(a, "_gap_net", None)))
+        # (the weights this update starts from: the ones the battles are played with until it ends)
+        past.appendleft({k: v.detach().clone() for k, v in net.state_dict().items()})
+    except Exception as e:                      # noqa: BLE001 (a measurement must never stop training)
+        a._gap_off = True
+        print(f"gap probe off ({type(e).__name__}: {e})"[:300], file=sys.stderr, flush=True)
+    t_probe = lap()
     for epoch in range(a.epochs):
         if too_far:
             break
@@ -1250,12 +1350,16 @@ def ppo_update(net, opt, segs, a, n_actions):
     a._measure_n = getattr(a, "_measure_n", -1) + 1
     if a._measure_n % every == 0:
         a._attn_effect = unit_attn_effect(net, obs, mask)
-        a._input_use = input_use(net, obs, mask)
+        a._input_use = input_use(net, obs, mask, act=act)
     else:
         a._attn_effect = a._input_use = None
-    # (logged: the update's parts; measure = the Layers numbers, which change nothing)
+    # (logged: the update's parts; measure = the Layers numbers, which change nothing; probe = the
+    # numbers above the passes; passes = how many times it went through the batch, of a.epochs:
+    # fewer when the policy had moved past --target-kl from the one that played)
+    per_pass = (n + a.minibatch - 1) // a.minibatch
     a._times = {"prep_s": round(t_prep, 2), "learn_s": round(t_learn, 2), "measure_s": round(lap(), 2),
-                "measure_every": every}
+                "measure_every": every, "probe_s": round(t_probe, 2),
+                "passes": round(len(stats) / max(1, per_pass), 2), "stopped_early": int(too_far), **probe}
     if getattr(a, "half", 0):
         # (logged: half precision in use this update, and the scale its gradients are worked out at -
         # it falls each time a step is skipped for a number gone wrong)
