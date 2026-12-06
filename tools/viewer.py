@@ -423,7 +423,7 @@ class RunStats:
     # CHANGES entries that only made training faster (same moves, same learning): no line (user
     # 2026-12-05: lines are for changes to what the AI sees, does or learns)
     _SPEED_ONLY = {"server-speed-2", "server-stream", "tiles-playable-rows", "server-side-by-side",
-                   "aim-first-pass", "graph-learn", "graph-learn-off"}
+                   "aim-first-pass", "graph-learn", "graph-learn-off", "learn-no-waits"}
 
     def _started(self, d: dict):
         """A training start (train_selfplay logs its settings and CHANGES): a line at its first
@@ -638,9 +638,9 @@ class RunStats:
         return out
 
     def version(self) -> str:
-        """Which state of the run's logs (log.jsonl, exam.jsonl) a snapshot shows: their sizes."""
+        """Which state of the run's logs (log.jsonl, exam.jsonl, drift.jsonl) a snapshot shows: their sizes."""
         out = []
-        for name in ("log.jsonl", "exam.jsonl"):
+        for name in ("log.jsonl", "exam.jsonl", "drift.jsonl"):
             try:
                 out.append(str((self.folder / name).stat().st_size))
             except OSError:
@@ -678,11 +678,30 @@ class RunStats:
                     exam.append(row)
             except OSError:
                 pass
+            # how far each snapshot's choices moved from the one before (tools/drift_watch.py, beside training)
+            drift = []
+            try:
+                for ln in (self.folder / "drift.jsonl").read_text(encoding="utf-8").splitlines():
+                    try:
+                        e = json.loads(ln)
+                    except ValueError:
+                        continue
+                    m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
+                    if m:
+                        # (its update, so the graph spans the same updates as the others: fewer points,
+                        # not further back - user 2026-12-06, as the Layers graphs)
+                        e["it"] = int(m.group(1)) - 1
+                        if e["it"] in self.at:
+                            e["at_s"], e["at_battles"] = self.at[e["it"]]
+                    drift.append(e)
+            except OSError:
+                pass
+            drift.sort(key=lambda e: str(e.get("player")))
             log = self.folder / "log.jsonl"
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
             return {"run": self.folder.name, **self._rows_for(since, token), "seq": self.count, "token": self.token,
-                    "keep": self.KEEP, "older": self._older(), "totals": self.totals, "exam": exam,
+                    "keep": self.KEEP, "older": self._older(), "totals": self.totals, "exam": exam, "drift": drift,
                     "stage_starts": self.stage_starts, "frozen": self.frozen, "events": self._events(), "deck_cards": decks_now()["cards"],
                     "deck_eras": [u for u, _, _ in decks_now()["changes"]],
                     # each learning rate's stretch and the average update size / clipped share it gave

@@ -1140,14 +1140,19 @@ const METRICS = [
       "On an empty board (mostly a battle's first play), how much of a troop card's placement goes to its likeliest tile: 100% = always one tile. Measured only; the push is on the next graph. Snapshot checks: 82% beside the King Tower at 11550, 92% at 14350."},
     {key: "calm_shared_tile", optional: true, line: 0.5, lineName: "Pushed down above", label: "Empty-board troops on the busiest tile", avg: 20, fmt: v => pct(v), desc:
       "On an empty board, the share of all troop placement on the single busiest tile. Above the dashed line training pushes that tile down (the tile only, not whether or what to play); each card can keep its own spot."},
-    {key: "vf", label: "Value loss", avg: 10, fmt: v => v.toFixed(4), desc:
+    {key: "vf", col: 2, label: "Value loss", avg: 10, fmt: v => v.toFixed(4), desc:
       "How wrong its guesses of who will win were. It learns from these guesses, so lower " +
       "(better predictions) helps the rest of the learning."},
     // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions
     // whose top move it changes, tracks it within a point and is logged only)
-    {key: "kl0", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
-      "How much one update changed its behaviour. Kept small on purpose so it can't throw away what it learned. Near 0 would mean it has stopped learning."},
-    {key: "clip0", label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
+    {key: "kl0", col: 2, label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
+      "How much one update changed its behavior. Kept small on purpose so it can't throw away what it learned. Near 0 would mean it has stopped learning."},
+    {key: "drift_tile", col: 2, drift: "tile_kl", label: "Tile change between snapshots", fmt: v => v.toFixed(2), desc:
+      "How far its tile odds for a card moved since the snapshot before (KL). Without the search teacher: " +
+      "about 0.15-0.30; much higher means something is pulling its tiles around."},
+    {key: "drift_same", col: 2, drift: "same_top", label: "— same top tile", fmt: v => pct(v), desc:
+      "Part of the graph above: how often both snapshots' likeliest tile for the card is the same tile."},
+    {key: "clip0", col: 2, label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
       "Share of decisions where the update hit PPO's step limit. Up to ~20% is normal; much more means the steps are too big."},
     {key: "pg", label: "Policy loss", avg: 10, fmt: v => sgn(v, 4), desc:
       "What each update steers by: moves that went better than expected become more likely, worse ones less. It hovers around 0 and isn't a score; only a huge value would mean trouble."},
@@ -1234,16 +1239,28 @@ const METRICS = [
   ["Search teacher", [
     {key: "teach_agree", optional: true, label: "Its tile = the search's best", avg: 20, fmt: v => pct(v), desc:
       "Of the plays searched beside training (--teach), how often its own top tile for that card already was " +
-      "the one the search found best. Measured before it learns from them: should rise if the lesson takes."},
+      "the one the search found best. Measured before it learns from them. About 12.5% when the search can't tell " +
+      "its 8 tiles apart, so it moves little; the clear pairs graph is the better sign."},
+    {key: "teach_pairs", optional: true, label: "Clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
+      "Of the tile pairs a search clearly told apart (one 2+ standard errors above the other), how often its own " +
+      "odds already rank them the same way, before learning from them. 50% = random. Should rise if the lessons take."},
     {key: "teach_moved", optional: true, label: "Search picked another tile", avg: 20, fmt: v => pct(v), desc:
       "How often the search's best tile wasn't the tile it actually played (sampled, so often not its top one)."},
     {key: "teach_sure", optional: true, label: "Searches sure of a better tile", avg: 20, fmt: v => pct(v), desc:
       "Searches where some tiles beat its own top tile by more than 2 standard errors over their copies. " +
-      "Only those teach (the target: those tiles, shared evenly); the rest can't tell its top tile apart."},
+      "With sure-only lessons only those teach (those tiles, shared evenly); graded lessons use the next graph's."},
+    {key: "teach_graded", optional: true, label: "Searches that teach (graded)", avg: 20, fmt: v => pct(v), desc:
+      "Graded lessons: searches where some tile scored more than 1 standard error above or below its top tile. " +
+      "Each teaches every tile it tried, by how far it scored above or below."},
     {key: "teach_new", optional: true, label: "Searches per update", avg: 20, fmt: v => v.toFixed(1), desc:
       "Situations searched and learned from, per update (each is used in the next few updates' learning)."},
     {key: "teach_loss", optional: true, label: "Lesson loss", avg: 20, fmt: v => v.toFixed(3), desc:
-      "How far its tile odds for the card are from what the sure searches taught (cross-entropy)."},
+      "How far its tile odds for the card are from what the searches taught: cross-entropy for the sure-only lessons; " +
+      "for graded ones (from the teach-graded line), the KL over the tiles each search tried, much smaller."},
+    {key: "teach_ce", optional: true, label: "Surprise at the search's best tile", avg: 20, fmt: v => v.toFixed(2), desc:
+      "On new searches, before it learns from them: how unlikely it found the search's best tile among the " +
+      "card's legal tiles (cross-entropy). Falling means it is picking up what the search finds, even before " +
+      "that tile becomes its top one."},
   ], "Tile searches run beside training on situations from its battles; it learns the best tile each found. From the search-teacher line."],
   ["Win conditions", [
     {key: "golem_back", optional: true, card: "Golem", label: "Golems placed at the back", avg: 20, fmt: v => pct(v), desc:
@@ -2211,6 +2228,15 @@ async function pollStats(cached) {
           }
           if (ex.length === 1) wait = "1 exam so far";
         } else ser = {ys: [], xs: []};
+      } else if (m.drift) {
+        // measured beside training by tools/drift_watch.py: one point per snapshot (drift.jsonl)
+        const dx = d.drift || [], e = dx[dx.length - 1];
+        const no = p => +((String(p).match(/snap_0*(\d+)/) || [])[1] || 0);
+        v = e ? e[m.drift] : null;
+        ser = {ys: dx.map(x => x[m.drift]), xs: dx};
+        note = e ? ` Each point: a snapshot vs the one ${no(e.player) - no(e.prev)} updates before, on ${e.states} saved ` +
+                   `situations; none right after a roll back.`
+                 : " (None yet: tools/drift_watch.py measures it beside training.)";
       } else if (m.exam) {
         const ex = examSeries(m);
         // the newest snapshot's exam (not the last one run: with nothing new to score the exam

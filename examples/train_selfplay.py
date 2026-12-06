@@ -97,7 +97,7 @@ CHANGES = {
     "search-teacher": "Search teacher: learns the tiles a tile search beside training finds best",
     "teach-sure": "Search teacher teaches only tiles clearly better than its own top tile",
     "teach-weight": "Search teacher: a label weighs like 20 decisions (was ~100); teachers no longer wait",
-    "learn-no-waits": "Learning step no longer waits on the GPU mid-minibatch; teacher labels share its pass",
+    "teach-graded": "Search teacher option: graded lessons from every search, over the tiles it tried only",
     "splash-air": "New card number: splash / death bomb reaches air (Balloon, Wall Breakers, Bomb Tower...)",
     "spell-targets":"Spell data: Earthquake ground-only, area spells hit air + ground; aim graphs count real targets",
     "graph-learn-off": "Recorded learning pass off again: no real gain (--graph-learn 1 turns it on)",
@@ -1400,6 +1400,55 @@ def lesson_target(label: dict, z: float):
     return w
 
 
+def pair_order(lp, scores, se, z: float) -> tuple[int, int]:
+    """Of a search's clear pairs of tiles (one scored more than z standard errors of the difference
+    above the other), how many the network already orders the same way (higher log-odds lp for the
+    better one). -> (same, pairs). Half of them at random; the search's own ranking, not just its top."""
+    se = se or [float("inf")] * len(scores)
+    same = n = 0
+    for i in range(len(scores)):
+        for j in range(len(scores)):
+            den = math.sqrt(se[i] * se[i] + se[j] * se[j])
+            if i != j and math.isfinite(den) and scores[i] - scores[j] > z * den:
+                n += 1
+                same += lp[i] > lp[j]
+    return same, n
+
+
+def graded_target(label: dict, shrink: float, zmax: float):
+    """A graded lesson (--teach-mode graded) from one search: each searched tile's gap to the
+    network's own top tile (the first candidate) in standard errors of the difference, minus
+    `shrink` toward 0 (gaps the copies can't tell from noise teach nothing), capped at zmax.
+    -> (the candidates' tiles [K] within the card, z [K]) or None when no gap is past the noise."""
+    from rl.env import CELLS, PLAY_BASE
+    sc, cands = label["scores"], label["cands"]
+    se = label.get("se") or [float("inf")] * len(cands)
+    z = []
+    for s, e in zip(sc, se):
+        den = math.sqrt(e * e + se[0] * se[0])
+        g = (s - sc[0]) / den if math.isfinite(den) and den > 0 else 0.0
+        z.append(math.copysign(min(max(abs(g) - shrink, 0.0), zmax - shrink), g))
+    z[0] = 0.0
+    if not any(z):
+        return None
+    return np.array([(c - PLAY_BASE) % CELLS for c in cands], np.int64), np.array(z, np.float32)
+
+
+def graded_lesson(logits, mask, best, cells, z, ok, beta: float):
+    """The graded lesson's loss [B]: among the searched tiles only (cells [B, K], ok [B, K] the real
+    ones; odds renormalized over them, so tiles the search never tried are left alone), the KL from
+    a target to the network's odds, the target being its own odds tilted by exp(beta * z) (a better
+    scored tile gains, a worse one loses; at z = 0 nothing moves)."""
+    from rl.env import CELLS, PLAY_BASE
+    slot = (best - PLAY_BASE) // CELLS
+    idx = PLAY_BASE + slot[:, None] * CELLS + cells
+    ok = ok & mask.gather(1, idx)
+    lg = logits.float().gather(1, idx).masked_fill(~ok, -1e4)
+    lp = torch.log_softmax(lg, 1)
+    lt = torch.log_softmax((lp.detach() + beta * z).masked_fill(~ok, -1e4), 1)
+    return torch.where(ok, lt.exp() * (lt - lp), torch.zeros_like(lp)).sum(1)
+
+
 def fuse_opt(opt):
     """After loading a saved state into a fused Adam (made with fused=True): load_state_dict puts the
     saved groups' settings back, so a state saved by the plain optimizer turned it plain again while
@@ -1516,8 +1565,25 @@ def ppo_update(net, opt, segs, a, n_actions):
         t_best = torch.as_tensor([r["best"] for r in teach], device=dev)
         fresh = [i for i, r in enumerate(teach) if r.get("fresh")]
         tw = [lesson_target(r, getattr(a, "teach_z", 2.0)) for r in teach]
-        learn = [i for i, w in enumerate(tw) if w is not None]          # (the labels that teach)
-        t_tw = torch.as_tensor(np.stack([tw[i] for i in learn]), device=dev) if learn else None
+        graded = getattr(a, "teach_mode", "sure") == "graded"
+        if graded:
+            # (--teach-mode graded: every search with a gap past the noise teaches, over its searched tiles)
+            gz = [graded_target(r, getattr(a, "teach_shrink", 1.0), getattr(a, "teach_zmax", 3.0)) for r in teach]
+            learn = [i for i, g in enumerate(gz) if g is not None]
+            t_tw = None
+            if learn:
+                kk = max(len(gz[i][0]) for i in learn)
+                cells = np.zeros((len(learn), kk), np.int64)
+                zz = np.zeros((len(learn), kk), np.float32)
+                ok = np.zeros((len(learn), kk), bool)
+                for j, i in enumerate(learn):
+                    c, z = gz[i]
+                    cells[j, :len(c)], zz[j, :len(c)], ok[j, :len(c)] = c, z, True
+                t_tw = (torch.as_tensor(cells, device=dev), torch.as_tensor(zz, device=dev),
+                        torch.as_tensor(ok, device=dev))
+        else:
+            learn = [i for i, w in enumerate(tw) if w is not None]      # (the labels that teach)
+            t_tw = torch.as_tensor(np.stack([tw[i] for i in learn]), device=dev) if learn else None
         t_learn = torch.as_tensor(learn, device=dev, dtype=torch.long)
         t_float = lambda ix: {k: (v[ix].float() if v.dtype == torch.float16 else v[ix]) for k, v in t_ob.items()}  # noqa: E731
         if fresh:
@@ -1527,17 +1593,24 @@ def ppo_update(net, opt, segs, a, n_actions):
                 ix = torch.as_tensor(fresh, device=dev)
                 f_logits = net(t_float(ix), t_mask[ix])[0]
                 ce, agree = tile_lesson(f_logits, t_mask[ix], t_best[ix])
+                # each candidate's log-odds among the card's legal tiles, before learning from it: for
+                # the pairs measure and the teach file (a look at the labels)
+                from rl.env import CELLS, PLAY_BASE
+                lps, pairs = [], [0, 0]
+                for j, i in enumerate(fresh):
+                    r = teach[i]
+                    sl = (r["best"] - PLAY_BASE) // CELLS
+                    blk = f_logits[j, PLAY_BASE + sl * CELLS:PLAY_BASE + (sl + 1) * CELLS].float()
+                    blk = blk.masked_fill(~t_mask[ix[j], PLAY_BASE + sl * CELLS:PLAY_BASE + (sl + 1) * CELLS], -1e4)
+                    lps.append((sl, torch.log_softmax(blk, 0).cpu()))
+                    p_same, p_n = pair_order([float(lps[-1][1][c - PLAY_BASE - sl * CELLS]) for c in r["cands"]],
+                                             r["scores"], r.get("se"), getattr(a, "teach_z", 2.0))
+                    pairs[0] += p_same           # (not n or ok: n is the batch's size, used below)
+                    pairs[1] += p_n
                 if getattr(a, "_teach_file", None):
-                    # (kept for a look at the labels: each candidate's search score and the network's
-                    # log-odds for it among the card's legal tiles, before learning from it)
-                    from rl.env import CELLS, PLAY_BASE
                     with open(a._teach_file, "a", encoding="utf-8") as fh:
-                        for j, i in enumerate(fresh):
+                        for (sl, lp), i in zip(lps, fresh):
                             r = teach[i]
-                            sl = (r["best"] - PLAY_BASE) // CELLS
-                            blk = f_logits[j, PLAY_BASE + sl * CELLS:PLAY_BASE + (sl + 1) * CELLS].float()
-                            blk = blk.masked_fill(~t_mask[ix[j], PLAY_BASE + sl * CELLS:PLAY_BASE + (sl + 1) * CELLS], -1e4)
-                            lp = torch.log_softmax(blk, 0)
                             fh.write(json.dumps({"version": r["version"], "cands": r["cands"], "scores": [round(x, 4) for x in r["scores"]],
                                                  "se": [round(x, 4) if math.isfinite(x) else None for x in r.get("se", [])],
                                                  "taught": tw[i] is not None,
@@ -1545,6 +1618,10 @@ def ppo_update(net, opt, segs, a, n_actions):
                                                  "lp": [round(float(lp[c - PLAY_BASE - sl * CELLS]), 3) for c in r["cands"]],
                                                  "top": int(lp.argmax()) + PLAY_BASE + sl * CELLS}) + "\n")
             teach_out["teach_sure"] = round(float(np.mean([tw[i] is not None for i in fresh])), 4)
+            if graded:
+                teach_out["teach_graded"] = round(float(np.mean([gz[i] is not None for i in fresh])), 4)
+            if pairs[1]:
+                teach_out["teach_pairs"], teach_out["teach_pairs_n"] = round(pairs[0] / pairs[1], 4), pairs[1]
             teach_out.update(teach_agree=round(float(agree.float().mean()), 4), teach_ce=round(float(ce.mean()), 4),
                              teach_moved=round(float(np.mean([r["best"] != r["picked"] for r in (teach[i] for i in fresh)])), 4),
                              teach_search_s=round(float(np.mean([r["seconds"] for r in (teach[i] for i in fresh)])), 2))
@@ -1641,7 +1718,11 @@ def ppo_update(net, opt, segs, a, n_actions):
                     + getattr(a, "card_save_coef", 0.0) * csave_loss + getattr(a, "place_coef_now", 0.0) * place_loss
                     + getattr(a, "calm_tile_coef", 0.0) * calm_loss)
             if pick is not None and len(pick):
-                t_ce, _ = tile_lesson(f_logits[m_rows:], t_mask[tix], t_best[tix], t_tw[pick])
+                if graded:
+                    t_ce = graded_lesson(f_logits[m_rows:], t_mask[tix], t_best[tix], t_tw[0][pick], t_tw[1][pick],
+                                         t_tw[2][pick], getattr(a, "teach_beta", 1.0))
+                else:
+                    t_ce, _ = tile_lesson(f_logits[m_rows:], t_mask[tix], t_best[tix], t_tw[pick])
                 loss = loss + a.teach_weight * t_ce.sum() / a.minibatch
                 teach_sum[0] = teach_sum[0] + t_ce.detach().sum()      # (read once, at the end)
                 teach_sum[1] += len(tix)
@@ -2821,6 +2902,15 @@ def main(argv=None):
     ap.add_argument("--teach-z", type=float, default=2.0,
                     help="a search teaches only the tiles that beat the network's own top tile by more than this "
                          "many standard errors (over the copies); else it teaches nothing")
+    ap.add_argument("--teach-mode", choices=("sure", "graded"), default="sure",
+                    help="sure: a search teaches only the tiles past --teach-z (cross-entropy over all the card's "
+                         "legal tiles). graded: every search teaches over the tiles it tried only - each tile's "
+                         "odds tilted by its gap to the network's top tile in standard errors (less --teach-shrink, "
+                         "capped at --teach-zmax, times --teach-beta); tiles it never tried are left alone")
+    ap.add_argument("--teach-beta", type=float, default=1.0, help="graded lessons: how far one standard error tilts the odds")
+    ap.add_argument("--teach-shrink", type=float, default=1.0,
+                    help="graded lessons: standard errors taken off each gap first (smaller gaps teach nothing)")
+    ap.add_argument("--teach-zmax", type=float, default=3.0, help="graded lessons: the largest gap counted, in standard errors")
     ap.add_argument("--teach-keep", type=int, default=4,
                     help="labels are learned from in the updates of this many batches after they came in "
                          "(each pass of an update uses each once)")
