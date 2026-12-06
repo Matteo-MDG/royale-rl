@@ -383,6 +383,50 @@ class CardSums(unittest.TestCase):
         self.assertEqual(out[1, n_ids + 7].item(), 0)                            # not playable: not counted
 
 
+class TileLesson(unittest.TestCase):
+    def test_lesson_is_over_the_cards_legal_tiles(self):
+        """--teach: the loss sees only the best tile's card and that card's legal tiles."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import math
+        import torch
+        import train_selfplay
+        from rl.env import CELLS, N_SLOTS, PLAY_BASE
+        train_selfplay.torch = torch
+        n = PLAY_BASE + N_SLOTS * CELLS
+        logits = torch.zeros(2, n)
+        mask = torch.zeros(2, n, dtype=torch.bool)
+        mask[:, :PLAY_BASE] = True                                  # (waits: never part of the lesson)
+        for b, slot in enumerate((0, 2)):
+            mask[b, PLAY_BASE + slot * CELLS + torch.arange(4)] = True          # 4 legal tiles
+            logits[b, PLAY_BASE + slot * CELLS + 3] = 5.0                       # its top tile: the 4th
+        logits[:, PLAY_BASE + 1 * CELLS] = 50.0                                 # another card's tile: ignored
+        logits[:, PLAY_BASE + 10] = 50.0                                        # an illegal tile: ignored
+        best = torch.tensor([PLAY_BASE + 1, PLAY_BASE + 2 * CELLS + 3])
+        ce, agree = train_selfplay.tile_lesson(logits, mask, best)
+        self.assertAlmostEqual(ce[0].item(), -math.log(1 / (3 + math.exp(5))), places=4)
+        self.assertAlmostEqual(ce[1].item(), -math.log(math.exp(5) / (3 + math.exp(5))), places=4)
+        self.assertEqual(agree.tolist(), [False, True])
+        w = torch.zeros(2, CELLS)
+        w[:, 1] = w[:, 3] = 0.5                                     # (a soft target: two tiles)
+        ce, _ = train_selfplay.tile_lesson(logits, mask, best, w)
+        self.assertAlmostEqual(ce[0].item(), -0.5 * math.log(1 / (3 + math.exp(5))) - 0.5 * math.log(math.exp(5) / (3 + math.exp(5))), places=4)
+
+    def test_only_sure_searches_teach(self):
+        """A search teaches the tiles that beat the network's top tile (its first candidate) by more
+        than z standard errors, shared evenly; nothing when none did."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        from rl.env import PLAY_BASE
+        c = [PLAY_BASE + 5, PLAY_BASE + 6, PLAY_BASE + 7]
+        lab = {"cands": c, "scores": [0.0, 0.5, 0.1], "se": [0.1, 0.1, 0.1]}
+        w = train_selfplay.lesson_target(lab, 2.0)
+        self.assertEqual((w[6], w.sum()), (1.0, 1.0))                     # 0.5 > 2 * 0.141; 0.1 isn't
+        lab["scores"][2] = 0.4
+        self.assertEqual((w := train_selfplay.lesson_target(lab, 2.0))[6], w[7])
+        self.assertIsNone(train_selfplay.lesson_target({"cands": c, "scores": [0.0, 0.2, 0.1], "se": [0.1] * 3}, 2.0))
+        self.assertIsNone(train_selfplay.lesson_target({"cands": c, "scores": [0.0, 0.9, 0.1]}, 2.0))   # (no spread known)
+
+
 class StagePass(unittest.TestCase):
     def test_each_deck_needs_its_mark_in_one_of_the_recent_exams(self):
         sys.path.insert(0, str(ROOT / "examples"))
@@ -2800,6 +2844,45 @@ class BattleCopies(unittest.TestCase):
             c.close()
         finally:
             b.close()
+
+    def test_copy_picked_up_elsewhere(self):
+        """The search teacher's hand-off (rl/teach.py): a copy made by one side (fork_port) and its
+        env sent as bytes (pack_env) is the battle where the other side picks it up (unpack_env +
+        attach): same state, same observations, and it plays on as the battle does."""
+        import numpy as np
+        from rl.env import TwoPlayerEnv
+        from rl.teach import pack_env, shared_objects, unpack_env
+        env = TwoPlayerEnv(CARDS)
+        try:
+            env.reset(seed=5, decks=(HOG, PUMP))
+            for _ in range(12):
+                env.step([6, 6])
+            port = env.battle.fork_port(seed=0, hide=1)
+            blob = pack_env(env)
+            self.assertLess(len(blob), 2_000_000)
+            got = unpack_env(blob, shared_objects())
+            import rl.engine as eng
+            host, eng._TCP_HOST = eng._TCP_HOST, None       # (as in a teacher: it never met the host)
+            try:
+                got.battle.attach(port, hide=1)
+                again = got.battle.fork(seed=0, hide=1)     # (and its copies copy again: the search)
+                self.assertEqual(_copy_state(again), _copy_state(env.battle))
+                again.close()
+            finally:
+                eng._TCP_HOST = host
+            try:
+                for _ in range(10):
+                    self.assertEqual(_copy_state(got.battle), _copy_state(env.battle))
+                    for t in (0, 1):
+                        a, b = env._obs(t), got._obs(t)
+                        self.assertTrue(all(np.array_equal(a[k], b[k]) for k in a), t)
+                        self.assertTrue(np.array_equal(env._mask(t), got._mask(t)))
+                    env.step([6, 6])
+                    got.step([6, 6])
+            finally:
+                got.close()
+        finally:
+            env.close()
 
     def test_search_leaves_the_battle(self):
         """A tile search (copies played on, scored) leaves the battle it searched as it was; with

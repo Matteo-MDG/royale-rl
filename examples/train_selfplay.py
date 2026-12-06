@@ -94,6 +94,8 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "search-teacher": "Search teacher: learns the tiles a tile search beside training finds best",
+    "teach-sure": "Search teacher teaches only tiles clearly better than its own top tile",
     "splash-air": "New card number: splash / death bomb reaches air (Balloon, Wall Breakers, Bomb Tower...)",
     "spell-targets":"Spell data: Earthquake ground-only, area spells hit air + ground; aim graphs count real targets",
     "graph-learn-off": "Recorded learning pass off again: no real gain (--graph-learn 1 turns it on)",
@@ -412,7 +414,7 @@ def _make_net(vocab):
     return ClashNet(len(vocab.units), len(vocab.cards))
 
 
-def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, infer_conn=None):
+def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, teach=None, infer_conn=None):
     from rl.cards import CardTable
     from rl.decks import DeckStage
     data = CardTable()
@@ -433,6 +435,9 @@ def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, infer_
         TwoPlayerEnv._obs = timed_obs
     _W.update(slots=slots, version=None, client=PolicyClient(infer_conn, slots=n_envs), data=data,
               rng=random.Random(seed + wid), stage=DeckStage.parse(deck_spec, data), deck_spec=deck_spec, wid=wid)
+    if teach is not None:                   # --teach: learner card plays handed to the search teachers (rl/teach.py)
+        from rl.teach import TeachLink
+        _W["teach"] = TeachLink(*teach)
     if watch_dir and wid == 1:          # one battle of the first worker is saved for tools/viewer.py --run
         from rl.replay import BattleWriter
         w, env = BattleWriter(Path(watch_dir), tag="w1_"), slots[0]["env"]
@@ -607,6 +612,10 @@ def _rollout(args):
                         s["waits"] = s.get("waits", 0) + 1          # (and how often it just waits: logged)
             if snap:
                 moves[op] = rest[0][0][0]
+            if mine is not None and "teach" in _W:
+                # (--teach: a teacher with nothing to do gets this play's situation, a copy of the
+                # battle as it stands; the battle goes on with the network's move as always)
+                _W["teach"].offer(s["env"], me, s["obs"][me], mask[me], mine[0], _W["deck_spec"], version)
             if s["opp_kind"] in ("heuristic", "random") and acting[op]:
                 t_o = time.perf_counter()
                 moves[op] = s["opp"](s["obs"][op], mask[op], s["info"][op])
@@ -713,6 +722,11 @@ def _rollout(args):
              "mask": t_x["mask"], "bot": t_x["bot"], "send": t_ask[0], "new": t_x["new"]}
     times["other"] = max(0.0, time.perf_counter() - t_all - sum(times.values()))
     times["ship"], times["idle"] = _W.pop("ship", 0.0), _W.pop("idle", 0.0)      # (since its last batch)
+    if "teach" in _W:                   # (--teach: situations handed over, failed, seconds; in "other" above)
+        tl = _W["teach"]
+        times["teach"] = (tl.sent, tl.failed, tl.seconds)
+        tl.sent = tl.failed = 0
+        tl.seconds = 0.0
     return segs, finished, crashed, times
 
 
@@ -1319,6 +1333,39 @@ def graph_check(net, scaler, ob, m, act, old_logp, adv, ret, a) -> dict:
     return out
 
 
+def tile_lesson(logits, mask, best, target=None):
+    """The search teacher's lesson (--teach): cross-entropy, among the legal tiles of the best
+    tile's card, of the target (target [B, CELLS] weights over that card's tiles, each row adding
+    up to 1; None: the best tile alone), and whether the network's own top tile for that card is
+    the search's best. -> (ce [B], agree [B] bool)."""
+    from rl.env import CELLS, PLAY_BASE
+    slot = (best - PLAY_BASE) // CELLS
+    idx = PLAY_BASE + slot[:, None] * CELLS + torch.arange(CELLS, device=best.device)
+    lg = logits.float().gather(1, idx).masked_fill(~mask.gather(1, idx), -1e4)
+    tgt = (best - PLAY_BASE - slot * CELLS)[:, None]
+    lp = torch.log_softmax(lg, 1)
+    ce = -lp.gather(1, tgt).squeeze(1) if target is None else -(target * lp).sum(1)
+    return ce, lg.argmax(1) == tgt.squeeze(1)
+
+
+def lesson_target(label: dict, z: float):
+    """What a search taught (--teach), as weights over its card's tiles: shared evenly by the
+    candidates that beat the network's own top tile (its first candidate) by more than z standard
+    errors of the difference; None when none did (the search couldn't tell its top tile was worse:
+    nothing taught). With 4 copies a tile most searches' best wins by noise (2026-12-06 sample:
+    best - top 0.02-0.08, the network's top tile won 3 of 9)."""
+    from rl.env import CELLS, PLAY_BASE
+    sc, se, cands = label["scores"], label.get("se") or [float("inf")] * len(label["cands"]), label["cands"]
+    better = [c for c, s, e in zip(cands, sc, se)
+              if s - sc[0] > z * math.sqrt(e * e + se[0] * se[0])]
+    if not better:
+        return None
+    w = np.zeros(CELLS, np.float32)
+    for c in better:
+        w[(c - PLAY_BASE) % CELLS] = 1.0 / len(better)
+    return w
+
+
 def ppo_update(net, opt, segs, a, n_actions):
     """PPO epochs on the device the net is on (the whole batch is copied there once)."""
     from rl.model import masked_dist
@@ -1401,6 +1448,53 @@ def ppo_update(net, opt, segs, a, n_actions):
         a._graph_check = chk
         print(f"recorded learning pass check: {chk}" + ("" if net._graphed is not None else " -> plain passes"),
               flush=True)
+    # --teach: the kept labels (rl/teach.py), on the device; their lesson goes into each minibatch
+    # (each label once per pass, spread over the pass's minibatches)
+    teach = getattr(a, "_teach_rows", None) or []
+    teach_on = bool(teach) and getattr(a, "teach_coef", 0.0) > 0
+    teach_out = {}
+    if teach_on:
+        t_ob = {k: torch.as_tensor(np.stack([r["obs"][k] for r in teach]), device=dev) for k in OBS_KEYS}
+        t_mask = torch.as_tensor(np.unpackbits(np.stack([r["mask"] for r in teach]), axis=1)[:, :n_actions].astype(bool),
+                                 device=dev)
+        t_best = torch.as_tensor([r["best"] for r in teach], device=dev)
+        fresh = [i for i, r in enumerate(teach) if r.get("fresh")]
+        tw = [lesson_target(r, getattr(a, "teach_z", 2.0)) for r in teach]
+        learn = [i for i, w in enumerate(tw) if w is not None]          # (the labels that teach)
+        t_tw = torch.as_tensor(np.stack([tw[i] for i in learn]), device=dev) if learn else None
+        t_learn = torch.as_tensor(learn, device=dev, dtype=torch.long)
+        t_float = lambda ix: {k: (v[ix].float() if v.dtype == torch.float16 else v[ix]) for k, v in t_ob.items()}  # noqa: E731
+        if fresh:
+            # (measured on the labels new this update, before any step learns from them: how often
+            # the network's top tile for the card is already the search's, and the lesson's loss)
+            with torch.no_grad():
+                ix = torch.as_tensor(fresh, device=dev)
+                f_logits = net(t_float(ix), t_mask[ix])[0]
+                ce, agree = tile_lesson(f_logits, t_mask[ix], t_best[ix])
+                if getattr(a, "_teach_file", None):
+                    # (kept for a look at the labels: each candidate's search score and the network's
+                    # log-odds for it among the card's legal tiles, before learning from it)
+                    from rl.env import CELLS, PLAY_BASE
+                    with open(a._teach_file, "a", encoding="utf-8") as fh:
+                        for j, i in enumerate(fresh):
+                            r = teach[i]
+                            sl = (r["best"] - PLAY_BASE) // CELLS
+                            blk = f_logits[j, PLAY_BASE + sl * CELLS:PLAY_BASE + (sl + 1) * CELLS].float()
+                            blk = blk.masked_fill(~t_mask[ix[j], PLAY_BASE + sl * CELLS:PLAY_BASE + (sl + 1) * CELLS], -1e4)
+                            lp = torch.log_softmax(blk, 0)
+                            fh.write(json.dumps({"version": r["version"], "cands": r["cands"], "scores": [round(x, 4) for x in r["scores"]],
+                                                 "se": [round(x, 4) if math.isfinite(x) else None for x in r.get("se", [])],
+                                                 "taught": tw[i] is not None,
+                                                 "best": r["best"], "picked": r["picked"], "seconds": r["seconds"],
+                                                 "lp": [round(float(lp[c - PLAY_BASE - sl * CELLS]), 3) for c in r["cands"]],
+                                                 "top": int(lp.argmax()) + PLAY_BASE + sl * CELLS}) + "\n")
+            teach_out["teach_sure"] = round(float(np.mean([tw[i] is not None for i in fresh])), 4)
+            teach_out.update(teach_agree=round(float(agree.float().mean()), 4), teach_ce=round(float(ce.mean()), 4),
+                             teach_moved=round(float(np.mean([r["best"] != r["picked"] for r in (teach[i] for i in fresh)])), 4),
+                             teach_search_s=round(float(np.mean([r["seconds"] for r in (teach[i] for i in fresh)])), 2))
+        teach_out["teach_kept"], teach_out["teach_learn"] = len(teach), len(learn)
+        teach_on = bool(learn)
+        teach_sum = [0.0, 0]
     t_prep = lap()                              # (the batch put together and copied to the device)
     # (measured only, 2026-12-04) which waits it took, with a card or ability to use and without
     # (wait_counts: every update), and how far the policy about to learn is from the one that
@@ -1430,10 +1524,12 @@ def ppo_update(net, opt, segs, a, n_actions):
         print(f"gap probe off ({type(e).__name__}: {e})"[:300], file=sys.stderr, flush=True)
     t_probe = lap()
     m_prep = time.time() - t_probe              # (beside_update's marks: this update's batch was on the GPU then)
+    per_pass = (n + a.minibatch - 1) // a.minibatch
     for epoch in range(a.epochs):
         if too_far:
             break
         perm = torch.as_tensor(np.random.permutation(n), device=dev)
+        t_perm = torch.as_tensor(np.random.permutation(len(learn)), device=dev) if teach_on else None
         for i in range(0, n, a.minibatch):
             idx = perm[i:i + a.minibatch]
             ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
@@ -1474,6 +1570,18 @@ def ppo_update(net, opt, segs, a, n_actions):
                     + a.big_floor_coef * bigf_loss + a.xbow_coef * xb_loss + getattr(a, "spell_aim_coef", 0.0) * aim_loss
                     + getattr(a, "card_save_coef", 0.0) * csave_loss + getattr(a, "place_coef_now", 0.0) * place_loss
                     + getattr(a, "calm_tile_coef", 0.0) * calm_loss)
+            if teach_on:
+                pick = t_perm[(i // a.minibatch)::per_pass]
+                if len(pick):
+                    tix = t_learn[pick]
+                    tob = t_float(tix)
+                    tob["grid"] = tob["grid"].contiguous(memory_format=torch.channels_last)
+                    with torch.autocast(dev.type, dtype=torch.float16, enabled=half):
+                        t_logits, _ = net(tob, t_mask[tix])
+                    t_ce, _ = tile_lesson(t_logits, t_mask[tix], t_best[tix], t_tw[pick])
+                    loss = loss + a.teach_coef * t_ce.mean()
+                    teach_sum[0] = teach_sum[0] + t_ce.detach().sum()      # (read once, at the end)
+                    teach_sum[1] += len(tix)
             opt.zero_grad()
             if half:
                 # (the loss scaled up on the way back, so small gradients don't round to 0 in 16
@@ -1526,10 +1634,14 @@ def ppo_update(net, opt, segs, a, n_actions):
     # (logged: the update's parts; measure = the Layers numbers, which change nothing; probe = the
     # numbers above the passes; passes = how many times it went through the batch, of a.epochs:
     # fewer when the policy had moved past --target-kl from the one that played)
-    per_pass = (n + a.minibatch - 1) // a.minibatch
     a._times = {"prep_s": round(t_prep, 2), "learn_s": round(t_learn, 2), "measure_s": round(lap(), 2),
                 "measure_every": every, "probe_s": round(t_probe, 2),
                 "passes": round(len(stats) / max(1, per_pass), 2), "stopped_early": int(too_far), **probe}
+    if teach_on:
+        teach_out["teach_loss"] = round(float(teach_sum[0]) / max(1, teach_sum[1]), 4)       # (all passes, mean per label)
+    a._times.update(teach_out)
+    a._times.update(getattr(a, "_teach_stat", None) or {})
+    a._teach_stat = None
     if getattr(a, "half", 0):
         # (logged: half precision in use this update, and the scale its gradients are worked out at -
         # it falls each time a step is skipped for a number gone wrong)
@@ -2623,6 +2735,23 @@ def main(argv=None):
                          "(run3 never played a Golem: even with 8 elixir and the Golem in hand it spent elsewhere)")
     ap.add_argument("--big-from", type=int, default=0, help="the update the big-card damage reward starts at")
     ap.add_argument("--big-fade", type=int, default=400, help="updates over which it fades to 0")
+    ap.add_argument("--teach", type=int, default=0,
+                    help="search teachers (rl/teach.py): this many processes beside training run the tile search on "
+                         "situations taken from the training battles (learner card plays), and the network learns "
+                         "the tile each search found best (--teach-coef). The battles stay the network's own. "
+                         "0: off")
+    ap.add_argument("--teach-search", default="k8,c4,h180",
+                    help="the teachers' search settings (rl/search.py SearchConfig: k tiles, c copies each, h ticks; "
+                         "the exam's +search defaults, measured +6.6 points vs frozen 17900)")
+    ap.add_argument("--teach-coef", type=float, default=0.1,
+                    help="the weight of the tile lesson: each minibatch's share of the kept labels, cross-entropy "
+                         "of the search's best tile among the card's legal tiles (mean), times this")
+    ap.add_argument("--teach-z", type=float, default=2.0,
+                    help="a search teaches only the tiles that beat the network's own top tile by more than this "
+                         "many standard errors (over the copies); else it teaches nothing")
+    ap.add_argument("--teach-keep", type=int, default=4,
+                    help="labels are learned from in the updates of this many batches after they came in "
+                         "(each pass of an update uses each once)")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--minibatch", type=int, default=1024)
     ap.add_argument("--measure-every", type=int, default=2,
@@ -3103,11 +3232,32 @@ def main(argv=None):
     from rl.infer import PolicyServer, raise_priority, worker_environment
     worker_environment()                # before the workers start: they inherit it
     raise_priority()                    # this process picks every battle's moves: don't let it queue
+    teach_ctx = mp.get_context("spawn")
+    # (--teach: teachers with nothing to do, counted; the situations handed to them)
+    teach_want, teach_q = (teach_ctx.Value("i", 0), teach_ctx.Queue()) if a.teach > 0 else (None, None)
     pool = Workers(a.workers, (a.seed, reward_kw, a.envs_per_worker, a.decks,
-                               str(run / "live") if a.watch else None), a.stall_timeout, problem)
+                               str(run / "live") if a.watch else None,
+                               (teach_want, teach_q) if a.teach > 0 else None), a.stall_timeout, problem)
     exam_pipes: list = []               # the exam's workers' pipes, served alongside the training workers'
-    server = PolicyServer(lambda: pool.infer_connections() + exam_pipes, lambda: _make_net(vocab), device=a.device)
+    teachers: list = []                 # --teach: {"proc", "out" (its labels), "iconn" (its move requests)}
+    server = PolicyServer(lambda: pool.infer_connections() + exam_pipes + [t["iconn"] for t in teachers],
+                          lambda: _make_net(vocab), device=a.device)
     server.start()
+
+    def start_teacher(tid):
+        from rl.teach import teacher_main
+        out_r, out_w = teach_ctx.Pipe(duplex=False)
+        iparent, ichild = teach_ctx.Pipe()
+        pr = teach_ctx.Process(target=teacher_main, args=(tid, teach_want, teach_q, out_w, ichild, a.teach_search,
+                                                          a.seed), daemon=True)
+        pr.start()
+        out_w.close()
+        ichild.close()
+        return {"tid": tid, "proc": pr, "out": out_r, "iconn": iparent}
+
+    teachers.extend(start_teacher(i) for i in range(a.teach))
+    a._teach_file = run / "teach_labels.jsonl"     # (each search: candidates, scores, the network's odds)
+    teach_labels: collections.deque = collections.deque()      # (the update it came in by, label)
     a._move_lock = server.lock          # (held while the learning pass is recorded: --graph-learn)
     exam_stop = threading.Event()
     exam_thread = None
@@ -3421,8 +3571,45 @@ def main(argv=None):
                 if n in layer_born and layer_born[n] <= it and not any(bool(np.any(sg["obs"][k])) for sg in segs if k in sg["obs"]):
                     layer_born[n] = it + 1
             set_lrs(it)                             # (the added layers' boosts, tapering: layer_boost)
+            if teachers:
+                # --teach: the labels in since the last update, kept for --teach-keep updates
+                tstat = {"teach_new": 0, "teach_none": 0, "teach_fail": 0}
+                for k, t in enumerate(teachers):
+                    try:
+                        while t["out"].poll():
+                            kind, x = t["out"].recv()
+                            if kind == "label":
+                                x["fresh"] = True
+                                teach_labels.append((it, x))
+                                tstat["teach_new"] += 1
+                            elif kind == "none":
+                                tstat["teach_none"] += 1
+                                tstat["teach_none_why"] = x
+                            else:
+                                tstat["teach_fail"] += 1
+                                tstat["teach_why"] = x
+                    except (EOFError, OSError):
+                        pass
+                    if not t["proc"].is_alive():
+                        problem(f"search teacher {t['tid']} ended; restarted")
+                        try:
+                            t["out"].close()
+                            t["iconn"].close()
+                        except Exception:       # noqa: BLE001
+                            pass
+                        teachers[k] = start_teacher(t["tid"])
+                while teach_labels and teach_labels[0][0] <= it - a.teach_keep:
+                    teach_labels.popleft()
+                a._teach_rows = [x for _, x in teach_labels]
+                a._teach_stat = tstat
+                hand = [r[3]["teach"] for r in res if len(r) > 3 and "teach" in r[3]]
+                tstat["teach_sent"] = sum(h[0] for h in hand)
+                tstat["teach_offer_fail"] = sum(h[1] for h in hand)
+                tstat["teach_offer_ms"] = round(1000 * sum(h[2] for h in hand) / max(1, sum(h[0] for h in hand)), 1)
             (pg, vl, ent, kl0, clip0, ent_choice, floor_on, cards_low, save_on, big_save_low, big_play_low, xb_share, places), n, deck_learn = \
                 ppo_update(net, opt, segs, a, n_actions)
+            for _, x in teach_labels:
+                x["fresh"] = False
             gpu_cache = None
             if a.free_gpu_cache and torch.cuda.is_available():
                 # the update's spare GPU memory handed back: on Windows the driver backs GPU memory
@@ -3716,6 +3903,12 @@ def main(argv=None):
         exam_stop.set()                         # its battles are called off (scored again next time)
         if exam_thread is not None:
             exam_thread.join(15)
+        for _ in teachers:
+            teach_q.put(None)
+        for t in teachers:
+            t["proc"].join(5)
+            if t["proc"].is_alive():
+                t["proc"].kill()
         server.stop()
         pool.close()                            # the workers' backend processes end with them
         if eval_env is not None:

@@ -809,7 +809,15 @@ class EngineBattle:
         team's card plays not landed yet were never sent (-1: none) - the card stays in its hand
         and its elixir unspent, as the other side knows it. Needs the TCP engine host
         (rl/backend_local.json "tcp")."""
-        if _TCP_HOST is None or not isinstance(self.proc, _SockProc):
+        port = self.fork_port(seed, hide)
+        return self.state_copy().attach(port, hide)
+
+    def fork_port(self, seed: int = 0, hide: int = -1) -> int:
+        """fork's first half: the engine makes the copy and says the port it waits on (for one
+        connection, 30 s: attach). For a copy picked up by another process (rl/teach.py)."""
+        # (the host's address: known to a process that connected to it, else carried by a copy: attach)
+        addr = _TCP_HOST[1] if _TCP_HOST is not None else getattr(self, "copy_addr", None)
+        if addr is None or not isinstance(self.proc, _SockProc):
             raise RuntimeError("a battle copy needs the TCP engine host")
         self._send([f"fork {int(seed)} {int(hide)}"])
         port = None
@@ -832,7 +840,21 @@ class EngineBattle:
                 self.proc.sock.settimeout(None)
         if port < 0:
             raise RuntimeError("the engine made no copy")
-        s = socket.create_connection((_TCP_HOST[1], port), timeout=20)
+        self.proc_tower_named = getattr(self.proc, "tower_named", False)    # (for attach)
+        self.copy_addr = addr                  # (for attach: another process may not have met the host yet)
+        return port
+
+    def state_copy(self) -> "EngineBattle":
+        """This battle's state with no engine behind it (attach gives it one)."""
+        new = EngineBattle.__new__(EngineBattle)
+        new.__dict__.update(copy.deepcopy({k: v for k, v in vars(self).items() if k != "proc"}))
+        new.proc = None
+        return new
+
+    def attach(self, port: int, hide: int = -1) -> "EngineBattle":
+        """fork's second half, on a state copy made when the copy was (state_copy, or one sent to
+        another process): connect to the copy's engine at `port` -> self."""
+        s = socket.create_connection((self.copy_addr, port), timeout=20)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         proc = _SockProc(s)
         hello = proc._r.readline().split()
@@ -841,19 +863,17 @@ class EngineBattle:
             raise RuntimeError(f"the copy said {hello}")
         s.settimeout(None)
         proc.battles = self.BATTLES_PER_PROCESS      # (never handed a battle of its own: closed after this one)
-        proc.tower_named = getattr(self.proc, "tower_named", False)
-        new = EngineBattle.__new__(EngineBattle)
-        new.__dict__.update(copy.deepcopy({k: v for k, v in vars(self).items() if k != "proc"}))
-        new.proc = proc
-        new.dropped = int(hello[3])
+        proc.tower_named = getattr(self, "proc_tower_named", False)
+        self.proc = proc
+        self.dropped = int(hello[3])
         if hide in (0, 1):
             # its plays not landed: gone from the copy's engine, so gone here too (their costs, the
             # elixir held back for them, where they were sent)
-            gone = {p[1] for p in new.pending[hide]}
-            new.pending[hide], new.unread[hide] = [], []
-            new.holds[hide] = [h for h in new.holds[hide] if self.tick - h[0] >= self.PENDING_TICKS]
-            new.sent[hide] = [e for e in new.sent[hide] if self.tick - e[0] >= self.PENDING_TICKS or e[1] not in gone]
-        return new
+            gone = {p[1] for p in self.pending[hide]}
+            self.pending[hide], self.unread[hide] = [], []
+            self.holds[hide] = [h for h in self.holds[hide] if self.tick - h[0] >= self.PENDING_TICKS]
+            self.sent[hide] = [e for e in self.sent[hide] if self.tick - e[0] >= self.PENDING_TICKS or e[1] not in gone]
+        return self
 
     def recard(self, team: int, hand: list[int], queue: list[int], swaps: dict[int, str] | None = None):
         """For a battle copy (fork): set `team`'s hand (4 deck indices, slot order) and queue (the

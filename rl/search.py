@@ -198,7 +198,8 @@ class TileSearch:
         self.stats["seconds"] += time.perf_counter() - t0
         if self.cfg.keep_rows:
             self.rows.append({"obs": obs, "mask": mask, "team": team, "tick": env.battle.tick, "picked": action,
-                              "best": choice, "cands": cands, "scores": scores})
+                              "best": choice, "cands": cands, "scores": scores,
+                              "se": list(getattr(self, "last_se", [float("inf")] * len(cands)))})
         return choice
 
     def _score(self, env, team: int, cands: list[int]) -> list[float] | None:
@@ -241,6 +242,7 @@ class TileSearch:
                 _, v = self._ask([r[1]._obs(team) for r in going], [r[1]._mask(team) for r in going], [True] * len(going))
                 vals = {id(r): float(x) for r, x in zip(going, v)}
             total, n = [0.0] * len(cands), [0] * len(cands)
+            each = [[] for _ in cands]
             rc = env.rcfg
             for r in ok:
                 if id(r) in vals:
@@ -250,9 +252,14 @@ class TileSearch:
                     s = rc.draw if w in (None, -1) else rc.win if w == team else rc.loss
                 total[r[0]] += s
                 n[r[0]] += 1
+                each[r[0]].append(s)
         finally:
             for r in runs:
                 r[1].close()
+        # (each candidate's standard error over its copies, for the teacher: rl/teach.py; inf with
+        # fewer than 2 copies)
+        self.last_se = [(sum((x - sum(v) / len(v)) ** 2 for x in v) / (len(v) - 1) / len(v)) ** 0.5
+                        if len(v) > 1 else float("inf") for v in each]
         return [t / k if k else float("-inf") for t, k in zip(total, n)]
 
     def summary(self) -> dict:

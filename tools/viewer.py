@@ -15,7 +15,12 @@ These are the viewer's own battles, not the training run's: to watch the current
 --p0 runs/<name>/latest.pt (it is reloaded at the start of every battle, so it follows a run).
 
 Players: "heuristic", "random", or the path of a saved policy (.pt state dict, as the trainer
-writes: latest.pt, snap_*.pt).
+writes: latest.pt, snap_*.pt). The bottom player's policy picks its moves at PLAY_PICK (split 0.1:
+when to act as trained, the card and tile sharper - the best pick measured 2026-12-05, used
+wherever the AI plays for real; training and stage exams sample as trained) unless its path ends
+in its own "@<pick>" ("@t1": as in training). The top player, its opponent, plays as given -
+except a saved policy against a saved policy (two snapshots compared): the top one without its
+own "@<pick>" takes the bottom one's, so neither side has the sharper pick's edge.
 """
 from __future__ import annotations
 
@@ -103,8 +108,26 @@ def off_board() -> list:
 
 
 OFF_BOARD = off_board()
+# how the AI's (bottom player's) moves are picked when it plays for real: see the top
+PLAY_PICK = "split0.1"
 KEEP = 30           # battles kept in memory (~5 MB each)
 AHEAD = 2           # finished battles the server may be ahead of the page
+
+
+def play_spec(spec: str) -> str:
+    """The AI's spec as it plays for real: a saved policy without its own "@<pick>" gets PLAY_PICK."""
+    if spec.endswith(".pt"):
+        return f"{spec}@{PLAY_PICK}"
+    return spec
+
+
+def play_specs(p0: str, p1: str) -> tuple[str, str]:
+    """Both players' specs (see the top): the bottom one's as play_spec; a saved policy on top
+    against a saved policy below takes the bottom one's pick unless it has its own."""
+    p0 = play_spec(p0)
+    if p1.endswith(".pt") and ".pt@" in p0:
+        p1 = f"{p1}@{p0.rsplit('@', 1)[1]}"
+    return p0, p1
 
 
 def make_agent(spec: str, env: TwoPlayerEnv, seed: int):
@@ -193,7 +216,7 @@ def battle_loop(rec: Recorder, a):
             pick = lambda lbl: (DeckEntry(validate(cards, to_internal(cards, decks_now()["lists"][lbl])), "archetype", lbl)
                                 if lbl else env.pool.sample(env.rng))
             decks = (pick(a.deck0), pick(a.deck1))
-        agents = [make_agent(a.p0, env, rng.randrange(2 ** 31)), make_agent(a.p1, env, rng.randrange(2 ** 31))]
+        agents = [make_agent(s, env, rng.randrange(2 ** 31)) for s in play_specs(a.p0, a.p1)]
         obs, info = env.reset(seed=rng.randrange(2 ** 31), decks=decks)
         for ag in agents:
             if hasattr(ag, "_next_ms"):
@@ -786,8 +809,9 @@ def make_handler(rec: Recorder, a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--p0", default="heuristic", help="bottom player: heuristic | random | path to a .pt policy (+ @t0.3 / @greedy / @split0.3: its moves picked sharper)")
-    ap.add_argument("--p1", default="heuristic", help="top player")
+    ap.add_argument("--p0", default="heuristic", help="bottom player: heuristic | random | path to a .pt policy, its moves picked at split 0.1 "
+                    "(PLAY_PICK) unless it ends in its own @t1 / @t0.3 / @greedy / @split0.3")
+    ap.add_argument("--p1", default="heuristic", help="top player (a .pt policy against a .pt policy: the same pick as the bottom one's)")
     ap.add_argument("--deck0", choices=sorted(ARCHETYPES), help="archetype for the bottom player (default: from the deck pool)")
     ap.add_argument("--deck1", choices=sorted(ARCHETYPES))
     ap.add_argument("--speed", default=None,
