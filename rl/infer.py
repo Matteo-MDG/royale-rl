@@ -467,7 +467,14 @@ class PolicyServer(threading.Thread):
                 for x, y in zip(self.spare.__dict__["_block_rest"], net.__dict__["_block_rest"]):
                     x.copy_(y)
             else:                                   # (a network not laid out in one block: one by one)
-                self.torch._foreach_copy_(self._weights(self.spare), self._weights(net))
+                ws, wn = self._weights(self.spare), self._weights(net)
+                if len(ws) != len(wn) or any(x.shape != y.shape for x, y in zip(ws, wn)):
+                    # (not the same layers - one has the attention core, the other not: a copy would
+                    # put weights in the wrong places. Never in training, where --core gives every
+                    # network of the server one)
+                    raise RuntimeError(f"saved policy {key} has other layers than the server's networks "
+                                       "(the attention core?): set rl.model.ClashNet.use_core to match")
+                self.torch._foreach_copy_(ws, wn)
         self.spare_key, self.spare_holds = key, net
         self.spare_copies += 1
 

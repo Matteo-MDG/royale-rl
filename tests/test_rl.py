@@ -190,7 +190,7 @@ class InputUse(unittest.TestCase):
                                     "use_tilepos", "use_unit_tiles", "use_card_tile", "use_kind_pickers",
                                     "use_history", "use_effects", "use_timers", "use_card_stats", "use_unit_stats",
                                     "use_shots", "use_evo", "use_tower_troops", "use_own_deck", "use_card_levels", "use_old_plays",
-                                    *train_selfplay.INPUT_NUMBERS})
+                                    *train_selfplay.INPUT_NUMBERS})                # (use_core: test_attention_core)
         self.assertEqual(got["use_unit_tiles"], 0.0)                         # (starts as no change)
         self.assertEqual(got["use_card_stats"], 0.0)                         # (the cards' and units' numbers too)
         self.assertEqual(got["use_unit_stats"], 0.0)
@@ -229,12 +229,13 @@ class TilesBoost(unittest.TestCase):
                          [len(list(net.parameters())) - len(tiles), len(tiles)])
         # the two groups saved as run3 had them -> one per added layer; and back by the saved names
         from rl.model import ADDED_LAYERS
+        has = [n for n in ADDED_LAYERS if getattr(net, n, None) is not None]     # (the core only with --core)
         so2 = two.state_dict()
-        ins = {id(p) for n in ADDED_LAYERS for p in getattr(net, n).parameters()}
+        ins = {id(p) for n in has for p in getattr(net, n).parameters()}
         per = torch.optim.Adam([{"params": [p for p in net.parameters() if id(p) not in ins]}] +
-                               [{"params": list(getattr(net, n).parameters())} for n in ADDED_LAYERS], lr=1e-4)
+                               [{"params": list(getattr(net, n).parameters())} for n in has], lr=1e-4)
         per.load_state_dict(train_selfplay.regroup_opt_state(so2, train_selfplay.old_opt_layout(so2, net), per, net))
-        self.assertEqual(len(per.param_groups), 1 + len(ADDED_LAYERS))
+        self.assertEqual(len(per.param_groups), 1 + len(has))
         again = torch.optim.Adam(per.param_groups[:1] and [{"params": list(net.parameters())}], lr=1e-4)
         again.load_state_dict(train_selfplay.regroup_opt_state(per.state_dict(), train_selfplay.opt_layout(per, net),
                                                                again, net))
@@ -536,6 +537,53 @@ class Encoding(unittest.TestCase):
             self.assertEqual(on, 1.0 if push else 0.0)
             self.assertEqual(x.grad.item(), -1.0 if push else 0.0)   # lower loss = higher entropy
 
+    def test_attention_core(self):
+        """The attention core (rl.model.Core) is built only when asked for (ClashNet.use_core) or
+        when a saved network has one; added to a trained network it changes no move and no value
+        until it learns, comes last among the parameters (a saved optimizer lines up), and once it
+        has learned something it moves the odds (and use_core in input_use measures that)."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay
+        train_selfplay.torch = torch
+        from rl.env import Vocab
+        from rl.model import ClashNet, masked_dist, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs = to_torch([enc.observe(b, 0)] * 4)
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None].repeat(4, 1)
+        torch.manual_seed(1)
+        plain = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            plain.pi_type.weight.normal_(0, 0.5)                      # (a fresh move head is flat: give it a shape)
+        self.assertIsNone(plain.core)
+        try:
+            ClashNet.use_core = True
+            withc = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_core = False
+        self.assertIsNotNone(withc.core)
+        withc.load_state_dict(plain.state_dict())                     # a trained network, the core added
+        self.assertEqual(withc.added_layers, ["core"])
+        n_core = len(list(withc.core.parameters()))
+        self.assertEqual([id(p) for p in list(withc.parameters())[-n_core:]], [id(p) for p in withc.core.parameters()])
+        with torch.no_grad():
+            la, va = plain(obs, mask)
+            lb, vb = withc(obs, mask)
+            self.assertTrue(torch.allclose(la, lb, atol=1e-6) and torch.allclose(va, vb, atol=1e-6))
+            for lin in (withc.core.x_out, withc.core.u_out):         # (as if it had learned something)
+                lin.weight.normal_(0, 0.5)
+            lc, vc = withc(obs, mask)
+        self.assertFalse(torch.allclose(la, lc, atol=1e-3))
+        self.assertFalse(torch.allclose(va, vc, atol=1e-3))
+        self.assertGreater(train_selfplay.input_use(withc.eval(), obs, mask)["use_core"], 0)
+        again = ClashNet(len(vocab.units), len(vocab.cards))           # a saved network with a core: built for it
+        self.assertIsNone(again.core)
+        again.load_state_dict(withc.state_dict())
+        self.assertIsNotNone(again.core)
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(again(obs, mask)[0], lc, atol=1e-5))
+        self.assertTrue(torch.isfinite(masked_dist(lc, mask).probs).all())
+
     def test_tile_positions(self):
         """The tile head has learned per-tile position features. A network from before them
         loads and plays exactly as it did; once the features move, empty tiles can differ."""
@@ -567,7 +615,8 @@ class Encoding(unittest.TestCase):
         # the position features, then the unit attention's, then the units on tiles', then the cards' tile maps
         # ... then the play history's, then the effects on units', then the units' timers,
         # then the cards' numbers, the units' numbers, the shots in flight, the evolution cycles,
-        # the tower troops, its deck, the card levels, the older plays
+        # the tower troops, its deck, the card levels, the older plays (the attention core after them
+        # when there is one: test_attention_core)
         newest = [*net2.card_stat.parameters(), *net2.unit_stat.parameters(), *net2.shots.parameters(),
                   *net2.card_live.parameters(), *net2.tower_kind.parameters(), *net2.own_deck.parameters(),
                   *net2.card_level.parameters(), *net2.play_long.parameters()]
@@ -4071,6 +4120,62 @@ class WithBackend(unittest.TestCase):
         self.assertLessEqual(max(b - a for a, b in zip(short_t, short_t[1:])), 4)
         self.assertEqual(len(short_t), len(set(short_t)))
         self.assertTrue(set(long_t) <= set(short_t))             # the decision frames among them
+
+    def test_recorded_opening_played_again(self):
+        """A battle's plays (tick, team, card, tile) sent again on their ticks from the same seed
+        and decks give the same battle, tick for tick (TwoPlayerEnv.replay; train_selfplay
+        --real-starts begins battles this way): units, towers and elixir at the take-over are the
+        live battle's at that tick, both players decide there, and the play history is filled in.
+        A play that can't be made ends the replay where it is."""
+        import tempfile
+        from rl.agents import HeuristicAgent
+        from rl.env import TwoPlayerEnv
+        from rl.replay import load_starts
+        env = TwoPlayerEnv(seed=2)
+        try:
+            obs, info = env.reset(seed=21, decks=(HOG, HOG))
+            b = env.battle
+            bots, plays, marks = (HeuristicAgent(seed=3), HeuristicAgent(seed=4)), [], []
+            state = lambda: (b.tick, [tw.hp for tw in b.towers], sorted((u.name, u.x, u.y, u.hp) for u in b.units),   # noqa: E731
+                             [round(p.elixir, 3) for p in b.players], [list(p.hand) for p in b.players])
+            while b.tick < 1500 and not b.over:
+                m = env.action_masks()
+                acts = [bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else WAIT for t in (0, 1)]
+                for t in (0, 1):
+                    if info[t]["acting"] and acts[t] >= PLAY_BASE:
+                        slot, cell = divmod(int(acts[t]) - PLAY_BASE, CELLS)
+                        plays.append((b.tick, t, b.players[t].hand[slot], cell % W, cell // W))
+                obs, _, _, info = env.step(acts)
+                marks.append(state())
+            self.assertGreater(len(plays), 8)
+            seen = len(env.history.log)
+            for want in (marks[len(marks) // 3], marks[-1]):
+                obs, info = env.reset(seed=21, decks=(HOG, HOG), start={"plays": plays, "until": want[0]})
+                b = env.battle
+                self.assertTrue(env.start_matched)
+                self.assertEqual(env.started_at, want[0])
+                self.assertEqual(state(), want)
+                self.assertTrue(info[0]["acting"] and info[1]["acting"])
+            self.assertEqual(len(env.history.log), seen)                 # (the plays, as both saw them)
+            # a card that isn't in the hand then: the replay stops there and the players take over
+            bad = [plays[0], (plays[1][0], plays[1][1], "Golem", plays[1][3], plays[1][4])] + plays[2:]
+            env.reset(seed=21, decks=(HOG, HOG), start={"plays": bad, "until": 1500})
+            self.assertFalse(env.start_matched)
+            self.assertEqual(env.started_at, plays[1][0])
+            env.reset(seed=21, decks=(HOG, HOG))                         # (and a battle from the start says so)
+            self.assertEqual(env.started_at, 0)
+            with tempfile.TemporaryDirectory() as tmp:                   # the records' file
+                import json
+                from dataclasses import asdict
+                f = Path(tmp) / "starts.jsonl"
+                f.write_text(json.dumps({"seed": 21, "decks": [asdict(HOG), asdict(PUMP)], "plays": plays, "ticks": 1500}) + chr(10),
+                             encoding="utf-8")
+                got = load_starts(f)
+                self.assertEqual(list(got), [("hog", "pump")])
+                self.assertEqual(got[("hog", "pump")][0]["decks"][1], PUMP)
+                self.assertEqual(got[("hog", "pump")][0]["plays"], plays)
+        finally:
+            env.close()
 
     def test_engine_host_connection_same_as_a_process(self):
         """With "tcp" in rl/backend_local.json, battles play on a connection to the engine host:

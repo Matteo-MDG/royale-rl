@@ -96,6 +96,7 @@ CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
     "search-teacher": "Search teacher: learns the tiles a tile search beside training finds best",
     "teach-sure": "Search teacher teaches only tiles clearly better than its own top tile",
+    "teach-weight": "Search teacher: a label weighs like 20 decisions (was ~100); teachers no longer wait",
     "splash-air": "New card number: splash / death bomb reaches air (Balloon, Wall Breakers, Bomb Tower...)",
     "spell-targets":"Spell data: Earthquake ground-only, area spells hit air + ground; aim graphs count real targets",
     "graph-learn-off": "Recorded learning pass off again: no real gain (--graph-learn 1 turns it on)",
@@ -414,7 +415,7 @@ def _make_net(vocab):
     return ClashNet(len(vocab.units), len(vocab.cards))
 
 
-def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, teach=None, infer_conn=None):
+def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, real=None, teach=None, infer_conn=None):
     from rl.cards import CardTable
     from rl.decks import DeckStage
     data = CardTable()
@@ -435,6 +436,9 @@ def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, teach=
         TwoPlayerEnv._obs = timed_obs
     _W.update(slots=slots, version=None, client=PolicyClient(infer_conn, slots=n_envs), data=data,
               rng=random.Random(seed + wid), stage=DeckStage.parse(deck_spec, data), deck_spec=deck_spec, wid=wid)
+    if real and real[0] and real[1] > 0:       # (--real-starts: recorded battles to start some of its own battles from)
+        from rl.replay import load_starts
+        _W["real"] = (load_starts(real[0]), float(real[1]))
     if teach is not None:                   # --teach: learner card plays handed to the search teachers (rl/teach.py)
         from rl.teach import TeachLink
         _W["teach"] = TeachLink(*teach)
@@ -464,14 +468,35 @@ def _pick_opponent(league, mix):
     return "self", None
 
 
+# --real-starts: the players take over between 10 s in and 80% of the recorded battle's length
+# (first values, not measured: early enough that the battle is still open)
+REAL_START_FROM, REAL_START_TO = 200, 0.8
+
+
 def _new_episode(s, league, mix):
     s.pop("saves", None)
     s.pop("waits", None)
     s.pop("big", None)
     s["side"] = _W["rng"].randrange(2)
-    s["obs"], s["info"] = s["env"].reset(seed=_W["rng"].randrange(2 ** 31),
-                                         decks=_W["stage"].sample(_W["rng"], s["side"]))
-    s["opp_kind"], s["opp"] = _pick_opponent(league, mix)
+    seed = _W["rng"].randrange(2 ** 31)
+    decks = _W["stage"].sample(_W["rng"], s["side"])
+    real, start, opp = _W.get("real"), None, None
+    if real:
+        # --real-starts: a share of its battles against itself begin part way through a recorded
+        # battle with the same two decks (the record's opening is played again, then both sides are
+        # the AI). Only those: the battles against the frozen AI and the bot keep measuring whole
+        # battles. The opponent is picked first, to know
+        opp = _pick_opponent(league, mix)
+        recs = real[0].get((decks[0].label, decks[1].label)) if decks else None
+        if opp[0] == "self" and recs and _W["rng"].random() < real[1]:
+            rec = _W["rng"].choice(recs)
+            lo, hi = REAL_START_FROM, max(REAL_START_FROM + 1, int(rec["ticks"] * REAL_START_TO))
+            seed, decks = rec["seed"], rec["decks"]
+            start = {"plays": rec["plays"], "until": _W["rng"].randrange(lo, hi)}
+    s["obs"], s["info"] = s["env"].reset(seed=seed, decks=decks, start=start)
+    if start and s["env"].battle.over:         # (the record ended before the take-over: a whole battle instead)
+        s["obs"], s["info"] = s["env"].reset(seed=_W["rng"].randrange(2 ** 31), decks=decks)
+    s["opp_kind"], s["opp"] = opp or _pick_opponent(league, mix)
     s["ep_ret"] = 0.0
     if "writer" in s:
         env = s["env"]
@@ -660,6 +685,8 @@ def _rollout(args):
                     w = b.winner()
                     finished.append({"ret": s["ep_ret"], "won": w == me, "draw": w in (None, -1),
                                      "opp": s["opp_kind"], "ticks": b.tick, "plays": len(b.played[me]),
+                                     # (a battle begun part way through a recorded one: the tick it took over at)
+                                     "start_tick": getattr(s["env"], "started_at", 0),
                                      "saves": s.pop("saves", 0), "waits": s.pop("waits", 0), "big": s.pop("big", 0.0),
                                      "big_plays": sum(1 for _, _, c in b.played[me] if (c or 0) >= 5),
                                      "deck": s["env"].decks[me].label or s["env"].decks[me].source,
@@ -1123,6 +1150,12 @@ def _input_use(net, obs, mask, n: int, act=None) -> dict:
                 out["use_unit_tiles"] = moved(run(ob))
             finally:
                 ut.forward = real
+        if getattr(net, "core", None) is not None:           # the attention core (rl.model.Core), left out
+            net.core_off = True
+            try:
+                out["use_core"] = moved(run(ob))
+            finally:
+                net.core_off = False
         # the tile pickers by kind of ~11650 (with the cards' own tile maps below): every kind given
         # the three pickers' average (they started as copies of one, so this is how far apart they
         # have learnt)
@@ -1451,7 +1484,7 @@ def ppo_update(net, opt, segs, a, n_actions):
     # --teach: the kept labels (rl/teach.py), on the device; their lesson goes into each minibatch
     # (each label once per pass, spread over the pass's minibatches)
     teach = getattr(a, "_teach_rows", None) or []
-    teach_on = bool(teach) and getattr(a, "teach_coef", 0.0) > 0
+    teach_on = bool(teach) and getattr(a, "teach_weight", 0.0) > 0
     teach_out = {}
     if teach_on:
         t_ob = {k: torch.as_tensor(np.stack([r["obs"][k] for r in teach]), device=dev) for k in OBS_KEYS}
@@ -1579,7 +1612,7 @@ def ppo_update(net, opt, segs, a, n_actions):
                     with torch.autocast(dev.type, dtype=torch.float16, enabled=half):
                         t_logits, _ = net(tob, t_mask[tix])
                     t_ce, _ = tile_lesson(t_logits, t_mask[tix], t_best[tix], t_tw[pick])
-                    loss = loss + a.teach_coef * t_ce.mean()
+                    loss = loss + a.teach_weight * t_ce.sum() / a.minibatch
                     teach_sum[0] = teach_sum[0] + t_ce.detach().sum()      # (read once, at the end)
                     teach_sum[1] += len(tix)
             opt.zero_grad()
@@ -2738,14 +2771,16 @@ def main(argv=None):
     ap.add_argument("--teach", type=int, default=0,
                     help="search teachers (rl/teach.py): this many processes beside training run the tile search on "
                          "situations taken from the training battles (learner card plays), and the network learns "
-                         "the tile each search found best (--teach-coef). The battles stay the network's own. "
+                         "the tiles each search found clearly better (--teach-weight). The battles stay the network's own. "
                          "0: off")
     ap.add_argument("--teach-search", default="k8,c4,h180",
                     help="the teachers' search settings (rl/search.py SearchConfig: k tiles, c copies each, h ticks; "
                          "the exam's +search defaults, measured +6.6 points vs frozen 17900)")
-    ap.add_argument("--teach-coef", type=float, default=0.1,
-                    help="the weight of the tile lesson: each minibatch's share of the kept labels, cross-entropy "
-                         "of the search's best tile among the card's legal tiles (mean), times this")
+    ap.add_argument("--teach-weight", type=float, default=20.0,
+                    help="the weight of the tile lesson: each label counts as this many of the minibatch's "
+                         "decisions (its cross-entropy among the card's legal tiles, summed, over the minibatch "
+                         "size). Until 19350 (2026-12-06) a label weighed a tenth of a whole minibatch (~100): "
+                         "tile choices moved 2-3x faster than normal on ~1 label an update")
     ap.add_argument("--teach-z", type=float, default=2.0,
                     help="a search teaches only the tiles that beat the network's own top tile by more than this "
                          "many standard errors (over the copies); else it teaches nothing")
@@ -2834,6 +2869,16 @@ def main(argv=None):
     ap.add_argument("--tower-damage", type=float, default=0.0,
                     help="reward per share of enemy tower HP removed (minus own lost); 0 = only the result counts "
                          "(win +1, loss -1, draw -0.5), so trading tower HP for a win is never penalised")
+    ap.add_argument("--core", action="store_true",
+                    help="add the attention core (rl.model.Core: the decision, every unit, every card and the newest plays "
+                         "looking at each other through 2 attention layers), switched off at first like every added layer. "
+                         "A run whose saved network has one keeps it without this. Costs GPU time and memory: see Core")
+    ap.add_argument("--real-starts", default="",
+                    help="a file of recorded battles (tools/real_starts.py) to start battles from; used with --real-start-share")
+    ap.add_argument("--real-start-share", type=float, default=0.0,
+                    help="this share of its battles against itself begin part way through a recorded battle with the same "
+                         "two decks, where there is one (the record's opening is played again, then both sides are the "
+                         "AI). 0 = off. Their plays-per-battle and length numbers include the recorded opening")
     ap.add_argument("--watch", action=argparse.BooleanOptionalAction, default=True,
                     help="save one worker's battles to runs/<name>/live/ for: python -I tools/viewer.py --run runs/<name>")
     ap.add_argument("--exam-workers", type=int, default=2,
@@ -2881,11 +2926,17 @@ def main(argv=None):
     a.place_floor_ids = {n: float(f) for n, f in (kv.split(":") for kv in a.place_floors.split(",") if kv)
                          if n in a.places}                       # (--place-floors)
     a.place_coef_now = 0.0
+    # the attention core (--core): built in before the optimizer's groups are made, so it learns; a
+    # run whose saved network has one keeps it (its own move server and exams build it the same way)
+    if a.core or ((run / "trainer.pt").exists() and not a.smoke and
+                  any(k.startswith("core.") for k in torch.load(run / "trainer.pt", map_location="cpu", weights_only=False)["net"])):
+        from rl.model import ClashNet
+        ClashNet.use_core = True
     net = _make_net(vocab).to(a.device)
     # parameter groups: the network, then each layer that can be added switched off (ADDED_LAYERS),
     # which learns faster for a while after it goes in (layer_boost)
     from rl.model import ADDED_LAYERS
-    added = [n for n in ADDED_LAYERS if hasattr(net, n)]
+    added = [n for n in ADDED_LAYERS if getattr(net, n, None) is not None]
     in_added = {id(p) for n in added for p in getattr(net, n).parameters()}
     opt = torch.optim.Adam([{"params": [p for p in net.parameters() if id(p) not in in_added]}] +
                            [{"params": list(getattr(net, n).parameters())} for n in added], lr=a.lr)
@@ -3236,7 +3287,7 @@ def main(argv=None):
     # (--teach: teachers with nothing to do, counted; the situations handed to them)
     teach_want, teach_q = (teach_ctx.Value("i", 0), teach_ctx.Queue()) if a.teach > 0 else (None, None)
     pool = Workers(a.workers, (a.seed, reward_kw, a.envs_per_worker, a.decks,
-                               str(run / "live") if a.watch else None,
+                               str(run / "live") if a.watch else None, (a.real_starts, a.real_start_share),
                                (teach_want, teach_q) if a.teach > 0 else None), a.stall_timeout, problem)
     exam_pipes: list = []               # the exam's workers' pipes, served alongside the training workers'
     teachers: list = []                 # --teach: {"proc", "out" (its labels), "iconn" (its move requests)}
@@ -3258,6 +3309,29 @@ def main(argv=None):
     teachers.extend(start_teacher(i) for i in range(a.teach))
     a._teach_file = run / "teach_labels.jsonl"     # (each search: candidates, scores, the network's odds)
     teach_labels: collections.deque = collections.deque()      # (the update it came in by, label)
+    # what the teachers send, taken off their pipes as it comes by a thread of its own: a label (~60 KB)
+    # is more than a pipe holds, and read once an update it kept each teacher waiting in its send -
+    # one search per teacher per update, idle the rest (until 19350, 2026-12-06)
+    teach_inbox: collections.deque = collections.deque()
+    teach_stop = threading.Event()
+
+    def teach_reader():
+        from multiprocessing.connection import wait
+        while not teach_stop.is_set():
+            conns = [t["out"] for t in teachers]
+            try:
+                ready = wait(conns, timeout=1.0)
+            except (OSError, ValueError):          # (a pipe closed while waiting: a teacher replaced)
+                teach_stop.wait(0.5)
+                continue
+            for c in ready:
+                try:
+                    teach_inbox.append(c.recv())
+                except (EOFError, OSError, ValueError):
+                    teach_stop.wait(0.5)           # (its teacher ended: replaced at the next update)
+
+    if teachers:
+        threading.Thread(target=teach_reader, daemon=True).start()
     a._move_lock = server.lock          # (held while the learning pass is recorded: --graph-learn)
     exam_stop = threading.Event()
     exam_thread = None
@@ -3574,22 +3648,19 @@ def main(argv=None):
             if teachers:
                 # --teach: the labels in since the last update, kept for --teach-keep updates
                 tstat = {"teach_new": 0, "teach_none": 0, "teach_fail": 0}
+                while teach_inbox:
+                    kind, x = teach_inbox.popleft()
+                    if kind == "label":
+                        x["fresh"] = True
+                        teach_labels.append((it, x))
+                        tstat["teach_new"] += 1
+                    elif kind == "none":
+                        tstat["teach_none"] += 1
+                        tstat["teach_none_why"] = x
+                    else:
+                        tstat["teach_fail"] += 1
+                        tstat["teach_why"] = x
                 for k, t in enumerate(teachers):
-                    try:
-                        while t["out"].poll():
-                            kind, x = t["out"].recv()
-                            if kind == "label":
-                                x["fresh"] = True
-                                teach_labels.append((it, x))
-                                tstat["teach_new"] += 1
-                            elif kind == "none":
-                                tstat["teach_none"] += 1
-                                tstat["teach_none_why"] = x
-                            else:
-                                tstat["teach_fail"] += 1
-                                tstat["teach_why"] = x
-                    except (EOFError, OSError):
-                        pass
                     if not t["proc"].is_alive():
                         problem(f"search teacher {t['tid']} ended; restarted")
                         try:
@@ -3768,6 +3839,8 @@ def main(argv=None):
                 # none there (the start of a push)
                 # enemy towers a spell in its hand could end (measured only): how many, the share it
                 # ended with that spell, the share that fell to something else (the rest stood)
+                if any(e.get("start_tick") for e in eps):         # (--real-starts: the share begun from a record)
+                    row["real_starts"] = round(sum(1 for e in eps if e.get("start_tick")) / len(eps), 4)
                 fin = [sum((e.get("finish") or [0, 0, 0])[i] for e in eps) for i in range(3)]
                 if fin[0]:
                     row["finish_n"] = round(fin[0] / len(eps), 4)      # (a battle)
@@ -3903,6 +3976,7 @@ def main(argv=None):
         exam_stop.set()                         # its battles are called off (scored again next time)
         if exam_thread is not None:
             exam_thread.join(15)
+        teach_stop.set()
         for _ in teachers:
             teach_q.put(None)
         for t in teachers:

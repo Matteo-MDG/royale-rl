@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import math
 import multiprocessing as mp
+import os
 import random
 import time
 from collections import defaultdict
@@ -367,6 +368,14 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
         from .infer import PolicyServer
         from .model import ClashNet
         vocab = Vocab(CardTable())
+        # a saved policy with the attention core (rl.model.Core): every network of the server gets one
+        # (a policy without it then plays with a zero core: the same moves), so the copies line up
+        for spec in (player, opponent):
+            path = policy_spec(spec)[0]
+            if path.endswith(".pt") and os.path.exists(path):
+                st = torch.load(path, map_location="cpu", weights_only=False)
+                if any(k.startswith("core.") for k in (st.get("net", st) if isinstance(st, dict) else st)):
+                    ClashNet.use_core = True
         server = PolicyServer(lambda: iconns, lambda: ClashNet(len(vocab.units), len(vocab.cards)),
                               device="cuda" if torch.cuda.is_available() else "cpu")
         server.prepare()                        # the saved policy's moves through a recorded graph

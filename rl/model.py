@@ -15,6 +15,9 @@
   the game's own numbers for every card and unit (rl/card_stats.json: hp, damage, range, speed,
        what it can hit, damage to towers and buildings, what its hits / landing / death do, ...)
        -> CardStat / UnitStat, added to each card's and each unit's embedding
+  (with --core) the decision's vector, every unit, every card and the newest 32 plays as one list ->
+       Core (attention layers where each looks at every other), added to the decision's vector and
+       to each unit's
   -> trunk -> value, and a factorised policy:
        type:  each wait / ability / save-up / play hand slot 0..3
        tile:  for each hand slot, a map over the 32x18 board (per-cell features from the first
@@ -55,7 +58,7 @@ KINDS = ("troop", "building", "spell")    # one tile picker each (by the card da
 # before): a network saved before one loads with this network's own starting one, and training
 # boosts its learning rate for a while (train_selfplay layer_boost). In the order they came
 ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist", "unit_fx", "unit_state", "card_stat", "unit_stat",
-                "shots", "card_live", "tower_kind", "own_deck", "card_level", "play_long")
+                "shots", "card_live", "tower_kind", "own_deck", "card_level", "play_long", "core")
 STATS_FILE = Path(__file__).resolve().parent / "card_stats.json"      # (tools/make_card_stats.py)
 POS_F = 8                                 # learned features per tile: where on the board it is
 
@@ -186,6 +189,83 @@ class PlayHist(nn.Module):
                  + (~present).to(h.dtype) * far_below(h.dtype))
         picked = torch.einsum("bn,bnd->bd", torch.softmax(score, -1) * p.squeeze(-1), h)
         return self.out(torch.cat([mean, top, picked], -1))
+
+
+class CoreBlock(nn.Module):
+    """One layer of the attention core: every item looks at every other one (attention), then each
+    is worked on alone (two plain layers); both added to what came in."""
+
+    def __init__(self, d: int, heads: int):
+        super().__init__()
+        self.heads = heads
+        self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.qkv = nn.Linear(d, 3 * d)
+        self.proj = nn.Linear(d, d)
+        self.ff = nn.Sequential(nn.Linear(d, 2 * d), nn.ReLU(), nn.Linear(2 * d, d))
+
+    def forward(self, t: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+        B, N, d = t.shape
+        h = self.heads
+        q, k, v = self.qkv(self.n1(t)).view(B, N, 3, h, d // h).permute(2, 0, 3, 1, 4)      # each [B, h, N, d/h]
+        t = t + self.proj(Fn.scaled_dot_product_attention(q, k, v, attn_mask=bias).transpose(1, 2).reshape(B, N, d))
+        return t + self.ff(self.n2(t))
+
+
+class Core(nn.Module):
+    """An attention core: the decision itself, every unit, every card (its hand, its next cards, the
+    opponent's cards seen) and the newest plays as one list, where each item looks at every other
+    one through LAYERS attention layers. Until this, units only looked at units (UnitAttn, one
+    layer), plays only at plays (PlayHist), and cards at nothing: what related a card in hand to a
+    unit on the board or to the opponent's last play had to pass through the trunk's one summary
+    vector. (The two other Clash Royale AIs compared on 2026-12-05, RoyaleFish and HastyCR, are
+    built around such a core, 6 layers each; this one is small because the GPU's time is what
+    paces training - see the speed numbers where it was added.)
+
+    What comes out is added to the decision's vector (which the value and both policy heads read)
+    and to each unit's vector (which the tile head puts on the unit's tile). Both output layers
+    start at zero: until training finds a use for it the network plays exactly as before (added
+    to a trained network, like UnitAttn)."""
+
+    D, LAYERS, HEADS = 128, 2, 4
+    PLACES = 16                             # the cards: 5 hand + 3 cycle + 8 of the opponent's
+
+    def __init__(self, width: int, d_unit: int = 64, d_card: int = 16):
+        super().__init__()
+        d = self.D
+        self.x_in = nn.Linear(width, d)
+        self.u_in = nn.Linear(d_unit, d)
+        self.c_in = nn.Linear(d_card, d)
+        self.p_in = nn.Linear(d_card + PLAY_F, d)
+        self.place = nn.Parameter(torch.zeros(self.PLACES, d))       # which place a card is in (slot 1, next, ...)
+        self.kind = nn.Parameter(torch.zeros(4, d))                  # decision / unit / card / play
+        nn.init.normal_(self.place, std=0.02)
+        nn.init.normal_(self.kind, std=0.02)
+        self.blocks = nn.ModuleList(CoreBlock(d, self.HEADS) for _ in range(self.LAYERS))
+        self.x_norm, self.u_norm = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.x_out = nn.Linear(d, width)
+        self.u_out = nn.Linear(d, d_unit)
+        for lin in (self.x_out, self.u_out):
+            nn.init.zeros_(lin.weight)
+            nn.init.zeros_(lin.bias)
+
+    def forward(self, x, u, is_unit, h, card_ids, pc, plays):
+        """x [B, width] the decision's vector, u [B, N, 64] the units (is_unit [B, N]), h [B, 16, 16]
+        the cards (card_ids [B, 16]: 0 = an empty place), pc [B, P, 16] / plays [B, P, PLAY_F] the
+        newest plays (None: no history in the observation) -> (what to add to x, what to add to u)."""
+        k = self.kind.to(x.dtype)
+        toks = [self.x_in(x)[:, None] + k[0], self.u_in(u) + k[1], self.c_in(h) + self.place.to(x.dtype) + k[2]]
+        there = [is_unit.new_ones(x.shape[0], 1), is_unit, card_ids > 0]
+        if plays is not None:
+            toks.append(self.p_in(torch.cat([pc, plays.to(pc.dtype)], -1)) + k[3])
+            there.append(plays[..., 0] > 0)
+        t = torch.cat(toks, 1)
+        # (an added far-below number, as in UnitAttn; the decision's own item is always there, so no
+        # row is ever all ruled out)
+        bias = (~torch.cat(there, 1)).to(t.dtype)[:, None, None, :] * far_below(t.dtype)
+        for blk in self.blocks:
+            t = blk(t, bias)
+        n = u.shape[1]
+        return self.x_out(self.x_norm(t[:, 0])), self.u_out(self.u_norm(t[:, 1:1 + n])) * is_unit.unsqueeze(-1).to(t.dtype)
 
 
 class UnitFx(nn.Module):
@@ -505,7 +585,10 @@ class ClashNet(nn.Module):
         self.card_level = CardLevel()           # (after own_deck)
         # the older plays (33-96; play_hist reads the newest 32): a PlayHist of its own,
         # started from play_hist's trained layers when added to a trained network (load_state_dict)
-        self.play_long = PlayHist(width)        # (after card_level: the newest addition last)
+        self.play_long = PlayHist(width)        # (after card_level)
+        # the attention core (after play_long: the newest addition last): only when asked for
+        # (train_selfplay --core sets use_core) or when a saved network has one (load_state_dict)
+        self.core = Core(width) if self.use_core else None
         # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
         self.register_buffer("card_kind", card_kinds(n_cards))
 
@@ -520,6 +603,8 @@ class ClashNet(nn.Module):
         (UnitState) and the cards' and units' numbers (CardStat, UnitStat: saved with fewer columns
         than the data has now, the new columns' weights start at zero)."""
         sd = upgrade_state_dict(state_dict)
+        if self.core is None and any(k.startswith("core.") for k in sd):      # (a network saved with its core: built for it)
+            self.core = Core(self.trunk[2].out_features).to(next(self.parameters()).device)
         # (and the units' timers: inputs added after the layer went in - idle_prog, idle_left, charge)
         # (and the play history's 5-minute age, added with the longer history)
         for k in ("card_stat.own.weight", "card_stat.a.weight", "card_stat.b.weight", "unit_stat.inp.weight",
@@ -537,6 +622,8 @@ class ClashNet(nn.Module):
             sd["trunk.0.weight"] = sd["trunk.0.weight"][:, :want]
         self.added_layers = []                  # (the ADDED_LAYERS this load started switched off)
         for name in ADDED_LAYERS:
+            if getattr(self, name, None) is None:       # (a layer this network doesn't have: the core when not asked for)
+                continue
             if not any(k.startswith(name + ".") for k in sd):
                 self.added_layers.append(name)
                 sd = dict(sd)
@@ -553,6 +640,14 @@ class ClashNet(nn.Module):
             sd = dict(sd)
             sd["card_kind"] = self.card_kind.detach().clone()
         return super().load_state_dict(sd, strict, assign)
+
+    # build the attention core (rl.model.Core) into new networks: train_selfplay --core
+    use_core = False
+    # the attention core left out of the pass (train_selfplay input_use measures what it changes)
+    core_off = False
+    # while learning, the core's in-between results worked out again on the way back instead of kept
+    # (as play_long's are): less of the GPU's memory for more of its time. Off: they fit (see Core)
+    core_checkpoint = False
 
     # while learning, score tiles only for the rows that have a playable slot (see forward); False:
     # every row, as when playing (the tests compare the two)
@@ -637,6 +732,15 @@ class ClashNet(nn.Module):
         dk = obs.get("deck")                    # (an observation built without its deck: as if unknown)
         if dk is not None:
             x = x + self.own_deck(cards(dk), dk)
+        if self.core is not None and not self.core_off:
+            # the attention core, last: everything above looked at together (rl.model.Core)
+            ids = torch.cat([obs["hand"], obs["cycle"], obs["opp"]], 1)
+            args = (x, u, is_unit, h, ids) + ((pc[:, :RECENT_PLAYS], past[:, :RECENT_PLAYS]) if past is not None else (None, None))
+            if torch.is_grad_enabled() and self.core_checkpoint:
+                dx, du = torch.utils.checkpoint.checkpoint(self.core, *args, use_reentrant=False, preserve_rng_state=False)
+            else:
+                dx, du = self.core(*args)
+            x, u = x + dx, u + du
         return x, f1, u, h
 
     def _head(self, obs: dict, mask, x, f1, u, h):

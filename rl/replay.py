@@ -18,6 +18,22 @@ KEEP_FILES = 30
 RATE_TICKS = ((2400, 1), (4800, 2), (10 ** 9, 3))
 
 
+def load_starts(path) -> dict:
+    """Recorded battles to start training battles from (tools/real_starts.py writes the file; see
+    TwoPlayerEnv.replay): {(deck 0's label, deck 1's label): [record]}, each record's "decks" as
+    rl.decks.DeckEntry and its "plays" as tuples."""
+    from .decks import DeckEntry
+    out = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        r = json.loads(line)
+        r["decks"] = tuple(DeckEntry(**d) for d in r["decks"])
+        r["plays"] = [tuple(p) for p in r["plays"]]
+        out.setdefault((r["decks"][0].label, r["decks"][1].label), []).append(r)
+    return out
+
+
 def elixir_rate(tick: int) -> int:
     return next(r for t, r in RATE_TICKS if tick < t)
 

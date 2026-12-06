@@ -1976,11 +1976,43 @@ class _Pos:
 class TwoPlayerEnv(_Base):
     """Both players act each step: step((a0, a1)) -> (obs, rewards, done, info) per player."""
 
-    def reset(self, seed=None, decks=None):
+    def reset(self, seed=None, decks=None, start=None):
+        """start: {"plays": [(tick, team, card, col, row)], "until": tick} - a recorded battle's
+        opening played again first (replay; needs that battle's seed and decks), the players
+        taking over at `until`. started_at: the tick they took over at (0: a battle from the start)."""
         if seed is not None:
             self.rng = random.Random(seed)
         self._new_battle(decks)
+        self.started_at, self.start_matched = 0, True
+        if start:
+            self.start_matched = self.replay(start["plays"], start["until"])
+            self.started_at = self.battle.tick
         return [self._obs(t) for t in (0, 1)], [self._info(t) for t in (0, 1)]
+
+    def replay(self, plays, until) -> bool:
+        """Play a recorded battle's plays again: each (tick, team, card, col, row) - the tile in its
+        player's own view, as play_action - sent on its tick, the battle run to tick `until`. With
+        the recorded battle's seed and decks this is that battle again, tick for tick (the battle
+        program is exact; the play history, what each side has seen of the other and the measures
+        fill in as they did). Stops at a play that can't be made - its card isn't in the hand or the
+        game refuses it: not the same battle after all - and the players take over there.
+        -> whether every play up to `until` was made."""
+        b, far, i = self.battle, 10 ** 9, 0
+        while not b.over and b.tick < until:
+            while i < len(plays) and plays[i][0] <= b.tick:
+                _, team, card, col, row = plays[i]
+                i += 1
+                hand = list(b.players[team].hand[:N_SLOTS])
+                if card not in hand or not self._mask(team)[play_action(hand.index(card), col, row)]:
+                    self.busy = [b.tick, b.tick]
+                    return False
+                self._apply(team, play_action(hand.index(card), col, row))
+            self.busy = [far, far]                 # (nobody decides: an event that would wake a player just ends a run)
+            nxt = min(until, plays[i][0]) if i < len(plays) else until
+            self._advance_and_reward(max(1, nxt - b.tick))
+        self.busy = [b.tick, b.tick]
+        self.save_to, self.save_tier = [None, None], [0, 0]
+        return True
 
     def action_masks(self):
         return [self._mask(t) for t in (0, 1)]

@@ -1197,6 +1197,8 @@ const METRICS = [
       "How much its choices change without the play history: both sides' plays (card, whose, where, how long ago). The last 32 until its purple line, the whole battle (up to 96) since. Includes the older plays row below."},
     {key: "use_old_plays", col: 2, optional: true, label: "— older plays", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without plays older than the newest 32 (the opening, pushes long ago). Part of the play history, read by its own layer. Starts at 0% and grows as it learns to use them."},
+    {key: "use_core", col: 2, optional: true, label: "Attention core", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without the attention core: layers where the decision, every unit, every card and the newest plays all look at each other. Starts at 0% and grows as it learns to use it."},
     {key: "use_numbers", col: 2, optional: true, label: "All the numbers", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without every number at once: the five groups below, and how many units each side has."},
     {key: "use_towers", col: 2, optional: true, label: "— tower HP and crowns", avg: 20, fmt: v => pct(v), desc:
@@ -1221,10 +1223,8 @@ const METRICS = [
       "How often a battle it chose a normal wait: keep its elixir and decide again within 2 s, or sooner if something happens."},
     {key: "saves", optional: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:
       "How often a battle it chose to save up: for a card it can't pay for yet, or to 9 elixir for a push. While saving only threats wake it, so saving for a Golem is one decision."},
-    {key: "finish_n", optional: true, label: "Towers a spell could finish", avg: 20, fmt: v => v.toFixed(2), desc:
-      "A battle: enemy towers low enough that a spell in its hand, ready and paid for, could end them on its own. Only measured."},
-    {key: "finish_spell", optional: true, label: "Of those, finished with the spell", avg: 20, fmt: v => pct(v), desc:
-      "Of those towers, the share it sent that spell at (in reach of the tower). The rest it left to troops, other cards, or standing. Only measured."},
+    {key: "real_starts", optional: true, label: "Battles begun from a recorded battle", avg: 20, fmt: v => pct(v), desc:
+      "The share of its battles that began part way through a recorded battle (--real-start-share): the record's opening is replayed, then both sides are the AI."},
     {key: "refused", onlyIfAny: true, label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
       "Plays the game rejected, all run. Must stay 0: anything else means the AI was offered a " +
       "move the game doesn't allow."},
@@ -1995,6 +1995,18 @@ function renderEnds(rows, deck, stageStarts, events) {
     const a = sum(r, res, num), b = sum(r, res, den);
     return a === null || b === null ? null : [a, b];
   };
+  // finishing spells (all battles): i 0 -> [chances, battles], 1 -> [sent the spell, chances]; null
+  // for updates from before it was logged (12:45 AM 2026-12-06, update 19123)
+  const fin = i => r => {
+    if (r.finish_n === undefined && !Object.values(r.deck_battles || {}).some(b => b.finish)) return null;
+    let a = 0, c = 0;
+    for (const [d, b] of Object.entries(r.deck_battles || {}))
+      if (!deck || d === deck) {
+        const f = b.finish || [0, 0, 0];
+        a += f[i]; c += i ? f[0] : (b.n || 0);
+      }
+    return [a, c];
+  };
   const items = [
     {label: "Elixir it holds on average", fmt: x => x.toFixed(2), get: g(ALL, "held"),
      desc: k => `The elixir it had free to spend, on average over each battle ${who} (from the first play until the ` +
@@ -2009,6 +2021,14 @@ function renderEnds(rows, deck, stageStarts, events) {
                 (k ? ` (${k} battles).` : ".")},
     {label: "The bot's plays with no enemy on its side", fmt: x => pct(x), get: ratio(ALL, "calm_opp", "plays_opp"),
      desc: k => `The same for the bot (its pushes at 8.5 elixir; it defends everything else)` + (k ? ` (${k} battles).` : ".")},
+    // (finishing spells: logged from all its battles, every opponent - deck_battles[deck].finish
+    // [chances, sent the spell, fell otherwise], written only when a battle had a chance)
+    {label: "Towers a spell could finish", fmt: x => x.toFixed(2), get: fin(0),
+     desc: k => `Per battle ${who}, against any opponent: enemy towers low enough that a spell in its hand, ready and ` +
+                `paid for, could end them on its own. Only measured` + (k ? ` (${k} battles).` : ".")},
+    {label: "Of those, finished with the spell", fmt: x => pct(x), get: fin(1),
+     desc: k => `Of those towers, the share it sent that spell at (in reach of the tower). The rest it left to ` +
+                `troops, other cards, or standing. Only measured` + (k ? ` (${k} chances).` : ".")},
     {label: "Crowns it gives up in lost battles", fmt: x => x.toFixed(2), get: g(["lost"], "crowns_opp"),
      desc: k => `Towers the bot destroyed, per battle it lost ${who} (3 = its King Tower fell)` + (k ? ` (${k} lost battles).` : ".")}];
   // (also logged, no longer drawn: elixir held in lost / won battles, crowns taken, crowns given up
@@ -2397,7 +2417,7 @@ async function pollStats(cached) {
                        use_effects: "unit_fx", use_timers: "unit_state",
                        use_unit_stats: "unit_stat", use_card_stats: "card_stat",
                        use_shots: "shots", use_evo: "card_live", use_tower_troops: "tower_kind", use_own_deck: "own_deck", use_card_levels: "card_level",
-                       use_old_plays: "play_long"}[m.key];
+                       use_old_plays: "play_long", use_core: "core"}[m.key];
       const lx = layerOf && last && (last.layer_lr_x ? last.layer_lr_x[layerOf]
                                      : layerOf === "unit_tiles" ? last.tiles_lr_x : undefined);
       if (lx !== undefined && last.layer_waiting && last.layer_waiting.includes(layerOf)) {
