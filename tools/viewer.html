@@ -2026,11 +2026,12 @@ function renderEnds(rows, deck, stageStarts, events) {
     {label: "Towers a spell could finish", fmt: x => x.toFixed(2), get: fin(0),
      desc: k => `Per battle ${who}, against any opponent: enemy towers low enough that a spell in its hand, ready and ` +
                 `paid for, could end them on its own. Only measured` + (k ? ` (${k} battles).` : ".")},
-    {label: "Of those, finished with the spell", fmt: x => pct(x), get: fin(1),
-     desc: k => `Of those towers, the share it sent that spell at (in reach of the tower). The rest it left to ` +
-                `troops, other cards, or standing. Only measured` + (k ? ` (${k} chances).` : ".")},
     {label: "Crowns it gives up in lost battles", fmt: x => x.toFixed(2), get: g(["lost"], "crowns_opp"),
-     desc: k => `Towers the bot destroyed, per battle it lost ${who} (3 = its King Tower fell)` + (k ? ` (${k} lost battles).` : ".")}];
+     desc: k => `Towers the bot destroyed, per battle it lost ${who} (3 = its King Tower fell)` + (k ? ` (${k} lost battles).` : ".")},
+    // (under its parent graph, as the layers' parts: a dash before the name)
+    {label: "— finished with the spell", fmt: x => pct(x), get: fin(1),
+     desc: k => `Part of the graph above. Of those towers, the share it sent that spell at (in reach of the tower). The rest it left to ` +
+                `troops, other cards, or standing. Only measured` + (k ? ` (${k} chances).` : ".")}];
   // (also logged, no longer drawn: elixir held in lost / won battles, crowns taken, crowns given up
   // in won battles, lost battles' length, the tower-fall measures and how each result was decided)
   dynRows("endRows", "e", "ends|" + deck, has ? items : [], stageStarts, events);

@@ -97,6 +97,7 @@ CHANGES = {
     "search-teacher": "Search teacher: learns the tiles a tile search beside training finds best",
     "teach-sure": "Search teacher teaches only tiles clearly better than its own top tile",
     "teach-weight": "Search teacher: a label weighs like 20 decisions (was ~100); teachers no longer wait",
+    "learn-no-waits": "Learning step no longer waits on the GPU mid-minibatch; teacher labels share its pass",
     "splash-air": "New card number: splash / death bomb reaches air (Balloon, Wall Breakers, Bomb Tower...)",
     "spell-targets":"Spell data: Earthquake ground-only, area spells hit air + ground; aim graphs count real targets",
     "graph-learn-off": "Recorded learning pass off again: no real gain (--graph-learn 1 turns it on)",
@@ -1399,6 +1400,26 @@ def lesson_target(label: dict, z: float):
     return w
 
 
+def fuse_opt(opt):
+    """After loading a saved state into a fused Adam (made with fused=True): load_state_dict puts the
+    saved groups' settings back, so a state saved by the plain optimizer turned it plain again while
+    it still took --half's skip decisions on the GPU (the run crashed on its first update,
+    2026-12-06); and the fused one keeps each weight's step count on the GPU."""
+    if not getattr(opt, "_step_supports_amp_scaling", False):
+        return
+    for g in opt.param_groups:
+        g["fused"], g["foreach"] = True, None
+    for p, st in opt.state.items():
+        if torch.is_tensor(st.get("step")):
+            st["step"] = st["step"].to(device=p.device, dtype=torch.float32)
+        # (and each running average laid out in memory as its weight is: the fused step requires it,
+        # and ppo_update turns the conv weights channels-last, so it is checked there each update)
+        for k in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+            v = st.get(k)
+            if torch.is_tensor(v) and v.shape == p.shape and v.stride() != p.stride():
+                st[k] = torch.empty_like(p).copy_(v)
+
+
 def ppo_update(net, opt, segs, a, n_actions):
     """PPO epochs on the device the net is on (the whole batch is copied there once)."""
     from rl.model import masked_dist
@@ -1414,6 +1435,7 @@ def ppo_update(net, opt, segs, a, n_actions):
         return d
     # channels-last conv layout: about a quarter faster per minibatch on this CPU, same maths
     net.to(memory_format=torch.channels_last)
+    fuse_opt(opt)                       # (a fused Adam's state laid out as the weights now are)
     obs = {k: torch.as_tensor(np.concatenate([s["obs"][k] for s in segs]), device=dev) for k in OBS_KEYS}
     act = torch.as_tensor(np.concatenate([s["act"] for s in segs]), device=dev)
     old_logp = torch.as_tensor(np.concatenate([s["logp"] for s in segs]), device=dev).float()
@@ -1428,6 +1450,7 @@ def ppo_update(net, opt, segs, a, n_actions):
     # each decision's deck, for the per-deck learning numbers (decks[K]: none recorded)
     decks = sorted({x for s in segs for x in s.get("deck", ()) if x})
     K = len(decks)
+    a._n_decks = K + 1                  # (card_term's deck count, known ahead)
     did = torch.as_tensor(np.concatenate([[decks.index(x) if x else K for x in s["deck"]] if s.get("deck")
                                            else np.full(len(s["act"]), K) for s in segs]).astype(np.int64), device=dev)
     sums_all = torch.zeros(5, K + 1, device=dev)     # entropy, choice entropy, value loss, policy loss, count
@@ -1565,11 +1588,25 @@ def ppo_update(net, opt, segs, a, n_actions):
         t_perm = torch.as_tensor(np.random.permutation(len(learn)), device=dev) if teach_on else None
         for i in range(0, n, a.minibatch):
             idx = perm[i:i + a.minibatch]
+            m_rows = len(idx)
             ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
             ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
+            # --teach: this minibatch's labels (each label once per pass) go through the network in
+            # the same pass, as extra rows after the minibatch's own - a pass of their own for one
+            # or two situations cost about as much as a whole minibatch's (2026-12-06: ~2,000
+            # small GPU calls each, ~1-3 s an update)
+            pick = t_perm[(i // a.minibatch)::per_pass] if teach_on else None
+            if pick is not None and len(pick):
+                tix = t_learn[pick]
+                tob = t_float(tix)
+                f_ob = {k: torch.cat([ob[k], tob[k]]) for k in OBS_KEYS}
+                f_ob["grid"] = f_ob["grid"].contiguous(memory_format=torch.channels_last)
+                f_mask = torch.cat([mask[idx], t_mask[tix]])
+            else:
+                f_ob, f_mask = ob, mask[idx]
             with torch.autocast(dev.type, dtype=torch.float16, enabled=half):
-                logits, v = net(ob, mask[idx])
-            logits, v = logits.float(), v.float()
+                f_logits, f_v = net(f_ob, f_mask)
+            logits, v = f_logits[:m_rows].float(), f_v[:m_rows].float()
             d = masked_dist(logits, mask[idx])
             logp = d.log_prob(act[idx])
             ratio = torch.exp(logp - old_logp[idx])
@@ -1603,18 +1640,11 @@ def ppo_update(net, opt, segs, a, n_actions):
                     + a.big_floor_coef * bigf_loss + a.xbow_coef * xb_loss + getattr(a, "spell_aim_coef", 0.0) * aim_loss
                     + getattr(a, "card_save_coef", 0.0) * csave_loss + getattr(a, "place_coef_now", 0.0) * place_loss
                     + getattr(a, "calm_tile_coef", 0.0) * calm_loss)
-            if teach_on:
-                pick = t_perm[(i // a.minibatch)::per_pass]
-                if len(pick):
-                    tix = t_learn[pick]
-                    tob = t_float(tix)
-                    tob["grid"] = tob["grid"].contiguous(memory_format=torch.channels_last)
-                    with torch.autocast(dev.type, dtype=torch.float16, enabled=half):
-                        t_logits, _ = net(tob, t_mask[tix])
-                    t_ce, _ = tile_lesson(t_logits, t_mask[tix], t_best[tix], t_tw[pick])
-                    loss = loss + a.teach_weight * t_ce.sum() / a.minibatch
-                    teach_sum[0] = teach_sum[0] + t_ce.detach().sum()      # (read once, at the end)
-                    teach_sum[1] += len(tix)
+            if pick is not None and len(pick):
+                t_ce, _ = tile_lesson(f_logits[m_rows:], t_mask[tix], t_best[tix], t_tw[pick])
+                loss = loss + a.teach_weight * t_ce.sum() / a.minibatch
+                teach_sum[0] = teach_sum[0] + t_ce.detach().sum()      # (read once, at the end)
+                teach_sum[1] += len(tix)
             opt.zero_grad()
             if half:
                 # (the loss scaled up on the way back, so small gradients don't round to 0 in 16
@@ -1648,9 +1678,12 @@ def ppo_update(net, opt, segs, a, n_actions):
                     places.update(aims)
                 else:
                     places = {}
-            stats.append((pg.item(), vl.item(), ent.item(), kl.item(), clipped.item(), ent_choice.item(), floor_on,
+            # (left on the device and read after the passes: reading each number back here made
+            # the processor wait for the GPU ~10 times a minibatch, so neither ran while the other
+            # did - 2026-12-06. Only the KL is read now, and only when it can stop the passes)
+            stats.append((pg.detach(), vl.detach(), ent.detach(), kl, clipped, ent_choice.detach(), floor_on,
                           cards_low, save_on, big_save_low, big_play_low, xb_share, places))
-            if epoch > 0 and a.target_kl and stats[-1][3] > a.target_kl:
+            if epoch > 0 and a.target_kl and float(kl) > a.target_kl:
                 too_far = True              # the policy has moved far enough from the one that played
                 break
     t_learn = lap()                             # (the learning passes themselves)
@@ -1686,6 +1719,9 @@ def ppo_update(net, opt, segs, a, n_actions):
         if getattr(a, "_graph_check", None):
             a._times["graph_check"], a._graph_check = a._graph_check, None
         a._times["graph_on"] = int(getattr(net, "_graphed", None) is not None)
+    # (the minibatches' numbers, left on the device during the passes: read now, all done)
+    stats = [tuple(float(x) for x in st[:12]) + (st[12],) for st in stats]
+    calm_ons = [float(x) for x in calm_ons]
     # where it places some cards (PLACES): each averaged over the minibatches that had one
     pl = {}
     for st in stats:
@@ -2195,11 +2231,10 @@ def calm_tile_term(probs, hand, mask, units, card_kind, a):
     at, q = calm_slots(probs, hand, mask, units, card_kind)
     w = at.to(q.dtype)
     n = w.sum()
-    if float(n.item()) < 20:
-        return zero, 0.0
-    shared = (q * w[..., None]).sum((0, 1)) / n                                  # [CELLS]
-    gap = torch.relu(torch.log(shared.max() + 1e-12) - math.log(a.calm_tile_cap))
-    return gap, float(gap.item() > 0)
+    # (fewer than 20: the push times 0, worked out anyway - deciding it here read the GPU back)
+    shared = (q * w[..., None]).sum((0, 1)) / n.clamp(min=1)                     # [CELLS]
+    gap = torch.relu(torch.log(shared.max() + 1e-12) - math.log(a.calm_tile_cap)) * (n >= 20)
+    return gap, (gap > 0).float()
 
 
 def place_floor_term(probs, hand, mask, a, scalars):
@@ -2344,10 +2379,13 @@ def card_term(probs, hand, mask, a, did=None):
     share = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS).sum(-1)               # [B, 4] chance per slot
     legal = mask[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS).any(-1)                # [B, 4] playable now
     ids = torch.where(legal, hand[:, :N_SLOTS].long(), torch.zeros_like(hand[:, :N_SLOTS].long()))
-    n = int(ids.max().item()) + 1
+    # (sizes known ahead where they can be: every card id / every deck index, so nothing is read
+    # back from the GPU - each read stalled the minibatch's queue, 2026-12-06)
+    cost = getattr(a, "card_cost", None)
+    n = len(cost) if cost is not None else int(ids.max().item()) + 1
     by_deck = did is not None and getattr(a, "card_floor_by_deck", 0)
     if by_deck:                                     # (deck, card) as one index: deck x n + card
-        k = int(did.max().item()) + 1
+        k = getattr(a, "_n_decks", None) or int(did.max().item()) + 1
         ids = torch.where(legal, did[:, None] * n + ids, torch.zeros_like(ids))
     else:
         k = 1
@@ -2356,11 +2394,10 @@ def card_term(probs, hand, mask, a, did=None):
     cnt = share.new_zeros(k * n).index_add(0, ids, legal.float().flatten())
     real = torch.arange(k * n, device=ids.device) % n != 0                         # (card id 0: no card / not playable)
     judged = real & (cnt >= (getattr(a, "card_floor_min", 10) if by_deck else 20))
-    if not judged.any():
-        return probs.new_zeros(()), 0.0
-    mean = tot[judged] / cnt[judged]
-    gap = torch.relu(math.log(a.card_floor) - torch.log(mean + 1e-12))
-    return gap.sum(), float((gap > 0).sum().item())
+    # (the cards not judged count 0: the same sum as over the judged ones alone)
+    mean = tot / cnt.clamp(min=1)
+    gap = torch.relu(math.log(a.card_floor) - torch.log(mean + 1e-12)) * judged
+    return gap.sum(), (gap > 0).sum().float()
 
 
 def entropy_term(ent_choice, a):
@@ -2375,7 +2412,7 @@ def entropy_term(ent_choice, a):
     if a.ent_floor is None:
         return -ent_choice, 1.0
     gap = a.ent_floor - ent_choice
-    return torch.relu(gap), float(gap.item() > 0)
+    return torch.relu(gap), (gap > 0).float()      # (left on the device: read after the passes)
 
 
 def choice_entropy(probs):
@@ -2901,6 +2938,9 @@ def main(argv=None):
         ap.error(f"{a.workers} workers x {a.envs_per_worker} battles + {a.exam_workers} exam battles = {engines} backend "
                  f"processes, more than --max-engines {a.max_engines}")
 
+    # (no argument checks in torch.distributions in this process: each check read the GPU back, a
+    # stall on every learning minibatch; the logits are finite and the moves legal by construction)
+    torch.distributions.Distribution.set_default_validate_args(False)
     torch.manual_seed(a.seed)
     np.random.seed(a.seed)
     torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = a.tf32
@@ -2938,8 +2978,11 @@ def main(argv=None):
     from rl.model import ADDED_LAYERS
     added = [n for n in ADDED_LAYERS if getattr(net, n, None) is not None]
     in_added = {id(p) for n in added for p in getattr(net, n).parameters()}
+    # (fused on the GPU: one call for every weight, and with --half its skip of a step with a number
+    # gone wrong is decided on the GPU, where the plain one read it back every minibatch; same maths)
     opt = torch.optim.Adam([{"params": [p for p in net.parameters() if id(p) not in in_added]}] +
-                           [{"params": list(getattr(net, n).parameters())} for n in added], lr=a.lr)
+                           [{"params": list(getattr(net, n).parameters())} for n in added], lr=a.lr,
+                           fused=str(a.device).startswith("cuda"))
     layer_born = {}                     # {added layer: the update it went in at}
 
     def boost_now(n, it):
@@ -2989,6 +3032,7 @@ def main(argv=None):
             print("network layout changed (tile pickers per kind): the optimizer's history starts fresh", flush=True)
             so, layout = opt.state_dict(), opt_layout(opt, net)
         opt.load_state_dict(regroup_opt_state(so, layout or old_opt_layout(so, net), opt, net))
+        fuse_opt(opt)                   # (a state saved by the plain optimizer: fused again)
         set_lrs(st["iteration"] + 1)    # (the saved state carries the old rates: --lr given now wins)
         # the tile head's first layer got the position features' inputs (the last columns): no
         # history for those either

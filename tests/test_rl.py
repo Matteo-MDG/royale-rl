@@ -427,6 +427,59 @@ class TileLesson(unittest.TestCase):
         self.assertIsNone(train_selfplay.lesson_target({"cands": c, "scores": [0.0, 0.2, 0.1], "se": [0.1] * 3}, 2.0))
         self.assertIsNone(train_selfplay.lesson_target({"cands": c, "scores": [0.0, 0.9, 0.1]}, 2.0))   # (no spread known)
 
+    def test_label_learned_in_the_minibatchs_own_pass(self):
+        """A kept label goes through the network with its minibatch (extra rows, one pass) and the
+        update moves its card's tile odds toward the label's tile, against the same update without it."""
+        import copy
+        import types
+        import torch
+        from rl.env import CELLS, PLAY_BASE, Vocab
+        from rl.model import ClashNet
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs, mask = enc.observe(b, 0), enc.action_mask(b, 0)
+        plays = np.flatnonzero(mask[PLAY_BASE:]) + PLAY_BASE
+        slot = (plays[0] - PLAY_BASE) // CELLS
+        tiles = [t for t in plays if (t - PLAY_BASE) // CELLS == slot]
+        top, best = int(tiles[0]), int(tiles[len(tiles) // 2])
+        n = 8
+        seg = {"obs": {k: np.stack([obs[k]] * n) for k in obs}, "act": np.full(n, plays[0]),
+               "logp": np.full(n, -3.0, np.float32), "val": np.zeros(n, np.float32),
+               "rew": np.zeros(n, np.float32), "done": np.zeros(n, bool), "mask": np.stack([np.packbits(mask)] * n),
+               "last_val": 0.0, "t_ms": np.arange(n, dtype=np.int64) * 1000, "t_end": n * 1000, "deck": ["Hog"] * n}
+        label = {"obs": obs, "mask": np.packbits(mask), "best": best, "picked": top, "cands": [top, best],
+                 "scores": [0.0, 0.9], "se": [0.01, 0.01], "version": 0, "seconds": 1.0}
+        torch.manual_seed(0)
+        net0 = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            for p in net0.parameters():
+                p.add_(torch.randn_like(p) * 0.05)
+
+        def odds_after(rows):
+            net = copy.deepcopy(net0)
+            a = types.SimpleNamespace(epochs=2, minibatch=4, clip=0.2, vf=0.5, ent=0.0, ent_floor=None, card_coef=0.0,
+                                      card_floor=0.0, save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0,
+                                      xbow_floor=0.0, xbow_id=None, card_cost=None, big_card_cost=5, gamma=0.996,
+                                      lam=0.98, target_kl=None, teach_weight=20.0, teach_z=2.0, _teach_rows=rows)
+            np.random.seed(0)
+            torch.manual_seed(0)
+            train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-3), [seg], a, N_ACTIONS)
+            with torch.no_grad():
+                ob = {k: torch.as_tensor(np.stack([v])) for k, v in obs.items()}
+                ob = {k: v.float() if v.dtype == torch.float16 else v for k, v in ob.items()}
+                lg = net(ob, torch.as_tensor(mask)[None])[0][0]
+            blk = lg[PLAY_BASE + slot * CELLS:PLAY_BASE + (slot + 1) * CELLS]
+            blk = blk.masked_fill(~torch.as_tensor(mask[PLAY_BASE + slot * CELLS:PLAY_BASE + (slot + 1) * CELLS]), -1e4)
+            return float(torch.log_softmax(blk, 0)[best - PLAY_BASE - slot * CELLS]), a._times
+
+        without, _ = odds_after([])
+        with_label, times = odds_after([label])
+        self.assertEqual(times["teach_learn"], 1)
+        self.assertTrue(np.isfinite(times["teach_loss"]))
+        self.assertGreater(with_label, without + 0.01)
+
 
 class StagePass(unittest.TestCase):
     def test_each_deck_needs_its_mark_in_one_of_the_recent_exams(self):
@@ -2081,7 +2134,9 @@ class Encoding(unittest.TestCase):
         busy = units.clone()
         busy[:, 1, 9] = 1                                        # a troop on the board: not judged
         on, grad, _ = run([70, 70, 70, 70], busy)
-        self.assertEqual((on, grad), (0.0, None))
+        # (not judged: the push is there but times 0, so nothing moves - no GPU read decides it)
+        self.assertEqual(float(on), 0.0)
+        self.assertTrue(grad is None or grad.abs().sum().item() == 0.0)
         a.calm_tile_coef = 0.0
         self.assertEqual(run([70, 70, 70, 70])[0], 0.0)
 
