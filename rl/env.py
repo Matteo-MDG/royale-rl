@@ -1151,6 +1151,12 @@ class _Base:
         # is one round trip; off, the battle is run one tick per round trip and checked here
         # (the viewer uses that to record every tick)
         self.fast_wake = fast_wake
+        # the recorded battle (train_selfplay --watch, with fast_wake): on_run() is called at least
+        # every max_run ticks of a wait (the engine runs in pieces that long: advance_until_event
+        # frames), so the viewer gets a frame that often. The battle plays out the same
+        # (tests: test_short_runs_same_battle)
+        self.max_run: int | None = None
+        self.on_run = None
         self.rcfg = reward or RewardConfig()
         self.rng = random.Random(seed)
         self.battle: EngineBattle | None = None
@@ -1175,6 +1181,7 @@ class _Base:
         # the opponent's X-Bows (how long each stood, see _track_xbows)
         self.spell_log = [{}, {}]
         self.spell_pending = [[], []]          # spells cast and not landed yet (see _check_spells)
+        self.finish = [{}, {}]                 # per player: enemy tower index -> "open" / "spell" (see _track_finish)
         self.enemy_xbows = [{}, {}]            # per player: the opponent's X-Bow id -> [first tick seen, last]
         # the battle takes each deck in cycle order (the first 4 are the starting hand); the
         # shuffle is part of setting the match up, as in the game
@@ -1310,6 +1317,7 @@ class _Base:
         b = self.battle
         d = self.enc.decode(team, int(action))
         self._track_save(team, d)
+        self._track_finish(team)
         if d[0] not in ("wait", "ability", "save"):
             self._queue_spell(team, self._slot_card(team, d[0]), d[1], d[2])
         wait = WAITS[WAIT]
@@ -1333,6 +1341,7 @@ class _Base:
             real = b.mirrored(team) if card == MIRROR else card
             if self._play_now(team, slot, x, y):
                 self.history.sent(b, team, card, real, x, y)     # (the tile it picked, for both players' history)
+                self._finish_cast(team, real, x, y)
             wait = 1                           # free to follow up (or wait) on the next tick
         self.busy[team] = b.tick + max(1, wait)
 
@@ -1481,17 +1490,9 @@ class _Base:
         (troops and buildings, not towers; within half a tile of the edge, for their size; ones it
         just killed included), whether it reaches an enemy tower, and casts that reach neither
         ('empty'). (Until run3 update ~4700 this was measured when cast.)"""
-        area = self.SPELL_AREA.get(card)
-        if area is None:
+        if card not in self.SPELL_AREA:
             return
-        fwd = 1 if team == 0 else -1          # rolling spells roll toward the enemy
-
-        def inside(u, pad):
-            dx, dy = (u.x - x) / TILE, (u.y - y) / TILE
-            if area[0] == "circle":
-                return dx * dx + dy * dy <= (area[1] + pad) ** 2
-            along = dy * fwd
-            return abs(dx) <= area[1] + pad and -pad <= along <= area[2] + pad
+        inside = lambda u, pad: self._in_spell_area(team, card, x, y, u, pad)     # noqa: E731
         foes = [u for u in self.battle.units if u.team != team and u.hp > 0 and u.state != UNDERGROUND] + list(killed)
         units = sum(1 for u in foes if not u.tower and inside(u, 0.5))
         tower = any(u.tower and inside(u, 1.5) for u in foes)
@@ -1500,6 +1501,76 @@ class _Base:
         c["units"] += units
         c["tower"] += int(tower)
         c["empty"] += int(units == 0 and not tower)
+
+    def _in_spell_area(self, team, card, x, y, u, pad) -> bool:
+        """Whether unit `u` is in the area of `team`'s spell `card` landing at (x, y) (SPELL_AREA),
+        within `pad` tiles of its edge (for the unit's size)."""
+        area = self.SPELL_AREA.get(card) or self.FINISH_AREA[card]
+        dx, dy = (u.x - x) / TILE, (u.y - y) / TILE
+        if area[0] == "circle":
+            return dx * dx + dy * dy <= (area[1] + pad) ** 2
+        along = dy * (1 if team == 0 else -1)          # rolling spells roll toward the enemy
+        return abs(dx) <= area[1] + pad and -pad <= along <= area[2] + pad
+
+    # each spell's damage to a crown tower at level 11 (measured in the battle program, 2026-12-05:
+    # one cast on a full Princess Tower, nothing else on the board). Poison and Earthquake: their whole
+    # time. Left out: Barbarian Barrel (its roll can't reach a tower from its side), Goblin Barrel and
+    # Graveyard (their troops do the damage), Royal Delivery (not measured)
+    FINISH_DMG = {"Rocket": 342, "Lightning": 265, "Poison": 168, "Fireball": 159, "Earthquake": 147, "Arrows": 75,
+                  "Zap": 48, "Rage": 46, "Snowball": 45, "Freeze": 38, "Log": 35, "Tornado": 25}
+    FINISH_AREA = {"Rage": ("circle", 3.0)}    # (its damage's area, game data; not in SPELL_AREA, whose spells the AI's inputs show)
+
+    def _finish_dmg(self, team, card) -> float:
+        """`team`'s spell `card`'s crown tower damage at its level in this battle (FINISH_DMG, 10% a
+        level from level 11: the game's own steps are close to that); 0 for a card not in the table."""
+        base = self.FINISH_DMG.get(card, 0)
+        if not base:
+            return 0.0
+        b = self.battle
+        try:
+            lv = getattr(b, "deck_lvls", ([], []))[team][b.decks[team].index(card)]
+            u = self.enc.unified_level(card, lv) if lv >= 0 else 10
+        except (ValueError, IndexError, AttributeError):
+            u = 10
+        return base * 1.1 ** (u - 10)
+
+    def _track_finish(self, team):
+        """Measured only, at each decision of `team` before the battle is decided: an enemy crown tower
+        low enough for a spell it holds, ready and paid for, to end on its own (FINISH_DMG) is a finish
+        chance, counted once a tower (finish_summary)."""
+        if self._end is not None:
+            return
+        b = self.battle
+        pl = b.players[team]
+        best = 0.0
+        for slot in range(min(N_SLOTS, len(pl.hand))):
+            card = pl.hand[slot]
+            if b.slot_ready(team, slot):
+                best = max(best, self._finish_dmg(team, b.mirrored(team) if card == MIRROR else card))
+        if best <= 0:
+            return
+        for i, tw in enumerate(b.towers):
+            if tw.team == 1 - team and 0 < tw.hp <= best:
+                self.finish[team].setdefault(i, "open")
+
+    def _finish_cast(self, team, card, x, y):
+        """`team` just sent spell `card` to (x, y): each enemy tower it can end that it reaches (within
+        1.5 tiles of its area, as _track_spell's tower count) is a finish chance taken."""
+        if self._end is not None or (card not in self.SPELL_AREA and card not in self.FINISH_AREA):
+            return
+        dmg = self._finish_dmg(team, card)
+        for i, tw in enumerate(self.battle.towers):
+            if (tw.team == 1 - team and 0 < tw.hp <= dmg and self.finish[team].get(i) == "open"
+                    and self._in_spell_area(team, card, x, y, tw, 1.5)):
+                self.finish[team][i] = "spell"
+
+    def finish_summary(self, team) -> list:
+        """[finish chances (enemy towers a spell it held could have ended), taken (it sent that spell
+        at them), fell to something else] of this battle; the rest stood (missed)."""
+        f = self.finish[team]
+        towers = self.battle.towers
+        other = sum(1 for i, s in f.items() if s == "open" and i < len(towers) and towers[i].hp <= 0)
+        return [len(f), sum(1 for s in f.values() if s == "spell"), other]
 
     def _track_xbows(self):
         """Measured only: for each player, the opponent's X-Bows on the board and the ticks they stood."""
@@ -1687,7 +1758,8 @@ class _Base:
                          for i, _ in transit_objects(b, t)]
                 # (and stop when a player's own spell lands, to measure it there: no decision changes)
                 watch += [i for i in self._pending_spell_fx() if i not in watch]
-                b.advance_until_event(run, waiting, [self._afford_at(t) for t in (0, 1)], watch)
+                b.advance_until_event(run, waiting, [self._afford_at(t) for t in (0, 1)], watch,
+                                      frames=(self.max_run, self.on_run) if self.max_run and self.on_run else None)
                 self._check_spells(before)
                 for t in (0, 1):
                     self.views[t].update(b, before[1][t], b.tick - t1, before[1][1 - t])
@@ -1698,6 +1770,8 @@ class _Base:
                         self.busy[t], woke = b.tick, True
                 if woke:
                     break
+                if self.on_run and b.tick - t0 < ticks and not b.over:
+                    self.on_run()           # (a run that ends the step: its frame is the caller's)
             return max(1, b.tick - t0)
         while b.tick - t0 < ticks and not b.over:
             before = self._snapshot()

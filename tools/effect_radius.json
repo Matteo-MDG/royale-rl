@@ -1,8 +1,8 @@
 {
- "about": "Radius in tiles of area effects and projectiles, from the game's card data; used by the viewer to draw them at their real size (the battle engine applies the real areas itself). 'roll': a rolling shot's hit box (Log, Barbarian Barrel...) as [half width, half depth] in tiles. 'life': an area effect's duration in ms; 'buff_speed': a buff's SpeedMultiplier in % (-100 = stopped).",
+ "about": "Radius in tiles of area effects and projectiles, from the game's card data; used by the viewer to draw them at their real size (the battle engine applies the real areas itself). 'roll': a rolling shot's hit box (Log, Barbarian Barrel...) as [half width, half depth] in tiles. 'life': an area effect's duration in ms; 'buff_speed': a buff's SpeedMultiplier in % (-100 = stopped). ArrowsSpell is the Arrows card's Radius (3.5), not one arrow's (1.4): each wave's 10 arrows land spread around the tap and together cover the card's circle.",
  "radius": {
   "AngryBarbarian_EV1_RageAEO": 1.0,
-  "ArrowsSpell": 1.4,
+  "ArrowsSpell": 3.5,
   "AxeManProjectile": 1.0,
   "AxeManProjectile_SpookyChess": 1.0,
   "AxeMan_EV1_Projectile_Normal": 1.0,

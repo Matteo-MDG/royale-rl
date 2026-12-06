@@ -900,6 +900,59 @@ def masked_dist(logits: torch.Tensor, mask: torch.Tensor):
     return torch.distributions.Categorical(logits=logits.masked_fill(~mask, -1e9))
 
 
+# How a move is picked at play time (exams, matches, the viewer; training always samples as is):
+#   False         sampled from the network's probabilities, as in training
+#   True          the single most likely move
+#   T (a number)  sampled from the logits divided by T: below 1 sharper, 0 the most likely
+#   ("split", T)  what kind of move (each wait, the ability, each save-up, or a play) sampled as in
+#                 training, and for a play its card and tile sampled at T: the timing stays as
+#                 varied as in training, only what and where get sharper (user 2026-12-05:
+#                 near-greedy play, a dial because always the same move is predictable)
+# HastyCR measured that sampling at 1 costs ~20 points of win rate against sampling at 0.1.
+def pick_how(text: str):
+    """A play-time pick from its text: "" or "t1" sample, "t0" / "greedy" most likely, "t0.3", "split0.3"."""
+    text = (text or "").strip().lower()
+    if text in ("", "sample"):
+        return False
+    if text == "greedy":
+        return True
+    if text.startswith("split"):
+        return ("split", float(text[5:] or 0))
+    if text.startswith("t"):
+        t = float(text[1:])
+        return False if t == 1 else True if t <= 0 else t
+    raise ValueError(f"unknown move pick {text!r}: use t<temperature>, split<temperature> or greedy")
+
+
+def _sharp(lg: torch.Tensor, t: float) -> torch.Tensor:
+    return lg.argmax(-1) if t <= 0 else torch.distributions.Categorical(logits=lg / t).sample()
+
+
+def pick_moves(logits: torch.Tensor, mask: torch.Tensor, how=False):
+    """Moves for a batch (how: see pick_how) -> (actions, their log-probabilities under the
+    network's own distribution, temperature 1)."""
+    lg = logits.masked_fill(~mask, -1e9)
+    d = torch.distributions.Categorical(logits=lg)
+    if how is False or how is None:
+        a = d.sample()
+    elif isinstance(how, (tuple, list)) and how[0] == "rank":
+        # ("rank", slot, i): the i-th most likely tile for the card in `slot` (rl/search.py's
+        # candidates); the most likely move when that card has fewer legal tiles
+        _, slot, i = how
+        tiles = lg[:, PLAY_BASE + slot * CELLS:PLAY_BASE + (slot + 1) * CELLS]
+        top = tiles.topk(int(i) + 1, -1)
+        a = torch.where(top.values[:, -1] > -1e8, top.indices[:, -1] + PLAY_BASE + slot * CELLS, lg.argmax(-1))
+    elif isinstance(how, (tuple, list)):
+        a = d.sample()
+        play = a >= PLAY_BASE
+        if bool(play.any()):
+            a = a.clone()
+            a[play] = _sharp(lg[play, PLAY_BASE:], float(how[1])) + PLAY_BASE
+    else:
+        a = _sharp(lg, 0.0 if how is True else float(how))
+    return a, d.log_prob(a)
+
+
 def to_torch(obs_list: list[dict] | dict, device="cpu") -> dict:
     """Batch a list of observations (or one) into tensors."""
     if isinstance(obs_list, dict):
@@ -916,13 +969,11 @@ def to_torch(obs_list: list[dict] | dict, device="cpu") -> dict:
 class TorchAgent:
     """Wrap a ClashNet as an agent(obs, mask, info) for evaluation / as an opponent."""
 
-    def __init__(self, net: ClashNet, greedy: bool = False):
-        self.net, self.greedy = net, greedy
+    def __init__(self, net: ClashNet, greedy=False):
+        self.net, self.greedy = net, greedy         # greedy: how a move is picked (pick_how)
 
     @torch.no_grad()
     def __call__(self, obs, mask, info):
         m = torch.as_tensor(mask).unsqueeze(0)
         logits, _ = self.net(to_torch(obs), m)
-        if self.greedy:
-            return int(logits.masked_fill(~m, -1e9).argmax())
-        return int(masked_dist(logits, m).sample())
+        return int(pick_moves(logits, m, self.greedy)[0][0])

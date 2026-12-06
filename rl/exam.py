@@ -6,7 +6,11 @@ has a 95% interval of about +-7 points (the old 20-game check: +-22).
 
 Players are given as specs: "heuristic", "random", or the path of a saved policy (.pt). A policy
 plays as it does in training: it samples its moves from its probabilities (it doesn't always take
-the single most likely one).
+the single most likely one). A policy's path may end in "@<pick>" to pick its moves another way
+for a measurement (rl.model.pick_how: "@t0.3" sharper, "@greedy", "@split0.3" the card and tile
+sharper but not the timing); stage exams always sample. "+search" after that (with settings:
+"+search:k8,c4,h180,p0.25") tries its plays' best tiles in copies of the battle first (rl/search.py,
+off unless asked; needs the TCP engine host).
 
 A balanced exam (balanced=True, where each side draws its own deck: "archetypes:...") gives every
 pairing the same games instead of drawing the decks: game g plays pairing (g // 2) mod n*n, the
@@ -42,7 +46,23 @@ def load_agent(spec: str, cards, seed: int, client=None):
     if spec.startswith("random"):                   # "random", or "random@0.3": plays on 30% of its decisions
         return RandomAgent(act_prob=float(spec.split("@")[1]) if "@" in spec else 0.05, seed=seed)
     from .infer import RemoteAgent
-    return RemoteAgent(client, spec, greedy=False)
+    spec, _, search = spec.partition("+search")
+    path, how = policy_spec(spec)
+    agent = RemoteAgent(client, path, greedy=how)
+    if _:
+        from .search import SearchConfig, TileSearch
+        agent.search = TileSearch(client, path, SearchConfig.parse(search.lstrip(":")))
+    return agent
+
+
+def policy_spec(spec: str):
+    """A saved policy's spec -> (its path, how its moves are picked: rl.model.pick_how)."""
+    spec = spec.partition("+search")[0]
+    if "@" in spec and not spec.rsplit("@", 1)[1].endswith(".pt"):
+        path, pick = spec.rsplit("@", 1)
+        from .model import pick_how
+        return path, pick_how(pick)
+    return spec, False
 
 
 def draw_decks(stage, g: int, side: int, balanced: bool = False):
@@ -92,7 +112,8 @@ def _init(player, opponent, decks, infer_conn=None, balanced=False):
     cards = CardTable()
     _X.update(cards=cards, env=TwoPlayerEnv(cards), stage=DeckStage.parse(decks, cards),
               player=player, opponent=opponent, agents={}, balanced=balanced,
-              client=PolicyClient(infer_conn) if infer_conn is not None else None)
+              # (a tile search sends its battle copies' moves in many requests at once: rl/search.py)
+              client=PolicyClient(infer_conn, slots=32 if "+search" in player else 1) if infer_conn is not None else None)
 
 
 def _agent(spec, seed, role):
@@ -100,28 +121,56 @@ def _agent(spec, seed, role):
     a = _X["agents"].get((spec, role))
     if a is None:
         a = _X["agents"][(spec, role)] = load_agent(spec, _X["cards"], seed, _X["client"])
+        if getattr(a, "search", None) is not None:
+            # the opponent's unseen cards are guessed from the exam's decks (rl/search.py)
+            st = _X["stage"]
+            a.search.decks = [list(d.cards) for d in list(st.decks) + list(st.theirs)]
+            a.search.cards = _X["cards"].playable_cards()
     if hasattr(a, "seed"):
         a.seed(seed)
+    if getattr(a, "search", None) is not None:
+        a.search.seed(seed)
     return a
 
 
 def _game(g: int) -> dict:
     from .agents import play_match
+    from .env import ABILITY, PLAY_BASE
     seed = BASE_SEED + g
     me = _agent(_X["player"], seed, "player")
     op = _agent(_X["opponent"], seed + 7, "opponent")
     side = g % 2
+    # the examined player's moves counted: plays (cards), waits (a sharper pick can get stuck waiting)
+    count = {"plays": 0, "waits": 0}
+    search = getattr(me, "search", None)        # tile search (rl/search.py, "+search" in the spec)
+
+    def counted(obs, mask, info):
+        a = me(obs, mask, info)
+        if search is not None:
+            a = search.choose(env, side, obs, mask, a)
+        if a >= PLAY_BASE:
+            count["plays"] += 1
+        elif a < ABILITY:
+            count["waits"] += 1
+        return a
+
     decks = draw_decks(_X["stage"], g, side, _X["balanced"])     # (the examined player's deck at `side`)
     env = _X["env"]
     for attempt in range(3):                    # a battle whose backend died is played again
-        w, _ = play_match(*((me, op) if side == 0 else (op, me)), env=env, decks=decks, seed=seed)
+        count.update(plays=0, waits=0)
+        before = dict(search.stats) if search is not None else None
+        if hasattr(me, "_next_ms"):
+            me._next_ms = 0                     # (play_match does this for the agents it is given)
+        w, _ = play_match(*((counted, op) if side == 0 else (op, counted)), env=env, decks=decks, seed=seed)
         if not env.battle.crashed:
             break
     else:
         raise RuntimeError(f"exam game {g}: the battle backend died 3 times")
     labels = [d.label or d.source for d in env.decks]
     return {"game": g, "side": side, "won": w == side, "lost": w == 1 - side, "draw": w is None,
-            "deck": labels[side], "opp_deck": labels[1 - side], "crowns": env.battle.crowns() if env.battle else None}
+            "deck": labels[side], "opp_deck": labels[1 - side], "crowns": env.battle.crowns() if env.battle else None,
+            "plays": count["plays"], "waits": count["waits"]} | (
+        {"search": {k: round(v - before[k], 2) for k, v in search.stats.items()}} if search is not None else {})
 
 
 def wilson(k: float, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -424,4 +473,9 @@ def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 
     return ({"player": player, "opponent": opponent, "decks": decks, "games": games, "wins": wins, "losses": losses,
             "draws": draws, "score": round(score, 4), "ci95": [round(lo, 4), round(hi, 4)],
             "by_matchup": {k: round(v[0] / v[1], 3) for k, v in sorted(by_deck.items())}}
+            | ({"plays": round(sum(r["plays"] for r in rows) / len(rows), 1),
+                "waits": round(sum(r["waits"] for r in rows) / len(rows), 1)}
+               if rows and all("plays" in r for r in rows) else {})
+            | ({"search": {k: round(sum(r["search"][k] for r in rows if "search" in r), 1) for k in rows[0]["search"]}}
+               if rows and "search" in rows[0] else {})
             | ({"balanced": True} if balanced else {}) | ({"resumed": resumed} if resumed else {}))

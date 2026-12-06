@@ -330,7 +330,7 @@ class TimeShares(unittest.TestCase):
     def test_battle_program_time_counted(self):
         from rl import engine
         b = object.__new__(engine.EngineBattle)
-        b._read_state = lambda: setattr(b, "_first", __import__("time").perf_counter())
+        b._read_state = lambda lines=None, tape=None: setattr(b, "_first", __import__("time").perf_counter())
         before = dict(engine.TIMES)
         engine.EngineBattle._read(b)
         self.assertGreaterEqual(engine.TIMES["engine"], before["engine"])
@@ -1084,6 +1084,11 @@ class Encoding(unittest.TestCase):
         quake, zap = vocab.unit("Earthquake"), vocab.card_id["Zap"]
         self.assertEqual((float(tabs["unit"][quake, col("gnd")]), float(tabs["unit"][quake, col("air")])), (1.0, 0.0))
         self.assertEqual((float(tabs["card_a"][zap, col("gnd")]), float(tabs["card_a"][zap, col("air")])), (1.0, 1.0))
+        # a splash that reaches flying units though the unit's own attack doesn't (a Balloon's death
+        # bomb, Wall Breakers' blast), and one that doesn't (Bowler's boulder, Mega Knight's jump)
+        for name, want in (("Balloon", 1.0), ("Wallbreakers", 1.0), ("BombTower", 1.0), ("Wizard", 1.0),
+                           ("Bowler", 0.0), ("MegaKnight", 0.0), ("Valkyrie", 0.0)):
+            self.assertEqual(float(tabs["card_a"][vocab.card_id[name], col("splash_air")]), want, name)
         self.assertAlmostEqual(float(tabs["unit"][vocab.unit("Ghost"), col("idle_after")]), 0.2, places=3)
         self.assertEqual(float(tabs["unit"][vocab.unit("Ghost"), col("idle_invis")]), 1.0)
         self.assertGreater(float(tabs["card_b"][vocab.card_id["GoblinGang"], col("range")]), 0.3)
@@ -2532,7 +2537,7 @@ class Encoding(unittest.TestCase):
         rows = [{"start": 0, "settings": {"name": "x", "lr": 0.0003, "card_floor": 0.005}, "changes": {"a": "A"}},
                 {"it": 0, "episodes": 1, "steps": 10, "sps": 10},
                 {"start": 1, "settings": {"name": "y", "lr": 0.0001, "card_floor": 0.01, "new_flag": True},
-                 "changes": {"a": "A", "b": "B"}},
+                 "changes": {"a": "A", "b": "B", "graph-learn": "speed only: no line"}},
                 {"it": 1, "episodes": 1, "steps": 10, "sps": 10}]
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
@@ -2594,6 +2599,252 @@ class Encoding(unittest.TestCase):
         self.assertEqual(enc.decode(0, wait_action(20)), ("wait", 20))
         self.assertEqual(enc.decode(1, WAIT), ("wait", 10))
         self.assertEqual(enc.decode(0, ABILITY), ("ability",))
+
+
+class MovePick(unittest.TestCase):
+    """Play-time move picks (rl.model.pick_how / pick_moves): training keeps sampling as is."""
+
+    def test_pick_text(self):
+        from rl.exam import policy_spec
+        from rl.model import pick_how
+        self.assertIs(pick_how(""), False)
+        self.assertIs(pick_how("t1"), False)                # (temperature 1: the training pick)
+        self.assertIs(pick_how("t0"), True)
+        self.assertIs(pick_how("greedy"), True)
+        self.assertEqual(pick_how("t0.3"), 0.3)
+        self.assertEqual(pick_how("split0.1"), ("split", 0.1))
+        self.assertRaises(ValueError, pick_how, "x")
+        self.assertEqual(policy_spec("runs/a/snap_1.pt"), ("runs/a/snap_1.pt", False))
+        self.assertEqual(policy_spec("runs/a/snap_1.pt@t0.3"), ("runs/a/snap_1.pt", 0.3))
+        self.assertEqual(policy_spec("runs/a/snap_1.pt@split0.1+search:k8,p0.25"), ("runs/a/snap_1.pt", ("split", 0.1)))
+        from rl.search import SearchConfig
+        c = SearchConfig.parse("k6,c3,h100,p0.5")
+        self.assertEqual((c.k, c.copies, c.horizon, c.share), (6, 3, 100, 0.5))
+        self.assertEqual(SearchConfig.parse(""), SearchConfig())
+        self.assertRaises(ValueError, SearchConfig.parse, "z1")
+
+    def test_picks(self):
+        import torch
+        from rl.model import pick_moves
+        torch.manual_seed(0)
+        n = 4000
+        logits = torch.zeros(n, N_ACTIONS)
+        mask = torch.zeros(n, N_ACTIONS, dtype=torch.bool)
+        mask[:, 0] = mask[:, 1] = True                      # two waits, two plays
+        p1, p2 = PLAY_BASE + 5, PLAY_BASE + 600
+        mask[:, p1] = mask[:, p2] = True
+        logits[:, 0], logits[:, 1], logits[:, p1], logits[:, p2] = 1.0, 0.0, 0.5, 0.0
+        share = lambda a, i: float((a == i).float().mean())
+        a, lp = pick_moves(logits, mask, True)              # the most likely
+        self.assertTrue(bool((a == 0).all()))
+        p = torch.softmax(logits.masked_fill(~mask, -1e9), -1)
+        self.assertTrue(torch.allclose(lp, p[0, 0].log().expand(n)))   # (log-prob at temperature 1)
+        a, _ = pick_moves(logits, mask, False)
+        self.assertAlmostEqual(share(a, 0), float(p[0, 0]), delta=0.03)
+        a, _ = pick_moves(logits, mask, 0.1)                # sharper: almost always the top one
+        self.assertGreater(share(a, 0), 0.98)
+        a, _ = pick_moves(logits, mask, ("split", 0.1))     # how often it plays as at temperature 1 ...
+        self.assertAlmostEqual(share(a, p1) + share(a, p2), float(p[0, p1] + p[0, p2]), delta=0.03)
+        self.assertAlmostEqual(share(a, 0), float(p[0, 0]), delta=0.03)
+        plays = a[a >= PLAY_BASE]                           # ... but its plays are the top play
+        self.assertGreater(float((plays == p1).float().mean()), 0.98)
+        a, _ = pick_moves(logits, mask, ("split", 0))
+        self.assertTrue(bool((a[a >= PLAY_BASE] == p1).all()))
+        self.assertTrue(bool(mask.gather(1, a[:, None]).all()))
+        # the tile search's candidates: a card's i-th most likely tile (slot 0: p1; slot 1: p2; past
+        # the card's legal tiles, the most likely move)
+        for slot, i, want in ((0, 0, p1), (0, 1, 0), (1, 0, p2)):
+            a, _ = pick_moves(logits[:2], mask[:2], ("rank", slot, i))
+            self.assertEqual(a.tolist(), [want, want])
+
+
+class CardGuess(unittest.TestCase):
+    """rl.search.guess_cards: a battle copy's opponent cards as the searching side knows them."""
+
+    @staticmethod
+    def _cycle(plays):
+        """The game's cycle: hand deck indices 0-3, queue 4-7; a played card's slot takes the queue's
+        front and the card goes to its back. -> (hand, queue) after playing these deck indices."""
+        hand, queue = [0, 1, 2, 3], [4, 5, 6, 7]
+        for i in plays:
+            hand[hand.index(i)] = queue.pop(0)
+            queue.append(i)
+        return hand, queue
+
+    def test_guess(self):
+        import random
+        from rl.search import SearchConfig, guess_cards
+        deck = list("ABCDEFGH")
+        other = list("ACFBHEDX")                    # holds every card played below
+        rng = random.Random(1)
+        self.assertEqual(SearchConfig.parse("gall").guess, "all")
+        for plays in ([], [2], [2, 0, 5], [2, 0, 5, 1], [2, 0, 5, 1, 7, 4, 3]):
+            played = [deck[i] for i in plays]
+            hand, queue = self._cycle(plays)
+            for _ in range(20):
+                h, q, swaps = guess_cards(deck, played, queue, rng, [other], list("ABCDEFGHXYZ"))
+                self.assertEqual(sorted(h + q), list(range(8)))
+                last = plays[-4:]
+                self.assertEqual(q[4 - len(last):], last)               # the known back of the queue
+                if len(plays) >= 4:
+                    self.assertEqual(sorted(h), sorted(hand))           # ... so the hand is known too
+                self.assertTrue(all(deck[i] not in played for i in swaps))  # played cards stay
+                new = [swaps.get(i, deck[i]) for i in range(8)]
+                self.assertEqual(len(set(new)), 8)
+                self.assertTrue(set(new) <= set(other))                 # unseen ones from the deck that fits
+        # no deck holds what it played: guesses from every card; a record that doesn't fit: None
+        h, q, swaps = guess_cards(deck, ["A"], self._cycle([0])[1], rng, [list("XYZQRSTU")], list("ABCDEFGHIJKLMN"))
+        self.assertTrue(set(swaps.values()) <= set("BCDEFGHIJKLMN"))
+        self.assertIsNone(guess_cards(deck, ["A"], [4, 5, 6, 1], rng, [other]))
+
+
+def _copy_state(b):
+    """What a battle copy must agree on: tick, units (id, name, team, place, hp), towers, hands, elixir."""
+    return (b.tick, [(u.id, u.name, u.team, u.x, u.y, u.hp) for u in b.units],
+            [(t.id, t.hp) for t in b.towers], [(p.hand, round(p.elixir, 3)) for p in b.players])
+
+
+@unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
+class BattleCopies(unittest.TestCase):
+    """Copies of a running battle (EngineBattle.fork, for rl/search.py): they need the TCP engine
+    host built with "fork" (tools/parity/host scen.c)."""
+
+    def setUp(self):
+        from rl.engine import backend_tcp
+        if not backend_tcp():
+            self.skipTest("battle copies need the TCP engine host (rl/backend_local.json \"tcp\")")
+
+    @staticmethod
+    def _battle():
+        from rl.engine import EngineBattle
+        b = EngineBattle(HOG.cards, to_internal(CARDS, ARCHETYPES["Golem Beatdown"]), seed=5, zones=())
+        b.advance(150)
+        return b
+
+    @staticmethod
+    def _run(b, steps, start=0):
+        """The same plays in every battle: each side's first ready card, alternating spots, every 40 ticks."""
+        for k in range(start, start + steps):
+            if k % 8 == 0:
+                for t in (0, 1):
+                    s = next((s for s in range(4) if b.slot_ready(t, s)), None)
+                    if s is not None:
+                        b.play(t, s, 6500 + 5000 * ((k // 8) % 2), 6500 if t == 0 else 25500)
+            b.advance(5)
+
+    def test_copy_is_the_battle(self):
+        """A copy (same dice, nothing hidden) plays on exactly as the battle it was made from, and
+        that battle plays on as one never copied."""
+        ref, a = self._battle(), self._battle()
+        try:
+            self._run(ref, 120)
+            self._run(a, 40)
+            c = a.fork()
+            self.assertEqual(_copy_state(c), _copy_state(a))
+            self._run(a, 80, 40)
+            self._run(c, 80, 40)
+            self.assertEqual(_copy_state(c), _copy_state(a))
+            self.assertEqual(_copy_state(a), _copy_state(ref))
+            c.close()
+        finally:
+            ref.close()
+            a.close()
+
+    def test_copy_hides_plays_not_landed(self):
+        """hide=team: that team's card sent but not landed is gone from the copy (back in its hand,
+        its elixir unspent); the battle itself keeps it."""
+        h = self._battle()
+        try:
+            s = next(s for s in range(4) if h.slot_ready(1, s))
+            card = h.players[1].hand[s]
+            h.play(1, s, 9500, 25500)
+            h.advance(3)
+            hid = h.fork(seed=0, hide=1)
+            for b in (h, hid):
+                b.advance(40)
+            mine = lambda b: [u.name for u in b.units if u.team == 1 and not u.tower]
+            self.assertEqual(hid.dropped, 1)
+            self.assertEqual(mine(h), [card])
+            self.assertEqual(mine(hid), [])
+            self.assertIn(card, hid.players[1].hand)
+            self.assertGreater(hid.players[1].elixir, h.players[1].elixir + 2)
+            hid.close()
+        finally:
+            h.close()
+
+    def test_copy_cards_set(self):
+        """recard: a copy's player gets another card and another cycle order (and plays that card);
+        the battle it was copied from keeps its own."""
+        b = self._battle()
+        try:
+            self._run(b, 16)
+            real = (list(b.decks[1]), list(b.players[1].hand), list(b.players[1].queue))
+            c = b.fork()
+            hand, queue = list(reversed(real[2])), list(reversed(b.players[1].idx))
+            new = next(n for n in ("Knight", "Archer", "Bomber") if n not in real[0])
+            c.recard(1, hand, queue, {hand[0]: new})
+            self.assertEqual(c.players[1].hand[0], new)
+            self.assertEqual(c.players[1].hand[1:], [real[0][i] for i in hand[1:]])
+            self.assertEqual(c.players[1].queue, queue)
+            self.assertEqual(c.decks[1][hand[0]], new)
+            self.assertEqual((list(b.decks[1]), b.players[1].hand, b.players[1].queue), real)
+            for _ in range(60):                         # the new card plays in the copy
+                c.advance(5)
+                if c.slot_ready(1, 0):
+                    break
+            c.play(1, 0, 9500, 25500)
+            c.advance(40)
+            self.assertIn(new, [u.name for u in c.units if u.team == 1])
+            b.advance(5)
+            self.assertEqual(list(b.decks[1]), real[0])
+            c.close()
+        finally:
+            b.close()
+
+    def test_search_leaves_the_battle(self):
+        """A tile search (copies played on, scored) leaves the battle it searched as it was; with
+        every copy scored the same it keeps the network's tile."""
+        from rl.env import TwoPlayerEnv
+        from rl.search import SearchConfig, TileSearch
+
+        class Client:                               # candidates: legal tiles; every move a wait, every value 0
+            slots = 2
+            legal: list = []
+            asks: list = []
+
+            def send(self, parts, slot=0, greedy=False):
+                assert slot <= self.slots and len(parts) <= 4 and all(len(p[1]) == 1 for p in parts)
+                self.asks.append(parts)
+
+            def recv(self):
+                return [([self.legal[p[3][2] + 1] if isinstance(p[3], tuple) else 0], [0.0], [0.0])
+                        for p in self.asks.pop(0)]
+
+        env = TwoPlayerEnv(CARDS)
+        try:
+            env.reset(seed=5, decks=(HOG, HOG))
+            for _ in range(100):                    # (40-tick waits until team 0 can play a card)
+                if env._acting(0) and env._mask(0)[PLAY_BASE:].any():
+                    break
+                env.step([6, 6])
+            mask = env._mask(0)
+            client = Client()
+            client.legal = [a for a in range(PLAY_BASE, len(mask)) if mask[a]]
+            slot = (client.legal[0] - PLAY_BASE) // CELLS
+            client.legal = [a for a in client.legal if (a - PLAY_BASE) // CELLS == slot][::7][:4]
+            act = client.legal[0]
+            before, deck1 = _copy_state(env.battle), list(env.battle.decks[1])
+            ts = TileSearch(client, "net", SearchConfig(k=3, copies=2, horizon=60, share=1.0),
+                            decks=[HOG.cards, PUMP.cards])
+            self.assertEqual(ts.choose(env, 0, env._obs(0), mask, act), act)
+            self.assertEqual(ts.choose(env, 0, env._obs(0), mask, 3), 3)          # (a wait: never searched)
+            self.assertEqual(_copy_state(env.battle), before)
+            self.assertEqual(list(env.battle.decks[1]), deck1)                    # (its copies' guesses aren't its)
+            self.assertEqual(ts.summary() | {"seconds": 0},
+                             {"plays": 1, "searched": 1, "moved": 0, "copies": 8, "real_cards": 0, "failed": 0,
+                              "seconds": 0})
+        finally:
+            env.close()
 
 
 @unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
@@ -3688,6 +3939,55 @@ class WithBackend(unittest.TestCase):
             runs.append((env.battle.tick, [(u.name, u.x, u.y, u.hp) for u in env.battle.units]))
             env.close()
         self.assertEqual(runs[0], runs[1])
+
+    def test_short_runs_same_battle(self):
+        """The recorded battle (train_selfplay --watch) runs the engine at most 4 ticks at a time
+        and writes a frame after each piece (env.max_run, env.on_run): the battle plays out the
+        same as in long runs, decision by decision (what each player is shown too), and the frames
+        are never more than 4 ticks apart, each tick once. (Needs the engine's "# woke" and
+        "nozones", tools/parity/host scen.c 2026-12-05: 160 random battles matched.)"""
+        import json
+        import tempfile
+        from rl.agents import HeuristicAgent
+        from rl.env import TwoPlayerEnv
+        from rl.replay import BattleWriter
+        runs, ticks = [], []
+        for short in (False, True):
+            env = TwoPlayerEnv(seed=5)
+            with tempfile.TemporaryDirectory() as d:
+                w = BattleWriter(Path(d))
+                try:
+                    if short:
+                        env.max_run, env.on_run = 4, (lambda: w.frame(env))
+                    obs, info = env.reset(seed=7)
+                    w.start(env, {})
+                    bots = (HeuristicAgent(seed=1), HeuristicAgent(seed=2))
+                    trace = []
+                    for _ in range(3000):
+                        m = env.action_masks()
+                        acts = [bots[t](obs[t], m[t], info[t]) for t in (0, 1)]
+                        obs, rew, done, info = env.step(acts)
+                        w.frame(env)
+                        # (what each player is shown: its inputs and its mask, as well as the battle)
+                        trace.append((env.battle.tick, acts, list(rew), [p.elixir for p in env.battle.players],
+                                      sorted((u.id, u.name, u.x, u.y, u.hp) for u in env.battle.units),
+                                      [{k: np.asarray(v).tobytes() for k, v in o.items()} for o in obs],
+                                      [np.asarray(x).tobytes() for x in env.action_masks()]))
+                        if done:
+                            break
+                    w.end_battle(env)
+                    runs.append(trace)
+                    frames = [json.loads(l) for l in next(Path(d).glob("battle_*.jsonl")).read_text().splitlines()[1:-1]]
+                    ticks.append([f["tick"] for f in frames])
+                finally:
+                    env.close()
+        self.assertTrue(runs[0][-1][0] > 2000)                    # a long battle, both ways
+        self.assertEqual(runs[0], runs[1])
+        long_t, short_t = ticks
+        self.assertGreater(max(b - a for a, b in zip(long_t, long_t[1:])), 4)
+        self.assertLessEqual(max(b - a for a, b in zip(short_t, short_t[1:])), 4)
+        self.assertEqual(len(short_t), len(set(short_t)))
+        self.assertTrue(set(long_t) <= set(short_t))             # the decision frames among them
 
     def test_engine_host_connection_same_as_a_process(self):
         """With "tcp" in rl/backend_local.json, battles play on a connection to the engine host:

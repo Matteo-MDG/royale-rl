@@ -3,6 +3,9 @@
     python -I tools/exam.py runs/run1/latest.pt                       200 games vs the heuristic
     python -I tools/exam.py runs/run1/snap_000500.pt --vs runs/run1/snap_000250.pt
     python -I tools/exam.py --watch runs/run1 --workers 3              score each new snapshot
+    python -I tools/exam.py runs/run3/snap_019100.pt@t0.3 --balanced --decks archetypes:...
+        its moves picked sharper (rl.model.pick_how: @t0.3, @greedy, @split0.3): a measurement,
+        not written to exam.jsonl
 
 The training run already scores its own snapshots (train_selfplay.py --exam-workers, on by
 default); --watch is for a run trained without it.
@@ -36,6 +39,7 @@ def main(argv=None):
     ap.add_argument("--decks", default="mirror:Hog 2.6 Cycle", help="deck stage (rl.decks.DeckStage)")
     ap.add_argument("--games", type=int, default=200)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--balanced", action="store_true", help="every deck pairing the same games (rl/exam.py)")
     ap.add_argument("--watch", help="runs/<name>: score every snap_*.pt as it appears (skips ones already scored)")
     a = ap.parse_args(argv)
     if a.watch:
@@ -52,7 +56,7 @@ def main(argv=None):
                 time.sleep(30)
     if not a.player:
         ap.error("give a player or --watch")
-    record(exam(a.player, a.vs, a.decks, a.games, a.workers), a.player)
+    record(exam(a.player, a.vs, a.decks, a.games, a.workers, balanced=a.balanced), a.player)
 
 
 if __name__ == "__main__":

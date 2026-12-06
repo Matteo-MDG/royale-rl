@@ -92,6 +92,7 @@ class BattleWriter:
         self.tag, self.f, self.n = tag, None, 0
         self.t0 = 0.0
         self.plays = PlayLog()
+        self.last_tick = None
 
     def start(self, env, info: dict):
         self.end_battle(None)
@@ -100,6 +101,7 @@ class BattleWriter:
         self.f = (self.folder / name).open("w", encoding="utf-8", buffering=1)   # line by line: the viewer follows it
         self.t0 = time.time()
         self.plays = PlayLog()
+        self.last_tick = None
         self.f.write(json.dumps({"info": info}) + "\n")
         self.frame(env)
         old = sorted(self.folder.glob("battle_*.jsonl"))
@@ -110,8 +112,11 @@ class BattleWriter:
                 pass
 
     def frame(self, env):
-        if self.f is None:
+        """One frame, unless one at this tick was written already (from run3 ~18800 the recorded
+        env also calls this between engine runs: env.on_run, at most env.max_run ticks apart)."""
+        if self.f is None or env.battle.tick == self.last_tick:
             return
+        self.last_tick = env.battle.tick
         fr = frame_of(env, self.plays.update(env.battle))
         fr["wall"] = round(time.time() - self.t0, 3)
         self.f.write(json.dumps(fr, separators=(",", ":")) + "\n")

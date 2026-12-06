@@ -113,13 +113,15 @@ def make_agent(spec: str, env: TwoPlayerEnv, seed: int):
     if spec == "random":
         return RandomAgent(seed=seed)
     import torch
+    from rl.exam import policy_spec
     from rl.model import ClashNet, TorchAgent
+    spec, how = policy_spec(spec)                   # ("<path>@t0.3": moves picked sharper, rl.model.pick_how)
     vocab = Vocab(env.cards)
     net = ClashNet(len(vocab.units), len(vocab.cards))
     st = torch.load(spec, map_location="cpu", weights_only=False)
     net.load_state_dict(st["net"] if isinstance(st, dict) and "net" in st else st)
     net.eval()
-    return TorchAgent(net, greedy=False)
+    return TorchAgent(net, greedy=how)
 
 
 class Recorder:
@@ -129,12 +131,19 @@ class Recorder:
         self.lock = threading.Condition()
         self.games: OrderedDict[int, dict] = OrderedDict()     # id -> {"info", "frames", "done"}
         self.watching = -1                                      # newest battle the page asked for
+        self.reading = None                                     # the battle the page last read
 
     def start(self, gid: int, info: dict):
         with self.lock:
             self.games[gid] = {"info": info, "frames": [], "done": False}
+            # the oldest dropped, but never the one being watched: a training run records a battle
+            # every ~15-20 s, so one watched at 1x fell out of the newest KEEP mid-battle and the
+            # page jumped to the newest (user 2026-12-05)
             while len(self.games) > KEEP:
-                self.games.popitem(last=False)
+                old = next((g for g in self.games if g != self.reading), None)
+                if old is None:
+                    break
+                del self.games[old]
 
     def add(self, gid: int, frame: dict):
         with self.lock:
@@ -163,6 +172,7 @@ class Recorder:
             if g is None:
                 return '{"missing":true}'
             self.watching = max(self.watching, gid)
+            self.reading = gid
             self.lock.notify_all()
             chunk = g["frames"][start:start + max(1, min(count, 2000))]
             return '{"done":%s,"total":%d,"frames":[%s]}' % ("true" if g["done"] else "false", len(g["frames"]),
@@ -244,7 +254,9 @@ def follow_run(rec: Recorder, folder: Path):
                 except ValueError:
                     continue
                 if "info" in d:
-                    rec.start(gid, d["info"])
+                    # (its file: the page finds the battle it watches again after a viewer restart,
+                    # which numbers the battles anew)
+                    rec.start(gid, {**d["info"], "file": name})
                 elif "end" in d:
                     if gid in rec.games:
                         rec.finish(gid, d["end"])
@@ -381,7 +393,14 @@ class RunStats:
                      "free_gpu_cache", "snapshot_keep_every", "snapshot_keep_last",
                      "move_to",       # (a stage moved to by hand: the stage's own line marks it)
                      "stop_after_pass",   # (when training stops by itself: changes nothing it learns)
-                     "roll_back"}     # (a roll back: its CHANGES entry marks it, once)
+                     "roll_back",     # (a roll back: its CHANGES entry marks it, once)
+                     "graph_learn",   # (the recorded learning pass: same maths, speed only)
+                     "envs_per_worker"}   # (battles per worker: the same decisions per update, --steps,
+                                          # split over more battles at once; 2 -> 4 moved them +2%)
+    # CHANGES entries that only made training faster (same moves, same learning): no line (user
+    # 2026-12-05: lines are for changes to what the AI sees, does or learns)
+    _SPEED_ONLY = {"server-speed-2", "server-stream", "tiles-playable-rows", "server-side-by-side",
+                   "aim-first-pass", "graph-learn", "graph-learn-off"}
 
     def _started(self, d: dict):
         """A training start (train_selfplay logs its settings and CHANGES): a line at its first
@@ -413,7 +432,7 @@ class RunStats:
                 ev["added"] = _stages_added(old.get(k), new.get(k))
             self.events.append(ev)
         for cid, what in (d.get("changes") or {}).items():
-            if cid not in (prev.get("changes") or {}):
+            if cid not in (prev.get("changes") or {}) and cid not in self._SPEED_ONLY:
                 self.events.append({"it": d["start"], "what": what, "cid": cid})
 
     def _events(self) -> list:
@@ -767,7 +786,7 @@ def make_handler(rec: Recorder, a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--p0", default="heuristic", help="bottom player: heuristic | random | path to a .pt policy")
+    ap.add_argument("--p0", default="heuristic", help="bottom player: heuristic | random | path to a .pt policy (+ @t0.3 / @greedy / @split0.3: its moves picked sharper)")
     ap.add_argument("--p1", default="heuristic", help="top player")
     ap.add_argument("--deck0", choices=sorted(ARCHETYPES), help="archetype for the bottom player (default: from the deck pool)")
     ap.add_argument("--deck1", choices=sorted(ARCHETYPES))

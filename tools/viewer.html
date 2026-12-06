@@ -202,14 +202,44 @@ const readColors = () => { colors = {bg: css("--bg"), blue: css("--blue"), red: 
 
 // playback state: the recorded frames of one battle, a play head (in frames, fractional)
 const P = {game: null, info: null, frames: [], done: false, total: 0, head: 0, want: 0, speed: __SPEED__, paused: false,
-           endAt: 0, fetching: false, allPlays: [], playKeys: new Set()};
+           endAt: 0, fetching: false, allPlays: [], playKeys: new Set(), bursts: [], sentAll: [], shotsLive: new Map()};
 // every play of the battle so far, from the frames loaded (each frame carries only its last 12:
 // rl/replay.py), for the Cards played list
 function addPlays(f) {
+  addBursts(f);
   for (const pl of f.plays || []) {
     const k = pl[0] + "|" + pl[1] + "|" + pl[2];
-    if (!P.playKeys.has(k)) { P.playKeys.add(k); P.allPlays.push(pl); }
+    if (!P.playKeys.has(k)) { P.playKeys.add(k); P.allPlays.push(pl); landedBurst(pl); }
   }
+}
+// spell hits too short for the recording to catch (user 2026-12-05): a Zap's area lasts one game
+// tick and a Fireball's blast none, while a frame is recorded only when a player decides (1-20 ticks
+// apart): of 76 Zaps in 30 recorded battles, none was in a frame. Each hit becomes a ring at its real
+// radius, drawn for BURST_TICKS from the tick it hit: a Zap where it was placed, when it lands (the
+// play log); a spell shot with a landing point (Fireball, Arrows, Rocket, Snowball...) where it was
+// aimed, when it would get there at its speed
+const BURST_TICKS = 12, INSTANT = {Zap: "Zap"};
+function addBursts(f) {
+  for (const s of f.sent || [])
+    if (INSTANT[s[2]] && !P.sentAll.some(q => q[0] === s[0] && q[1] === s[1] && q[2] === s[2])) P.sentAll.push(s);
+  const now = new Map((f.fx || []).filter(e => e[1] === 4 && e[8]).map(e => [e[0], e]));
+  for (const [id, [e, tick]] of P.shotsLive) {
+    if (now.has(id)) continue;
+    P.shotsLive.delete(id);
+    const v = Math.hypot(e[6] || 0, e[7] || 0), d = Math.hypot(e[8][0] - e[4], e[8][1] - e[5]);
+    const hit = Math.min(f.tick, v > 0 ? tick + Math.ceil(d / v) : f.tick);
+    // (Arrows is 3 waves of 10 shots, each reported aimed at the tap: one ring a wave, at the card's
+    // 3.5-tile radius, the circle its arrows cover together)
+    if (P.bursts.some(b => b.name === e[3] && Math.abs(b.tick - hit) <= 3 && Math.hypot(b.x - e[8][0], b.y - e[8][1]) < 700)) continue;
+    P.bursts.push({tick: hit, x: e[8][0], y: e[8][1], team: e[2], name: e[3]});    // (radius: when drawn)
+  }
+  for (const [id, e] of now) P.shotsLive.set(id, [e, f.tick]);
+}
+function landedBurst([tick, team, card]) {
+  if (!INSTANT[card]) return;
+  // where it was placed: the latest placement of that card by that player before it landed
+  const s = P.sentAll.filter(q => q[1] === team && q[2] === card && q[0] <= tick && tick - q[0] <= 80).pop();
+  if (s) P.bursts.push({tick, x: s[3], y: s[4], team, name: INSTANT[card]});
 }
 
 // canvas pixels per page pixel: the screen's own ratio (it grows with the browser's zoom) times a
@@ -700,6 +730,19 @@ function drawFx(F, N, frac, Pv, fi = 0) {
   const {blue, red} = colors;
   // (gone by the next frame - a shot that hit, an area that ended: not drawn once past this one)
   const fxGone = !!N && N.tick > F.tick;
+  // the hits too short to be recorded (addBursts): a ring at its real radius, fading out
+  const tAt = F.tick + (N ? frac * (N.tick - F.tick) : 0);
+  for (const b of P.bursts) {
+    const age = tAt - b.tick, r = RADIUS[b.name];
+    if (age < 0 || age > BURST_TICKS || !r) continue;
+    const k = age / BURST_TICKS, X = px(b.x), Y = py(b.y), col = b.team ? red : blue;
+    setA(0.35 * (1 - k)); ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(X, Y, r * S, 0, 7); ctx.fill();
+    setA(1 - k); ctx.strokeStyle = b.name === "Zap" ? "#bfe6ff" : "#ff9a3c"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(X, Y, r * S, 0, 7); ctx.stroke();
+    if ($("names").checked) drawLabel(spellName(b.name) || labelOf(b.name), X, Y - r * S - 3, 0.42, true);
+  }
+  setA(1);
   for (const e of F.fx) {
     const [id, kind, team, name] = e;
     const n = nxt.get(id);
@@ -840,15 +883,25 @@ async function refreshList() {
     sel.dataset.key = want;
     sel.innerHTML = games.map(g => `<option value="${g.id}">${esc(battleLabel(g, g.id))} · ${esc(g.decks[0])} vs ${esc(g.decks[1])} · ${resultText(g)}</option>`).join("");
   }
-  if (P.game !== null) sel.value = String(P.game);
-  if (P.game !== null && !games.some(g => g.id === P.game)) P.game = null;     // dropped from the list
-  if (P.game === null && games.length) load(games[games.length - 1]);
+  // the battle watched is never left here, only when it ends (frame(): the next one, or the newest
+  // with "Jump to newest" ticked). Not in the list any more: a restarted viewer numbers battles
+  // anew (the same file, under its new number), else what is loaded plays to its end
+  const cur = games.find(g => g.id === P.game), file = P.info && P.info.file;
+  if (P.game !== null && (P.gone || !cur || (file && cur.file !== file))) {
+    const same = file && games.find(g => g.file === file);
+    if (same) Object.assign(P, {game: same.id, info: same, done: false, gone: false});
+    else if (!P.frames.length) P.game = null;
+    else Object.assign(P, {gone: true, done: true, total: P.frames.length});   // (its number may be another's now)
+  }
+  if (P.game !== null) sel.value = P.gone ? "" : String(P.game);
+  if (P.game === null && games.length) load(games[games.length - 1]);     // nothing watched yet
 }
 setInterval(refreshList, 1000);
 const gameAfter = id => games.find(g => g.id > id) || null;
 
 function load(g) {
-  Object.assign(P, {game: g.id, info: g, frames: [], allPlays: [], playKeys: new Set(), done: false, total: g.frames, head: 0, want: 0, endAt: 0,
+  Object.assign(P, {game: g.id, info: g, frames: [], allPlays: [], playKeys: new Set(), bursts: [], sentAll: [],
+                   shotsLive: new Map(), done: false, gone: false, total: g.frames, head: 0, want: 0, endAt: 0,
                    pw: undefined, pt: undefined, ptHead: -1, grew: performance.now()});
   $("battle").value = String(g.id);
   lastShown = -1;
@@ -866,7 +919,8 @@ async function pull() {
     const count = Math.min(2000, Math.max(200, Math.ceil(P.want) - P.frames.length + 200));
     const r = await fetch(`/frames?game=${gid}&from=${P.frames.length}&count=${count}`).then(r => r.json());
     if (gid === P.game) {
-      if (r.missing) P.game = null;
+      // (gone from the server: nothing more to load, so what is loaded is the whole of it)
+      if (r.missing) { if (P.frames.length) Object.assign(P, {gone: true, done: true, total: P.frames.length}); else P.game = null; }
       else {
         if (r.frames.length) P.grew = performance.now();
         for (const f of r.frames) { P.frames.push(f); addPlays(f); } P.total = r.total; P.done = r.done && P.frames.length >= r.total;
@@ -1167,6 +1221,10 @@ const METRICS = [
       "How often a battle it chose a normal wait: keep its elixir and decide again within 2 s, or sooner if something happens."},
     {key: "saves", optional: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:
       "How often a battle it chose to save up: for a card it can't pay for yet, or to 9 elixir for a push. While saving only threats wake it, so saving for a Golem is one decision."},
+    {key: "finish_n", optional: true, label: "Towers a spell could finish", avg: 20, fmt: v => v.toFixed(2), desc:
+      "A battle: enemy towers low enough that a spell in its hand, ready and paid for, could end them on its own. Only measured."},
+    {key: "finish_spell", optional: true, label: "Of those, finished with the spell", avg: 20, fmt: v => pct(v), desc:
+      "Of those towers, the share it sent that spell at (in reach of the tower). The rest it left to troops, other cards, or standing. Only measured."},
     {key: "refused", onlyIfAny: true, label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
       "Plays the game rejected, all run. Must stay 0: anything else means the AI was offered a " +
       "move the game doesn't allow."},

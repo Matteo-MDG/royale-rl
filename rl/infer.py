@@ -104,10 +104,15 @@ class PolicyClient:
             self.views[k][slot, row] = obs[k]
         self.views["mask"][slot, row] = mask
 
-    def send(self, parts: list, slot: int = 0, greedy: bool = False):
-        """Ask without waiting. parts: [(key, obs_list, mask_list), ...] (lists may be empty)."""
+    def send(self, parts: list, slot: int = 0, greedy=False):
+        """Ask without waiting. parts: [(key, obs_list, mask_list), ...] (lists may be empty).
+        greedy: how the moves are picked (rl.model.pick_how / pick_moves; anything but False is
+        answered without the recorded graphs, which sample as in training); a part may carry its
+        own as a 4th item (key, obs_list, mask_list, how)."""
         msg, row = [], 0
-        for key, obs_list, mask_list in parts:
+        for part in parts:
+            key, obs_list, mask_list = part[:3]
+            how = part[3] if len(part) > 3 else greedy
             if not obs_list:
                 msg.append(None)
                 continue
@@ -116,7 +121,7 @@ class PolicyClient:
             for o, m in zip(obs_list, mask_list):
                 self._put(slot, row, o, m)
                 row += 1
-            msg.append((key, slot, row - len(obs_list), len(obs_list), greedy))
+            msg.append((key, slot, row - len(obs_list), len(obs_list), how))
         if all(m is None for m in msg):
             # nothing to ask (a battle step where only the bot moves): answered here, in its turn,
             # without a trip to the server. On run3 (2026-12-02) half of all requests were empty
@@ -136,7 +141,7 @@ class PolicyClient:
             raise RuntimeError(f"the policy server failed: {r[1]}")
         return [x if x is not None else ([], [], []) for x in r]
 
-    def policy(self, key: str, obs_list: list, mask_list: list, greedy: bool = False):
+    def policy(self, key: str, obs_list: list, mask_list: list, greedy=False):
         """Ask and wait: -> (actions, log-probabilities, values), one each per observation."""
         if not obs_list:
             return [], [], []
@@ -161,7 +166,7 @@ class PolicyClient:
 class RemoteAgent:
     """An agent(obs, mask, info) whose moves come from the server's network `key`."""
 
-    def __init__(self, client: PolicyClient, key: str, greedy: bool = False):
+    def __init__(self, client: PolicyClient, key: str, greedy=False):
         self.client, self.key, self.greedy = client, key, greedy
 
     def __call__(self, obs, mask, info):
@@ -588,7 +593,7 @@ class PolicyServer(threading.Thread):
         """One forward pass for every part asking network `key`. parts: (views, slot, start, n).
         -> per part (acts, logps, vals)."""
         torch = self.torch
-        from .model import masked_dist
+        from .model import pick_moves
         n_all = sum(p[3] for p in parts)
         name = "play" if key == "play" else "spare"
         if not greedy and name in self.graphs and n_all <= self.BUCKETS[-1] and self._fits(name, parts):
@@ -626,13 +631,7 @@ class PolicyServer(threading.Thread):
                     ob[k] = ob[k].float()
             m = torch.as_tensor(np.concatenate([v["mask"][s, i:i + n] for v, s, i, n in parts]), device=self.device)
             logits, val = net(ob, m)
-            if greedy:
-                a = logits.masked_fill(~m, -1e9).argmax(-1)
-                lp = torch.zeros_like(val)
-            else:
-                d = masked_dist(logits, m)
-                a = d.sample()
-                lp = d.log_prob(a)
+            a, lp = pick_moves(logits, m, greedy)
             a, lp, val = a.tolist(), lp.tolist(), val.reshape(-1).tolist()
         self.timing["s_plain"] += time.perf_counter() - t_g
         self.timing["obs"] += n_all

@@ -74,6 +74,7 @@ on) and then "# play TEAM CARD -> slot S". "# over T" marks the end of the battl
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import select
@@ -439,24 +440,48 @@ class EngineBattle:
         except (OSError, ValueError):       # the backend process is gone
             self.over = self.crashed = True
 
-    def _read(self):
+    def _read(self, lines=None, tape=None):
+        """Read the backend's answer into the battle. lines: read these instead (an answer read
+        before); tape: a list that gets every line read (advance_until_event's pieces)."""
         t0 = time.perf_counter()
         self._first = None                      # when the answer's first line came (TIMES)
         try:
-            self._read_state()
+            self._read_state(lines, tape)
         finally:
             t2 = time.perf_counter()
             t1 = self._first if self._first is not None else t2
             TIMES["engine"] += t1 - t0
             TIMES["parse"] += t2 - t1
 
-    def _read_state(self):
+    def _player_line(self, p: list[str]):
+        """A "P" line (split): a player's elixir, hand, deck indices, queue, costs and levels."""
+        pl = self.players[int(p[1])]
+        pl.elixir = int(p[3]) / 10000
+        i = p.index("hand")
+        pl.hand = [c.replace("+", " ") for c in p[i + 1:i + 5]]
+        j = p.index("idx")
+        pl.idx = [int(v) for v in p[j + 1:j + 5]]
+        k = p.index("q")
+        e = p.index("cost") if "cost" in p else len(p)
+        pl.queue = [int(v) for v in p[k + 1:e]]
+        pl.cost = [int(v) for v in p[e + 1:e + 5]] if e < len(p) else [0] * 4
+        pl.spend = int(p[p.index("spend") + 1]) if "spend" in p else None
+        if "evo" in p[e:]:                   # hand cards with their evolution on (see evo_cards)
+            v = p.index("evo", e)
+            self.evo_cards.update(c for c, on in zip(pl.hand, p[v + 1:v + 5]) if on == "1")
+        if "lv" in p[e:]:
+            v = p.index("lv", e)
+            pl.levels = [int(x) for x in p[v + 1:v + 5]]
+
+    def _read_state(self, lines=None, tape=None):
         self.unread = [[], []]                  # the run being read took the plays sent before it
         units, flags, validate, effects, status, timers, variables, shots = [], {}, None, [], {}, {}, {}, {}
         before, t_before = {u.id: (u.x, u.y) for u in self.units}, self.tick
         fx_before = {e[0]: (e[4], e[5]) for e in self.effects}
         hands = [(list(pl.hand), list(pl.cost), list(pl.levels)) for pl in self.players]
-        for raw in self.proc.stdout:
+        for raw in (self.proc.stdout if lines is None else lines):
+            if tape is not None:
+                tape.append(raw)
             if self._first is None:
                 self._first = time.perf_counter()
             p = raw.split()
@@ -487,23 +512,7 @@ class EngineBattle:
                 self.deck_lvls[int(p[1])] = [int(v) for v in p[2:10]]
                 continue
             if p[0] == "P":
-                pl = self.players[int(p[1])]
-                pl.elixir = int(p[3]) / 10000
-                i = p.index("hand")
-                pl.hand = [c.replace("+", " ") for c in p[i + 1:i + 5]]
-                j = p.index("idx")
-                pl.idx = [int(v) for v in p[j + 1:j + 5]]
-                k = p.index("q")
-                e = p.index("cost") if "cost" in p else len(p)
-                pl.queue = [int(v) for v in p[k + 1:e]]
-                pl.cost = [int(v) for v in p[e + 1:e + 5]] if e < len(p) else [0] * 4
-                pl.spend = int(p[p.index("spend") + 1]) if "spend" in p else None
-                if "evo" in p[e:]:                   # hand cards with their evolution on (see evo_cards)
-                    v = p.index("evo", e)
-                    self.evo_cards.update(c for c, on in zip(pl.hand, p[v + 1:v + 5]) if on == "1")
-                if "lv" in p[e:]:
-                    v = p.index("lv", e)
-                    pl.levels = [int(x) for x in p[v + 1:v + 5]]
+                self._player_line(p)
             elif p[0] == "S":
                 # S id flags shield shield_max | buff:ms ...
                 k = p.index("|") if "|" in p else len(p)
@@ -712,18 +721,54 @@ class EngineBattle:
         self._read()
 
     def advance_until_event(self, ticks: int, waiting: tuple[bool, bool], afford: tuple[float, float],
-                            watch: list[int] = ()):
+                            watch: list[int] = (), frames: tuple | None = None):
         """Run up to `ticks`, stopping after the first tick with an event for a waiting player
         (the backend checks every tick: see rl/env.py _woken for the list). afford[t]: the
         elixir at which one of t's cards becomes affordable (0 = none); negative: t is saving up
-        to that much spendable elixir (whole elixir), and a card becoming affordable doesn't wake it."""
+        to that much spendable elixir (whole elixir), and a card becoming affordable doesn't wake it.
+
+        frames: (n, fn) - the engine runs at most n ticks at a time and fn() is called between
+        those pieces, the battle as it stands then (the viewer's frames of the recorded battle).
+        The battle then goes back to where the run began and reads the pieces as one run: what is
+        measured per run (speeds, cards that left a hand, deploy timers...) comes out as without."""
         if self.over:
             return
         w = [int(bool(x)) for x in waiting]
         e = [int(round(x * 10000)) if x > 0 else int(round(x)) for x in afford]
         ids = "".join(f" {int(i)}" for i in list(watch)[:256])      # also stop when one of these arrives
-        self._send([f"wake {w[0]} {w[1]} {e[0]} {e[1]}{ids}", f"run {self.tick + max(1, int(ticks)) - 1}"])
-        self._read()
+        wake = f"wake {w[0]} {w[1]} {e[0]} {e[1]}{ids}"
+        ticks = max(1, int(ticks))
+        if not frames or ticks <= frames[0]:
+            self._send([wake, f"run {self.tick + ticks - 1}"])
+            self._read()
+            return
+        n, fn = frames
+        keep = copy.deepcopy({k: v for k, v in vars(self).items() if k != "proc"})
+        end, pieces = self.tick + ticks, []
+        while True:
+            goal = min(end, self.tick + n)
+            pieces.append([])
+            # (nozones: the drop zones are worked out once, where the run ends, as in one run: the
+            # backend's zone cache would remember more moments otherwise)
+            self._send([wake, "nozones", f"run {goal - 1}"])
+            self._read(tape=pieces[-1])
+            ended = self.crashed or any(raw.startswith("# over") for raw in pieces[-1])
+            # over, woken (the backend's "# woke": a stop on the piece's last tick looks done
+            # otherwise), or the whole run done
+            if ended or goal >= end or self.tick != goal or any(raw.startswith("# woke") for raw in pieces[-1]):
+                break
+            fn()
+        if ended:
+            last = pieces.pop()             # (no state comes with the end, as in one run)
+        else:
+            last = []                       # the state where it ended, with the drop zones: a run of no ticks
+            self._send([f"run {self.tick - 1}"])
+            self._read(tape=last)
+        # as one run: the events of the pieces (plays, refusals, deck levels...), then the state
+        events = [raw for piece in pieces for raw in piece
+                  if raw[:1] in ("D", "Z") or (raw[:1] == "#" and raw.split()[1:2] not in (["ready"], ["over"]))]
+        vars(self).update(keep)
+        self._read(lines=events + last)
 
     # ------------------------------------------------------------------ results
     def crowns(self) -> list[int]:
@@ -756,6 +801,86 @@ class EngineBattle:
         if lows[0] != lows[1]:
             return 0 if lows[0] > lows[1] else 1
         return -1
+
+    def fork(self, seed: int = 0, hide: int = -1) -> "EngineBattle":
+        """A copy of this battle as it stands, on an engine of its own (the engine host's "fork":
+        tools/parity/host scen.c); both go on separately and this one is unchanged. seed: the copy's
+        random numbers start again from it (0: the same as this battle's). hide: in the copy, this
+        team's card plays not landed yet were never sent (-1: none) - the card stays in its hand
+        and its elixir unspent, as the other side knows it. Needs the TCP engine host
+        (rl/backend_local.json "tcp")."""
+        if _TCP_HOST is None or not isinstance(self.proc, _SockProc):
+            raise RuntimeError("a battle copy needs the TCP engine host")
+        self._send([f"fork {int(seed)} {int(hide)}"])
+        port = None
+        # (a host built without "fork" never answers: give up after 30 s instead of hanging; the
+        # battle's connection can't be trusted after that)
+        self.proc.sock.settimeout(30)
+        try:
+            while port is None:
+                line = self.proc._r.readline()
+                if not line:
+                    self.over = self.crashed = True
+                    raise RuntimeError("the battle's engine ended while making a copy")
+                if line.startswith("# fork"):
+                    port = int(line.split()[2])
+        except OSError as e:
+            self.over = self.crashed = True
+            raise RuntimeError("the engine host made no copy in 30 s: is it built with \"fork\"?") from e
+        finally:
+            if not self.crashed:
+                self.proc.sock.settimeout(None)
+        if port < 0:
+            raise RuntimeError("the engine made no copy")
+        s = socket.create_connection((_TCP_HOST[1], port), timeout=20)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        proc = _SockProc(s)
+        hello = proc._r.readline().split()
+        if hello[:2] != ["#", "copy"] or int(hello[2]) != self.tick:
+            proc.kill()
+            raise RuntimeError(f"the copy said {hello}")
+        s.settimeout(None)
+        proc.battles = self.BATTLES_PER_PROCESS      # (never handed a battle of its own: closed after this one)
+        proc.tower_named = getattr(self.proc, "tower_named", False)
+        new = EngineBattle.__new__(EngineBattle)
+        new.__dict__.update(copy.deepcopy({k: v for k, v in vars(self).items() if k != "proc"}))
+        new.proc = proc
+        new.dropped = int(hello[3])
+        if hide in (0, 1):
+            # its plays not landed: gone from the copy's engine, so gone here too (their costs, the
+            # elixir held back for them, where they were sent)
+            gone = {p[1] for p in new.pending[hide]}
+            new.pending[hide], new.unread[hide] = [], []
+            new.holds[hide] = [h for h in new.holds[hide] if self.tick - h[0] >= self.PENDING_TICKS]
+            new.sent[hide] = [e for e in new.sent[hide] if self.tick - e[0] >= self.PENDING_TICKS or e[1] not in gone]
+        return new
+
+    def recard(self, team: int, hand: list[int], queue: list[int], swaps: dict[int, str] | None = None):
+        """For a battle copy (fork): set `team`'s hand (4 deck indices, slot order) and queue (the
+        next 4, front first) - each deck index once - and put card swaps[i] at deck index i (the
+        engine host's "cards"). rl/search.py: the copy knows the other side's cards only as far as
+        the searching side could."""
+        swaps = swaps or {}
+        args = [str(int(v)) for v in list(hand) + list(queue)]
+        args += [f"{int(i)}:{name.replace(' ', '+')}" for i, name in sorted(swaps.items())]
+        self._send([f"cards {int(team)} " + " ".join(args)])
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                self.over = self.crashed = True
+                raise RuntimeError("the battle's engine ended while setting its cards")
+            p = line.split()
+            if p[:2] == ["#", "cards"]:
+                if p[2:] == ["-1"]:
+                    raise RuntimeError(f"the engine refused the cards {args}")
+                self.deck_lvls[team] = [int(v) for v in p[2:10]]
+                break
+            if p[:1] == ["P"]:
+                self._player_line(p)
+        deck = list(self.decks[team])
+        for i, name in swaps.items():
+            deck[i] = name
+        self.decks = tuple(deck if t == team else list(d) for t, d in enumerate(self.decks))
 
     def detach(self):
         """Hand over this battle's backend process (for the next battle); this battle is done."""

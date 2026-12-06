@@ -94,7 +94,8 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
-    "spell-targets": "Spell data: Earthquake ground-only, area spells hit air + ground; aim graphs count real targets",
+    "splash-air": "New card number: splash / death bomb reaches air (Balloon, Wall Breakers, Bomb Tower...)",
+    "spell-targets":"Spell data: Earthquake ground-only, area spells hit air + ground; aim graphs count real targets",
     "graph-learn-off": "Recorded learning pass off again: no real gain (--graph-learn 1 turns it on)",
     "graph-learn": "Learning pass through the network recorded once and replayed (same maths, less CPU work)",
     "aim-first-pass": "Faster learning step: spell-aim and placement numbers measured on the first pass only",
@@ -434,7 +435,11 @@ def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, infer_
               rng=random.Random(seed + wid), stage=DeckStage.parse(deck_spec, data), deck_spec=deck_spec, wid=wid)
     if watch_dir and wid == 1:          # one battle of the first worker is saved for tools/viewer.py --run
         from rl.replay import BattleWriter
-        slots[0]["writer"] = BattleWriter(Path(watch_dir), tag="w1_")
+        w, env = BattleWriter(Path(watch_dir), tag="w1_"), slots[0]["env"]
+        slots[0]["writer"] = w
+        # a frame at least every 4 ticks (0.2 s), not only at decisions (avg ~9, gaps of 100+):
+        # the same battle, in shorter engine runs (rl/env.py max_run)
+        env.max_run, env.on_run = 4, (lambda: w.frame(env))
 
 
 def _pick_opponent(league, mix):
@@ -656,6 +661,8 @@ def _rollout(args):
                                      "big_saves": s["env"].save_summary(me),
                                      # its spells (what they reached) and the opponent's X-Bows (how long they stood)
                                      "spells": s["env"].spell_summary(me), "enemy_xbows": s["env"].xbow_summary(me),
+                                     # enemy towers low enough for a spell it held to end: [chances, sent it, fell otherwise]
+                                     "finish": s["env"].finish_summary(me),
                                      # how it ended (King Tower / crown lead at 3:00 / overtime / tiebreak),
                                      # the crowns, and the elixir each side let run over at a full bar
                                      "end": s["env"].end_summary(me),
@@ -3422,10 +3429,19 @@ def main(argv=None):
                 # with reserved system memory, so a full GPU cache grew pagefile.sys (2026-12-03)
                 torch.cuda.empty_cache()
                 gpu_cache = round(torch.cuda.memory_reserved() / 2**20)
+                # what the cache left after empty_cache holds (2026-12-05: it stuck at 3.2 GB of the 4 GB
+                # card from 18971 and the measured updates slowed ~50%): gpu_live_mb, tensors alive now
+                # (the rest of gpu_cache_mb is blocks held by them: fragmentation); gpu_peak_mb, the most
+                # in use at once since the last update's line (everything on the GPU: this update, the
+                # move server, exams)
+                gpu_live = round(torch.cuda.memory_allocated() / 2**20)
+                gpu_peak = round(torch.cuda.max_memory_allocated() / 2**20)
+                torch.cuda.reset_peak_memory_stats()
             t2 = time.time()
             row = {"it": it, "steps": n, "sps": round(n / (t2 - (t_prev if a.overlap else t0))),
                    "wait_s": round(t1 - t0, 2), "update_s": round(t2 - t1, 2),
-                   **({"gpu_cache_mb": gpu_cache} if gpu_cache is not None else {}),
+                   **({"gpu_cache_mb": gpu_cache, "gpu_live_mb": gpu_live, "gpu_peak_mb": gpu_peak}
+                      if gpu_cache is not None else {}),
                    "pg": round(pg, 4), "vf": round(vl, 4), "entropy": round(ent, 3),
                    "ent_choice": round(ent_choice, 3), "floor_on": round(floor_on, 3),
                    **({"save_floor": a.save_floor, "save_on": round(save_on, 3)} if a.save_floor and a.save_coef else {}),
@@ -3563,6 +3579,13 @@ def main(argv=None):
                 # its P.E.K.K.As (and from 2026-12-02 Mega Knights, Three Musketeers), all its battles:
                 # the share placed on an enemy troop on its half (a defence) and the share played with
                 # none there (the start of a push)
+                # enemy towers a spell in its hand could end (measured only): how many, the share it
+                # ended with that spell, the share that fell to something else (the rest stood)
+                fin = [sum((e.get("finish") or [0, 0, 0])[i] for e in eps) for i in range(3)]
+                if fin[0]:
+                    row["finish_n"] = round(fin[0] / len(eps), 4)      # (a battle)
+                    row["finish_spell"] = round(fin[1] / fin[0], 4)
+                    row["finish_other"] = round(fin[2] / fin[0], 4)
                 for card, key in ROLE_KEYS.items():
                     pk = [sum((e.get("roles") or {}).get(card, [0, 0, 0])[i] for e in eps) for i in range(3)]
                     if pk[0]:
@@ -3627,6 +3650,9 @@ def main(argv=None):
                         if ex and ex[0]:
                             b["enemy_xbows"] = [x + y for x, y in zip(b.get("enemy_xbows", [0, 0.0, 0]), ex)]
                         add_end(b, e)
+                        fi = e.get("finish")
+                        if fi and fi[0]:
+                            b["finish"] = [x + y for x, y in zip(b.get("finish", [0, 0, 0]), fi)]
                         bs = b.setdefault("big_saves", {})
                         for c, counts in (e.get("big_saves") or {}).items():
                             to = bs.setdefault(c, {})

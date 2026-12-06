@@ -68,6 +68,9 @@ COLS = (
     "death_push",
     # a spell area
     "area_life", "area_every",
+    # its splash / landing / death damage reaches flying units (2026-12-05: a Balloon's death bomb,
+    # Wall Breakers' blast, a Bomb Tower's death bomb do, while their own attack hits the ground only)
+    "splash_air",
 )
 CARD_OWN = ("cost", "n", "n2", "troop", "building", "spell", "enemy_side", "radius", "spread", "waves", "shots",
             "stagger", "mirror", "champion", "own_troops", "evo", "hero")
@@ -231,6 +234,12 @@ def area_fx(d: Data, name, depth=0) -> dict:
         return out
     dmg = a.get("Damage")
     up(out, "dmg", num(dmg) * LEVEL / 1000.0)
+    # ("hits_air": it does something to enemy flying units: its target filter is against enemy
+    # troops and doesn't leave flying ones out)
+    f = d.row("game_object_filters", a.get("Filter"))
+    if (num(dmg) or a.get("Buff")) and f.get("MatchTeamEnemy") and f.get("MatchTypeCharacters") \
+            and "Flying" not in (f.get("Filters") or []):
+        out["hits_air"] = 1.0
     if isinstance(dmg, dict) and num(dmg) and "TowerDamage" in dmg:
         up(out, "tower_cut", 1.0 - num(dmg, "TowerDamage") / num(dmg))
     up(out, "radius", num(a.get("Radius")) / 10000.0)
@@ -260,6 +269,8 @@ def shot_fx(d: Data, name, depth=0) -> dict:
     if not p or depth > 7:
         return out
     up(out, "dmg", num(p.get("Damage")) * LEVEL / 1000.0)
+    if (num(p.get("Damage")) or p.get("TargetBuff")) and p.get("Radius") and p.get("AoeToAir"):
+        out["hits_air"] = 1.0                                # (a splash that reaches flying units)
     up(out, "tower_cut", -num(p.get("CrownTowerDamagePercent")) / 100.0)
     up(out, "radius", max(num(p.get("Radius")), num(p.get("ProjectileRadius"))) / 10000.0)
     up(out, "push", num(p.get("Pushback")) / 3000.0)
@@ -302,6 +313,7 @@ def shot_cols(d: Data, name) -> dict:
     for _ in range(3):                                       # (The Log: the shot that lands starts one that rolls)
         up(v, "roll", num(roll.get("ProjectileRange")) / 10000.0)
         roll = d.row("projectiles", roll.get("SpawnProjectile")) if roll.get("SpawnProjectile") else {}
+    up(v, "splash_air", fx.get("hits_air", 0.0))
     put_fx(v, fx, "hit_", ("stop", "slow", "dot", "heal", "pull", "haste", "curse", "clone", "time"))
     put_fx(v, fx, "", ("spawn_n", "spawn_hp", "spawn_dps"))
     return v
@@ -328,6 +340,7 @@ def area_cols(d: Data, name) -> dict:
     if f.get("MatchTeamEnemy") and f.get("MatchTypeCharacters"):
         up(v, "gnd", 1.0)
         up(v, "air", 0.0 if "Flying" in (f.get("Filters") or []) else 1.0)
+    up(v, "splash_air", fx.get("hits_air", 0.0))
     put_fx(v, fx, "hit_", ("stop", "slow", "dot", "heal", "pull", "haste", "curse", "clone", "time"))
     put_fx(v, fx, "", ("spawn_n", "spawn_hp", "spawn_dps"))
     return v
@@ -465,6 +478,10 @@ def unit_cols(d: Data, c: dict, depth=0) -> dict:
             merge(death, unit_death(d, kid, depth + 1), sum_keys=())
     merge(death, unit_death(d, c, depth), sum_keys=())
     put_fx(v, death, "death_", ("dmg", "radius", "slow", "stop", "haste", "push"))
+    # any of its splash reaches flying units: its own splash attack, its shots' or on-hit areas,
+    # what it does landing, what its death leaves (2026-12-05)
+    own_splash = attacks and num(c.get("AreaDamageRadius")) and c.get("AttacksAir")
+    up(v, "splash_air", 1.0 if own_splash or fx.get("hits_air") or start.get("hits_air") or death.get("hits_air") else 0.0)
     return v
 
 
