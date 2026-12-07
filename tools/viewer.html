@@ -2427,9 +2427,11 @@ async function pollStats(cached) {
         }
         if (m.share) { const sh = avgOf(rows, m.share, 20); if (typeof sh === "number") note += ` About ${pct(sh)} of its battles.`; }
         // (m.handicap: the share of RoyaleFish's plays it waits out now; training raises it while
-        // the AI wins under 20%, lowers it over 50%)
+        // the AI wins under rf_band[0], lowers it over rf_band[1])
         if (m.handicap) { const h = avgOf(rows, m.handicap, 1); if (typeof h === "number")
-          note += ` RoyaleFish skips ${pct(h)} of its plays now, ${Math.max(0.5, 6 * h).toFixed(1)} s each (both more while it wins under 20%).`; }
+          const band = (rows.findLast(r => r.rf_band) || {}).rf_band;
+          note += ` RoyaleFish skips ${pct(h)} of plays, ${Math.max(0.5, 6 * h).toFixed(1)} s each` +
+            (band ? ` (both up under ${Math.round(band[0] * 100)}% wins).` : "."); }
         if (!s.ys.length) wait = "no battles yet";
       } else if (m.sum) {
         v = t[m.key] || 0;

@@ -103,6 +103,7 @@ CHANGES = {
     "teach-outside": "Search teacher option: also tries random tiles outside its top 8",
     "teach-choice": "Search teacher option: also compares wait, save-up and each card (--teach-choice)",
     "teach-anchor": "Graded lessons option: a fixed target (its odds when the search came in), reached then still",
+    "rf-band": "RoyaleFish's handicap now aims for 35-65% AI wins (was 20-50%)",
     "rf-skip-scaled": "RoyaleFish's skips last 6 s x its handicap (3 s at 50%), so both shrink as the AI wins",
     "rf-skip-3s": "RoyaleFish's skipped plays hold it back 3 s (was 0.5 s, too weak to matter)",
     "rf-handicap": "RoyaleFish's replayed battles: it skips some plays, adjusted so the AI wins 20-50% (hand-over fixed)",
@@ -496,7 +497,8 @@ LOSS_KEEP = 60
 # RF_WIN_HIGH, at most once every RF_STEP_EVERY updates, from RF_HC_START, within 0..RF_HC_MAX
 # (first values, not measured: so these battles stay ones it can win; 2026-12-06 moving the hand-over
 # earlier instead couldn't: it wins ~6% against RoyaleFish from the start of a battle too)
-RF_WIN_LOW, RF_WIN_HIGH, RF_SEEN, RF_STEP_EVERY = 0.2, 0.5, 100, 10
+RF_WIN_LOW, RF_WIN_HIGH, RF_SEEN, RF_STEP_EVERY = 0.35, 0.65, 100, 10   # (35-65%: around 50%, where a
+                                                                        # battle's result says the most)
 RF_HC_START, RF_HC_STEP, RF_HC_MAX = 0.3, 0.05, 0.9
 
 
@@ -3379,7 +3381,7 @@ def main(argv=None):
                          "RoyaleFish record (--real-starts) RoyaleFish plays on with its own side and the AI takes the side "
                          "it played, from shortly before the AI's first tower fell (--loss-start-back; a record with none "
                          "down: anywhere, as without this). RoyaleFish waits out a share of its plays, each for 6 s x that share (rf_handicap), "
-                         "moved so the AI wins 20-50%% of these")
+                         "moved so the AI wins 35-65%% of these")
     ap.add_argument("--loss-start-back", default="200,400",
                     help="--loss-start-share hands over between these many ticks before its first tower fell (20 a "
                          "second: 200,400 = 10-20 s); a loss with no tower down, anywhere from 10 s in to 80%% of it")
@@ -4356,6 +4358,7 @@ def main(argv=None):
                     rf_hc[1] = it
                     rf_seen.clear()
                 row["rf_handicap"] = rf_hc[0]
+                row["rf_band"] = [RF_WIN_LOW, RF_WIN_HIGH]     # (the viewer's note reads it)
             if eps:
                 row["ep_return"] = round(float(np.mean([e["ret"] for e in eps])), 3)
                 for kind in {opp_kind(k) for k in mix}:      # (random@0.2 is logged as random, a .pt as frozen)
