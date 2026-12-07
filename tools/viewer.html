@@ -77,8 +77,9 @@
   /* the graphs take what is left beside the battle (up to 700px), so on a smaller screen they stay beside it
      with one column of graphs instead of dropping below */
   .train { flex: 1 1 340px; min-width: 0; max-width: 700px; }
-  /* the graphs of a section in two columns (one on a narrow screen) */
-  .train .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); column-gap: 20px; }
+  /* the graphs of a section in two columns (one on a narrow screen); auto-fill keeps the empty column, so a
+     section with one graph shown has it at half width like the rest, not stretched across (user 2026-12-06) */
+  .train .grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); column-gap: 20px; }
   .train h3 { margin: 16px 0 2px; padding: 4px 8px; font-size: 13px; font-weight: 800; text-transform: uppercase;
               letter-spacing: .08em; color: var(--ink); background: var(--blue-soft); border-left: 4px solid var(--blue);
               border-radius: 4px; }
@@ -1249,14 +1250,18 @@ const METRICS = [
     {key: "teach_sure", optional: true, label: "Searches sure of a better tile", avg: 20, fmt: v => pct(v), desc:
       "Searches where some tiles beat its own top tile by more than 2 standard errors over their copies. " +
       "With sure-only lessons only those teach (those tiles, shared evenly); graded lessons use the next graph's."},
-    {key: "teach_graded", optional: true, label: "Searches that teach (graded)", avg: 20, fmt: v => pct(v), desc:
-      "Graded lessons: searches where some tile scored more than 1 standard error above or below its top tile. " +
-      "Each teaches every tile it tried, by how far it scored above or below."},
+    {key: "teach_graded", optional: true, label: "Searches that teach", avg: 20, fmt: v => pct(v), desc:
+      "Graded lessons: searches with a tile past the noise cut above or below its top tile; every tile tried " +
+      "teaches, by how far. Ranking lessons: searches with two tiles clearly apart; better goes above worse."},
+    {key: "teach_quiet", optional: true, label: "Clear pairs already ranked", avg: 20, fmt: v => pct(v), desc:
+      "Ranking lessons: of the tile pairs new searches clearly told apart, how many it already ranks better above " +
+      "worse by the margin, before learning. Those push nothing; rising means the lessons take."},
     {key: "teach_new", optional: true, label: "Searches per update", avg: 20, fmt: v => v.toFixed(1), desc:
       "Situations searched and learned from, per update (each is used in the next few updates' learning)."},
     {key: "teach_loss", optional: true, label: "Lesson loss", avg: 20, fmt: v => v.toFixed(3), desc:
-      "How far its tile odds for the card are from what the searches taught: cross-entropy for the sure-only lessons; " +
-      "for graded ones (from the teach-graded line), the KL over the tiles each search tried, much smaller."},
+      "How far its tile odds are from what the searches taught: cross-entropy for sure-only lessons; for graded " +
+      "ones, the KL over the tiles each search tried (much smaller); for ranking ones, each clear pair's shortfall " +
+      "below the margin, weighted by its gap."},
     {key: "teach_ce", optional: true, label: "Surprise at the search's best tile", avg: 20, fmt: v => v.toFixed(2), desc:
       "On new searches, before it learns from them: how unlikely it found the search's best tile among the " +
       "card's legal tiles (cross-entropy). Falling means it is picking up what the search finds, even before " +
@@ -2284,11 +2289,9 @@ async function pollStats(cached) {
           split = true;
         }
         const nx = nextResult(m);
-        if (nx) {
-          note += ` ${e ? "Next" : "First"} result about ${clock(nx.at)}.`;
-          // one point is no line yet (when the next comes is on the row below already)
-          if (ex.length === 1) wait = "1 exam so far";
-        }
+        // (when the next result comes: on the row below, not in the tooltip - user 2026-12-06)
+        // one point is no line yet
+        if (nx && ex.length === 1) wait = "1 exam so far";
         // always on the row: when the next result comes (and how far the exam is)
         const nxEl = $("mn_" + m.key), x = d.exam_now;
         nxEl.hidden = !nx;
@@ -2438,6 +2441,14 @@ async function pollStats(cached) {
         const cur = lrs[lrs.length - 1];
         note += ` Typical at lr ${lrOf(cur.lr)} (since ${cur.from}): ${val(cur)}.`;
       }
+      // the search teacher's lesson settings now (from its last start)
+      const tn = d.teach_now || {};
+      if (m.key === "teach_graded" && tn.mode === "graded" && tn.shrink != null)
+        note += ` Now: graded, noise cut ${tn.shrink} standard errors.`;
+      if (m.key === "teach_graded" && tn.mode === "rank" && tn.pair_z != null)
+        note += ` Now: ranking, pairs over ${tn.pair_z} standard errors apart.`;
+      if (m.key === "teach_quiet" && tn.margin != null)
+        note += ` Margin now: ${tn.margin} in log-odds.`;
       // an added layer's own learning rate (training logs it: layer_lr_x and its schedule; before
       // ~11720 only the units on tiles', as tiles_lr_x)
       const layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile", use_history: "play_hist",

@@ -348,6 +348,8 @@ class RunStats:
         self.problems: list[dict] = []
         self.notes: list[dict] = []
         self.totals = {"updates": 0, "battles": 0, "decisions": 0, "seconds": 0.0, "refused": 0, "crashed": 0}
+        # each roll back's update and the battles it dropped from the count (for the battle list's numbers)
+        self.battle_drops: list[tuple] = []
         self.at: dict = {}          # update -> (training seconds, battles) by its end
         self.at_dec: dict = {}      # update -> decisions by its end (for a roll back: _rolled_back)
         # each number's own last KEEP updates that had it: a graph whose numbers stopped coming
@@ -478,6 +480,7 @@ class RunStats:
             return
         k = max(done)
         t = self.totals
+        self.battle_drops.append((d.get("at_update"), t["battles"] - self.at[k][1]))
         t["seconds"], t["battles"] = float(self.at[k][0]), self.at[k][1]
         t["decisions"] = self.at_dec.get(k, t["decisions"])
 
@@ -712,7 +715,23 @@ class RunStats:
                     "pair_marks": self._pair_marks(),
                     # the updates training scores each pairing over (its --pair-window, from its last start)
                     "pair_window": ((self._start_prev or {}).get("settings") or {}).get("pair_window"),
+                    # the search teacher's lesson settings (its last start), for the teacher graphs' notes
+                    "teach_now": {k: ((self._start_prev or {}).get("settings") or {}).get("teach_" + k)
+                                  for k in ("mode", "shrink", "pair_z", "margin")},
                     "started": started, "updated": updated, "now": time.time()}
+
+    def kept_numbers(self, idx: dict) -> dict:
+        """The battle list's numbers as the totals count battles: training numbers each battle by all
+        it has played, roll backs included, so each roll back at or before a battle's update takes
+        off the battles it dropped (user 2026-12-06; every roll back in the log, past ones too)."""
+        with self.lock:
+            self._read_log()
+            drops = list(self.battle_drops)
+        for g in idx.get("games", []):
+            u, n = g.get("update"), g.get("battle_no")
+            if isinstance(u, int) and isinstance(n, int):
+                g["battle_no"] = max(1, n - sum(x for at, x in drops if isinstance(at, int) and at <= u))
+        return idx
 
     def _pair_marks(self) -> dict:
         """{"mine vs theirs": mark} for the current stage's pairings when it has matchup marks (the
@@ -817,7 +836,7 @@ def make_handler(rec: Recorder, a):
                     body = json.dumps((stats.snapshot(since, q.get("run")) | {"version": ver}) if stats else {"run": None})
                 self._send(body.encode(), "application/json")
             elif u.path == "/index":
-                self._send(json.dumps(rec.index()).encode(), "application/json")
+                self._send(json.dumps(stats.kept_numbers(rec.index()) if stats else rec.index()).encode(), "application/json")
             elif u.path == "/frames":
                 self._send(rec.frames(int(q.get("game", 0)), int(q.get("from", 0)), int(q.get("count", 2000))).encode(),
                            "application/json")

@@ -480,6 +480,47 @@ class TileLesson(unittest.TestCase):
         others[tiles] = False
         self.assertEqual(g[others].abs().max().item(), 0.0)        # (unsearched tiles, the padding, other cards)
 
+    def test_rank_pairs_weighted_by_the_gap(self):
+        """Ranking lessons: every pair one tile scored more than z standard errors of the difference
+        above another, weighted gap / z, capped at 2; none without a clear pair or without errors."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        from rl.env import CELLS, PLAY_BASE
+        c = [PLAY_BASE + CELLS + t for t in (2, 4, 9, 11)]
+        se = [0.1 / 2 ** 0.5] * 4                                   # (a difference's error: 0.1)
+        hi, lo, w = train_selfplay.rank_pairs({"cands": c, "scores": [0.0, 0.8, 0.35, 0.1], "se": se}, 3.0)
+        self.assertEqual(list(hi), [4, 4, 4, 9])
+        self.assertEqual(list(lo), [2, 9, 11, 2])
+        self.assertEqual([round(float(x), 4) for x in w], [2.0, 1.5, 2.0, 1.1667])   # (8 -> cap, 4.5, 7 -> cap, 3.5)
+        self.assertIsNone(train_selfplay.rank_pairs({"cands": c, "scores": [0.0, 0.25, 0.1, 0.0], "se": se}, 3.0))
+        self.assertIsNone(train_selfplay.rank_pairs({"cands": c, "scores": [0.0, 0.9, 0.1, 0.0]}, 3.0))
+
+    def test_rank_lesson_stops_at_the_margin(self):
+        """A pair already ranked by the margin pushes nothing; one short of it lifts the better tile and
+        lowers the worse by its weight; padding and pairs with an illegal tile push nothing."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay
+        from rl.env import CELLS, N_SLOTS, PLAY_BASE
+        train_selfplay.torch = torch
+        n = PLAY_BASE + N_SLOTS * CELLS
+        logits = torch.zeros(1, n)
+        logits[0, PLAY_BASE + CELLS + 4], logits[0, PLAY_BASE + CELLS + 9] = 1.0, -1.0
+        logits.requires_grad_()
+        mask = torch.zeros(1, n, dtype=torch.bool)
+        mask[0, PLAY_BASE + CELLS:PLAY_BASE + CELLS + 15] = True                    # card 1: tiles 0-14 legal
+        best = torch.tensor([PLAY_BASE + CELLS + 4])
+        hi, lo = torch.tensor([[4, 9, 15, 0]]), torch.tensor([[2, 2, 2, 0]])
+        w = torch.tensor([[2.0, 1.0, 1.0, 0.0]])                                    # (tile 15 illegal; the 4th: padding)
+        loss = train_selfplay.rank_lesson(logits, mask, best, hi, lo, w, 0.5)
+        self.assertAlmostEqual(loss.item(), 1.5, places=5)                          # (only 9 over 2: 0.5 - (-1))
+        loss.sum().backward()
+        g = logits.grad[0]
+        self.assertAlmostEqual(g[PLAY_BASE + CELLS + 9].item(), -1.0, places=5)    # (gradient descent: up)
+        self.assertAlmostEqual(g[PLAY_BASE + CELLS + 2].item(), 1.0, places=5)     # (down)
+        g[[PLAY_BASE + CELLS + 9, PLAY_BASE + CELLS + 2]] = 0.0
+        self.assertEqual(g.abs().max().item(), 0.0)
+
     def test_label_learned_in_the_minibatchs_own_pass(self):
         """A kept label goes through the network with its minibatch (extra rows, one pass) and the
         update moves its card's tile odds toward the label's tile, against the same update without it."""
@@ -516,7 +557,8 @@ class TileLesson(unittest.TestCase):
                                       card_floor=0.0, save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0,
                                       xbow_floor=0.0, xbow_id=None, card_cost=None, big_card_cost=5, gamma=0.996,
                                       lam=0.98, target_kl=None, teach_weight=20.0, teach_z=2.0, _teach_rows=rows,
-                                      teach_mode=mode, teach_beta=1.0, teach_shrink=1.0, teach_zmax=3.0)
+                                      teach_mode=mode, teach_beta=1.0, teach_shrink=1.0, teach_zmax=3.0,
+                                      teach_pair_z=3.0, teach_margin=0.5)
             np.random.seed(0)
             torch.manual_seed(0)
             train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-3), [seg], a, N_ACTIONS)
@@ -538,6 +580,11 @@ class TileLesson(unittest.TestCase):
         self.assertEqual((times["teach_pairs"], times["teach_pairs_n"], times["teach_graded"]), (0.0, 1, 1.0))
         self.assertTrue(np.isfinite(times["teach_loss"]))
         self.assertGreater(graded, without + 0.01)
+        ranked, times = odds_after([dict(label, fresh=True)], "rank")      # (the ranking lesson: same direction)
+        self.assertEqual((times["teach_learn"], times["teach_graded"]), (1, 1.0))
+        self.assertIn(times["teach_quiet"], (0.0, 1.0))
+        self.assertTrue(np.isfinite(times["teach_loss"]))
+        self.assertGreater(ranked, without + 0.01)
 
 
 class StagePass(unittest.TestCase):

@@ -98,6 +98,7 @@ CHANGES = {
     "teach-sure": "Search teacher teaches only tiles clearly better than its own top tile",
     "teach-weight": "Search teacher: a label weighs like 20 decisions (was ~100); teachers no longer wait",
     "teach-graded": "Search teacher option: graded lessons from every search, over the tiles it tried only",
+    "teach-rank": "Search teacher option: ranking lessons - clearly better tile above worse, until it is",
     "splash-air": "New card number: splash / death bomb reaches air (Balloon, Wall Breakers, Bomb Tower...)",
     "spell-targets":"Spell data: Earthquake ground-only, area spells hit air + ground; aim graphs count real targets",
     "graph-learn-off": "Recorded learning pass off again: no real gain (--graph-learn 1 turns it on)",
@@ -1415,6 +1416,41 @@ def pair_order(lp, scores, se, z: float) -> tuple[int, int]:
     return same, n
 
 
+def rank_pairs(label: dict, z: float):
+    """A ranking lesson (--teach-mode rank) from one search: its clear pairs - one tile scored more
+    than z standard errors of the difference above the other - as (better tiles [P], worse tiles [P]
+    within the card, weights [P]); a pair counts more the bigger its gap: gap / z, up to 2.
+    None when the search has no clear pair."""
+    from rl.env import CELLS, PLAY_BASE
+    sc, cands = label["scores"], label["cands"]
+    se = label.get("se") or [float("inf")] * len(cands)
+    hi, lo, w = [], [], []
+    for i in range(len(sc)):
+        for j in range(len(sc)):
+            den = math.sqrt(se[i] * se[i] + se[j] * se[j])
+            if i != j and math.isfinite(den) and den > 0 and (g := (sc[i] - sc[j]) / den) > z:
+                hi.append((cands[i] - PLAY_BASE) % CELLS)
+                lo.append((cands[j] - PLAY_BASE) % CELLS)
+                w.append(min(g, 2 * z) / z)
+    if not hi:
+        return None
+    return np.array(hi, np.int64), np.array(lo, np.int64), np.array(w, np.float32)
+
+
+def rank_lesson(logits, mask, best, hi, lo, w, margin: float):
+    """The ranking lesson's loss [B]: for each clear pair (hi, lo [B, P] tiles within the best tile's
+    card, w [B, P] their weights, 0 = padding), how far the better tile's log-odds fall short of the
+    worse one's plus the margin, weighted; 0 once it ranks the pair so (that pair then pushes nothing).
+    Log-odds differences: the same whether or not the odds are renormalized, so only the pair's two
+    tiles move."""
+    from rl.env import CELLS, PLAY_BASE
+    base = PLAY_BASE + ((best - PLAY_BASE) // CELLS)[:, None] * CELLS
+    lg = logits.float()
+    ok = (w > 0) & mask.gather(1, base + hi) & mask.gather(1, base + lo)
+    gap = lg.gather(1, base + hi) - lg.gather(1, base + lo)
+    return torch.where(ok, w * torch.relu(margin - gap), torch.zeros_like(gap)).sum(1)
+
+
 def graded_target(label: dict, shrink: float, zmax: float):
     """A graded lesson (--teach-mode graded) from one search: each searched tile's gap to the
     network's own top tile (the first candidate) in standard errors of the difference, minus
@@ -1566,7 +1602,23 @@ def ppo_update(net, opt, segs, a, n_actions):
         fresh = [i for i, r in enumerate(teach) if r.get("fresh")]
         tw = [lesson_target(r, getattr(a, "teach_z", 2.0)) for r in teach]
         graded = getattr(a, "teach_mode", "sure") == "graded"
-        if graded:
+        ranked = getattr(a, "teach_mode", "sure") == "rank"
+        if ranked:
+            # (--teach-mode rank: each search's clear pairs - better tile above worse - until it ranks them so)
+            rp = [rank_pairs(r, getattr(a, "teach_pair_z", 3.0)) for r in teach]
+            learn = [i for i, p in enumerate(rp) if p is not None]
+            t_tw = None
+            if learn:
+                pp = max(len(rp[i][0]) for i in learn)
+                rk_hi = np.zeros((len(learn), pp), np.int64)
+                rk_lo = np.zeros((len(learn), pp), np.int64)
+                rk_w = np.zeros((len(learn), pp), np.float32)            # (0: padding)
+                for j, i in enumerate(learn):
+                    hi, lo, w = rp[i]
+                    rk_hi[j, :len(hi)], rk_lo[j, :len(hi)], rk_w[j, :len(hi)] = hi, lo, w
+                t_tw = (torch.as_tensor(rk_hi, device=dev), torch.as_tensor(rk_lo, device=dev),
+                        torch.as_tensor(rk_w, device=dev))
+        elif graded:
             # (--teach-mode graded: every search with a gap past the noise teaches, over its searched tiles)
             gz = [graded_target(r, getattr(a, "teach_shrink", 1.0), getattr(a, "teach_zmax", 3.0)) for r in teach]
             learn = [i for i, g in enumerate(gz) if g is not None]
@@ -1620,6 +1672,18 @@ def ppo_update(net, opt, segs, a, n_actions):
             teach_out["teach_sure"] = round(float(np.mean([tw[i] is not None for i in fresh])), 4)
             if graded:
                 teach_out["teach_graded"] = round(float(np.mean([gz[i] is not None for i in fresh])), 4)
+            if ranked:
+                # (the share of searches that teach, as for graded lessons; and of their clear pairs, the
+                # share it already ranks by the margin: those lessons push nothing)
+                teach_out["teach_graded"] = round(float(np.mean([rp[i] is not None for i in fresh])), 4)
+                rk_n = rk_quiet = 0
+                for (sl, lp), i in zip(lps, fresh):
+                    if rp[i] is not None:
+                        for h, l_ in zip(rp[i][0], rp[i][1]):
+                            rk_n += 1
+                            rk_quiet += float(lp[h] - lp[l_]) >= getattr(a, "teach_margin", 0.5)
+                if rk_n:
+                    teach_out["teach_quiet"] = round(rk_quiet / rk_n, 4)
             if pairs[1]:
                 teach_out["teach_pairs"], teach_out["teach_pairs_n"] = round(pairs[0] / pairs[1], 4), pairs[1]
             teach_out.update(teach_agree=round(float(agree.float().mean()), 4), teach_ce=round(float(ce.mean()), 4),
@@ -1718,7 +1782,10 @@ def ppo_update(net, opt, segs, a, n_actions):
                     + getattr(a, "card_save_coef", 0.0) * csave_loss + getattr(a, "place_coef_now", 0.0) * place_loss
                     + getattr(a, "calm_tile_coef", 0.0) * calm_loss)
             if pick is not None and len(pick):
-                if graded:
+                if ranked:
+                    t_ce = rank_lesson(f_logits[m_rows:], t_mask[tix], t_best[tix], t_tw[0][pick], t_tw[1][pick],
+                                       t_tw[2][pick], getattr(a, "teach_margin", 0.5))
+                elif graded:
                     t_ce = graded_lesson(f_logits[m_rows:], t_mask[tix], t_best[tix], t_tw[0][pick], t_tw[1][pick],
                                          t_tw[2][pick], getattr(a, "teach_beta", 1.0))
                 else:
@@ -2902,11 +2969,18 @@ def main(argv=None):
     ap.add_argument("--teach-z", type=float, default=2.0,
                     help="a search teaches only the tiles that beat the network's own top tile by more than this "
                          "many standard errors (over the copies); else it teaches nothing")
-    ap.add_argument("--teach-mode", choices=("sure", "graded"), default="sure",
+    ap.add_argument("--teach-mode", choices=("sure", "graded", "rank"), default="sure",
                     help="sure: a search teaches only the tiles past --teach-z (cross-entropy over all the card's "
                          "legal tiles). graded: every search teaches over the tiles it tried only - each tile's "
                          "odds tilted by its gap to the network's top tile in standard errors (less --teach-shrink, "
-                         "capped at --teach-zmax, times --teach-beta); tiles it never tried are left alone")
+                         "capped at --teach-zmax, times --teach-beta); tiles it never tried are left alone. "
+                         "rank: each clear pair a search found (--teach-pair-z) asks that the better tile's log-odds "
+                         "lead the worse one's by --teach-margin, and stops pushing once they do")
+    ap.add_argument("--teach-pair-z", type=float, default=3.0,
+                    help="ranking lessons (--teach-mode rank): a pair of tiles teaches when one scored more than this "
+                         "many standard errors of the difference above the other; bigger gaps count more (gap / this, "
+                         "up to 2), and a pair stops teaching once the better tile's log-odds lead by --teach-margin")
+    ap.add_argument("--teach-margin", type=float, default=0.5, help="ranking lessons: the log-odds lead a pair asks for")
     ap.add_argument("--teach-beta", type=float, default=1.0, help="graded lessons: how far one standard error tilts the odds")
     ap.add_argument("--teach-shrink", type=float, default=1.0,
                     help="graded lessons: standard errors taken off each gap first (smaller gaps teach nothing)")
