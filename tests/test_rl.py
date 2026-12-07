@@ -580,11 +580,56 @@ class TileLesson(unittest.TestCase):
         self.assertEqual((times["teach_pairs"], times["teach_pairs_n"], times["teach_graded"]), (0.0, 1, 1.0))
         self.assertTrue(np.isfinite(times["teach_loss"]))
         self.assertGreater(graded, without + 0.01)
-        ranked, times = odds_after([dict(label, fresh=True)], "rank")      # (the ranking lesson: same direction)
-        self.assertEqual((times["teach_learn"], times["teach_graded"]), (1, 1.0))
+        ranked, times = odds_after([dict(label, fresh=True, kinds=["top", "random"])], "rank")   # (the ranking
+        self.assertEqual((times["teach_learn"], times["teach_graded"]), (1, 1.0))      # lesson: same direction)
+        self.assertEqual(times["teach_outside"], 1.0)                  # (its best tile: one tried outside its top K)
+        self.assertNotIn("teach_target", times)
         self.assertIn(times["teach_quiet"], (0.0, 1.0))
         self.assertTrue(np.isfinite(times["teach_loss"]))
         self.assertGreater(ranked, without + 0.01)
+
+
+class OutsideTiles(unittest.TestCase):
+    """Random tiles the search tries besides the network's top K (user 2026-12-06), and what each
+    spell can hit (game data) for the spell graphs."""
+
+    def test_spell_reach_from_card_data(self):
+        """What each spell can hit and how far, read from the game's card data; a rolling spell
+        reaches forward, not back."""
+        from rl.cards import can_hit, in_reach, spell_reach
+        log, fb, eq = spell_reach("Log"), spell_reach("Fireball"), spell_reach("Earthquake")
+        self.assertEqual((log["shape"], log["ground"], log["air"]), ("roll", True, False))
+        self.assertAlmostEqual(log["length"], 10.1)
+        self.assertEqual((fb["shape"], fb["ground"], fb["air"]), ("circle", True, True))
+        self.assertAlmostEqual(fb["radius"], 2.5)
+        self.assertEqual((eq["ground"], eq["air"]), (True, False))
+        self.assertEqual(spell_reach("GoblinCurse")["air"], True)          # (no kind given: both)
+        for name in ("GoblinBarrel", "Graveyard", "Rage", "Clone", "Mirror", "Knight"):
+            self.assertIsNone(spell_reach(name), name)                     # (troops, own side, not a spell)
+        import types
+        air = types.SimpleNamespace(air=True, building=False, tower=False)
+        hut = types.SimpleNamespace(air=False, building=True, tower=False)
+        self.assertEqual((can_hit(eq, air), can_hit(eq, hut), can_hit(fb, air)), (False, True, True))
+        self.assertTrue(in_reach(log, 0, 5000, 20000, 5000, 25000, 0.0))     # (team 0 rolls toward +y)
+        self.assertFalse(in_reach(log, 0, 5000, 20000, 5000, 18000, 0.0))
+        self.assertTrue(in_reach(log, 1, 5000, 20000, 5000, 18000, 0.0))
+
+    def test_search_tries_random_tiles(self):
+        """With r set the candidates gain that many random legal tiles of the card, none already a
+        candidate; without it, none."""
+        from rl.env import CELLS, PLAY_BASE
+        from rl.search import SearchConfig, TileSearch
+        slot, n = 1, PLAY_BASE + 4 * CELLS
+        mask = np.zeros(n, bool)
+        mask[PLAY_BASE + slot * CELLS:PLAY_BASE + slot * CELLS + 6] = True          # 6 legal tiles
+        cands = [PLAY_BASE + slot * CELLS, PLAY_BASE + slot * CELLS + 1]
+        got = TileSearch(None, "k", SearchConfig(rand=2))._outside(None, 0, mask, slot, cands)
+        self.assertEqual([k for _, k in got], ["random", "random"])
+        self.assertEqual(len({a for a, _ in got} | set(cands)), 4)
+        self.assertTrue(all(mask[a] for a, _ in got))
+        many = TileSearch(None, "k", SearchConfig(rand=9))._outside(None, 0, mask, slot, cands)
+        self.assertEqual(len(many), 4)                                              # (only 4 left)
+        self.assertEqual(TileSearch(None, "k", SearchConfig())._outside(None, 0, mask, slot, cands), [])
 
 
 class StagePass(unittest.TestCase):

@@ -128,6 +128,7 @@ def label_of(row: dict, obs, version, seconds: float) -> dict:
     return {"obs": {k: (v.astype(np.float16) if v.dtype == np.float32 else v) for k, v in obs.items()},
             "mask": np.packbits(row["mask"]), "best": int(row["best"]), "picked": int(row["picked"]),
             "cands": [int(c) for c in row["cands"]], "scores": [float(s) for s in row["scores"]],
+            "kinds": list(row.get("kinds") or ["top"] * len(row["cands"])),
             "se": [float(s) for s in row.get("se") or [float("inf")] * len(row["cands"])],
             "version": version, "seconds": round(seconds, 2)}
 

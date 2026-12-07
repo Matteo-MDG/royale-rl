@@ -91,7 +91,7 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
-from .cards import CardTable
+from .cards import CardTable, can_hit, spell_reach
 from .decks import DeckPool, tower_row
 from .engine import ARENA_H, ARENA_W, MIRROR, TOWER_PLAIN, EngineBattle
 
@@ -1494,7 +1494,10 @@ class _Base:
             return
         inside = lambda u, pad: self._in_spell_area(team, card, x, y, u, pad)     # noqa: E731
         foes = [u for u in self.battle.units if u.team != team and u.hp > 0 and u.state != UNDERGROUND] + list(killed)
-        units = sum(1 for u in foes if not u.tower and inside(u, 0.5))
+        # only the units it can hit (game data: The Log, Barbarian Barrel and Earthquake don't hit
+        # air units; user 2026-12-06 - before ~20400 every unit in its area counted)
+        reach = spell_reach(card)
+        units = sum(1 for u in foes if not u.tower and inside(u, 0.5) and (reach is None or can_hit(reach, u)))
         tower = any(u.tower and inside(u, 1.5) for u in foes)
         c = self.spell_log[team].setdefault(card, {k: 0 for k in self.SPELL_KEYS})
         c["casts"] += 1

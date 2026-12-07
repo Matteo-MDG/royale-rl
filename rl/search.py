@@ -50,10 +50,14 @@ class SearchConfig:
     # "all" cards (guess_cards)
     guess: str = "decks"
     keep_rows: bool = False
+    # random legal tiles of the card tried besides the top K (user 2026-12-06: the top K alone only
+    # reorders tiles it already likes). Random, not chosen by a rule (no "spell the biggest group":
+    # the user wants the AI to find out itself what works); scored like the rest.
+    rand: int = 0
 
     @classmethod
     def parse(cls, text: str) -> "SearchConfig":
-        """"k8,c4,h180,p0.25,gall" (any of them, in any order; "" = the defaults)."""
+        """"k8,c4,h180,p0.25,gall,r2" (any of them, in any order; "" = the defaults)."""
         cfg = cls()
         for item in filter(None, (text or "").split(",")):
             key, val = item[0], item[1:]
@@ -69,9 +73,11 @@ class SearchConfig:
                 cfg.seed = int(val)
             elif key == "g" and val in ("decks", "all"):
                 cfg.guess = val
+            elif key == "r":
+                cfg.rand = int(val)
             else:
                 raise ValueError(f"unknown search setting {item!r}: k<tiles>, c<copies>, h<ticks>, p<share>, s<seed>, "
-                                 "gdecks / gall")
+                                 "gdecks / gall, r<random tiles>")
         return cfg
 
 
@@ -186,6 +192,10 @@ class TileSearch:
         ranked, _ = self._ask([obs] * self.cfg.k, [mask] * self.cfg.k, [("rank", slot, i) for i in range(self.cfg.k)])
         cands = list(dict.fromkeys(ranked + [action]))
         cands = [a for a in cands if PLAY_BASE + slot * CELLS <= a < PLAY_BASE + (slot + 1) * CELLS and mask[a]]
+        kinds = ["top"] * len(cands)                # (where each candidate came from, for the teacher's graphs)
+        for a, kind in self._outside(env, team, mask, slot, cands):
+            cands.append(a)
+            kinds.append(kind)
         if len(cands) < 2:
             return action
         scores = self._score(env, team, cands)
@@ -198,9 +208,18 @@ class TileSearch:
         self.stats["seconds"] += time.perf_counter() - t0
         if self.cfg.keep_rows:
             self.rows.append({"obs": obs, "mask": mask, "team": team, "tick": env.battle.tick, "picked": action,
-                              "best": choice, "cands": cands, "scores": scores,
+                              "best": choice, "cands": cands, "kinds": kinds, "scores": scores,
                               "se": list(getattr(self, "last_se", [float("inf")] * len(cands)))})
         return choice
+
+    def _outside(self, env, team: int, mask, slot: int, cands: list[int]) -> list[tuple[int, str]]:
+        """The tiles tried besides the network's top K (cfg.rand random legal tiles of the card;
+        see SearchConfig): [(action, "random")], none already among `cands`."""
+        if self.cfg.rand <= 0:
+            return []
+        lo = PLAY_BASE + slot * CELLS
+        rest = [a for a in range(lo, lo + CELLS) if mask[a] and a not in set(cands)]
+        return [(a, "random") for a in self.rng.sample(rest, min(self.cfg.rand, len(rest)))]
 
     def _score(self, env, team: int, cands: list[int]) -> list[float] | None:
         """Each candidate's mean value over its copies (see the top); None if no copy could be made."""

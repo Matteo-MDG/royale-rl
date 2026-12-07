@@ -1247,6 +1247,10 @@ const METRICS = [
       "odds already rank them the same way, before learning from them. 50% = random. Should rise if the lessons take."},
     {key: "teach_moved", optional: true, label: "Search picked another tile", avg: 20, fmt: v => pct(v), desc:
       "How often the search's best tile wasn't the tile it actually played (sampled, so often not its top one)."},
+    {key: "teach_outside", optional: true, label: "Search's best was a random tile", avg: 20, fmt: v => pct(v), desc:
+      "Of the searches that also tried random tiles outside its own top 8, how often one of those did best. " +
+      "Near their share of the tiles tried (2 of ~10 = 20%): as good as its own picks; above it, better - " +
+      "places it hasn't found yet."},
     {key: "teach_sure", optional: true, label: "Searches sure of a better tile", avg: 20, fmt: v => pct(v), desc:
       "Searches where some tiles beat its own top tile by more than 2 standard errors over their copies. " +
       "With sure-only lessons only those teach (those tiles, shared evenly); graded lessons use the next graph's."},

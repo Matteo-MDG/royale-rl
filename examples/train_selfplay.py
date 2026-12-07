@@ -99,6 +99,7 @@ CHANGES = {
     "teach-weight": "Search teacher: a label weighs like 20 decisions (was ~100); teachers no longer wait",
     "teach-graded": "Search teacher option: graded lessons from every search, over the tiles it tried only",
     "teach-rank": "Search teacher option: ranking lessons - clearly better tile above worse, until it is",
+    "teach-outside": "Search teacher option: also tries random tiles outside its top 8",
     "splash-air": "New card number: splash / death bomb reaches air (Balloon, Wall Breakers, Bomb Tower...)",
     "spell-targets":"Spell data: Earthquake ground-only, area spells hit air + ground; aim graphs count real targets",
     "graph-learn-off": "Recorded learning pass off again: no real gain (--graph-learn 1 turns it on)",
@@ -1665,11 +1666,18 @@ def ppo_update(net, opt, segs, a, n_actions):
                             r = teach[i]
                             fh.write(json.dumps({"version": r["version"], "cands": r["cands"], "scores": [round(x, 4) for x in r["scores"]],
                                                  "se": [round(x, 4) if math.isfinite(x) else None for x in r.get("se", [])],
-                                                 "taught": tw[i] is not None,
+                                                 "taught": tw[i] is not None, "kinds": r.get("kinds"),
                                                  "best": r["best"], "picked": r["picked"], "seconds": r["seconds"],
                                                  "lp": [round(float(lp[c - PLAY_BASE - sl * CELLS]), 3) for c in r["cands"]],
                                                  "top": int(lp.argmax()) + PLAY_BASE + sl * CELLS}) + "\n")
             teach_out["teach_sure"] = round(float(np.mean([tw[i] is not None for i in fresh])), 4)
+            # (with random tiles tried besides its top K, --teach-search r: how often the search's best
+            # was one of them)
+            kb = [(teach[i].get("kinds") or [], teach[i]["cands"].index(teach[i]["best"])
+                   if teach[i]["best"] in teach[i]["cands"] else -1) for i in fresh]
+            wide = [(k, b) for k, b in kb if any(x != "top" for x in k)]
+            if wide:
+                teach_out["teach_outside"] = round(float(np.mean([0 <= b < len(k) and k[b] != "top" for k, b in wide])), 4)
             if graded:
                 teach_out["teach_graded"] = round(float(np.mean([gz[i] is not None for i in fresh])), 4)
             if ranked:
@@ -2959,7 +2967,8 @@ def main(argv=None):
                          "the tiles each search found clearly better (--teach-weight). The battles stay the network's own. "
                          "0: off")
     ap.add_argument("--teach-search", default="k8,c4,h180",
-                    help="the teachers' search settings (rl/search.py SearchConfig: k tiles, c copies each, h ticks; "
+                    help="the teachers' search settings (rl/search.py SearchConfig: k tiles, c copies each, h ticks, "
+                         "r random tiles tried besides the top k; "
                          "the exam's +search defaults, measured +6.6 points vs frozen 17900)")
     ap.add_argument("--teach-weight", type=float, default=20.0,
                     help="the weight of the tile lesson: each label counts as this many of the minibatch's "
