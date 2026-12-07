@@ -63,6 +63,7 @@ _W = {}
 _ONE_HOT = {k: np.eye(len(OPP_KINDS), dtype=np.float32)[i] for i, k in enumerate(OPP_KINDS)}
 _ONE_HOT[None] = np.zeros(len(OPP_KINDS), np.float32)
 _ONE_HOT["frozen"] = _ONE_HOT["snapshot"]        # (a fixed saved AI: to the win prediction, a snapshot)
+_ONE_HOT["royalefish"] = _ONE_HOT["snapshot"]    # (RoyaleFish, --real-start-rf: another fixed AI)
 
 
 def _as_kept(ob: dict) -> dict:
@@ -102,6 +103,7 @@ CHANGES = {
     "teach-outside": "Search teacher option: also tries random tiles outside its top 8",
     "teach-choice": "Search teacher option: also compares wait, save-up and each card (--teach-choice)",
     "teach-anchor": "Graded lessons option: a fixed target (its odds when the search came in), reached then still",
+    "rf-plays-on": "RoyaleFish plays on in its replayed battles, from shortly before the AI's first tower fell",
     "loss-starts": "Some battles vs the frozen copy restart shortly before one of its recent losses to it",
     "splash-air": "New card number: splash / death bomb reaches air (Balloon, Wall Breakers, Bomb Tower...)",
     "spell-targets":"Spell data: Earthquake ground-only, area spells hit air + ground; aim graphs count real targets",
@@ -421,7 +423,8 @@ def _make_net(vocab):
     return ClashNet(len(vocab.units), len(vocab.cards))
 
 
-def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, real=None, teach=None, infer_conn=None):
+def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, real=None, teach=None, infer_conn=None,
+                 rf_conn=None):
     from rl.cards import CardTable
     from rl.decks import DeckStage
     data = CardTable()
@@ -447,6 +450,10 @@ def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, real=N
         _W["real"] = (load_starts(real[0]), float(real[1]))
     if real and len(real) > 2 and real[2] > 0:  # (--loss-start-share: its own recent losses to the frozen AI)
         _W["loss"] = {"share": float(real[2]), "back": tuple(real[3]), "pool": collections.deque(maxlen=LOSS_KEEP)}
+    if real and len(real) > 4 and real[4] and rf_conn is not None:
+        # --real-start-rf: in battles begun from a RoyaleFish record RoyaleFish plays on (its tables
+        # and stun buffs: real[4]), handing over shortly before the AI's first tower fell (real[3])
+        _W["rf"] = {"conn": rf_conn, "tables": real[4][0], "stun": real[4][1], "back": tuple(real[3])}
     if teach is not None:                   # --teach: learner card plays handed to the search teachers (rl/teach.py)
         from rl.teach import TeachLink
         _W["teach"] = TeachLink(*teach)
@@ -481,6 +488,12 @@ def _pick_opponent(league, mix):
 REAL_START_FROM, REAL_START_TO = 200, 0.8
 # --loss-start-share: each worker keeps its last LOSS_KEEP whole battles lost to the frozen AI
 LOSS_KEEP = 60
+# --real-start-rf: the hand-over moves RF_BACK_STEP ticks earlier while it wins under RF_WIN_LOW of
+# its last RF_SEEN battles against RoyaleFish (later again over RF_WIN_HIGH), at most once every
+# RF_STEP_EVERY updates, between RF_BACK_MIN and RF_BACK_MAX ticks before its first tower fell (first
+# values, not measured: so these battles stay ones it can win, not lost already)
+RF_WIN_LOW, RF_WIN_HIGH, RF_SEEN, RF_STEP_EVERY = 0.2, 0.5, 100, 10
+RF_BACK_STEP, RF_BACK_MIN, RF_BACK_MAX = 100, 100, 2000
 
 
 def loss_start_window(rec: dict, back) -> tuple[int, int]:
@@ -504,6 +517,8 @@ def _new_episode(s, league, mix):
     decks = _W["stage"].sample(_W["rng"], s["side"])
     real, loss, start, opp = _W.get("real"), _W.get("loss"), None, None
     s["loss_start"] = False
+    s["rf_side"] = s["rf_rec"] = None          # (a RoyaleFish record's: its side, and how it did there)
+    s["rf_play"] = False                       # (--real-start-rf: RoyaleFish plays on in this one)
     if real or loss:
         opp = _pick_opponent(league, mix)       # (picked first: which kind of battle may start part way)
     if real:
@@ -515,6 +530,13 @@ def _new_episode(s, league, mix):
             rec = _W["rng"].choice(recs)
             lo, hi = REAL_START_FROM, max(REAL_START_FROM + 1, int(rec["ticks"] * REAL_START_TO))
             seed, decks = rec["seed"], rec["decks"]
+            s["rf_side"], s["rf_rec"] = rec.get("rf_side"), rec.get("rf_result")
+            if "rf" in _W and s["rf_side"] is not None:
+                # --real-start-rf: it takes the side the AI played, RoyaleFish plays on with its
+                # own, from shortly before the AI's first tower fell (loss_start_window)
+                s["side"], s["rf_play"] = 1 - s["rf_side"], True
+                fell = (rec.get("fell") or [None, None])[s["side"]]
+                lo, hi = loss_start_window({"fell": fell, "ticks": rec["ticks"]}, _W["rf"]["back"])
             start = {"plays": rec["plays"], "until": _W["rng"].randrange(lo, hi)}
     if loss and opp[0] == "frozen" and _W["rng"].random() < loss["share"]:
         # --loss-start-share: a share of its battles against the frozen AI begin again from one of
@@ -530,9 +552,17 @@ def _new_episode(s, league, mix):
     if start and s["env"].battle.over:         # (the record ended before the take-over: a whole battle instead)
         seed = _W["rng"].randrange(2 ** 31)
         s["obs"], s["info"] = s["env"].reset(seed=seed, decks=decks)
-        s["loss_start"] = False
+        s["loss_start"] = s["rf_play"] = False
+        s["rf_side"] = s["rf_rec"] = None
     s["ep_seed"], s["ep_decks"] = seed, decks   # (to start from this battle again: --loss-start-share)
     s["opp_kind"], s["opp"] = opp or _pick_opponent(league, mix)
+    if s["rf_play"]:
+        if "rf_agent" not in s:                 # (one RoyaleFish player per battle slot, all on the worker's pipe)
+            from rl.royalefish import Inputs, RoyaleFishAgent
+            rf = _W["rf"]
+            s["rf_agent"] = RoyaleFishAgent(rf["conn"], Inputs(rf["tables"], rf["stun"]))
+        s["rf_agent"].reset(s["env"].history)
+        s["opp_kind"], s["opp"] = "royalefish", s["rf_agent"]
     s["ep_ret"] = 0.0
     if "writer" in s:
         env = s["env"]
@@ -591,6 +621,9 @@ def _rollout(args):
         pw, by = more[3], {d.label: d for d in _W["stage"].decks}
         _W["stage"].pair_weights = ([(by[k.split(" vs ")[0]], by[k.split(" vs ")[1]], v) for k, v in pw.items()
                                      if k.split(" vs ")[0] in by and k.split(" vs ")[1] in by] if pw else None)
+    if len(more) > 4 and more[4] and "rf" in _W:
+        # (--real-start-rf: where RoyaleFish's battles hand over now, moved to keep them winnable)
+        _W["rf"]["back"] = tuple(more[4])
     if not _W.get("started"):
         # workers start their backend processes one after another, not all at the same moment
         time.sleep((_W["wid"] - 1) * 0.5)
@@ -677,7 +710,7 @@ def _rollout(args):
                 # (--teach: a teacher with nothing to do gets this play's situation, a copy of the
                 # battle as it stands; the battle goes on with the network's move as always)
                 _W["teach"].offer(s["env"], me, s["obs"][me], mask[me], mine[0], _W["deck_spec"], version)
-            if s["opp_kind"] in ("heuristic", "random") and acting[op]:
+            if s["opp_kind"] in ("heuristic", "random", "royalefish") and acting[op]:
                 t_o = time.perf_counter()
                 moves[op] = s["opp"](s["obs"][op], mask[op], s["info"][op])
                 t_x["bot"] += time.perf_counter() - t_o
@@ -745,6 +778,11 @@ def _rollout(args):
                                      # its P.E.K.K.As: plays, with an enemy troop on its half, placed on one
                                      "roles": s["env"].role_summary(me),
                                      "loss_start": s.get("loss_start", False),
+                                     # (begun from a RoyaleFish record: how its side did now, a draw
+                                     # half, and in the record)
+                                     "rf_now": (None if s.get("rf_side") is None else
+                                                0.5 if w in (None, -1) else float(w == s["rf_side"])),
+                                     "rf_rec": s.get("rf_rec"),
                                      "refused": len(b.refused)})
                     env_ = s["env"]
                     if ("loss" in _W and s["opp_kind"] == "frozen" and w not in (None, -1, me)
@@ -802,11 +840,11 @@ def _rollout(args):
     return segs, finished, crashed, times
 
 
-def _worker_main(conn, wid, initargs, infer_conn):
+def _worker_main(conn, wid, initargs, infer_conn, rf_conn=None):
     """A worker process: set up its battles, then play one batch per task received (asking for
-    moves over infer_conn)."""
+    moves over infer_conn, RoyaleFish's over rf_conn)."""
     try:
-        _worker_init(wid, *initargs, infer_conn=infer_conn)
+        _worker_init(wid, *initargs, infer_conn=infer_conn, rf_conn=rf_conn)
         t_sent = None
         while True:
             task = conn.recv()
@@ -843,23 +881,31 @@ class Workers:
 
     MAX_RESTARTS = 6            # per batch, then the run stops (it can be resumed)
 
-    def __init__(self, n, initargs, timeout, problem):
+    def __init__(self, n, initargs, timeout, problem, rf=False):
         self.ctx = mp.get_context("spawn")
-        self.initargs, self.timeout, self.problem = initargs, timeout, problem
+        self.initargs, self.timeout, self.problem, self.rf = initargs, timeout, problem, rf
         self.w = [self._start(i + 1) for i in range(n)]
 
     def _start(self, wid):
         parent, child = self.ctx.Pipe()
         iparent, ichild = self.ctx.Pipe()               # its move requests (rl/infer.py)
-        p = self.ctx.Process(target=_worker_main, args=(child, wid, self.initargs, ichild), daemon=True)
+        # (--real-start-rf: RoyaleFish's move requests, rl/royalefish.py RFServer)
+        rparent, rchild = self.ctx.Pipe() if self.rf else (None, None)
+        p = self.ctx.Process(target=_worker_main, args=(child, wid, self.initargs, ichild, rchild), daemon=True)
         p.start()
-        child.close()
-        ichild.close()
-        return {"wid": wid, "proc": p, "conn": parent, "iconn": iparent, "task": None, "since": time.time()}
+        for c in (child, ichild, rchild):
+            if c is not None:
+                c.close()
+        return {"wid": wid, "proc": p, "conn": parent, "iconn": iparent, "rconn": rparent, "task": None,
+                "since": time.time()}
 
     def infer_connections(self):
         """The workers' move-request pipes, for the policy server (re-read every round)."""
         return [w["iconn"] for w in self.w]
+
+    def rf_connections(self):
+        """The workers' RoyaleFish request pipes (--real-start-rf), for its server."""
+        return [w["rconn"] for w in self.w if w["rconn"] is not None]
 
     def _send(self, k, task):
         w = self.w[k]
@@ -876,6 +922,8 @@ class Workers:
             w["proc"].kill()
             w["conn"].close()
             w["iconn"].close()
+            if w["rconn"] is not None:
+                w["rconn"].close()
         except Exception:                               # noqa: BLE001
             pass
         self.w[k] = self._start(w["wid"])
@@ -3321,6 +3369,11 @@ def main(argv=None):
                          "it (each worker keeps its last 60 whole ones): the same seed, decks and sides, both sides' plays "
                          "replayed to shortly before its first tower fell (--loss-start-back), then it tries again. 0 = off. "
                          "Measured only in their share (loss_starts), like --real-start-share")
+    ap.add_argument("--real-start-rf", default="",
+                    help="a RoyaleFish model (../RoyaleFish/models/<name>.pt, rl/royalefish.py): in battles begun from a "
+                         "RoyaleFish record (--real-starts) RoyaleFish plays on with its own side and the AI takes the side "
+                         "it played, from shortly before the AI's first tower fell (--loss-start-back; a record with none "
+                         "down: anywhere, as without this)")
     ap.add_argument("--loss-start-back", default="200,400",
                     help="--loss-start-share hands over between these many ticks before its first tower fell (20 a "
                          "second: 200,400 = 10-20 s); a loss with no tower down, anywhere from 10 s in to 80%% of it")
@@ -3740,16 +3793,39 @@ def main(argv=None):
     teach_want, teach_q = (teach_ctx.Value("i", 0), teach_ctx.Queue()) if a.teach > 0 else (None, None)
     # (--teach-choice: teachers free for a move-choice search, counted apart)
     teach_want_choice = teach_ctx.Value("i", 0) if a.teach > 0 and a.teach_choice > 0 else None
+    rf_on = bool(a.real_start_rf and a.real_starts and a.real_start_share > 0)
+    rf_extra = None
+    if rf_on:                           # --real-start-rf: RoyaleFish's tables for the workers (plain lists)
+        from rl.royalefish import build_tables, rf_dir_of, stun_buffs
+        rf_extra = (build_tables(rf_dir_of(a.real_start_rf)), stun_buffs())
     pool = Workers(a.workers, (a.seed, reward_kw, a.envs_per_worker, a.decks,
                                str(run / "live") if a.watch else None,
                                (a.real_starts, a.real_start_share, a.loss_start_share,
-                                tuple(int(x) for x in a.loss_start_back.split(","))),
-                               (teach_want, teach_q, teach_want_choice) if a.teach > 0 else None), a.stall_timeout, problem)
+                                tuple(int(x) for x in a.loss_start_back.split(",")), rf_extra),
+                               (teach_want, teach_q, teach_want_choice) if a.teach > 0 else None), a.stall_timeout, problem,
+                   rf=rf_on)
     exam_pipes: list = []               # the exam's workers' pipes, served alongside the training workers'
     teachers: list = []                 # --teach: {"proc", "out" (its labels), "iconn" (its move requests)}
     server = PolicyServer(lambda: pool.infer_connections() + exam_pipes + [t["iconn"] for t in teachers],
                           lambda: _make_net(vocab), device=a.device)
     server.start()
+    rf_server, rf_served = None, [0]
+    # (--real-start-rf: how far before the AI's first tower fell RoyaleFish's battles hand over, in
+    # ticks [from, to, the update it last moved], from --loss-start-back or where the last start left
+    # it; its recent scores in them)
+    rf_back = [*(int(x) for x in a.loss_start_back.split(",")), -10 ** 9]
+    rf_seen: collections.deque = collections.deque(maxlen=RF_SEEN)
+    if rf_on and (run / "log.jsonl").exists():
+        for ln in reversed((run / "log.jsonl").read_text(encoding="utf-8").splitlines()[-400:]):
+            if '"rf_back"' in ln:
+                b0 = json.loads(ln)["rf_back"]
+                rf_back = [b0, b0 + rf_back[1] - rf_back[0], -10 ** 9]
+                break
+    if rf_on:                           # RoyaleFish's moves, answered on the GPU beside the move server
+        from rl.royalefish import RFServer
+        rf_server = RFServer(pool.rf_connections, a.real_start_rf, a.device)
+        rf_server.start()
+        print(f"RoyaleFish {Path(a.real_start_rf).stem} plays on in battles begun from its records", flush=True)
 
     def start_teacher(tid):
         from rl.teach import teacher_main
@@ -4061,7 +4137,7 @@ def main(argv=None):
         server.set_net("play", net.state_dict())
         save_atomic(cpu_state(), latest)
         pool.submit((it, league, mix, a.steps, battles_done[0], decks_now(), big_weight(it), weights_now(),
-                     pair_weights_now()))
+                     pair_weights_now(), tuple(rf_back[:2])))
         return True
 
     def batch(pending, it):
@@ -4240,10 +4316,43 @@ def main(argv=None):
             # the battles begun part way (--real-starts, --loss-start-share): their shares logged, and
             # nothing else measured from them - the win rates, pairing scores (the pass marks and
             # pairing shares follow them) and battle numbers count whole battles only
+            if rf_server is not None:           # (--real-start-rf: RoyaleFish's decisions this update)
+                row["rf_moves"], rf_served[0] = rf_server.served - rf_served[0], rf_server.served
             if any(e.get("start_tick") for e in eps):
                 row["real_starts"] = round(sum(1 for e in eps if e.get("start_tick") and not e.get("loss_start")) / len(eps), 4)
                 row["loss_starts"] = round(sum(1 for e in eps if e.get("start_tick") and e.get("loss_start")) / len(eps), 4)
+                # how they turned out, as [score, battles] (a draw half; the viewer adds updates up):
+                # from its losses to the frozen copy, its own score; from a RoyaleFish record, the
+                # score of RoyaleFish's side now that the AI plays it, and in the record
+                ls = [e for e in eps if e.get("start_tick") and e.get("loss_start")]
+                if ls:
+                    row["loss_start_won"] = [round(sum(e["won"] + 0.5 * e["draw"] for e in ls), 1), len(ls)]
+                rf = [e for e in eps if e.get("start_tick") and e.get("rf_now") is not None]
+                if rf:
+                    row["rf_side_won"] = [round(sum(e["rf_now"] for e in rf), 1), len(rf)]
+                rr = [e for e in rf if e.get("rf_rec") is not None]
+                if rr:
+                    row["rf_side_rec"] = [round(sum(e["rf_rec"] for e in rr), 1), len(rr)]
+                if rf_server is not None and rf:
+                    rf_seen.extend(1.0 - e["rf_now"] for e in rf)      # (its own score against RoyaleFish)
                 eps = [e for e in eps if not e.get("start_tick")]
+            if rf_server is not None:
+                # keep RoyaleFish's battles winnable: hand over earlier while it wins under
+                # RF_WIN_LOW of its last RF_SEEN, later again over RF_WIN_HIGH (one step at most
+                # every RF_STEP_EVERY updates; the count starts again after a step)
+                rf_step = None
+                if len(rf_seen) >= RF_SEEN and it - rf_back[2] >= RF_STEP_EVERY:
+                    won = sum(rf_seen) / len(rf_seen)
+                    if won < RF_WIN_LOW and rf_back[0] < RF_BACK_MAX:
+                        rf_step = RF_BACK_STEP
+                    elif won > RF_WIN_HIGH and rf_back[0] > RF_BACK_MIN:
+                        rf_step = -RF_BACK_STEP
+                if rf_step:
+                    rf_back[0] += rf_step
+                    rf_back[1] += rf_step
+                    rf_back[2] = it
+                    rf_seen.clear()
+                row["rf_back"] = rf_back[0]
             if eps:
                 row["ep_return"] = round(float(np.mean([e["ret"] for e in eps])), 3)
                 for kind in {opp_kind(k) for k in mix}:      # (random@0.2 is logged as random, a .pt as frozen)
@@ -4446,6 +4555,8 @@ def main(argv=None):
             if t["proc"].is_alive():
                 t["proc"].kill()
         server.stop()
+        if rf_server is not None:
+            rf_server.stop()
         pool.close()                            # the workers' backend processes end with them
         if eval_env is not None:
             eval_env.close()

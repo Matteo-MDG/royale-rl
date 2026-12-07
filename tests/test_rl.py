@@ -4683,10 +4683,101 @@ class WithBackend(unittest.TestCase):
                 train_selfplay._new_episode(s, [], {"self": 1.0})
                 self.assertFalse(s["loss_start"])
                 self.assertEqual((s["opp_kind"], env.started_at, env.decks), ("self", 0, (PUMP, HOG)))
+                self.assertIsNone(s["rf_side"])
+                # from a RoyaleFish record (--real-starts, against itself): RoyaleFish's side and how
+                # it did in the record kept for the finished battle's numbers (rf_side_won/rec)
+                W["real"] = ({(HOG.label, PUMP.label): [dict(rec, rf_side=1 - loser, rf_result=1.0)]}, 1.0)
+                Stage.sample = lambda self, rng, side: (HOG, PUMP)
+                train_selfplay._new_episode(s, [], {"self": 1.0})
+                self.assertGreater(env.started_at, 0)
+                self.assertFalse(s["loss_start"])
+                self.assertEqual((s["rf_side"], s["rf_rec"]), (1 - loser, 1.0))
+                self.assertEqual(s["opp_kind"], "self")
+                # --real-start-rf: RoyaleFish plays on with its side (here a stand-in for its server
+                # that always waits), the learner on the side the AI had, from shortly before that
+                # side's first tower fell
+                class Waits:
+                    def send(self, req):
+                        self.req = req
+
+                    def recv(self):
+                        return (0, 0)
+                tables = {"vocab": ["<pad>", "<king>", "<princess>", "<unknown>"], "units": [], "kind": {}, "makers": {}}
+                W["rf"] = {"conn": Waits(), "tables": tables, "stun": [], "back": (200, 400)}
+                fell2 = [None, None]
+                fell2[loser] = rec["fell"]
+                W["real"] = ({(HOG.label, PUMP.label): [dict(rec, rf_side=1 - loser, rf_result=1.0, fell=fell2)]}, 1.0)
+                train_selfplay._new_episode(s, [], {"self": 1.0})
+                self.assertEqual((s["opp_kind"], s["side"], s["rf_play"]), ("royalefish", loser, True))
+                self.assertTrue(lo <= env.started_at < hi)
+                self.assertEqual(env.battle.crowns()[1 - loser], 0)
+                rf_team = 1 - loser
+                m = env.action_masks()[rf_team]
+                a = s["opp"](s["obs"][rf_team], m, s["info"][rf_team])
+                self.assertIsInstance(a, int)
+                # its next battle from the start (another opponent): RoyaleFish off again
+                del W["real"]
+                train_selfplay._new_episode(s, [], {"self": 1.0})
+                self.assertEqual((s["opp_kind"], s["rf_play"], env.started_at), ("self", False, 0))
             finally:
                 W.clear()
                 W.update(old)
+            # replayed in short runs ("chunk"), when each side's first tower fell is known to within
+            # one: the loser's tower stands a run before that tick, and is down at it
+            env.reset(seed=rec["seed"], decks=rec["decks"], start={"plays": rec["plays"], "until": rec["ticks"], "chunk": 10})
+            f = env.replay_fell[loser]
+            self.assertIsNotNone(f)
+            env.reset(seed=rec["seed"], decks=rec["decks"], start={"plays": rec["plays"], "until": f - 10})
+            self.assertEqual(env.battle.crowns()[1 - loser], 0)
+            env.reset(seed=rec["seed"], decks=rec["decks"], start={"plays": rec["plays"], "until": f})
+            self.assertGreater(env.battle.crowns()[1 - loser], 0)
         finally:
+            env.close()
+
+    def test_royalefish_plays_on_in_a_replayed_battle(self):
+        """--real-start-rf with the real RoyaleFish (skipped without its download, ../RoyaleFish):
+        its server answers a worker's RoyaleFish player over a pipe, and a battle begun part way
+        through a recorded one plays on to its end with RoyaleFish deciding its side."""
+        import json
+        import multiprocessing as mp
+        import os
+
+        from rl.royalefish import Inputs, RFServer, RoyaleFishAgent, build_tables, rf_dir_of, stun_buffs
+        rf_dir = Path(os.environ.get("ROYALEFISH_DIR") or ROOT.parent / "RoyaleFish")
+        model = rf_dir / "models" / "B-general-12m-424k.pt"
+        starts = rf_dir / "real_starts_all.jsonl"
+        if not model.exists() or not starts.exists():
+            self.skipTest("no RoyaleFish download")
+        from rl.decks import DeckEntry
+        from rl.env import TwoPlayerEnv
+        rec = json.loads(starts.read_text(encoding="utf-8").splitlines()[0])
+        decks = tuple(DeckEntry(**d) for d in rec["decks"])
+        parent, child = mp.Pipe()
+        server = RFServer(lambda: [parent], str(model), "cpu")
+        server.start()
+        env = TwoPlayerEnv(seed=3)
+        try:
+            rf = RoyaleFishAgent(child, Inputs(build_tables(rf_dir_of(model)), stun_buffs()))
+            obs, info = env.reset(seed=rec["seed"], decks=decks,
+                                  start={"plays": [tuple(p) for p in rec["plays"]], "until": 1200})
+            self.assertTrue(env.start_matched)
+            rf.reset(env.history)
+            me, op = 1 - rec["rf_side"], rec["rf_side"]
+            plays0 = len(env.battle.played[op])
+            done, steps = False, 0
+            while not done and steps < 20000:
+                m = env.action_masks()
+                acts = [WAIT, WAIT]
+                if info[op]["acting"]:
+                    acts[op] = rf(obs[op], m[op], info[op])
+                obs, _, done, info = env.step(acts)
+                steps += 1
+            self.assertTrue(done)
+            self.assertGreater(rf.stats["asked"], 0)
+            self.assertGreater(len(env.battle.played[op]), plays0)        # (it played on after the take-over)
+            self.assertEqual(rf.stats["off_tile"], 0)
+        finally:
+            server.stop()
             env.close()
 
     def test_engine_host_connection_same_as_a_process(self):

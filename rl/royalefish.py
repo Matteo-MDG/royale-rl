@@ -1,0 +1,350 @@
+"""RoyaleFish (github.com/FabioTreglia/RoyaleFish, Apache-2.0) as a player in our battles: its 12.67M
+NetB models, downloaded outside the project (../RoyaleFish: repo/, models/, royalesim-0.1.55/).
+
+Used by training's --real-start-rf: battles begun from a RoyaleFish record go on with RoyaleFish
+playing its own side. The same adapter as the RoyaleFish match runner (tools/royalefish_match.py on
+the comparison branch):
+
+What RoyaleFish sees is built here from our battle the way its own league workers build it from
+RoyaleSim (training/league.py encode + conversion/prepare_dataset.py encode):
+  * the board from its own side (team 1: both x and y mirrored), units as 20 numbers each, sorted
+    towers first then by distance from the river, at most 64; spell objects of spell cards in flight
+    or down as extra rows;
+  * 25 global numbers (elixir, time as if its play landed now (+20 ticks), overtime, tower HP,
+    elixir rate, ability buttons - none in our decks), its hand and next card, the whole battle's
+    plays (its own at once, the opponent's once landed, with their tile);
+  * the unit type ids of RoyaleSim's table (237 rows of its default table plus the 6 units new in
+    16.635, row = index + 1) and each unit's card: the card in the battle whose play made it (the
+    16.635 card table's summon / spawn / death-spawn chains), as RoyaleSim reports it.
+It decides every 10 ticks (0.5 s), like in its training, and only when it holds a card it can play
+(no decision while one of its plays is on its way). Its choice: play or wait from its tau gate, which
+card, then the tile from its cell head (its own half, anywhere for spells / Goblin Barrel / Miner /
+Drill) - kept to the tiles our game takes for that card; the first card at full elixir is forced,
+as in its league. It samples its moves, as in its training.
+
+Not the same as its training: no evolutions or heroes, our card levels, and stun / knockback /
+ability columns only where our engine says so (stun from the freeze-type buffs, no knockback).
+"""
+from __future__ import annotations
+
+import json
+import math
+import sys
+import threading
+from pathlib import Path
+
+LAND = 20                   # RoyaleFish's command delay: a play lands 20 ticks after it is sent
+DECIDE = 10                 # a decision every 10 ticks
+MAXE, MAXH = 64, 160
+T = 0.5
+WAIT_LOG = math.log(4.0)
+RF_TABLE = "client160635007_20261103"
+
+
+def rf_dir_of(model_path) -> Path:
+    """The RoyaleFish download folder a model file is in (<dir>/models/<model>.pt)."""
+    return Path(model_path).resolve().parent.parent
+
+
+def build_tables(rf_dir) -> dict:
+    """RoyaleFish's vocabulary, unit type rows and card kinds, and which card makes each unit (from
+    RoyaleSim's own 16.635 table). Plain lists / dicts, for the torch-free battle workers."""
+    sys.path.insert(0, str(Path(rf_dir) / "royalesim-0.1.55"))
+    import royalesim
+    b = royalesim.Battle(card_names=None, slot_of_k=[[0, 1, 2]] * 2)
+    cat = json.loads(b.catalogue_json())
+    vocab = ["<pad>", "<king>", "<princess>", "<unknown>"] + [r[0] for r in cat]
+    units = json.loads(b.unit_types_json())
+    new = json.loads(royalesim.Battle(card_names=None, slot_of_k=[[0, 1, 2]] * 2, calibration_overrides={
+        "cards.CARD_TABLE": json.dumps(RF_TABLE)}).unit_types_json())
+    units = units + [u for u in new if u not in units]
+    table = json.loads(royalesim.EMBEDDED_CARDS_160635007_20261103_JSON)
+    chars = table["units"]
+    keys = ("summon_character", "character", "character2", "spawn_character", "spawn")
+
+    def walk(obj, out, seen):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k in keys and isinstance(v, str) and v not in seen:
+                    seen.add(v)
+                    out.append(v)
+                    walk(chars.get(v), out, seen)
+                elif isinstance(v, (dict, list)):
+                    walk(v, out, seen)
+        elif isinstance(obj, list):
+            for v in obj:
+                walk(v, out, seen)
+
+    makers: dict[str, list[str]] = {}
+    for c in table["cards"]:
+        out: list[str] = []
+        walk(c, out, set())
+        for u in out:
+            makers.setdefault(u, []).append(c["name"])
+    return {"vocab": vocab, "units": units, "kind": {r[0]: r[1] for r in cat}, "makers": makers}
+
+
+def stun_buffs() -> list:
+    """Our buffs that stop a unit (freeze-type): RoyaleFish's stun column."""
+    eff = json.loads((Path(__file__).with_name("effects.json")).read_text(encoding="utf-8"))
+    return sorted(n for n, v in eff["buffs"].items() if v.get("speed", 0) <= -100 and v.get("hit", 0) <= -100)
+
+
+class Inputs:
+    """RoyaleFish's network inputs for one side of one of our battles (numpy only)."""
+
+    def __init__(self, tables: dict, stun: set):
+        import numpy as np
+        self.np = np
+        self.vid = {n: i for i, n in enumerate(tables["vocab"])}
+        self.unit_row = {n: i + 1 for i, n in enumerate(tables["units"])}
+        self.kind = tables["kind"]
+        self.makers = tables["makers"]
+        self.stun = set(stun)
+        self.unknown_units: dict[str, int] = {}
+
+    def card_of(self, name: str, team: int, decks) -> str | None:
+        """The battle card whose play made unit `name` (its own deck's first)."""
+        m = self.makers.get(name, ())
+        for d in (decks[team], decks[1 - team]):
+            for c in m:
+                if c in d:
+                    return c
+        base = name.split("_EV1")[0]
+        if base != name:
+            return self.card_of(base, team, decks)
+        for d in (decks[team], decks[1 - team]):          # (a unit named after its card: RageBottle)
+            c = max((c for c in d if name.startswith(c)), key=len, default=None)
+            if c:
+                return c
+        return None
+
+    def build(self, b, history, team: int):
+        """-> (E, G, H, M, ready, S): see league.py encode (S: the hand cards that may go anywhere)."""
+        np = self.np
+        mir = team == 1
+
+        def xy(x, y):
+            return (18000 - x, 32000 - y) if mir else (x, y)
+
+        decks = [set(b.decks[0]), set(b.decks[1])]
+        rows = []
+        tower_ids = {tw.id: k for k, tw in enumerate(b.towers)}
+        for u in b.units:
+            x, y = xy(u.x, u.y)
+            k = tower_ids.get(u.id)
+            if k is not None:
+                nid, ut = (self.vid["<king>"] if k % 3 == 0 else self.vid["<princess>"]), 0
+            else:
+                card = self.card_of(u.name, u.team, decks)
+                nid = self.vid.get(card, self.vid["<unknown>"]) if card else self.vid["<unknown>"]
+                ut = self.unit_row.get(u.name, 0)
+                if not ut:
+                    self.unknown_units[u.name] = self.unknown_units.get(u.name, 0) + 1
+            form = 1 if "_EV1" in u.name else 0
+            mhp = max(1, u.max_hp)
+            stun = any(n in self.stun for n, _ in u.buffs)
+            charged = "c" in u.flags or u.charge >= 10000
+            rows.append([nid, ut, form, 1.0 if u.team == team else 0.0, x / 18000, y / 32000,
+                         max(0, u.hp) / mhp, math.log1p(max(u.max_hp, 0)) / 9,
+                         1.0 if u.air else 0.0, 1.0 if u.state == 4 else 0.0, 1.0 if u.state == 2 else 0.0,
+                         1.0 if k is not None else 0.0, 1.0 if stun else 0.0, 0.0, 1.0 if u.shield > 0 else 0.0,
+                         1.0 if charged else 0.0, min(len(u.buffs), 4) / 4, 0.0, 0.0, 0.0])
+        spells = {c for d in b.decks for c in d if self.kind.get(c) in (2, 3, 4)}
+        spells_long = sorted(spells, key=len, reverse=True)
+        for e in b.effects:
+            card = next((c for c in spells_long if e[3].startswith(c)), None)
+            if card is None:
+                continue
+            tgt = e[8] if len(e) > 8 and e[8] is not None else (e[4], e[5])
+            x, y = xy(tgt[0], tgt[1])
+            rows.append([self.vid.get(card, 3), 0, 0, 1.0 if e[2] == team else 0.0, x / 18000, y / 32000, 1.0, 0.0,
+                         0, 1.0, 0, 0, 0, 0, 0, 0, 0.0, 0, 0, 1.0])
+        rows.sort(key=lambda r: (r[11] == 0.0, r[19], abs(r[5] * 32000 - 16000)))
+        E = np.array(rows[:MAXE], np.float32).reshape(-1, 20)
+
+        now = b.tick + LAND
+        th = []
+        for t in (team, 1 - team):
+            tw = b.towers[3 * t:3 * t + 3]
+            th += [max(0, w.hp) for w in tw] + [0] * (3 - len(tw))
+        maxk, maxp = max(th[0], th[3], 1), max(th[1], th[2], th[4], th[5], 1)
+        rate = 1 if b.tick < 2401 else 2 if b.tick < 4801 else 3
+        me = b.players[team]
+        g = [me.elixir / 10, now / 7200, 1.0 if b.tick >= 3600 else 0.0, th[0] / maxk, th[1] / maxp, th[2] / maxp,
+             th[3] / maxk, th[4] / maxp, th[5] / maxp, rate / 3] + [0.0] * 15
+        G = np.array(g, np.float32)
+
+        H = np.zeros((8, 3), np.int64)
+        hand = list(me.hand[:4]) + [b.decks[team][me.queue[0]] if me.queue else "-"]
+        for k, c in enumerate(hand):
+            if c not in ("-", ""):
+                H[k] = [self.vid.get(c, 3), 0, 0]
+
+        mrows = []
+        for t, real, x, y, sent, landed, _, _, card in history.log[-MAXH:]:
+            mine = t == team
+            if not mine and landed is None:
+                continue
+            if x is None:
+                x, y = 9000, 16000
+            mx, my = xy(x, y)
+            mrows.append([self.vid.get(card, 3), 0, 1.0 if mine else 0.0, mx / 18000, my / 32000, (b.tick - sent) / 600, 1.0])
+        M = np.array(mrows, np.float32).reshape(-1, 7)
+        S = np.array([self.kind.get(c) in (2, 4, 5) for c in hand[:4]] + [False] * (4 - len(hand[:4])), bool)
+        return E, G, H, M, 0, S
+
+
+class RoyaleFishAgent:
+    """agent(obs, mask, info) for one side: RoyaleFish's moves, its network answered by the RF server
+    through `conn`. reset() before each battle; it reads the battle's play history from the env
+    (info["battle"] and env.history, set as .history)."""
+
+    def __init__(self, conn, inputs: Inputs):
+        self.conn, self.inp = conn, inputs
+        self.history = None
+        self.reset()
+
+    def reset(self, history=None):
+        self.history = history
+        self.next_tick = 0
+        self.stats = {"asked": 0, "plays": 0, "waits": 0, "forced": 0, "off_tile": 0}
+
+    def __call__(self, obs, mask, info):
+        from rl.env import CELLS, N_SLOTS, PLAY_BASE, W, WAITS, play_action, wait_action
+        np = self.inp.np
+        b, team = info["battle"], info["team"]
+        if b.tick < self.next_tick:
+            left = self.next_tick - b.tick
+            return wait_action(max(w for w in WAITS if w <= left))
+        self.next_tick = b.tick + DECIDE
+        if b.pending[team]:
+            return wait_action(DECIDE)
+        tiles = mask[PLAY_BASE:].reshape(N_SLOTS, CELLS)
+        A = tiles.any(1)
+        if not A.any():
+            return wait_action(DECIDE)
+        E, G, H, M, ready, S = self.inp.build(b, self.history, team)
+        legal = tiles.reshape(N_SLOTS, 32, W)
+        if team == 1:
+            legal = legal[:, :, ::-1]                  # their frame mirrors x for team 1 (rows already own-side first)
+        legal = legal.reshape(N_SLOTS, CELLS)
+        theirs = np.zeros((N_SLOTS, CELLS), bool)
+        theirs[:, :15 * W] = True
+        theirs[S] = True
+        cells = legal & theirs
+        empty = ~cells.any(1)
+        cells[empty] = legal[empty]                    # (only tiles it never learned: take ours)
+        forced = bool(b.players[team].elixir >= 10 and not any(e[0] == team for e in self.history.log))
+        self.stats["asked"] += 1
+        self.conn.send((E, G, H, M, ready, A, cells, forced))
+        choice, cell = self.conn.recv()
+        if 1 <= choice <= 4:
+            slot = choice - 1
+            cy, cx = divmod(int(cell), W)
+            col = 17 - cx if team == 1 else cx
+            a = play_action(slot, col, cy)
+            if mask[a]:
+                self.stats["plays"] += 1
+                self.stats["forced"] += forced
+                return a
+            self.stats["off_tile"] += 1
+            return wait_action(DECIDE)
+        self.stats["waits"] += 1
+        return wait_action(DECIDE)
+
+
+class RFServer(threading.Thread):
+    """Answers the workers' RoyaleFish requests in batches on the GPU. conns: a callable giving the
+    current request pipes (re-read every round: a replaced worker brings a new one)."""
+
+    def __init__(self, conns, model_path, device: str):
+        super().__init__(daemon=True)
+        import torch
+        rf_dir = rf_dir_of(model_path)
+        sys.path.insert(0, str(rf_dir / "repo"))
+        from royalefish12m.model import NetB
+        meta = json.loads((rf_dir / "repo" / "royalefish12m" / "meta.json").read_text())
+        ck = torch.load(model_path, map_location="cpu", weights_only=True)
+        net = NetB(len(meta["vocab"]), meta["units"], meta["g_w"])
+        net.load_state_dict({k[4:]: v.float() for k, v in ck.items() if k.startswith("net.")})
+        self.net = net.to(device).eval()
+        self.tau = float(ck["tau"])
+        self.torch, self.device, self.conns = torch, device, conns
+        self.stopping = False
+        self.served = 0
+
+    def stop(self):
+        self.stopping = True
+
+    def run(self):
+        from multiprocessing.connection import wait
+
+        import numpy as np
+        torch = self.torch
+        F = torch.nn.functional
+        dead = set()
+        while not self.stopping:
+            live = [c for c in self.conns() if id(c) not in dead and not c.closed]
+            if not live:
+                threading.Event().wait(0.5)
+                continue
+            try:
+                ready = wait(live, timeout=0.5)
+            except (OSError, ValueError):               # (a pipe closed while waiting: read the list again)
+                continue
+            reqs = []
+            for c in ready:
+                try:
+                    reqs.append((c, c.recv()))
+                except (EOFError, OSError):
+                    dead.add(id(c))
+            if not reqs:
+                continue
+            n = len(reqs)
+            ne = max(1, max(r[0].shape[0] for _, r in reqs))
+            hl = max(1, max(r[3].shape[0] for _, r in reqs))
+            E = np.zeros((n, ne, 20), np.float32)
+            M = np.zeros((n, hl, 7), np.float32)
+            N = np.zeros(n, np.int64)
+            G = np.stack([r[1] for _, r in reqs])
+            H = np.stack([r[2] for _, r in reqs])
+            R = np.array([r[4] for _, r in reqs], np.int64)
+            A = np.stack([r[5] for _, r in reqs])
+            C = np.stack([r[6] for _, r in reqs])
+            X = np.array([r[7] for _, r in reqs], bool)
+            for i, (_, r) in enumerate(reqs):
+                E[i, :len(r[0])] = r[0]
+                M[i, :len(r[3])] = r[3]
+                N[i] = len(r[0])
+            d = self.device
+            with torch.no_grad():
+                t = lambda a, ty=torch.float32: torch.as_tensor(a, device=d).to(ty)      # noqa: E731
+                h, lg = self.net(t(E), t(N, torch.long), t(G), t(H, torch.long), t(M), t(R, torch.long))
+                lg = lg.float().clone()
+                lg[:, 1:5] = lg[:, 1:5].masked_fill(~t(A, torch.bool), -1e4)
+                act = lg[:, 1:]
+                z = torch.logsumexp(act, -1) - (lg[:, 0] + WAIT_LOG)
+                x = (z - math.log(self.tau / (1 - self.tau))) / T
+                lp = torch.cat([F.logsigmoid(-x)[:, None], F.logsigmoid(x)[:, None] + F.log_softmax(act / T, -1)], 1)
+                xf = t(X, torch.bool)
+                if xf.any():
+                    lp[xf, 0] = -1e4
+                    lp[xf, 5:] = -1e4
+                lp[:, 5:] = -1e4                       # (no ability buttons in our decks)
+                c = torch.distributions.Categorical(logits=lp, validate_args=False).sample()
+                cell = torch.zeros_like(c)
+                play = (c >= 1) & (c <= 4)
+                if play.any():
+                    i = play.nonzero().squeeze(1)
+                    sl = c[i] - 1
+                    m = t(C, torch.bool)[i, sl]
+                    logits = (self.net.pos_logits(h[i], sl).float() / T).masked_fill(~m, -1e9)
+                    cell[i] = torch.distributions.Categorical(logits=logits, validate_args=False).sample()
+            c, cell = c.cpu().tolist(), cell.cpu().tolist()
+            for k, (conn, _) in enumerate(reqs):
+                try:
+                    conn.send((c[k], cell[k]))
+                except (OSError, BrokenPipeError):
+                    pass
+            self.served += n

@@ -32,6 +32,8 @@ sys.path.insert(0, str(ROOT))
 # (the same crowns); a replay may end up to END_SLACK ticks before the logged end, or up to
 # END_AFTER after it (3 of the 676 ended 2-6 ticks after, the same crowns: where a run stops)
 END_SLACK, END_AFTER = 100, 10
+# replayed this many ticks at a time: when each side's first tower fell, to within it ("fell")
+FELL_TICKS = 10
 
 
 def merged_plays(row: dict) -> list:
@@ -78,7 +80,7 @@ def main():
                 decks = (by[labels[0]], by[labels[1]])
                 plays = merged_plays(r)
                 seed = BASE_SEED + r["game"]
-                env.reset(seed=seed, decks=decks, start={"plays": plays, "until": r["ticks"] + 100})
+                env.reset(seed=seed, decks=decks, start={"plays": plays, "until": r["ticks"] + 100, "chunk": FELL_TICKS})
                 b = env.battle
                 if not env.start_matched:
                     k = "a play couldn't be made"
@@ -94,7 +96,11 @@ def main():
                 kept += 1
                 f.write(json.dumps({"from": f"{Path(path).stem} game {r['game']}", "seed": seed,
                                     "decks": [asdict(d) for d in decks], "plays": plays, "ticks": r["ticks"],
-                                    "crowns": list(r["crowns"])}) + "\n")
+                                    "crowns": list(r["crowns"]),
+                                    # (RoyaleFish's side, and how it did: 1 won, 0.5 draw, 0 lost)
+                                    "rf_side": side, "rf_result": r["rf_won"] + 0.5 * r["draw"],
+                                    # (the tick each side's first tower fell, to within FELL_TICKS; None: none did)
+                                    "fell": list(env.replay_fell)}) + "\n")
                 if total % 25 == 0:
                     print(f"{total} battles, {kept} the same ({time.time() - t0:.0f} s)", flush=True)
     env.close()

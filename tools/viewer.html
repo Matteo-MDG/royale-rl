@@ -1161,6 +1161,16 @@ const METRICS = [
     {key: "pg", label: "Policy loss", avg: 10, fmt: v => sgn(v, 4), desc:
       "What each update steers by: moves that went better than expected become more likely, worse ones less. It hovers around 0 and isn't a score; only a huge value would mean trouble."},
   ]],
+  ["Replayed battles", [
+    {key: "rf_side_won", flip: true, optional: true, counts: true, share: "real_starts", back: "rf_back",
+     label: "Replayed RoyaleFish battles: now won", fmt: v => pct(v), desc:
+      "A battle it played against RoyaleFish, replayed to before its first tower fell, then RoyaleFish plays on: " +
+      "how often it wins this time (a draw counts half)."},
+    {key: "loss_start_won", optional: true, counts: true, share: "loss_starts",
+     label: "Replayed losses to the frozen copy: now won", fmt: v => pct(v), desc:
+      "Its losses to the frozen copy, restarted 10-20 s before its first tower fell: how often it wins this " +
+      "time (a draw counts half). Higher: more comebacks."},
+  ], "Battles begun part way through an earlier one: a RoyaleFish record, or one of its own losses to the frozen copy. Left out of every other battle number and win rate."],
   ["Search teacher", [
     {key: "teach_pairs", optional: true, label: "Clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
       "Of the tile pairs a search clearly told apart (one 2+ standard errors above the other), how often its own " +
@@ -1263,12 +1273,6 @@ const METRICS = [
       "How often a battle it chose a normal wait: keep its elixir and decide again within 2 s, or sooner if something happens."},
     {key: "saves", optional: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:
       "How often a battle it chose to save up: for a card it can't pay for yet, or to 9 elixir for a push. While saving only threats wake it, so saving for a Golem is one decision."},
-    {key: "real_starts", optional: true, label: "Battles begun from a RoyaleFish record", avg: 20, fmt: v => pct(v), desc:
-      "The share of its battles that began part way through a recorded RoyaleFish battle (--real-start-share): the record's " +
-      "opening is replayed, then both sides are the AI. Left out of every other battle number and win rate."},
-    {key: "loss_starts", optional: true, label: "Battles begun again from its losses", avg: 20, fmt: v => pct(v), desc:
-      "The share of its battles that restart one of its recent losses to the frozen copy 10-20 s before its first tower " +
-      "fell (--loss-start-share), to try that moment again. Left out of every other battle number and win rate."},
     {key: "refused", onlyIfAny: true, label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
       "Plays the game rejected, all run. Must stay 0: anything else means the AI was offered a " +
       "move the game doesn't allow."},
@@ -1626,16 +1630,14 @@ function sparkLeave(cnv) {
 let trainBuilt = false;
 function buildTrain() {
   let html = `<div class="deckpick" id="deckPick" role="group" aria-label="Which deck the graphs show" hidden></div>`;
-  // the sections drawn from per-deck logs: Matchups above Battles, Cards played right below it (both above
-  // Learning), the rest before Speed. Battles is drawn right after Progress (METRICS keeps its own order)
+  // the sections drawn from per-deck logs: Matchups and Cards played right below Layers (user
+  // 2026-12-06), the rest before Speed. Battles is drawn right after Progress (METRICS keeps its own order)
   const dyn = (name, id, extra) => `<h3>${name}<span class="info" id="${id}Info" tabindex="0" aria-label="What this ` +
     `section shows" hidden>?</span>${extra || ""}</h3><div class="next" id="${id}Note"></div><div class="grid2" id="${id}Rows"></div>`;
   const order = [...METRICS.entries()];
   const bi = order.findIndex(([, [g]]) => g === "Battles"), li = order.findIndex(([, [g]]) => g === "Learning");
   if (bi > li && li >= 0) order.splice(li, 0, order.splice(bi, 1)[0]);
   for (const [gi, [group, ms, gdesc]] of order) {
-    if (group === "Battles")                      // (Matchups right after Progress)
-      html += dyn("Matchups", "pair");
     if (group === "Speed")
       html += dyn("Spells", "spell") + dyn("How battles end", "end");
     html += `<h3 id="grph_${gi}">${group}` + (gdesc ? `<span class="info" tabindex="0" aria-label="What this section shows" ` +
@@ -1651,7 +1653,7 @@ function buildTrain() {
     else
       html += ms.map(cell).join("");
     html += `</div>`;
-    if (group === "Battles") html += dyn("Cards played", "card");
+    if (group === "Layers") html += dyn("Matchups", "pair") + dyn("Cards played", "card");
   }
   $("train").innerHTML = html;
   for (const c of document.querySelectorAll(".metric canvas")) {
@@ -2184,8 +2186,8 @@ async function pollStats(cached) {
     // reads rl/decks.py, again whenever it changes), so a deck's graph follows a change to its list
     for (const [, ms] of METRICS) for (const m of ms)
       if (m.card) m.cardDecks = Object.keys(d.deck_cards || {}).filter(k => d.deck_cards[k].includes(m.card));
-    // drawn in the page's own order (buildTrain: Battles right after Progress, with Matchups above it
-    // and Cards played below it; Spells and How battles end before Speed), so the top of the page is
+    // drawn in the page's own order (buildTrain: Battles right after Progress; Matchups and Cards
+    // played below Layers; Spells and How battles end before Speed), so the top of the page is
     // redrawn first when a deck is picked (Matchups was drawn last of all and lagged behind)
     const pageOrder = [...METRICS];
     {
@@ -2203,8 +2205,7 @@ async function pollStats(cached) {
     const endsSec = () => renderEnds(rows, pick, d.stage_starts, d.events);
     let prevGroup = null;
     for (const [group, ms] of pageOrder) {
-      if (group === "Battles" && !await section("matchups", matchups)) return;
-      if (prevGroup === "Battles" && !await section("cards", cardsSec)) return;
+      if (prevGroup === "Layers" && !(await section("matchups", matchups) && await section("cards", cardsSec))) return;
       if (group === "Speed" && !(await section("spells", spellsSec) && await section("ends", endsSec))) return;
       prevGroup = group;
      for (const m of ms) {
@@ -2413,6 +2414,25 @@ async function pollStats(cached) {
                     : `: last ${n} updates${mins(n)}.`);
         if (!ser.ys.length) wait = "no plays yet";
         split = true;
+      } else if (m.counts) {
+        // logged [score, battles] each update: added up over the last 20 updates (back until
+        // MIN_BATTLES); m.vs the same kind of number drawn as the dashed line
+        // (m.flip: the other side's score, battles minus the logged score)
+        const n = m.avg || 20, get = k => r => !Array.isArray(r[k]) ? null : m.flip ? [r[k][1] - r[k][0], r[k][1]] : r[k];
+        const s = pooled(rows, get(m.key), n, MIN_BATTLES, MAX_WINDOW);
+        ser = s; v = s.ys.length ? s.ys[s.ys.length - 1] : null;
+        note = ` Each point adds up these battles over the last ${s.n || n} updates${mins(s.n || n)}` +
+          (s.count ? `, ${s.count} now.` : ".") + widened(s.n, n);
+        if (m.vs) {
+          const r = pooled(rows, get(m.vs), n, MIN_BATTLES, MAX_WINDOW);
+          if (r.ys.length) { goal = r.ys[r.ys.length - 1]; lineName = m.vsName; }
+        }
+        if (m.share) { const sh = avgOf(rows, m.share, 20); if (typeof sh === "number") note += ` About ${pct(sh)} of its battles.`; }
+        // (m.back: where the hand-over is now, in ticks before its first tower fell; training moves
+        // it earlier while it wins under 20%, later over 50%)
+        if (m.back) { const b = avgOf(rows, m.back, 1); if (typeof b === "number")
+          note += ` Hand-over now ${b / 20}-${b / 20 + 10} s before; earlier while it wins under 20%.`; }
+        if (!s.ys.length) wait = "no battles yet";
       } else if (m.sum) {
         v = t[m.key] || 0;
         const s = seriesOf(rows, m.key, 1);

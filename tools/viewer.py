@@ -407,6 +407,8 @@ class RunStats:
                "teach_choice": lambda a, b: f"Move-choice searches: {a:.0%} → {b:.0%} of the teacher's searches",
                "real_start_share": lambda a, b: f"Self-play battles begun from a RoyaleFish record (where one fits): {a:.0%} → {b:.0%}",
                "loss_start_share": lambda a, b: f"Battles vs the frozen copy begun again from its losses: {a:.0%} → {b:.0%}",
+               "real_start_rf": lambda a, b: ("RoyaleFish plays on in its replayed battles" if b
+                                              else "Replayed RoyaleFish battles: the AI plays both sides again"),
                "loss_start_back": lambda a, b: f"Loss restarts hand over {a} → {b} ticks before its first tower fell",
                "place_floors": lambda a, b: (f"Placement push on: {b}" if b else "Temporary push off: " +
                                              str(a).replace("barrel_tower", "Goblin Barrels on a tower")),
@@ -456,7 +458,8 @@ class RunStats:
     # CHANGES entries for an option that is off unless a setting turns it on: their line waits for a
     # start with it on (2026-12-06: "teach-choice" drew a line while --teach-choice was 0). Turned on
     # later, the setting's own line marks it (_LABELS)
-    _OPTION_OF = {"teach-choice": "teach_choice", "teach-anchor": "teach_anchor", "loss-starts": "loss_start_share"}
+    _OPTION_OF = {"teach-choice": "teach_choice", "teach-anchor": "teach_anchor", "loss-starts": "loss_start_share",
+                  "rf-plays-on": "real_start_rf"}
     _SPEED_ONLY = {"server-speed-2", "server-stream", "tiles-playable-rows", "server-side-by-side",
                    "aim-first-pass", "graph-learn", "graph-learn-off", "learn-no-waits"}
 
