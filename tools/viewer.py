@@ -405,6 +405,9 @@ class RunStats:
                "teach_anchor": lambda a, b: "Graded lessons: " + ("a fixed target, still once reached" if b
                                                                    else "the target moves with its odds again"),
                "teach_choice": lambda a, b: f"Move-choice searches: {a:.0%} → {b:.0%} of the teacher's searches",
+               "real_start_share": lambda a, b: f"Self-play battles begun from a RoyaleFish record (where one fits): {a:.0%} → {b:.0%}",
+               "loss_start_share": lambda a, b: f"Battles vs the frozen copy begun again from its losses: {a:.0%} → {b:.0%}",
+               "loss_start_back": lambda a, b: f"Loss restarts hand over {a} → {b} ticks before its first tower fell",
                "place_floors": lambda a, b: (f"Placement push on: {b}" if b else "Temporary push off: " +
                                              str(a).replace("barrel_tower", "Goblin Barrels on a tower")),
                "matchup_mirror": lambda a, b: (f"Matchup pass marks: a mirror needs {a:.0%} → {b:.0%}" if b
@@ -444,11 +447,16 @@ class RunStats:
                      "move_to",       # (a stage moved to by hand: the stage's own line marks it)
                      "stop_after_pass",   # (when training stops by itself: changes nothing it learns)
                      "roll_back",     # (a roll back: its CHANGES entry marks it, once)
+                     "real_starts",   # (the records' file: real_start_share's line marks it)
                      "graph_learn",   # (the recorded learning pass: same maths, speed only)
                      "envs_per_worker"}   # (battles per worker: the same decisions per update, --steps,
                                           # split over more battles at once; 2 -> 4 moved them +2%)
     # CHANGES entries that only made training faster (same moves, same learning): no line (user
     # 2026-12-05: lines are for changes to what the AI sees, does or learns)
+    # CHANGES entries for an option that is off unless a setting turns it on: their line waits for a
+    # start with it on (2026-12-06: "teach-choice" drew a line while --teach-choice was 0). Turned on
+    # later, the setting's own line marks it (_LABELS)
+    _OPTION_OF = {"teach-choice": "teach_choice", "teach-anchor": "teach_anchor", "loss-starts": "loss_start_share"}
     _SPEED_ONLY = {"server-speed-2", "server-stream", "tiles-playable-rows", "server-side-by-side",
                    "aim-first-pass", "graph-learn", "graph-learn-off", "learn-no-waits"}
 
@@ -483,6 +491,8 @@ class RunStats:
             self.events.append(ev)
         for cid, what in (d.get("changes") or {}).items():
             if cid not in (prev.get("changes") or {}) and cid not in self._SPEED_ONLY:
+                if cid in self._OPTION_OF and not new.get(self._OPTION_OF[cid]):
+                    continue                # (an option left off: nothing changed in training)
                 self.events.append({"it": d["start"], "what": what, "cid": cid})
 
     def _events(self) -> list:

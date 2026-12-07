@@ -102,6 +102,7 @@ CHANGES = {
     "teach-outside": "Search teacher option: also tries random tiles outside its top 8",
     "teach-choice": "Search teacher option: also compares wait, save-up and each card (--teach-choice)",
     "teach-anchor": "Graded lessons option: a fixed target (its odds when the search came in), reached then still",
+    "loss-starts": "Some battles vs the frozen copy restart shortly before one of its recent losses to it",
     "splash-air": "New card number: splash / death bomb reaches air (Balloon, Wall Breakers, Bomb Tower...)",
     "spell-targets":"Spell data: Earthquake ground-only, area spells hit air + ground; aim graphs count real targets",
     "graph-learn-off": "Recorded learning pass off again: no real gain (--graph-learn 1 turns it on)",
@@ -444,6 +445,8 @@ def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, real=N
     if real and real[0] and real[1] > 0:       # (--real-starts: recorded battles to start some of its own battles from)
         from rl.replay import load_starts
         _W["real"] = (load_starts(real[0]), float(real[1]))
+    if real and len(real) > 2 and real[2] > 0:  # (--loss-start-share: its own recent losses to the frozen AI)
+        _W["loss"] = {"share": float(real[2]), "back": tuple(real[3]), "pool": collections.deque(maxlen=LOSS_KEEP)}
     if teach is not None:                   # --teach: learner card plays handed to the search teachers (rl/teach.py)
         from rl.teach import TeachLink
         _W["teach"] = TeachLink(*teach)
@@ -476,31 +479,59 @@ def _pick_opponent(league, mix):
 # --real-starts: the players take over between 10 s in and 80% of the recorded battle's length
 # (first values, not measured: early enough that the battle is still open)
 REAL_START_FROM, REAL_START_TO = 200, 0.8
+# --loss-start-share: each worker keeps its last LOSS_KEEP whole battles lost to the frozen AI
+LOSS_KEEP = 60
+
+
+def loss_start_window(rec: dict, back) -> tuple[int, int]:
+    """Where a battle begun from one of its losses (--loss-start-share) hands over to the players:
+    [lo, hi) ticks, `back` = (min, max) ticks before its first tower fell (rec["fell"]); a loss with
+    no tower down (decided on tower HP) anywhere from 10 s in to 80% of its length, as --real-starts.
+    Never before REAL_START_FROM."""
+    if rec.get("fell"):
+        lo = max(REAL_START_FROM, rec["fell"] - back[1])
+        return lo, max(lo + 1, rec["fell"] - back[0])
+    return REAL_START_FROM, max(REAL_START_FROM + 1, int(rec["ticks"] * REAL_START_TO))
 
 
 def _new_episode(s, league, mix):
     s.pop("saves", None)
     s.pop("waits", None)
     s.pop("big", None)
+    s.pop("fell", None)
     s["side"] = _W["rng"].randrange(2)
     seed = _W["rng"].randrange(2 ** 31)
     decks = _W["stage"].sample(_W["rng"], s["side"])
-    real, start, opp = _W.get("real"), None, None
+    real, loss, start, opp = _W.get("real"), _W.get("loss"), None, None
+    s["loss_start"] = False
+    if real or loss:
+        opp = _pick_opponent(league, mix)       # (picked first: which kind of battle may start part way)
     if real:
         # --real-starts: a share of its battles against itself begin part way through a recorded
         # battle with the same two decks (the record's opening is played again, then both sides are
-        # the AI). Only those: the battles against the frozen AI and the bot keep measuring whole
-        # battles. The opponent is picked first, to know
-        opp = _pick_opponent(league, mix)
+        # the AI)
         recs = real[0].get((decks[0].label, decks[1].label)) if decks else None
         if opp[0] == "self" and recs and _W["rng"].random() < real[1]:
             rec = _W["rng"].choice(recs)
             lo, hi = REAL_START_FROM, max(REAL_START_FROM + 1, int(rec["ticks"] * REAL_START_TO))
             seed, decks = rec["seed"], rec["decks"]
             start = {"plays": rec["plays"], "until": _W["rng"].randrange(lo, hi)}
+    if loss and opp[0] == "frozen" and _W["rng"].random() < loss["share"]:
+        # --loss-start-share: a share of its battles against the frozen AI begin again from one of
+        # its recent losses to it, shortly before its first tower fell (loss_start_window): the same
+        # seed, decks and sides, both sides' plays replayed to there, then it tries again
+        recs = [r for r in loss["pool"] if r["opp"] == opp[1]]
+        if recs:
+            rec = _W["rng"].choice(recs)
+            seed, decks, s["side"] = rec["seed"], rec["decks"], rec["side"]
+            start = {"plays": rec["plays"], "until": _W["rng"].randrange(*loss_start_window(rec, loss["back"]))}
+            s["loss_start"] = True
     s["obs"], s["info"] = s["env"].reset(seed=seed, decks=decks, start=start)
     if start and s["env"].battle.over:         # (the record ended before the take-over: a whole battle instead)
-        s["obs"], s["info"] = s["env"].reset(seed=_W["rng"].randrange(2 ** 31), decks=decks)
+        seed = _W["rng"].randrange(2 ** 31)
+        s["obs"], s["info"] = s["env"].reset(seed=seed, decks=decks)
+        s["loss_start"] = False
+    s["ep_seed"], s["ep_decks"] = seed, decks   # (to start from this battle again: --loss-start-share)
     s["opp_kind"], s["opp"] = opp or _pick_opponent(league, mix)
     s["ep_ret"] = 0.0
     if "writer" in s:
@@ -653,6 +684,8 @@ def _rollout(args):
             t_c = time.perf_counter()
             nobs, r, done, ninfo = s["env"].step(tuple(moves))
             s["big"] = s.get("big", 0.0) + s["env"].last_big[me]       # (logged)
+            if "loss" in _W and "fell" not in s and s["env"].battle.crowns()[op]:
+                s["fell"] = s["env"].battle.tick          # (its first tower down: --loss-start-share)
             t_step += time.perf_counter() - t_c
             if "writer" in s:
                 s["writer"].frame(s["env"])
@@ -711,7 +744,14 @@ def _rollout(args):
                                      "buildings": s["env"].building_summary(me),
                                      # its P.E.K.K.As: plays, with an enemy troop on its half, placed on one
                                      "roles": s["env"].role_summary(me),
+                                     "loss_start": s.get("loss_start", False),
                                      "refused": len(b.refused)})
+                    env_ = s["env"]
+                    if ("loss" in _W and s["opp_kind"] == "frozen" and w not in (None, -1, me)
+                            and not getattr(env_, "started_at", 0) and env_.play_log_whole and s.get("ep_seed") is not None):
+                        # (--loss-start-share: a whole battle lost to the frozen AI, kept to begin from again)
+                        _W["loss"]["pool"].append({"seed": s["ep_seed"], "decks": s["ep_decks"], "side": me, "opp": s["opp"],
+                                                   "plays": list(env_.play_log), "ticks": b.tick, "fell": s.get("fell")})
                 s.pop("carry", None)
                 if "writer" in s:
                     s["writer"].end_battle(s["env"])
@@ -1528,6 +1568,30 @@ def graded_lesson(logits, mask, best, cells, z, ok, beta: float, anchor=None, ha
     return torch.where(ok, lt.exp() * (lt - lp), torch.zeros_like(lp)).sum(1)
 
 
+def graded_progress(logits, mask, best, cells, z, ok, beta: float, anchor, has):
+    """How far fixed-target graded labels (--teach-anchor) have moved the network's odds along their
+    own nudge -> (moved [B], nudge [B]). Over each label's searched tiles: the change in log-odds
+    since it came in (anchor) projected on the nudge it asks for (beta * z), each tile weighted by its
+    target share (a tile it nearly never picks can swing without mattering), both centered (moving
+    all its tiles' log-odds together changes nothing). moved / nudge: 0 = not moved toward the target,
+    1 = there; below 0 moved away from it, above 1 past it. Movement across the nudge isn't counted:
+    the KL gap measured that too and read 265% and more (2026-12-06)."""
+    from rl.env import CELLS, PLAY_BASE
+    slot = (best - PLAY_BASE) // CELLS
+    idx = PLAY_BASE + slot[:, None] * CELLS + cells
+    ok = ok & mask.gather(1, idx) & has[:, None]
+    lp = torch.log_softmax(logits.float().gather(1, idx).masked_fill(~ok, -1e4), 1)
+    a0 = torch.log_softmax(anchor.float().masked_fill(~ok, -1e4), 1)
+    lt = torch.log_softmax((a0 + beta * z).masked_fill(~ok, -1e4), 1)
+    w = torch.where(ok, lt.exp(), torch.zeros_like(lt))
+    d = torch.where(ok, lt - a0, torch.zeros_like(lt))
+    m = torch.where(ok, lp - a0, torch.zeros_like(lt))
+    tot = w.sum(1, keepdim=True).clamp_min(1e-9)
+    d = d - (w * d).sum(1, keepdim=True) / tot
+    m = m - (w * m).sum(1, keepdim=True) / tot
+    return (w * m * d).sum(1), (w * d * d).sum(1)
+
+
 def fuse_opt(opt):
     """After loading a saved state into a fused Adam (made with fused=True): load_state_dict puts the
     saved groups' settings back, so a state saved by the plain optimizer turned it plain again while
@@ -1817,25 +1881,17 @@ def ppo_update(net, opt, segs, a, n_actions):
                 if v is not None:
                     anc[j, :len(v)], has[j] = v, True
             t_anc = (torch.as_tensor(anc, device=dev), torch.as_tensor(has, device=dev))
-            # (logged: how far the kept labels still are from their fixed targets - their lessons' KL now,
-            # added up, over the same when they came in: 1 = not moved toward them, 0 = there and pushing
-            # nothing. Totals, not each label's own ratio: a label whose search found only a sliver of
-            # difference starts near 0, and its ratio ran to 60 on the first updates, 2026-12-06)
-            with torch.no_grad():
-                kl_now = graded_lesson(net(t_float(t_learn), t_mask[t_learn])[0], t_mask[t_learn], t_best[t_learn],
-                                       t_tw[0], t_tw[1], t_tw[2], getattr(a, "teach_beta", 1.0), *t_anc).tolist()
-            left = [0.0, 0.0]
-            for j, i in enumerate(learn):
-                r = teach[i]
-                if r.get("anchor") is None:
-                    continue
-                if "kl_start" not in r:
-                    r["kl_start"] = kl_now[j]
-                else:
-                    left[0] += kl_now[j]
-                    left[1] += r["kl_start"]
-            if left[1] > 1e-6:
-                teach_out["teach_left"] = round(left[0] / left[1], 4)
+            # (logged: how much of their nudges the labels learned from in earlier updates have made,
+            # added up over them - graded_progress; the labels new this update haven't moved yet)
+            old = [j for j, i in enumerate(learn) if teach[i].get("anchor") is not None and not teach[i].get("fresh")]
+            if old:
+                ox = torch.as_tensor(old, device=dev)
+                with torch.no_grad():
+                    moved, nudge = graded_progress(net(t_float(t_learn[ox]), t_mask[t_learn[ox]])[0], t_mask[t_learn[ox]],
+                                                   t_best[t_learn[ox]], t_tw[0][ox], t_tw[1][ox], t_tw[2][ox],
+                                                   getattr(a, "teach_beta", 1.0), t_anc[0][ox], t_anc[1][ox])
+                if float(nudge.sum()) > 1e-9:
+                    teach_out["teach_done"] = round(float(moved.sum() / nudge.sum()), 4)
         teach_on = bool(learn)
         teach_sum = [0.0, 0]
     t_prep = lap()                              # (the batch put together and copied to the device)
@@ -3258,7 +3314,16 @@ def main(argv=None):
     ap.add_argument("--real-start-share", type=float, default=0.0,
                     help="this share of its battles against itself begin part way through a recorded battle with the same "
                          "two decks, where there is one (the record's opening is played again, then both sides are the "
-                         "AI). 0 = off. Their plays-per-battle and length numbers include the recorded opening")
+                         "AI). 0 = off. Measured only in their share (real_starts): win rates, pairing scores and "
+                         "battle numbers count whole battles")
+    ap.add_argument("--loss-start-share", type=float, default=0.0,
+                    help="this share of its battles against the frozen AI begin again from one of its recent losses to "
+                         "it (each worker keeps its last 60 whole ones): the same seed, decks and sides, both sides' plays "
+                         "replayed to shortly before its first tower fell (--loss-start-back), then it tries again. 0 = off. "
+                         "Measured only in their share (loss_starts), like --real-start-share")
+    ap.add_argument("--loss-start-back", default="200,400",
+                    help="--loss-start-share hands over between these many ticks before its first tower fell (20 a "
+                         "second: 200,400 = 10-20 s); a loss with no tower down, anywhere from 10 s in to 80%% of it")
     ap.add_argument("--watch", action=argparse.BooleanOptionalAction, default=True,
                     help="save one worker's battles to runs/<name>/live/ for: python -I tools/viewer.py --run runs/<name>")
     ap.add_argument("--exam-workers", type=int, default=2,
@@ -3676,7 +3741,9 @@ def main(argv=None):
     # (--teach-choice: teachers free for a move-choice search, counted apart)
     teach_want_choice = teach_ctx.Value("i", 0) if a.teach > 0 and a.teach_choice > 0 else None
     pool = Workers(a.workers, (a.seed, reward_kw, a.envs_per_worker, a.decks,
-                               str(run / "live") if a.watch else None, (a.real_starts, a.real_start_share),
+                               str(run / "live") if a.watch else None,
+                               (a.real_starts, a.real_start_share, a.loss_start_share,
+                                tuple(int(x) for x in a.loss_start_back.split(","))),
                                (teach_want, teach_q, teach_want_choice) if a.teach > 0 else None), a.stall_timeout, problem)
     exam_pipes: list = []               # the exam's workers' pipes, served alongside the training workers'
     teachers: list = []                 # --teach: {"proc", "out" (its labels), "iconn" (its move requests)}
@@ -4170,6 +4237,13 @@ def main(argv=None):
             if not all(math.isfinite(x) for x in (pg, vl, ent)):
                 raise SystemExit(f"stopped at iteration {it}: the update produced a non-number (loss {pg}, {vl}); "
                                  f"trainer.pt still holds iteration {it - 1}")
+            # the battles begun part way (--real-starts, --loss-start-share): their shares logged, and
+            # nothing else measured from them - the win rates, pairing scores (the pass marks and
+            # pairing shares follow them) and battle numbers count whole battles only
+            if any(e.get("start_tick") for e in eps):
+                row["real_starts"] = round(sum(1 for e in eps if e.get("start_tick") and not e.get("loss_start")) / len(eps), 4)
+                row["loss_starts"] = round(sum(1 for e in eps if e.get("start_tick") and e.get("loss_start")) / len(eps), 4)
+                eps = [e for e in eps if not e.get("start_tick")]
             if eps:
                 row["ep_return"] = round(float(np.mean([e["ret"] for e in eps])), 3)
                 for kind in {opp_kind(k) for k in mix}:      # (random@0.2 is logged as random, a .pt as frozen)
@@ -4229,8 +4303,6 @@ def main(argv=None):
                 # none there (the start of a push)
                 # enemy towers a spell in its hand could end (measured only): how many, the share it
                 # ended with that spell, the share that fell to something else (the rest stood)
-                if any(e.get("start_tick") for e in eps):         # (--real-starts: the share begun from a record)
-                    row["real_starts"] = round(sum(1 for e in eps if e.get("start_tick")) / len(eps), 4)
                 fin = [sum((e.get("finish") or [0, 0, 0])[i] for e in eps) for i in range(3)]
                 if fin[0]:
                     row["finish_n"] = round(fin[0] / len(eps), 4)      # (a battle)

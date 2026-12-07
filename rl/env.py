@@ -1169,6 +1169,9 @@ class _Base:
         if decks is None:
             decks = (self.pool.sample(self.rng), self.pool.sample(self.rng))
         self.decks = decks
+        # every card play as (tick, team, hand card, col, row) - replay's form - and whether that
+        # is the whole battle (no ability used: replay sends card plays only)
+        self.play_log, self.play_log_whole = [], True
         # the units of each side's big cards (see RewardConfig.big_damage): the card's own name,
         # plus the units some leave behind or come as
         self.big_units = [self._big_units(d) for d in decks]
@@ -1332,12 +1335,17 @@ class _Base:
             if target and d[1] is not None:
                 self.save_tier[team] = SAVE_TIERS.get(self._slot_card(team, d[1]), 0)
         elif d == ("ability",):
+            self.play_log_whole = False        # (replay sends card plays only: this battle can't be replayed)
             b.use_ability(team)                # (the first of its abilities the game takes now)
             wait = 1                           # free to follow up on the next tick
         else:
             slot, x, y = d
             self._count_play(team, slot, x, y)
             card = self._slot_card(team, slot)
+            # (each play as replay takes it: the tick, team, hand card and tile in its own view -
+            # --loss-start-share starts battles from its own losses again)
+            cell = (int(action) - PLAY_BASE) % CELLS
+            self.play_log.append((b.tick, team, b.players[team].hand[slot], cell % W, cell // W))
             real = b.mirrored(team) if card == MIRROR else card
             if self._play_now(team, slot, x, y):
                 self.history.sent(b, team, card, real, x, y)     # (the tile it picked, for both players' history)

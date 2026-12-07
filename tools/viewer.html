@@ -437,6 +437,14 @@ const NOHP_NAMES = {BalloonBomb: "Balloon bomb", GiantSkeletonBomb: "Giant Skele
   MightyMinerBomb: "Mighty Miner bomb", RageBarbarianBottle: "Lumberjack's Rage", RageBarbarianBottleEvo: "Lumberjack's Rage", RageBottle: "Rage bottle",
   SkeletonContainer: "Skeleton Barrel", SkeletonContainerNew: "Skeleton Barrel", HealBottle: "Heal bottle",
   CloneBottle: "Clone bottle", InvisibilityBottle: "Invisibility bottle", VinesBottle: "Vines bottle", VineSpellBottle: "Vines bottle"};
+// is a shot a spell card's own (FireballSpell, LogProjectileRolling, GoblinBarrelSpell_EV1, RoyalDeliveryProjectile)?
+// By the name's first word against the spell cards, not by a word anywhere in it: DartBarrellProjectile
+// (Flying Machine), PhoenixFireball and GoblinMachineRocketProjectile are troop shots
+const SPELL_SHOT_ALIAS = {Lighning: "Lightning", Vine: "Vines"};   // (the engine's own spellings)
+function isSpellShot(n) {
+  const m = /^[A-Za-z]+?(?=Spell|Projectile|Rolling|_|$)/.exec(n || "");
+  return !!m && SPELLS.has(SPELL_SHOT_ALIAS[m[0]] || m[0]);
+}
 function labelOf(n) {
   if (!n) return "";
   if (NAMES[n]) return NAMES[n];
@@ -783,7 +791,7 @@ function drawFx(F, N, frac, Pv, fi = 0) {
       if ($("names").checked) drawLabel(labelOf(name), X, Y - Math.max(hw, hd) * 0.6 - 4, 0.42, true);
       continue;
     }
-    const big = /Fireball|Rocket|Log|Barrel|Snowball|Poison|Arrows|Spell/.test(name);
+    const big = isSpellShot(name);                          // a spell card's shot: bigger, orange
     if (e[8]) {                                              // where a spell from the king tower lands
       const LX = px(e[8][0]), LY = py(e[8][1]);
       ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([3, 3]); setA(0.85);
@@ -1141,23 +1149,49 @@ const METRICS = [
       "On an empty board (mostly a battle's first play), how much of a troop card's placement goes to its likeliest tile: 100% = always one tile. Measured only; the push is on the next graph. Snapshot checks: 82% beside the King Tower at 11550, 92% at 14350."},
     {key: "calm_shared_tile", optional: true, line: 0.5, lineName: "Pushed down above", label: "Empty-board troops on the busiest tile", avg: 20, fmt: v => pct(v), desc:
       "On an empty board, the share of all troop placement on the single busiest tile. Above the dashed line training pushes that tile down (the tile only, not whether or what to play); each card can keep its own spot."},
-    {key: "vf", col: 2, label: "Value loss", avg: 10, fmt: v => v.toFixed(4), desc:
+    {key: "vf", label: "Value loss", avg: 10, fmt: v => v.toFixed(4), desc:
       "How wrong its guesses of who will win were. It learns from these guesses, so lower " +
       "(better predictions) helps the rest of the learning."},
     // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions
     // whose top move it changes, tracks it within a point and is logged only)
-    {key: "kl0", col: 2, label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
+    {key: "kl0", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
       "How much one update changed its behavior. Kept small on purpose so it can't throw away what it learned. Near 0 would mean it has stopped learning."},
-    {key: "drift_tile", col: 2, drift: "tile_kl", label: "Tile change between snapshots", fmt: v => v.toFixed(2), desc:
-      "How far its tile odds for a card moved since the snapshot before (KL). Without the search teacher: " +
-      "about 0.15-0.30; much higher means something is pulling its tiles around."},
-    {key: "drift_same", col: 2, drift: "same_top", label: "— same top tile", fmt: v => pct(v), desc:
-      "Part of the graph above: how often both snapshots' likeliest tile for the card is the same tile."},
-    {key: "clip0", col: 2, label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
+    {key: "clip0", label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
       "Share of decisions where the update hit PPO's step limit. Up to ~20% is normal; much more means the steps are too big."},
     {key: "pg", label: "Policy loss", avg: 10, fmt: v => sgn(v, 4), desc:
       "What each update steers by: moves that went better than expected become more likely, worse ones less. It hovers around 0 and isn't a score; only a huge value would mean trouble."},
   ]],
+  ["Search teacher", [
+    {key: "teach_pairs", optional: true, label: "Clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
+      "Of the tile pairs a search clearly told apart (one 2+ standard errors above the other), how often its own " +
+      "odds already rank them the same way, before learning from them. 50% = random. Should rise if the lessons take."},
+    {key: "teach_outside", col: 2, optional: true, label: "Search's best was a random tile", avg: 20, fmt: v => pct(v), desc:
+      "Of the searches that also tried random tiles outside its own top 8, how often one of those did best. " +
+      "Near their share of the tiles tried (2 of ~10 = 20%): as good as its own picks; above it, better - " +
+      "places it hasn't found yet."},
+    {key: "teach_graded", optional: true, label: "Searches that teach", avg: 20, fmt: v => pct(v), desc:
+      "Graded lessons: searches with a tile past the noise cut above or below its top tile; every tile tried " +
+      "teaches, by how far. Ranking lessons: searches with two tiles clearly apart; better goes above worse."},
+    {key: "teach_done", col: 2, optional: true, label: "Graded lessons: share of the nudge made", avg: 20, fmt: v => pct(v), desc:
+      "Graded lessons with a fixed target: of the labels it learned from in earlier updates, how much of the shift " +
+      "each asks for its odds have made so far (along that shift only). 0% = not moved toward it, 100% = there; " +
+      "below 0, it moved the other way. Rising: the lessons take."},
+    {key: "teach_ce", optional: true, label: "Surprise at the search's best tile", avg: 20, fmt: v => v.toFixed(2), desc:
+      "On new searches, before it learns from them: how unlikely it found the search's best tile among the " +
+      "card's legal tiles (cross-entropy). Falling means it is picking up what the search finds, even before " +
+      "that tile becomes its top one."},
+    {key: "teach_c_pairs", col: 2, optional: true, label: "Move choice: clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
+      "Move-choice searches (wait, save up, each card in hand): of the kinds of move one clearly told apart, how " +
+      "often its own odds already rank them the same way, before learning. 50% = random. Should rise if the lessons take."},
+    {key: "teach_c_best_play", col: 2, optional: true, label: "Move choice: search's best was a card", avg: 20, fmt: v => pct(v), desc:
+      "Of the move-choice searches, how often playing a card did best (not waiting or saving up). Its own share " +
+      "at those decisions is in the note. Far above it for long: the lessons may make it spend too freely."},
+    {key: "drift_tile", drift: "tile_kl", label: "Tile change between snapshots", fmt: v => v.toFixed(2), desc:
+      "How far its tile odds for a card moved since the snapshot before (KL). Without the search teacher: " +
+      "about 0.15-0.30; much higher means something is pulling its tiles around."},
+    {key: "drift_same", drift: "same_top", label: "— same top tile", fmt: v => pct(v), desc:
+      "Part of the graph above: how often both snapshots' likeliest tile for the card is the same tile."},
+  ], "Tile searches run beside training on situations from its battles; it learns the best tile each found (and with the move-choice option, which kind of move). From the search-teacher line."],
   ["Layers", [
     {key: "use_board", optional: true, label: "Board picture", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the board picture: where every unit, building and tower is, as a grid of tiles. Measured by hiding it and seeing how far its move odds shift."},
@@ -1229,42 +1263,18 @@ const METRICS = [
       "How often a battle it chose a normal wait: keep its elixir and decide again within 2 s, or sooner if something happens."},
     {key: "saves", optional: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:
       "How often a battle it chose to save up: for a card it can't pay for yet, or to 9 elixir for a push. While saving only threats wake it, so saving for a Golem is one decision."},
-    {key: "real_starts", optional: true, label: "Battles begun from a recorded battle", avg: 20, fmt: v => pct(v), desc:
-      "The share of its battles that began part way through a recorded battle (--real-start-share): the record's opening is replayed, then both sides are the AI."},
+    {key: "real_starts", optional: true, label: "Battles begun from a RoyaleFish record", avg: 20, fmt: v => pct(v), desc:
+      "The share of its battles that began part way through a recorded RoyaleFish battle (--real-start-share): the record's " +
+      "opening is replayed, then both sides are the AI. Left out of every other battle number and win rate."},
+    {key: "loss_starts", optional: true, label: "Battles begun again from its losses", avg: 20, fmt: v => pct(v), desc:
+      "The share of its battles that restart one of its recent losses to the frozen copy 10-20 s before its first tower " +
+      "fell (--loss-start-share), to try that moment again. Left out of every other battle number and win rate."},
     {key: "refused", onlyIfAny: true, label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
       "Plays the game rejected, all run. Must stay 0: anything else means the AI was offered a " +
       "move the game doesn't allow."},
     {key: "crashed", onlyIfAny: true, label: "Crashed battles", sum: true, fmt: v => v.toFixed(0), bad: v => v > 5, desc:
       "Battles whose battle program died, all run. They are dropped (not counted as a win or loss)."},
   ]],
-  ["Search teacher", [
-    {key: "teach_pairs", optional: true, label: "Clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
-      "Of the tile pairs a search clearly told apart (one 2+ standard errors above the other), how often its own " +
-      "odds already rank them the same way, before learning from them. 50% = random. Should rise if the lessons take."},
-    {key: "teach_outside", optional: true, label: "Search's best was a random tile", avg: 20, fmt: v => pct(v), desc:
-      "Of the searches that also tried random tiles outside its own top 8, how often one of those did best. " +
-      "Near their share of the tiles tried (2 of ~10 = 20%): as good as its own picks; above it, better - " +
-      "places it hasn't found yet."},
-    {key: "teach_graded", optional: true, label: "Searches that teach", avg: 20, fmt: v => pct(v), desc:
-      "Graded lessons: searches with a tile past the noise cut above or below its top tile; every tile tried " +
-      "teaches, by how far. Ranking lessons: searches with two tiles clearly apart; better goes above worse."},
-    {key: "teach_left", optional: true, label: "Graded lessons left to learn", avg: 20, fmt: v => pct(v), desc:
-      "Graded lessons with a fixed target: of the labels it learned from in earlier updates, how much of the way " +
-      "to each one's target is still left. 100% = not moved toward it; 0% = there, pushing nothing. Falling: the lessons take."},
-    {key: "teach_quiet", optional: true, label: "Clear pairs already ranked", avg: 20, fmt: v => pct(v), desc:
-      "Ranking lessons: of the tile pairs new searches clearly told apart, how many it already ranks better above " +
-      "worse by the margin, before learning. Those push nothing; rising means the lessons take."},
-    {key: "teach_ce", optional: true, label: "Surprise at the search's best tile", avg: 20, fmt: v => v.toFixed(2), desc:
-      "On new searches, before it learns from them: how unlikely it found the search's best tile among the " +
-      "card's legal tiles (cross-entropy). Falling means it is picking up what the search finds, even before " +
-      "that tile becomes its top one."},
-    {key: "teach_c_pairs", optional: true, label: "Move choice: clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
-      "Move-choice searches (wait, save up, each card in hand): of the kinds of move one clearly told apart, how " +
-      "often its own odds already rank them the same way, before learning. 50% = random. Should rise if the lessons take."},
-    {key: "teach_c_best_play", optional: true, label: "Move choice: search's best was a card", avg: 20, fmt: v => pct(v), desc:
-      "Of the move-choice searches, how often playing a card did best (not waiting or saving up). Its own share " +
-      "at those decisions is in the note. Far above it for long: the lessons may make it spend too freely."},
-  ], "Tile searches run beside training on situations from its battles; it learns the best tile each found (and with the move-choice option, which kind of move). From the search-teacher line."],
   ["Win conditions", [
     {key: "golem_back", optional: true, card: "Golem", label: "Golems placed at the back", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Golem at the back, how often it did: it walks slowly while support builds behind it (behind the King Tower and right beside it). About 4% at random; 26% before the xbow-reach line, when it was the 5 back rows."},
@@ -1377,8 +1387,6 @@ const METRICS = [
   ], "Where and when it plays its defensive buildings, by deck: pick a deck above to see its graphs (not shown " +
      "with All decks; the decks without one show none). Measured by deck from update ~11720."],
   ["Speed", [
-    {key: "teach_new", optional: true, label: "Searches per update", avg: 20, fmt: v => v.toFixed(1), desc:
-      "Situations searched and learned from, per update (each is used in the next few updates' learning)."},
     {key: "bph", label: "Battles per hour", avg: 20, fmt: v => Math.round(v).toLocaleString(), desc:
       "Finished battles per hour over all battles running at once (28 at a time, each taking about half a minute)."},
     {key: "sps", label: "Decisions per second", avg: 20, fmt: v => Math.round(v).toLocaleString(), desc:
@@ -1935,7 +1943,8 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
   // only the picked deck's pairings (with 8 decks all of them would be 64 graphs): with all decks, a
   // note to pick one (each deck's share of the training battles is on its button)
   const all = Object.keys(marks);
-  const keys = deck ? all.filter(k => k.startsWith(deck + " vs ")) : [];
+  // (in the deck tabs' order: alphabetical by the opponent's deck)
+  const keys = deck ? all.filter(k => k.startsWith(deck + " vs ")).sort() : [];
   // the stage's opponent: the bot, or in a self-play stage its frozen earlier self (pair_stats are against it)
   const frozen = !!last && String(last.stage) in FROZEN_FOE, foe = frozen ? FROZEN_FOE[String(last.stage)] : "the bot";
   const stageExam = last && metricByKey(STAGE_EXAM[last.stage]);
@@ -2447,10 +2456,8 @@ async function pollStats(cached) {
         note += ` Now: graded${tn.anchor ? " to a fixed target" : ""}, noise cut ${tn.shrink} standard errors.`;
       if (m.key === "teach_graded" && tn.mode === "rank" && tn.pair_z != null)
         note += ` Now: ranking, pairs over ${tn.pair_z} standard errors apart.`;
-      if (m.key === "teach_left" && tn.keep != null)
+      if (m.key === "teach_done" && tn.keep != null)
         note += ` Each label is learned from in the ${tn.keep} updates after it comes in.`;
-      if (m.key === "teach_quiet" && tn.margin != null)
-        note += ` Margin now: ${tn.margin} in log-odds.`;
       if (m.key === "teach_c_best_play") {
         const own = rows.slice(-20).map(r => r.teach_c_picked_play).filter(v => v != null);
         if (own.length) note += ` Its own pick was a card at ${pct(own.reduce((s, v) => s + v, 0) / own.length)} of them (last 20 updates).`;

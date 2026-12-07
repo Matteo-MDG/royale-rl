@@ -506,6 +506,43 @@ class TileLesson(unittest.TestCase):
         unset = train_selfplay.graded_lesson(logits, mask, best, cells, z, ok, 1.0, anchor, torch.tensor([False]))
         self.assertAlmostEqual(unset.item(), moving.item(), places=5)          # (no anchor kept: as before)
 
+    def test_loss_start_window_before_the_first_tower(self):
+        """--loss-start-share hands over 10-20 s (200-400 ticks) before its first tower fell; never
+        before 10 s in; a loss with no tower down anywhere from 10 s in to 80% of it."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        w = train_selfplay.loss_start_window
+        self.assertEqual(w({"fell": 3000, "ticks": 4000}, (200, 400)), (2600, 2800))
+        self.assertEqual(w({"fell": 500, "ticks": 4000}, (200, 400)), (200, 300))
+        self.assertEqual(w({"fell": 250, "ticks": 4000}, (200, 400)), (200, 201))     # (a tower down that early)
+        self.assertEqual(w({"fell": None, "ticks": 4000}, (200, 400)), (200, 3200))
+
+    def test_graded_progress_along_the_nudge(self):
+        """The share of a fixed target's nudge made: halfway 0.5, there 1, a shift of all its tiles 0,
+        the wrong way below 0; padding and other labels' sizes don't skew it (totals)."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay
+        from rl.env import CELLS, N_SLOTS, PLAY_BASE
+        train_selfplay.torch = torch
+        n = PLAY_BASE + N_SLOTS * CELLS
+        mask = torch.zeros(1, n, dtype=torch.bool)
+        mask[0, PLAY_BASE:PLAY_BASE + 5] = True
+        cells = torch.tensor([[0, 1, 2, 0]])
+        z, ok = torch.tensor([[0.0, 1.0, -1.0, 0.0]]), torch.tensor([[True, True, True, False]])
+        best, has = torch.tensor([PLAY_BASE]), torch.tensor([True])
+        anchor = torch.tensor([[0.3, -0.2, 0.1, 0.0]])
+
+        def share(shift):
+            logits = torch.zeros(1, n)
+            logits[0, PLAY_BASE:PLAY_BASE + 3] = anchor[0, :3] + shift
+            moved, nudge = train_selfplay.graded_progress(logits, mask, best, cells, z, ok, 1.0, anchor, has)
+            return float(moved[0] / nudge[0])
+        self.assertAlmostEqual(share(torch.tensor([0.0, 0.5, -0.5])), 0.5, places=4)
+        self.assertAlmostEqual(share(torch.tensor([0.0, 1.0, -1.0])), 1.0, places=4)
+        self.assertAlmostEqual(share(torch.tensor([2.0, 2.0, 2.0])), 0.0, places=4)
+        self.assertLess(share(torch.tensor([0.0, -0.5, 0.5])), 0.0)
+
     def test_rank_pairs_weighted_by_the_gap(self):
         """Ranking lessons: every pair one tile scored more than z standard errors of the difference
         above another, weighted gap / z, capped at 2; none without a clear pair or without errors."""
@@ -610,10 +647,9 @@ class TileLesson(unittest.TestCase):
         fixed, times = odds_after([fixed_label], "graded", anchor=1)     # (a fixed target: same direction,
         self.assertEqual(len(fixed_label["anchor"]), 2)                    # its odds kept with the label)
         self.assertGreater(fixed, without + 0.01)
-        self.assertGreater(fixed_label["kl_start"], 0.0)
-        self.assertNotIn("teach_left", times)                              # (none learned from before)
+        self.assertNotIn("teach_done", times)                              # (none learned from before)
         _, times = odds_after([dict(fixed_label, fresh=False)], "graded", anchor=1)
-        self.assertAlmostEqual(times["teach_left"], 1.0, places=3)         # (the same start: not moved yet)
+        self.assertAlmostEqual(times["teach_done"], 0.0, places=3)         # (the same start: not moved yet)
         ranked, times = odds_after([dict(label, fresh=True, kinds=["top", "random"])], "rank")   # (the ranking
         self.assertEqual((times["teach_learn"], times["teach_graded"]), (1, 1.0))      # lesson: same direction)
         self.assertEqual(times["teach_outside"], 1.0)                  # (its best tile: one tried outside its top K)
@@ -4557,6 +4593,9 @@ class WithBackend(unittest.TestCase):
                 obs, _, _, info = env.step(acts)
                 marks.append(state())
             self.assertGreater(len(plays), 8)
+            # the battle keeps its own plays in this form (--loss-start-share begins from them again)
+            self.assertEqual(env.play_log, plays)
+            self.assertTrue(env.play_log_whole)
             seen = len(env.history.log)
             for want in (marks[len(marks) // 3], marks[-1]):
                 obs, info = env.reset(seed=21, decks=(HOG, HOG), start={"plays": plays, "until": want[0]})
@@ -4583,6 +4622,70 @@ class WithBackend(unittest.TestCase):
                 self.assertEqual(list(got), [("hog", "pump")])
                 self.assertEqual(got[("hog", "pump")][0]["decks"][1], PUMP)
                 self.assertEqual(got[("hog", "pump")][0]["plays"], plays)
+        finally:
+            env.close()
+
+    def test_loss_restart_before_the_first_tower(self):
+        """--loss-start-share: a whole battle kept as the worker keeps a loss (its seed, decks and
+        env.play_log) begins again shortly before the loser's first tower fell: every play made,
+        the take-over tick in the window, that tower still up, and from there the battle runs on."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        from rl.agents import HeuristicAgent
+        from rl.env import TwoPlayerEnv
+        env = TwoPlayerEnv(seed=5)
+        try:
+            for seed in (31, 32, 33, 34):
+                obs, info = env.reset(seed=seed, decks=(HOG, PUMP))
+                b = env.battle
+                bots, fell = (HeuristicAgent(seed=seed), HeuristicAgent(seed=seed + 1)), [None, None]
+                while not b.over and b.tick < 6000:
+                    m = env.action_masks()
+                    obs, _, _, info = env.step([bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else WAIT for t in (0, 1)])
+                    for t in (0, 1):                     # (fell[t]: when team t's first tower went down)
+                        if fell[t] is None and b.crowns()[1 - t]:
+                            fell[t] = b.tick
+                loser = next((t for t in (0, 1) if fell[t] is not None and fell[t] > 600), None)
+                if loser is not None:
+                    break
+            self.assertIsNotNone(loser)
+            rec = {"seed": seed, "decks": (HOG, PUMP), "side": loser, "plays": list(env.play_log), "ticks": b.tick,
+                   "fell": fell[loser]}
+            lo, hi = train_selfplay.loss_start_window(rec, (200, 400))
+            obs, info = env.reset(seed=rec["seed"], decks=rec["decks"], start={"plays": rec["plays"], "until": hi - 1})
+            self.assertTrue(env.start_matched)
+            self.assertTrue(lo <= env.started_at < hi)
+            self.assertEqual(env.battle.crowns()[1 - loser], 0)              # (its tower still stands)
+            self.assertFalse(env.battle.over)
+            env.step([WAIT, WAIT])                                           # (and it goes on from there)
+            self.assertGreater(env.battle.tick, env.started_at)
+            # the worker's own start (_new_episode): a battle against that frozen AI begins from the
+            # kept loss, the learner on the losing side; against another opponent, from the start
+            import collections
+            import random
+
+            class Stage:
+                def sample(self, rng, side):
+                    return (PUMP, HOG)
+            W = train_selfplay._W
+            old = dict(W)
+            try:
+                W.clear()
+                W.update(rng=random.Random(1), stage=Stage(), version=0,
+                         loss={"share": 1.0, "back": (200, 400), "pool": collections.deque([dict(rec, opp="f.pt")])})
+                s = {"env": env}
+                train_selfplay._new_episode(s, [], {"f.pt": 1.0})
+                self.assertTrue(s["loss_start"])
+                self.assertEqual((s["opp_kind"], s["opp"], s["side"]), ("frozen", "f.pt", loser))
+                self.assertEqual(env.decks, (HOG, PUMP))
+                self.assertTrue(lo <= env.started_at < hi)
+                self.assertEqual(s["ep_seed"], rec["seed"])
+                train_selfplay._new_episode(s, [], {"self": 1.0})
+                self.assertFalse(s["loss_start"])
+                self.assertEqual((s["opp_kind"], env.started_at, env.decks), ("self", 0, (PUMP, HOG)))
+            finally:
+                W.clear()
+                W.update(old)
         finally:
             env.close()
 
