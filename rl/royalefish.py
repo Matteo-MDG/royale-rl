@@ -198,17 +198,21 @@ class Inputs:
 class RoyaleFishAgent:
     """agent(obs, mask, info) for one side: RoyaleFish's moves, its network answered by the RF server
     through `conn`. reset() before each battle; it reads the battle's play history from the env
-    (info["battle"] and env.history, set as .history)."""
+    (info["battle"] and env.history, set as .history). handicap: the share of the plays it chooses
+    that it waits out instead (0: RoyaleFish as it is), drawn with `rng`."""
 
-    def __init__(self, conn, inputs: Inputs):
+    def __init__(self, conn, inputs: Inputs, rng=None):
+        import random
         self.conn, self.inp = conn, inputs
+        self.rng = rng or random.Random(0)
         self.history = None
         self.reset()
 
-    def reset(self, history=None):
+    def reset(self, history=None, handicap=0.0):
         self.history = history
+        self.handicap = float(handicap)
         self.next_tick = 0
-        self.stats = {"asked": 0, "plays": 0, "waits": 0, "forced": 0, "off_tile": 0}
+        self.stats = {"asked": 0, "plays": 0, "waits": 0, "forced": 0, "off_tile": 0, "held_back": 0}
 
     def __call__(self, obs, mask, info):
         from rl.env import CELLS, N_SLOTS, PLAY_BASE, W, WAITS, play_action, wait_action
@@ -239,6 +243,9 @@ class RoyaleFishAgent:
         self.stats["asked"] += 1
         self.conn.send((E, G, H, M, ready, A, cells, forced))
         choice, cell = self.conn.recv()
+        if 1 <= choice <= 4 and self.handicap and self.rng.random() < self.handicap:
+            self.stats["held_back"] += 1               # (the handicap: this play waited out)
+            return wait_action(DECIDE)
         if 1 <= choice <= 4:
             slot = choice - 1
             cy, cx = divmod(int(cell), W)

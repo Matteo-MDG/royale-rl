@@ -103,6 +103,7 @@ CHANGES = {
     "teach-outside": "Search teacher option: also tries random tiles outside its top 8",
     "teach-choice": "Search teacher option: also compares wait, save-up and each card (--teach-choice)",
     "teach-anchor": "Graded lessons option: a fixed target (its odds when the search came in), reached then still",
+    "rf-handicap": "RoyaleFish's replayed battles: it skips some plays, adjusted so the AI wins 20-50% (hand-over fixed)",
     "rf-plays-on": "RoyaleFish plays on in its replayed battles, from shortly before the AI's first tower fell",
     "loss-starts": "Some battles vs the frozen copy restart shortly before one of its recent losses to it",
     "splash-air": "New card number: splash / death bomb reaches air (Balloon, Wall Breakers, Bomb Tower...)",
@@ -488,12 +489,13 @@ def _pick_opponent(league, mix):
 REAL_START_FROM, REAL_START_TO = 200, 0.8
 # --loss-start-share: each worker keeps its last LOSS_KEEP whole battles lost to the frozen AI
 LOSS_KEEP = 60
-# --real-start-rf: the hand-over moves RF_BACK_STEP ticks earlier while it wins under RF_WIN_LOW of
-# its last RF_SEEN battles against RoyaleFish (later again over RF_WIN_HIGH), at most once every
-# RF_STEP_EVERY updates, between RF_BACK_MIN and RF_BACK_MAX ticks before its first tower fell (first
-# values, not measured: so these battles stay ones it can win, not lost already)
+# --real-start-rf: RoyaleFish's handicap (the share of its plays it waits out) goes up RF_HC_STEP
+# while it wins under RF_WIN_LOW of its last RF_SEEN battles against RoyaleFish, down again over
+# RF_WIN_HIGH, at most once every RF_STEP_EVERY updates, from RF_HC_START, within 0..RF_HC_MAX
+# (first values, not measured: so these battles stay ones it can win; 2026-12-06 moving the hand-over
+# earlier instead couldn't: it wins ~6% against RoyaleFish from the start of a battle too)
 RF_WIN_LOW, RF_WIN_HIGH, RF_SEEN, RF_STEP_EVERY = 0.2, 0.5, 100, 10
-RF_BACK_STEP, RF_BACK_MIN, RF_BACK_MAX = 100, 100, 2000
+RF_HC_START, RF_HC_STEP, RF_HC_MAX = 0.3, 0.05, 0.9
 
 
 def loss_start_window(rec: dict, back) -> tuple[int, int]:
@@ -560,8 +562,9 @@ def _new_episode(s, league, mix):
         if "rf_agent" not in s:                 # (one RoyaleFish player per battle slot, all on the worker's pipe)
             from rl.royalefish import Inputs, RoyaleFishAgent
             rf = _W["rf"]
-            s["rf_agent"] = RoyaleFishAgent(rf["conn"], Inputs(rf["tables"], rf["stun"]))
-        s["rf_agent"].reset(s["env"].history)
+            s["rf_agent"] = RoyaleFishAgent(rf["conn"], Inputs(rf["tables"], rf["stun"]),
+                                            random.Random(_W["rng"].randrange(2 ** 31)))
+        s["rf_agent"].reset(s["env"].history, _W["rf"].get("handicap", 0.0))
         s["opp_kind"], s["opp"] = "royalefish", s["rf_agent"]
     s["ep_ret"] = 0.0
     if "writer" in s:
@@ -621,9 +624,9 @@ def _rollout(args):
         pw, by = more[3], {d.label: d for d in _W["stage"].decks}
         _W["stage"].pair_weights = ([(by[k.split(" vs ")[0]], by[k.split(" vs ")[1]], v) for k, v in pw.items()
                                      if k.split(" vs ")[0] in by and k.split(" vs ")[1] in by] if pw else None)
-    if len(more) > 4 and more[4] and "rf" in _W:
-        # (--real-start-rf: where RoyaleFish's battles hand over now, moved to keep them winnable)
-        _W["rf"]["back"] = tuple(more[4])
+    if len(more) > 4 and more[4] is not None and "rf" in _W:
+        # (--real-start-rf: RoyaleFish's handicap now, moved to keep its battles winnable)
+        _W["rf"]["handicap"] = float(more[4])
     if not _W.get("started"):
         # workers start their backend processes one after another, not all at the same moment
         time.sleep((_W["wid"] - 1) * 0.5)
@@ -3373,7 +3376,8 @@ def main(argv=None):
                     help="a RoyaleFish model (../RoyaleFish/models/<name>.pt, rl/royalefish.py): in battles begun from a "
                          "RoyaleFish record (--real-starts) RoyaleFish plays on with its own side and the AI takes the side "
                          "it played, from shortly before the AI's first tower fell (--loss-start-back; a record with none "
-                         "down: anywhere, as without this)")
+                         "down: anywhere, as without this). RoyaleFish waits out a share of its plays (rf_handicap), "
+                         "moved so the AI wins 20-50%% of these")
     ap.add_argument("--loss-start-back", default="200,400",
                     help="--loss-start-share hands over between these many ticks before its first tower fell (20 a "
                          "second: 200,400 = 10-20 s); a loss with no tower down, anywhere from 10 s in to 80%% of it")
@@ -3810,16 +3814,14 @@ def main(argv=None):
                           lambda: _make_net(vocab), device=a.device)
     server.start()
     rf_server, rf_served = None, [0]
-    # (--real-start-rf: how far before the AI's first tower fell RoyaleFish's battles hand over, in
-    # ticks [from, to, the update it last moved], from --loss-start-back or where the last start left
-    # it; its recent scores in them)
-    rf_back = [*(int(x) for x in a.loss_start_back.split(",")), -10 ** 9]
+    # (--real-start-rf: RoyaleFish's handicap [share of its plays waited out, the update it last
+    # moved], from RF_HC_START or where the last start left it; its recent scores against it)
+    rf_hc = [RF_HC_START, -10 ** 9]
     rf_seen: collections.deque = collections.deque(maxlen=RF_SEEN)
     if rf_on and (run / "log.jsonl").exists():
         for ln in reversed((run / "log.jsonl").read_text(encoding="utf-8").splitlines()[-400:]):
-            if '"rf_back"' in ln:
-                b0 = json.loads(ln)["rf_back"]
-                rf_back = [b0, b0 + rf_back[1] - rf_back[0], -10 ** 9]
+            if '"rf_handicap"' in ln:
+                rf_hc[0] = json.loads(ln)["rf_handicap"]
                 break
     if rf_on:                           # RoyaleFish's moves, answered on the GPU beside the move server
         from rl.royalefish import RFServer
@@ -4137,7 +4139,7 @@ def main(argv=None):
         server.set_net("play", net.state_dict())
         save_atomic(cpu_state(), latest)
         pool.submit((it, league, mix, a.steps, battles_done[0], decks_now(), big_weight(it), weights_now(),
-                     pair_weights_now(), tuple(rf_back[:2])))
+                     pair_weights_now(), rf_hc[0] if rf_on else None))
         return True
 
     def batch(pending, it):
@@ -4337,22 +4339,21 @@ def main(argv=None):
                     rf_seen.extend(1.0 - e["rf_now"] for e in rf)      # (its own score against RoyaleFish)
                 eps = [e for e in eps if not e.get("start_tick")]
             if rf_server is not None:
-                # keep RoyaleFish's battles winnable: hand over earlier while it wins under
-                # RF_WIN_LOW of its last RF_SEEN, later again over RF_WIN_HIGH (one step at most
+                # keep RoyaleFish's battles winnable: a bigger handicap while it wins under
+                # RF_WIN_LOW of its last RF_SEEN, smaller again over RF_WIN_HIGH (one step at most
                 # every RF_STEP_EVERY updates; the count starts again after a step)
-                rf_step = None
-                if len(rf_seen) >= RF_SEEN and it - rf_back[2] >= RF_STEP_EVERY:
+                rf_step = 0.0
+                if len(rf_seen) >= RF_SEEN and it - rf_hc[1] >= RF_STEP_EVERY:
                     won = sum(rf_seen) / len(rf_seen)
-                    if won < RF_WIN_LOW and rf_back[0] < RF_BACK_MAX:
-                        rf_step = RF_BACK_STEP
-                    elif won > RF_WIN_HIGH and rf_back[0] > RF_BACK_MIN:
-                        rf_step = -RF_BACK_STEP
+                    if won < RF_WIN_LOW and rf_hc[0] < RF_HC_MAX:
+                        rf_step = RF_HC_STEP
+                    elif won > RF_WIN_HIGH and rf_hc[0] > 0:
+                        rf_step = -RF_HC_STEP
                 if rf_step:
-                    rf_back[0] += rf_step
-                    rf_back[1] += rf_step
-                    rf_back[2] = it
+                    rf_hc[0] = round(min(RF_HC_MAX, max(0.0, rf_hc[0] + rf_step)), 4)
+                    rf_hc[1] = it
                     rf_seen.clear()
-                row["rf_back"] = rf_back[0]
+                row["rf_handicap"] = rf_hc[0]
             if eps:
                 row["ep_return"] = round(float(np.mean([e["ret"] for e in eps])), 3)
                 for kind in {opp_kind(k) for k in mix}:      # (random@0.2 is logged as random, a .pt as frozen)

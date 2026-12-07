@@ -4776,6 +4776,20 @@ class WithBackend(unittest.TestCase):
             self.assertGreater(rf.stats["asked"], 0)
             self.assertGreater(len(env.battle.played[op]), plays0)        # (it played on after the take-over)
             self.assertEqual(rf.stats["off_tile"], 0)
+            # with the whole handicap (--real-start-rf's rf_handicap 1) it waits out every play it chooses
+            obs, info = env.reset(seed=rec["seed"], decks=decks,
+                                  start={"plays": [tuple(p) for p in rec["plays"]], "until": 1200})
+            rf.reset(env.history, handicap=1.0)
+            for _ in range(400):
+                m = env.action_masks()
+                acts = [WAIT, WAIT]
+                if info[op]["acting"]:
+                    acts[op] = rf(obs[op], m[op], info[op])
+                obs, _, done, info = env.step(acts)
+                if done:
+                    break
+            self.assertGreater(rf.stats["held_back"], 0)
+            self.assertEqual(rf.stats["plays"], 0)          # (a play the replay sent may still land after it)
         finally:
             server.stop()
             env.close()

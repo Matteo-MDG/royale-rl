@@ -1160,9 +1160,7 @@ const METRICS = [
       "Share of decisions where the update hit PPO's step limit. Up to ~20% is normal; much more means the steps are too big."},
     {key: "pg", label: "Policy loss", avg: 10, fmt: v => sgn(v, 4), desc:
       "What each update steers by: moves that went better than expected become more likely, worse ones less. It hovers around 0 and isn't a score; only a huge value would mean trouble."},
-  ]],
-  ["Replayed battles", [
-    {key: "rf_side_won", flip: true, optional: true, counts: true, share: "real_starts", back: "rf_back",
+    {key: "rf_side_won", flip: true, optional: true, counts: true, share: "real_starts", handicap: "rf_handicap",
      label: "Replayed RoyaleFish battles: now won", fmt: v => pct(v), desc:
       "A battle it played against RoyaleFish, replayed to before its first tower fell, then RoyaleFish plays on: " +
       "how often it wins this time (a draw counts half)."},
@@ -1170,7 +1168,7 @@ const METRICS = [
      label: "Replayed losses to the frozen copy: now won", fmt: v => pct(v), desc:
       "Its losses to the frozen copy, restarted 10-20 s before its first tower fell: how often it wins this " +
       "time (a draw counts half). Higher: more comebacks."},
-  ], "Battles begun part way through an earlier one: a RoyaleFish record, or one of its own losses to the frozen copy. Left out of every other battle number and win rate."],
+  ]],
   ["Search teacher", [
     {key: "teach_pairs", optional: true, label: "Clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
       "Of the tile pairs a search clearly told apart (one 2+ standard errors above the other), how often its own " +
@@ -2428,10 +2426,10 @@ async function pollStats(cached) {
           if (r.ys.length) { goal = r.ys[r.ys.length - 1]; lineName = m.vsName; }
         }
         if (m.share) { const sh = avgOf(rows, m.share, 20); if (typeof sh === "number") note += ` About ${pct(sh)} of its battles.`; }
-        // (m.back: where the hand-over is now, in ticks before its first tower fell; training moves
-        // it earlier while it wins under 20%, later over 50%)
-        if (m.back) { const b = avgOf(rows, m.back, 1); if (typeof b === "number")
-          note += ` Hand-over now ${b / 20}-${b / 20 + 10} s before; earlier while it wins under 20%.`; }
+        // (m.handicap: the share of RoyaleFish's plays it waits out now; training raises it while
+        // the AI wins under 20%, lowers it over 50%)
+        if (m.handicap) { const h = avgOf(rows, m.handicap, 1); if (typeof h === "number")
+          note += ` RoyaleFish skips ${pct(h)} of its plays now (more while it wins under 20%).`; }
         if (!s.ys.length) wait = "no battles yet";
       } else if (m.sum) {
         v = t[m.key] || 0;
