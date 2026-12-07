@@ -1985,7 +1985,7 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
   dynRows("pairRows", "q", "pairs|" + keys.join("|"), items, stageStarts, events);
 }
 
-// how the battles against the stage's bot end, for the picked deck or all of them together (training
+// how its battles end (all whole battles; against the bot only until 2026-12-07), for the picked deck or all of them together (training
 // logs deck_battles[deck].ends[won / lost / draw]: battles n, how each ended, crowns, elixir run over
 // at a full bar): where the losses come from, and how much elixir it and the bot waste
 function renderEnds(rows, deck, stageStarts, events) {
@@ -2001,7 +2001,7 @@ function renderEnds(rows, deck, stageStarts, events) {
   };
   const has = rows.some(r => Object.entries(r.deck_battles || {}).some(([d, b]) => (!deck || d === deck) && b.ends));
   const who = deck ? `with ${deck}` : "with any deck";
-  sectionNote("end", has ? "Battles against the stage's bot only (not against itself or its old snapshots), " +
+  sectionNote("end", has ? "All its whole battles (before the purple line \"How battles end: counted over all\": against the bot only), " +
                             `each over the last 20 updates' battles, or further back until it has ${MIN_BATTLES}.`
                           : "Counted from the next update on.", !has);
   const ALL = ["won", "lost", "draw"];
@@ -2043,27 +2043,29 @@ function renderEnds(rows, deck, stageStarts, events) {
      desc: k => `The elixir it had free to spend, on average over each battle ${who} (from the first play until the ` +
                 `battle is decided). Low: it spends as fast as the bar fills and has little to answer a push with` +
                 (k ? ` (${k} battles).` : ".")},
-    {label: "Elixir the bot holds on average", fmt: x => x.toFixed(2), get: g(ALL, "held_opp"),
-     desc: k => `The same for the bot in those battles. The bot only plays to answer a threat or at 8.5 elixir for a push` +
-                (k ? ` (${k} battles).` : ".")},
     {label: "Its plays with no enemy on its side", fmt: x => pct(x), get: ratio(ALL, "calm", "plays"),
      desc: k => `Of its plays ${who}, how many it made with no enemy troop or building on its half: nothing to answer, ` +
                 `so the elixir goes to an attack or a card placed ahead of time. High: it spends whenever it can` +
                 (k ? ` (${k} battles).` : ".")},
-    {label: "The bot's plays with no enemy on its side", fmt: x => pct(x), get: ratio(ALL, "calm_opp", "plays_opp"),
-     desc: k => `The same for the bot (its pushes at 8.5 elixir; it defends everything else)` + (k ? ` (${k} battles).` : ".")},
     // (finishing spells: logged from all its battles, every opponent - deck_battles[deck].finish
     // [chances, sent the spell, fell otherwise], written only when a battle had a chance)
     {label: "Towers a spell could finish", fmt: x => x.toFixed(2), get: fin(0),
      desc: k => `Per battle ${who}, against any opponent: enemy towers low enough that a spell in its hand, ready and ` +
                 `paid for, could end them on its own. Only measured` + (k ? ` (${k} battles).` : ".")},
     {label: "Crowns it gives up in lost battles", fmt: x => x.toFixed(2), get: g(["lost"], "crowns_opp"),
-     desc: k => `Towers the bot destroyed, per battle it lost ${who} (3 = its King Tower fell)` + (k ? ` (${k} lost battles).` : ".")},
+     desc: k => `Towers the opponent destroyed, per battle it lost ${who} (3 = its King Tower fell)` + (k ? ` (${k} lost battles).` : ".")},
     // (under its parent graph, as the layers' parts: a dash before the name)
     {label: "— finished with the spell", fmt: x => pct(x), get: fin(1),
      desc: k => `Part of the graph above. Of those towers, the share it sent that spell at (in reach of the tower). The rest it left to ` +
-                `troops, other cards, or standing. Only measured` + (k ? ` (${k} chances).` : ".")}];
-  // (also logged, no longer drawn: elixir held in lost / won battles, crowns taken, crowns given up
+                `troops, other cards, or standing. Only measured` + (k ? ` (${k} chances).` : ".")},
+    {label: "Crowns it takes in won battles", fmt: x => x.toFixed(2), get: g(["won"], "crowns"),
+     desc: k => `Towers it destroyed, per battle it won ${who} (3 = the enemy King Tower fell). Higher: it wins ` +
+                `more decisively` + (k ? ` (${k} won battles).` : ".")},
+    {label: "Its towers that fell at 2 elixir or less", fmt: x => pct(x), get: ratio(ALL, "fall_low", "fall_n"),
+     desc: k => `Of its towers that fell ${who}, how many fell while it had 2 elixir or less: it had just spent and ` +
+                `couldn't answer. Lower: it keeps a defense in reserve` + (k ? ` (${k} towers).` : ".")}];
+  // (also logged, no longer drawn: the bot's elixir held and its plays with no enemy on its side (user
+  // 2026-12-07: bot numbers not needed), elixir held in lost / won battles, crowns taken, crowns given up
   // in won battles, lost battles' length, the tower-fall measures and how each result was decided)
   dynRows("endRows", "e", "ends|" + deck, has ? items : [], stageStarts, events);
 }

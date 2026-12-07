@@ -103,6 +103,7 @@ CHANGES = {
     "teach-outside": "Search teacher option: also tries random tiles outside its top 8",
     "teach-choice": "Search teacher option: also compares wait, save-up and each card (--teach-choice)",
     "teach-anchor": "Graded lessons option: a fixed target (its odds when the search came in), reached then still",
+    "ends-all": "How battles end: counted over all its whole battles (was: against the bot only)",
     "loss-back": "Replayed losses to the frozen copy hand over earlier while it wins under 35% of them",
     "rf-band": "RoyaleFish's handicap now aims for 35-65% AI wins (was 20-50%)",
     "rf-skip-scaled": "RoyaleFish's skips last 6 s x its handicap (3 s at 50%), so both shrink as the AI wins",
@@ -396,10 +397,10 @@ def decks_met(history: list, lines: dict) -> bool:
 def add_end(to: dict, e: dict) -> None:
     """Adds one finished battle's ending (e["end"], TwoPlayerEnv.end_summary) to a deck's logged
     sums, to["ends"][won / lost / draw]: battles (n), how each ended (king / regulation / overtime
-    / tiebreak), seconds, crowns taken and given up, elixir it and the opponent let run over. Only
-    battles against a bot: against itself or a snapshot (frozen too) both sides are the AI."""
+    / tiebreak), seconds, crowns taken and given up, elixir it and the opponent let run over. Every
+    whole battle, from the learner's side (until 2026-12-07 against a bot only; user: all battles)."""
     en = e.get("end")
-    if not en or e.get("opp") in ("self", "snapshot", "frozen"):
+    if not en:
         return
     res = to.setdefault("ends", {}).setdefault("draw" if e["draw"] else "won" if e["won"] else "lost", {})
     for k, v in (("n", 1), (en["how"], 1), ("secs", e["ticks"] * 0.05), ("crowns", en["crowns"][0]),

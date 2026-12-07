@@ -3868,8 +3868,8 @@ class WithBackend(unittest.TestCase):
         e = {"end": end, "opp": "heuristic", "won": w == 0, "draw": False, "ticks": b.tick}
         to = {}
         add_end(to, e)
-        add_end(to, e)
-        add_end(to, dict(e, opp="self"))
+        add_end(to, dict(e, opp="self"))             # (every whole battle counts, against itself too)
+        add_end(to, dict(e, end=None))               # (one with no ending recorded: left out)
         res = to["ends"]["won" if w == 0 else "lost"]
         self.assertEqual((res["n"], res[end["how"]], res["crowns"]), (2, 2, 2 * end["crowns"][0]))
         # each tower that fell, once, under its owner: as many as the crowns the other side took
