@@ -1164,9 +1164,9 @@ const METRICS = [
      label: "Replayed RoyaleFish battles: now won", fmt: v => pct(v), desc:
       "A battle it played against RoyaleFish, replayed to before its first tower fell, then RoyaleFish plays on: " +
       "how often it wins this time (a draw counts half)."},
-    {key: "loss_start_won", optional: true, counts: true, share: "loss_starts",
+    {key: "loss_start_won", optional: true, counts: true, share: "loss_starts", back: "loss_back",
      label: "Replayed losses to the frozen copy: now won", fmt: v => pct(v), desc:
-      "Its losses to the frozen copy, restarted 10-20 s before its first tower fell: how often it wins this " +
+      "Its losses to the frozen copy, restarted before its first tower fell: how often it wins this " +
       "time (a draw counts half). Higher: more comebacks."},
   ]],
   ["Search teacher", [
@@ -2428,10 +2428,15 @@ async function pollStats(cached) {
         if (m.share) { const sh = avgOf(rows, m.share, 20); if (typeof sh === "number") note += ` About ${pct(sh)} of its battles.`; }
         // (m.handicap: the share of RoyaleFish's plays it waits out now; training raises it while
         // the AI wins under rf_band[0], lowers it over rf_band[1])
-        if (m.handicap) { const h = avgOf(rows, m.handicap, 1); if (typeof h === "number")
+        if (m.handicap) { const h = avgOf(rows, m.handicap, 1); if (typeof h === "number") {
           const band = (rows.findLast(r => r.rf_band) || {}).rf_band;
           note += ` RoyaleFish skips ${pct(h)} of plays, ${Math.max(0.5, 6 * h).toFixed(1)} s each` +
-            (band ? ` (both up under ${Math.round(band[0] * 100)}% wins).` : "."); }
+            (band ? ` (both up under ${Math.round(band[0] * 100)}% wins).` : "."); } }
+        // (m.back: where its replayed losses hand over now, in ticks before its first tower fell;
+        // training moves it earlier while it wins under loss_band[0], later over loss_band[1])
+        if (m.back) { const lr = rows.findLast(r => typeof r[m.back] === "number");
+          if (lr) note += ` Hands over ${lr[m.back] / 20}-${lr.loss_back_to / 20} s before now` +
+            (lr.loss_band ? ` (earlier under ${Math.round(lr.loss_band[0] * 100)}% wins).` : "."); }
         if (!s.ys.length) wait = "no battles yet";
       } else if (m.sum) {
         v = t[m.key] || 0;
