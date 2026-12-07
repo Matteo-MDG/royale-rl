@@ -459,7 +459,8 @@ class RunStats:
     # start with it on (2026-12-06: "teach-choice" drew a line while --teach-choice was 0). Turned on
     # later, the setting's own line marks it (_LABELS)
     _OPTION_OF = {"teach-choice": "teach_choice", "teach-anchor": "teach_anchor", "loss-starts": "loss_start_share",
-                  "rf-plays-on": "real_start_rf", "rf-handicap": "real_start_rf"}
+                  "rf-plays-on": "real_start_rf", "rf-handicap": "real_start_rf",
+                  "rf-skip-3s": "real_start_rf"}
     _SPEED_ONLY = {"server-speed-2", "server-stream", "tiles-playable-rows", "server-side-by-side",
                    "aim-first-pass", "graph-learn", "graph-learn-off", "learn-no-waits"}
 

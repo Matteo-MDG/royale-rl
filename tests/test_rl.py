@@ -4780,6 +4780,7 @@ class WithBackend(unittest.TestCase):
             obs, info = env.reset(seed=rec["seed"], decks=decks,
                                   start={"plays": [tuple(p) for p in rec["plays"]], "until": 1200})
             rf.reset(env.history, handicap=1.0)
+            t0 = env.battle.tick
             for _ in range(400):
                 m = env.action_masks()
                 acts = [WAIT, WAIT]
@@ -4789,6 +4790,9 @@ class WithBackend(unittest.TestCase):
                 if done:
                     break
             self.assertGreater(rf.stats["held_back"], 0)
+            # (each one holds it back 3 s: no more than one per HOLD ticks)
+            from rl.royalefish import HOLD
+            self.assertLessEqual(rf.stats["held_back"], (env.battle.tick - t0) // HOLD + 1)
             self.assertEqual(rf.stats["plays"], 0)          # (a play the replay sent may still land after it)
         finally:
             server.stop()
