@@ -4790,9 +4790,9 @@ class WithBackend(unittest.TestCase):
                 if done:
                     break
             self.assertGreater(rf.stats["held_back"], 0)
-            # (each one holds it back 3 s: no more than one per HOLD ticks)
-            from rl.royalefish import HOLD
-            self.assertLessEqual(rf.stats["held_back"], (env.battle.tick - t0) // HOLD + 1)
+            # (each one holds it back 6 s x the handicap: no more than one per rf.hold ticks)
+            self.assertEqual(rf.hold, 120)
+            self.assertLessEqual(rf.stats["held_back"], (env.battle.tick - t0) // rf.hold + 1)
             self.assertEqual(rf.stats["plays"], 0)          # (a play the replay sent may still land after it)
         finally:
             server.stop()

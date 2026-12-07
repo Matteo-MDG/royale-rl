@@ -103,6 +103,7 @@ CHANGES = {
     "teach-outside": "Search teacher option: also tries random tiles outside its top 8",
     "teach-choice": "Search teacher option: also compares wait, save-up and each card (--teach-choice)",
     "teach-anchor": "Graded lessons option: a fixed target (its odds when the search came in), reached then still",
+    "rf-skip-scaled": "RoyaleFish's skips last 6 s x its handicap (3 s at 50%), so both shrink as the AI wins",
     "rf-skip-3s": "RoyaleFish's skipped plays hold it back 3 s (was 0.5 s, too weak to matter)",
     "rf-handicap": "RoyaleFish's replayed battles: it skips some plays, adjusted so the AI wins 20-50% (hand-over fixed)",
     "rf-plays-on": "RoyaleFish plays on in its replayed battles, from shortly before the AI's first tower fell",
@@ -3377,7 +3378,7 @@ def main(argv=None):
                     help="a RoyaleFish model (../RoyaleFish/models/<name>.pt, rl/royalefish.py): in battles begun from a "
                          "RoyaleFish record (--real-starts) RoyaleFish plays on with its own side and the AI takes the side "
                          "it played, from shortly before the AI's first tower fell (--loss-start-back; a record with none "
-                         "down: anywhere, as without this). RoyaleFish waits out a share of its plays, 3 s each (rf_handicap), "
+                         "down: anywhere, as without this). RoyaleFish waits out a share of its plays, each for 6 s x that share (rf_handicap), "
                          "moved so the AI wins 20-50%% of these")
     ap.add_argument("--loss-start-back", default="200,400",
                     help="--loss-start-share hands over between these many ticks before its first tower fell (20 a "

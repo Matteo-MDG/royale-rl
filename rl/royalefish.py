@@ -35,7 +35,8 @@ from pathlib import Path
 
 LAND = 20                   # RoyaleFish's command delay: a play lands 20 ticks after it is sent
 DECIDE = 10                 # a decision every 10 ticks
-HOLD = 60                   # the handicap: a play it waits out holds it back 3 s (60 ticks)
+HOLD_FULL = 120             # the handicap: a play it waits out holds it back 6 s x the handicap
+                            # (3 s at 0.5; at least a decision's 10 ticks), so one dial sets both
 MAXE, MAXH = 64, 160
 T = 0.5
 WAIT_LOG = math.log(4.0)
@@ -200,7 +201,8 @@ class RoyaleFishAgent:
     """agent(obs, mask, info) for one side: RoyaleFish's moves, its network answered by the RF server
     through `conn`. reset() before each battle; it reads the battle's play history from the env
     (info["battle"] and env.history, set as .history). handicap: the share of the plays it chooses
-    that it waits out instead, each holding it back HOLD ticks (0: RoyaleFish as it is), drawn with `rng`."""
+    that it waits out instead, each holding it back .hold ticks (HOLD_FULL x handicap; 0: RoyaleFish as
+    it is), drawn with `rng`."""
 
     def __init__(self, conn, inputs: Inputs, rng=None):
         import random
@@ -212,6 +214,7 @@ class RoyaleFishAgent:
     def reset(self, history=None, handicap=0.0):
         self.history = history
         self.handicap = float(handicap)
+        self.hold = max(DECIDE, round(HOLD_FULL * self.handicap))
         self.next_tick = 0
         self.stats = {"asked": 0, "plays": 0, "waits": 0, "forced": 0, "off_tile": 0, "held_back": 0}
 
@@ -246,7 +249,7 @@ class RoyaleFishAgent:
         choice, cell = self.conn.recv()
         if 1 <= choice <= 4 and self.handicap and self.rng.random() < self.handicap:
             self.stats["held_back"] += 1               # (the handicap: this play waited out,
-            self.next_tick = b.tick + HOLD             # and nothing more for 3 s; the waits above
+            self.next_tick = b.tick + self.hold        # and nothing more for a while; the waits above
             return wait_action(DECIDE)                 # keep it holding when an event wakes it)
         if 1 <= choice <= 4:
             slot = choice - 1
