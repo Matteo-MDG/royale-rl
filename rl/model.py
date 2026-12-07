@@ -1046,6 +1046,14 @@ def pick_moves(logits: torch.Tensor, mask: torch.Tensor, how=False):
         tiles = lg[:, PLAY_BASE + slot * CELLS:PLAY_BASE + (slot + 1) * CELLS]
         top = tiles.topk(int(i) + 1, -1)
         a = torch.where(top.values[:, -1] > -1e8, top.indices[:, -1] + PLAY_BASE + slot * CELLS, lg.argmax(-1))
+    elif isinstance(how, (tuple, list)) and how[0] == "top":
+        # ("top", lo, hi): the most likely legal move among actions lo..hi-1 (rl/search.py's
+        # ChoiceSearch: the network's own pick within a kind of move); the most likely move when
+        # none of them is legal
+        _, lo, hi = how
+        part = lg[:, int(lo):int(hi)]
+        best = part.max(-1)
+        a = torch.where(best.values > -1e8, best.indices + int(lo), lg.argmax(-1))
     elif isinstance(how, (tuple, list)):
         a = d.sample()
         play = a >= PLAY_BASE

@@ -480,6 +480,32 @@ class TileLesson(unittest.TestCase):
         others[tiles] = False
         self.assertEqual(g[others].abs().max().item(), 0.0)        # (unsearched tiles, the padding, other cards)
 
+    def test_graded_fixed_target_goes_still_once_reached(self):
+        """--teach-anchor: the target is the odds the label came in with, tilted once; odds already
+        there push nothing, where the moving target (its odds now, tilted again) still pushes."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay
+        from rl.env import CELLS, N_SLOTS, PLAY_BASE
+        train_selfplay.torch = torch
+        n = PLAY_BASE + N_SLOTS * CELLS
+        mask = torch.zeros(1, n, dtype=torch.bool)
+        mask[0, PLAY_BASE:PLAY_BASE + 5] = True
+        cells, z, ok = torch.tensor([[0, 1, 2]]), torch.tensor([[0.0, 1.0, -1.0]]), torch.tensor([[True, True, True]])
+        best = torch.tensor([PLAY_BASE])
+        anchor = torch.zeros(1, 3)                                      # (all three even when it came in)
+        logits = torch.zeros(1, n)
+        logits[0, PLAY_BASE:PLAY_BASE + 3] = torch.tensor([0.0, 1.0, -1.0])   # (already tilted by z)
+        logits.requires_grad_()
+        moving = train_selfplay.graded_lesson(logits, mask, best, cells, z, ok, 1.0)
+        fixed = train_selfplay.graded_lesson(logits, mask, best, cells, z, ok, 1.0, anchor, torch.tensor([True]))
+        self.assertGreater(moving.item(), 0.05)
+        self.assertAlmostEqual(fixed.item(), 0.0, places=5)
+        fixed.sum().backward()
+        self.assertAlmostEqual(logits.grad.abs().max().item(), 0.0, places=5)
+        unset = train_selfplay.graded_lesson(logits, mask, best, cells, z, ok, 1.0, anchor, torch.tensor([False]))
+        self.assertAlmostEqual(unset.item(), moving.item(), places=5)          # (no anchor kept: as before)
+
     def test_rank_pairs_weighted_by_the_gap(self):
         """Ranking lessons: every pair one tile scored more than z standard errors of the difference
         above another, weighted gap / z, capped at 2; none without a clear pair or without errors."""
@@ -551,14 +577,14 @@ class TileLesson(unittest.TestCase):
             for p in net0.parameters():
                 p.add_(torch.randn_like(p) * 0.05)
 
-        def odds_after(rows, mode="sure"):
+        def odds_after(rows, mode="sure", anchor=0):
             net = copy.deepcopy(net0)
             a = types.SimpleNamespace(epochs=2, minibatch=4, clip=0.2, vf=0.5, ent=0.0, ent_floor=None, card_coef=0.0,
                                       card_floor=0.0, save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0,
                                       xbow_floor=0.0, xbow_id=None, card_cost=None, big_card_cost=5, gamma=0.996,
                                       lam=0.98, target_kl=None, teach_weight=20.0, teach_z=2.0, _teach_rows=rows,
                                       teach_mode=mode, teach_beta=1.0, teach_shrink=1.0, teach_zmax=3.0,
-                                      teach_pair_z=3.0, teach_margin=0.5)
+                                      teach_pair_z=3.0, teach_margin=0.5, teach_anchor=anchor)
             np.random.seed(0)
             torch.manual_seed(0)
             train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-3), [seg], a, N_ACTIONS)
@@ -580,6 +606,14 @@ class TileLesson(unittest.TestCase):
         self.assertEqual((times["teach_pairs"], times["teach_pairs_n"], times["teach_graded"]), (0.0, 1, 1.0))
         self.assertTrue(np.isfinite(times["teach_loss"]))
         self.assertGreater(graded, without + 0.01)
+        fixed_label = dict(label, fresh=True)
+        fixed, times = odds_after([fixed_label], "graded", anchor=1)     # (a fixed target: same direction,
+        self.assertEqual(len(fixed_label["anchor"]), 2)                    # its odds kept with the label)
+        self.assertGreater(fixed, without + 0.01)
+        self.assertGreater(fixed_label["kl_start"], 0.0)
+        self.assertNotIn("teach_left", times)                              # (none learned from before)
+        _, times = odds_after([dict(fixed_label, fresh=False)], "graded", anchor=1)
+        self.assertAlmostEqual(times["teach_left"], 1.0, places=3)         # (the same start: not moved yet)
         ranked, times = odds_after([dict(label, fresh=True, kinds=["top", "random"])], "rank")   # (the ranking
         self.assertEqual((times["teach_learn"], times["teach_graded"]), (1, 1.0))      # lesson: same direction)
         self.assertEqual(times["teach_outside"], 1.0)                  # (its best tile: one tried outside its top K)
@@ -630,6 +664,175 @@ class OutsideTiles(unittest.TestCase):
         many = TileSearch(None, "k", SearchConfig(rand=9))._outside(None, 0, mask, slot, cands)
         self.assertEqual(len(many), 4)                                              # (only 4 left)
         self.assertEqual(TileSearch(None, "k", SearchConfig())._outside(None, 0, mask, slot, cands), [])
+
+
+class MoveChoice(unittest.TestCase):
+    """The move-choice teacher option (--teach-choice; user 2026-12-06): wait vs ability vs save up
+    vs each card, searched as the network's own top move of each kind and taught as a ranking."""
+
+    def test_top_move_within_a_kind(self):
+        """("top", lo, hi): the most likely legal move among lo..hi-1; the overall top if none is legal."""
+        import torch
+        from rl.model import pick_moves
+        logits = torch.tensor([[0.0, 3.0, 1.0, 2.0, 5.0, 4.0]])
+        mask = torch.tensor([[True, False, True, True, True, False]])
+        self.assertEqual(int(pick_moves(logits, mask, ("top", 0, 4))[0][0]), 3)     # (1 is illegal)
+        self.assertEqual(int(pick_moves(logits, mask, ("top", 5, 6))[0][0]), 4)     # (none legal: the overall top)
+
+    def test_choice_search_tries_each_kind_of_move(self):
+        """One candidate per kind of move with a legal move, the network's pick standing for its own
+        kind; the row names each candidate's kind; a decision with one kind isn't searched."""
+        import types
+        from rl.env import CELLS, PLAY_BASE, SAVE_BASE
+        from rl.search import MOVE_GROUPS, ChoiceSearch, SearchConfig, move_group
+        n = PLAY_BASE + 4 * CELLS
+        mask = np.zeros(n, bool)
+        mask[[0, 3, SAVE_BASE + 1, PLAY_BASE + 7, PLAY_BASE + 9, PLAY_BASE + 2 * CELLS + 5]] = True
+        s = ChoiceSearch(None, "k", SearchConfig(keep_rows=True))
+        asked = []
+
+        def ask(obs_list, mask_list, hows):
+            asked.extend(hows)
+            return [int(np.flatnonzero(mask[lo:hi])[-1]) + lo for _, lo, hi in hows], [0.0] * len(hows)
+        s._ask = ask
+        s._score = lambda env, team, cands: [0.1 * i for i in range(len(cands))]
+        env = types.SimpleNamespace(battle=types.SimpleNamespace(tick=100))
+        picked = PLAY_BASE + 7
+        got = s.choose(env, 0, {}, mask, picked)
+        row = s.rows[-1]
+        self.assertEqual([MOVE_GROUPS[g][0] for g in row["groups"]], ["wait", "save", "card0", "card2"])
+        self.assertEqual(row["cands"], [3, SAVE_BASE + 1, picked, PLAY_BASE + 2 * CELLS + 5])   # (its own pick, not 9)
+        self.assertEqual((row["kind"], got), ("choice", PLAY_BASE + 2 * CELLS + 5))
+        self.assertEqual([move_group(a) for a in row["cands"]], row["groups"])
+        self.assertEqual(len(asked), 4)
+        one = np.zeros(n, bool)
+        one[[0, 3]] = True
+        self.assertEqual(s.choose(env, 0, {}, one, 3), 3)
+        self.assertEqual(len(s.rows), 1)
+
+    def test_offer_routes_by_the_kind_asked_for(self):
+        """A teacher free for a move-choice search takes any decision with 2+ kinds of move, a wait
+        too; one free for a tile search takes only a card play."""
+        import multiprocessing as mp
+        import pickle
+        import types
+        from rl.env import CELLS, PLAY_BASE, SAVE_BASE
+        from rl.teach import TeachLink
+        n = PLAY_BASE + 4 * CELLS
+        mask = np.zeros(n, bool)
+        mask[[0, 3, PLAY_BASE + 7]] = True
+        sent = []
+        env = types.SimpleNamespace(battle=types.SimpleNamespace(fork_port=lambda seed, hide: 1234))
+        q = types.SimpleNamespace(put=sent.append)
+        want, want_c = mp.Value("i", 1), mp.Value("i", 0)
+        link = TeachLink(want, q, want_c)
+        self.assertFalse(link.offer(env, 0, {}, mask, 3, "d", 0))                  # (a wait: tile teachers skip it)
+        self.assertTrue(link.offer(env, 0, {}, mask, PLAY_BASE + 7, "d", 0))
+        self.assertEqual(pickle.loads(sent[-1])[-1], "tile")
+        want_c.value = 1
+        self.assertTrue(link.offer(env, 0, {}, mask, 3, "d", 0))
+        self.assertEqual((pickle.loads(sent[-1])[-1], want_c.value, want.value), ("choice", 0, 0))
+        want_c.value = 1
+        only = np.zeros(n, bool)
+        only[[0, 3]] = True
+        self.assertFalse(link.offer(env, 0, {}, only, 3, "d", 0))                  # (one kind of move: nothing to compare)
+        only[SAVE_BASE] = True
+        self.assertFalse(link.offer(env, 0, {}, only, 3, "d", 0))                  # (wait vs save up, nothing to play)
+        self.assertEqual(want_c.value, 1)
+
+    def test_choice_lesson_ranks_kinds_of_move(self):
+        """Clear pairs name kinds of move; the lesson lifts the better kind's moves together (each by
+        its share of the kind) and lowers the worse kind's, until the margin."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay
+        from rl.env import CELLS, N_SLOTS, PLAY_BASE
+        train_selfplay.torch = torch
+        se = [0.1 / 2 ** 0.5] * 3
+        hi, lo, w = train_selfplay.choice_pairs({"groups": [0, 2, 3], "scores": [0.8, 0.0, 0.1], "se": se}, 3.0)
+        self.assertEqual((list(hi), list(lo)), ([0, 0], [2, 3]))
+        n = PLAY_BASE + N_SLOTS * CELLS
+        logits = torch.zeros(1, n, requires_grad=True)
+        mask = torch.zeros(1, n, dtype=torch.bool)
+        mask[0, [0, 3, PLAY_BASE + 7]] = True                                       # (waits 0 and 3; one card tile)
+        loss = train_selfplay.choice_lesson(logits, mask, torch.tensor([[0, 0]]), torch.tensor([[3, 2]]),
+                                            torch.tensor([[1.0, 1.0]]), 0.5)
+        # wait kind: log(2); card0: 0; save kind has no legal move (that pair counts for nothing)
+        self.assertAlmostEqual(loss.item(), max(0.0, 0.5 - float(np.log(2))), places=5)
+        loss2 = train_selfplay.choice_lesson(logits, mask, torch.tensor([[3]]), torch.tensor([[0]]),
+                                             torch.tensor([[1.0]]), 0.5)
+        loss2.sum().backward()
+        g = logits.grad[0]
+        self.assertAlmostEqual(g[PLAY_BASE + 7].item(), -1.0, places=5)            # (gradient descent: up)
+        self.assertAlmostEqual(g[0].item(), 0.5, places=5)                          # (each wait down by its share)
+        self.assertAlmostEqual(g[3].item(), 0.5, places=5)
+
+    def test_choice_label_learned_beside_tile_labels(self):
+        """A move-choice label and a tile label in the same update: each lesson moves its own odds
+        (the kind of move for one, the tile for the other), measured first when new."""
+        import copy
+        import types
+        import torch
+        from rl.env import CELLS, PLAY_BASE, Vocab
+        from rl.model import ClashNet
+        from rl.search import move_group
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs, mask = enc.observe(b, 0), enc.action_mask(b, 0)
+        plays = np.flatnonzero(mask[PLAY_BASE:]) + PLAY_BASE
+        waits = [a for a in np.flatnonzero(mask) if a < PLAY_BASE and move_group(int(a)) == 0]
+        n = 8
+        seg = {"obs": {k: np.stack([obs[k]] * n) for k in obs}, "act": np.full(n, plays[0]),
+               "logp": np.full(n, -3.0, np.float32), "val": np.zeros(n, np.float32),
+               "rew": np.zeros(n, np.float32), "done": np.zeros(n, bool), "mask": np.stack([np.packbits(mask)] * n),
+               "last_val": 0.0, "t_ms": np.arange(n, dtype=np.int64) * 1000, "t_end": n * 1000, "deck": ["Hog"] * n}
+        wait, play = int(waits[0]), int(plays[0])
+        # (the untrained network favors waiting here by ~3.5 log-odds: the search says play)
+        choice = {"obs": obs, "mask": np.packbits(mask), "best": play, "picked": wait, "cands": [wait, play],
+                  "groups": [0, move_group(play)], "kind": "choice", "scores": [0.0, 0.9], "se": [0.01, 0.01],
+                  "version": 0, "seconds": 1.0, "fresh": True}
+        torch.manual_seed(0)
+        net0 = ClashNet(len(vocab.units), len(vocab.cards))
+
+        def waits_after(rows, cw=0.5):
+            net = copy.deepcopy(net0)
+            a = types.SimpleNamespace(epochs=2, minibatch=4, clip=0.2, vf=0.5, ent=0.0, ent_floor=None, card_coef=0.0,
+                                      card_floor=0.0, save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0,
+                                      xbow_floor=0.0, xbow_id=None, card_cost=None, big_card_cost=5, gamma=0.996,
+                                      lam=0.98, target_kl=None, teach_weight=20.0, teach_z=2.0, _teach_rows=rows,
+                                      teach_mode="rank", teach_pair_z=3.0, teach_margin=0.5, teach_choice_weight=cw)
+            np.random.seed(0)
+            torch.manual_seed(0)
+            train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-3), [seg], a, N_ACTIONS)
+            with torch.no_grad():
+                ob = {k: torch.as_tensor(np.stack([v])) for k, v in obs.items()}
+                ob = {k: v.float() if v.dtype == torch.float16 else v for k, v in ob.items()}
+                m = torch.as_tensor(mask)[None]
+                g, _ = train_selfplay.group_logodds(net(ob, m)[0], m)
+            return float(g[0, move_group(play)] - g[0, 0]), a._times
+
+        without, t0 = waits_after([])
+        self.assertNotIn("teach_c_learn", t0)
+        taught, times = waits_after([choice])
+        self.assertLess(without, -0.5)
+        self.assertEqual((times["teach_c_learn"], times["teach_c_graded"], times["teach_c_pairs"]), (1, 1.0, 0.0))
+        self.assertEqual((times["teach_c_quiet"], times["teach_c_new"]), (0.0, 1))
+        self.assertEqual((times["teach_c_best_play"], times["teach_c_picked_play"], times["teach_c_moved"]), (1.0, 0.0, 1.0))
+        self.assertTrue(np.isfinite(times["teach_c_loss"]))
+        self.assertNotIn("teach_learn", times)
+        self.assertGreater(taught, without + 0.01)
+        off, times = waits_after([choice], cw=0.0)                     # (weight 0: no lesson)
+        self.assertAlmostEqual(off, without, places=4)
+        slot = (play - PLAY_BASE) // CELLS
+        tiles = [t for t in plays if (t - PLAY_BASE) // CELLS == slot]
+        tile = {"obs": obs, "mask": np.packbits(mask), "best": int(tiles[len(tiles) // 2]), "picked": int(tiles[0]),
+                "cands": [int(tiles[0]), int(tiles[len(tiles) // 2])], "scores": [0.0, 0.9], "se": [0.01, 0.01],
+                "version": 0, "seconds": 1.0}
+        both, times = waits_after([choice, tile])
+        self.assertEqual((times["teach_c_learn"], times["teach_learn"]), (1, 1))
+        self.assertTrue(np.isfinite(times["teach_loss"]) and np.isfinite(times["teach_c_loss"]))
 
 
 class StagePass(unittest.TestCase):

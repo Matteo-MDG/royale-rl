@@ -36,7 +36,31 @@ import random
 import time
 from dataclasses import dataclass
 
-from .env import CELLS, PLAY_BASE
+from .env import ABILITY, CELLS, N_SLOTS, PLAY_BASE, SAVE_BASE
+
+# the kinds of move a move-choice search compares (ChoiceSearch): (name, first action, end)
+MOVE_GROUPS = (("wait", 0, ABILITY), ("ability", ABILITY, ABILITY + 1), ("save", SAVE_BASE, PLAY_BASE)) + tuple(
+    (f"card{s}", PLAY_BASE + s * CELLS, PLAY_BASE + (s + 1) * CELLS) for s in range(N_SLOTS))
+
+
+def move_group(action: int) -> int:
+    """The index in MOVE_GROUPS of the kind of move `action` is."""
+    for g, (_, lo, hi) in enumerate(MOVE_GROUPS):
+        if lo <= action < hi:
+            return g
+    raise ValueError(f"no move group for action {action}")
+
+
+def legal_groups(mask) -> list[int]:
+    """The MOVE_GROUPS with a legal move in `mask`."""
+    return [g for g, (_, lo, hi) in enumerate(MOVE_GROUPS) if bool(mask[lo:hi].any())]
+
+
+def choice_worth_searching(mask) -> bool:
+    """A decision a move-choice search is spent on: a card or the ability can be used now, besides
+    waiting or saving up (2026-12-06 probe: 9 of 12 decisions had only wait vs save up - nothing
+    affordable - and those told little apart)."""
+    return bool(mask[ABILITY:ABILITY + 1].any() or mask[PLAY_BASE:].any()) and len(legal_groups(mask)) >= 2
 
 
 @dataclass
@@ -285,3 +309,47 @@ class TileSearch:
         s = dict(self.stats)
         s["seconds"] = round(s["seconds"], 1)
         return s
+
+
+class ChoiceSearch(TileSearch):
+    """The move-choice search (a teacher option, OFF unless --teach-choice; user 2026-12-06: "a
+    similar training style thing with wait vs saveup vs play card"): at any decision, not only a
+    play, it compares the kinds of move the player has (MOVE_GROUPS: wait, ability, save up, each
+    card in hand), each as the network's own most likely move of that kind (the move it picked
+    for its own kind), in copies of the battle played on as TileSearch's are. Which tile or which
+    wait is the network's; only which kind of move is searched. Its row's "groups" say which kind
+    each candidate is. A longer horizon than the tile search's by default (h300, 15 s): the cost of
+    spending elixir now shows only later (HastyCR: searching at waits with a short look ahead made
+    it play too much). Never played in a battle, only taught."""
+
+    def choose(self, env, team: int, obs, mask, action: int) -> int:
+        groups = legal_groups(mask)
+        self.stats["plays"] += 1
+        if len(groups) < 2:
+            return action
+        t0 = time.perf_counter()
+        tops, _ = self._ask([obs] * len(groups), [mask] * len(groups),
+                            [("top", MOVE_GROUPS[g][1], MOVE_GROUPS[g][2]) for g in groups])
+        mine = move_group(action)
+        cands, gs = [], []
+        for g, a in zip(groups, tops):
+            a = action if g == mine else a
+            if MOVE_GROUPS[g][1] <= a < MOVE_GROUPS[g][2] and mask[a]:
+                cands.append(a)
+                gs.append(g)
+        if len(cands) < 2:
+            return action
+        scores = self._score(env, team, cands)
+        if scores is None:
+            return action
+        best = max(range(len(cands)), key=lambda i: (scores[i], cands[i] == action))
+        choice = cands[best]
+        self.stats["searched"] += 1
+        self.stats["moved"] += choice != action
+        self.stats["seconds"] += time.perf_counter() - t0
+        if self.cfg.keep_rows:
+            self.rows.append({"obs": obs, "mask": mask, "team": team, "tick": env.battle.tick, "picked": action,
+                              "best": choice, "cands": cands, "groups": gs, "kind": "choice",
+                              "kinds": ["top"] * len(cands), "scores": scores,
+                              "se": list(getattr(self, "last_se", [float("inf")] * len(cands)))})
+        return choice

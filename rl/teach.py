@@ -20,8 +20,10 @@ How a situation gets to a teacher:
 
 The trainer keeps the labels of the last few updates and adds a loss pulling the network's tile
 choice for that card toward the search's best tile (cross-entropy over the card's legal tiles).
-Only the tile is taught, never the timing or which card: the search compares tiles of the card
-the network chose.
+With --teach-choice P, a share P of the searches is a move-choice search instead (ChoiceSearch:
+wait vs ability vs save up vs each card, at any decision, not only a play), taught as a ranking of
+those kinds of move (train_selfplay.py choice_lesson). Each teacher picks the kind of its next
+search before it says it is free (want / want_choice), so the split is exact.
 """
 from __future__ import annotations
 
@@ -92,32 +94,46 @@ def shared_objects():
 
 
 class TeachLink:
-    """A worker's end: hands a teacher with nothing to do the next learner card play (offer)."""
+    """A worker's end: hands a teacher with nothing to do the next learner card play (offer), or
+    for a move-choice search (want_choice, --teach-choice) the next decision where a card or the
+    ability could be used instead of waiting or saving up (choice_worth_searching)."""
 
-    def __init__(self, want, queue):
-        self.want, self.queue = want, queue
+    def __init__(self, want, queue, want_choice=None):
+        self.want, self.queue, self.want_choice = want, queue, want_choice
         self.sent = self.failed = 0
         self.seconds = 0.0
 
-    def offer(self, env, team: int, obs, mask, action: int, deck_spec: str, version) -> bool:
-        if action < PLAY_BASE or self.want.value <= 0:
+    @staticmethod
+    def _take(counter) -> bool:
+        if counter is None or counter.value <= 0:
             return False
-        with self.want.get_lock():
-            if self.want.value <= 0:
+        with counter.get_lock():
+            if counter.value <= 0:
                 return False
-            self.want.value -= 1
+            counter.value -= 1
+        return True
+
+    def offer(self, env, team: int, obs, mask, action: int, deck_spec: str, version) -> bool:
+        from .search import choice_worth_searching
+        if self.want_choice is not None and self.want_choice.value > 0 and choice_worth_searching(mask) \
+                and self._take(self.want_choice):
+            kind, counter = "choice", self.want_choice
+        elif action >= PLAY_BASE and self._take(self.want):
+            kind, counter = "tile", self.want
+        else:
+            return False
         t0 = time.perf_counter()
         try:
             port = env.battle.fork_port(seed=0, hide=1 - team)
             # (made into bytes here: the queue sends from a thread of its own, after the battle moved on)
             self.queue.put(pickle.dumps((port, pack_env(env), team, obs, np.array(mask), int(action),
-                                         deck_spec, version), protocol=pickle.HIGHEST_PROTOCOL))
+                                         deck_spec, version, kind), protocol=pickle.HIGHEST_PROTOCOL))
             self.sent += 1
             return True
         except Exception:                       # noqa: BLE001 (the battle goes on; the teacher asks again)
             self.failed += 1
-            with self.want.get_lock():
-                self.want.value += 1
+            with counter.get_lock():
+                counter.value += 1
             return False
         finally:
             self.seconds += time.perf_counter() - t0
@@ -129,29 +145,43 @@ def label_of(row: dict, obs, version, seconds: float) -> dict:
             "mask": np.packbits(row["mask"]), "best": int(row["best"]), "picked": int(row["picked"]),
             "cands": [int(c) for c in row["cands"]], "scores": [float(s) for s in row["scores"]],
             "kinds": list(row.get("kinds") or ["top"] * len(row["cands"])),
+            "kind": row.get("kind", "tile"), "groups": [int(g) for g in row.get("groups") or []],
             "se": [float(s) for s in row.get("se") or [float("inf")] * len(row["cands"])],
             "version": version, "seconds": round(seconds, 2)}
 
 
-def teacher_main(tid: int, want, queue, out, infer_conn, cfg_text: str, seed: int):
-    """A teacher process: search what the workers hand it (TeachLink), send each label on `out`."""
+def teacher_main(tid: int, want, queue, out, infer_conn, cfg_text: str, seed: int,
+                 choice_share: float = 0.0, choice_text: str = "c4,h300", want_choice=None):
+    """A teacher process: search what the workers hand it (TeachLink), send each label on `out`.
+    choice_share: of its searches, the share that are move-choice searches (ChoiceSearch, settings
+    choice_text), counted out exactly (each free turn adds the share; a whole one is a choice)."""
     from .decks import DeckStage
     from .infer import PolicyClient
-    from .search import SearchConfig, TileSearch
+    from .search import ChoiceSearch, SearchConfig, TileSearch
     shared = shared_objects()
     client = PolicyClient(infer_conn, slots=32)
     cfg = SearchConfig.parse(cfg_text)
     cfg.share, cfg.keep_rows, cfg.seed = 1.0, True, seed * 100 + tid
-    search = TileSearch(client, "play", cfg, cards=shared["cards"].playable_cards())
+    tiles = TileSearch(client, "play", cfg, cards=shared["cards"].playable_cards())
+    ccfg = SearchConfig.parse(choice_text)
+    ccfg.share, ccfg.keep_rows, ccfg.seed = 1.0, True, seed * 100 + tid + 50
+    choices = ChoiceSearch(client, "play", ccfg, cards=shared["cards"].playable_cards())
     decks: dict = {}
+    owed = 0.0
     try:
         while True:
-            with want.get_lock():
-                want.value += 1
+            owed += choice_share if want_choice is not None else 0.0
+            counter = want
+            if owed >= 1.0:
+                owed -= 1.0
+                counter = want_choice
+            with counter.get_lock():
+                counter.value += 1
             item = queue.get()
             if item is None:
                 break
-            port, blob, team, obs, mask, action, deck_spec, version = pickle.loads(item)
+            port, blob, team, obs, mask, action, deck_spec, version, kind = pickle.loads(item)
+            search = choices if kind == "choice" else tiles
             t0 = time.perf_counter()
             env = None
             try:
@@ -168,7 +198,8 @@ def teacher_main(tid: int, want, queue, out, infer_conn, cfg_text: str, seed: in
                     out.send(("label", label_of(search.rows[-1], obs, version, time.perf_counter() - t0)))
                 else:
                     # (why: "failed" no copy could be made, else fewer than 2 legal candidate tiles)
-                    out.send(("none", "failed" if search.stats["failed"] > before["failed"] else "one tile"))
+                    out.send(("none", "failed" if search.stats["failed"] > before["failed"]
+                              else "one kind of move" if kind == "choice" else "one tile"))
             except Exception as e:              # noqa: BLE001 (reported; the next situation is searched)
                 out.send(("fail", f"{type(e).__name__}: {e}"[:200]))
             finally:

@@ -304,6 +304,24 @@ def _stages_line(a, b) -> str:
     return "; ".join(parts) or "Stages changed (same names)"
 
 
+_TEACH_MODES = {"sure": "only clearly better tiles", "graded": "graded", "rank": "ranking"}
+
+
+def _search_change(a, b) -> str:
+    """A --teach-search change ("k8,c4,h180" -> "k8,c4,h180,r2") in words: what differs."""
+    def parts(t):
+        d = {"k": 8, "c": 4, "h": 180, "r": 0}
+        for it in filter(None, str(t or "").split(",")):
+            if it[0] in d:
+                d[it[0]] = float(it[1:])
+        return d
+    x, y = parts(a), parts(b)
+    words = {"k": ("its top tiles tried", 1, ""), "c": ("copies per tile", 1, ""), "h": ("looks ahead", 20, " s"),
+             "r": ("random tiles tried", 1, "")}
+    out = [f"{w} {x[k] / s:g} → {y[k] / s:g}{u}" for k, (w, s, u) in words.items() if x[k] != y[k]]
+    return "; ".join(out) or f"{a} → {b}"
+
+
 def _stages_added(a, b) -> list:
     """The stages a --stages change added, by name."""
     names = lambda v: _STAGE_SETS.get(str(v)) or [x.split("=", 1)[0].strip() for x in str(v).split(",")]  # noqa: E731
@@ -380,7 +398,14 @@ class RunStats:
                   "opponents", "big_damage", "big_from", "big_fade", "big_save_floor", "big_play_floor",
                   "big_floor_coef", "xbow_floor", "xbow_coef"}
     # settings with a line in words when they change (none when they first appear: CHANGES has that)
-    _LABELS = {"place_floors": lambda a, b: (f"Placement push on: {b}" if b else "Temporary push off: " +
+    _LABELS = {"teach_search": lambda a, b: "Search teacher: " + _search_change(a, b),
+               "teach_mode": lambda a, b: f"Search teacher lessons: {_TEACH_MODES.get(a, a)} → {_TEACH_MODES.get(b, b)}",
+               "teach_weight": lambda a, b: f"Search teacher lesson weight {a:g} → {b:g}",
+               "teach_shrink": lambda a, b: f"Graded lessons' noise cut {a:g} → {b:g} standard errors",
+               "teach_anchor": lambda a, b: "Graded lessons: " + ("a fixed target, still once reached" if b
+                                                                   else "the target moves with its odds again"),
+               "teach_choice": lambda a, b: f"Move-choice searches: {a:.0%} → {b:.0%} of the teacher's searches",
+               "place_floors": lambda a, b: (f"Placement push on: {b}" if b else "Temporary push off: " +
                                              str(a).replace("barrel_tower", "Goblin Barrels on a tower")),
                "matchup_mirror": lambda a, b: (f"Matchup pass marks: a mirror needs {a:.0%} → {b:.0%}" if b
                                                else "Matchup pass marks off (90% overall, 80% each deck)"),
@@ -717,7 +742,7 @@ class RunStats:
                     "pair_window": ((self._start_prev or {}).get("settings") or {}).get("pair_window"),
                     # the search teacher's lesson settings (its last start), for the teacher graphs' notes
                     "teach_now": {k: ((self._start_prev or {}).get("settings") or {}).get("teach_" + k)
-                                  for k in ("mode", "shrink", "pair_z", "margin")},
+                                  for k in ("mode", "shrink", "pair_z", "margin", "keep", "anchor")},
                     "started": started, "updated": updated, "now": time.time()}
 
     def kept_numbers(self, idx: dict) -> dict:

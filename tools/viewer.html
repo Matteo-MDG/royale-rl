@@ -1238,39 +1238,33 @@ const METRICS = [
       "Battles whose battle program died, all run. They are dropped (not counted as a win or loss)."},
   ]],
   ["Search teacher", [
-    {key: "teach_agree", optional: true, label: "Its tile = the search's best", avg: 20, fmt: v => pct(v), desc:
-      "Of the plays searched beside training (--teach), how often its own top tile for that card already was " +
-      "the one the search found best. Measured before it learns from them. About 12.5% when the search can't tell " +
-      "its 8 tiles apart, so it moves little; the clear pairs graph is the better sign."},
     {key: "teach_pairs", optional: true, label: "Clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
       "Of the tile pairs a search clearly told apart (one 2+ standard errors above the other), how often its own " +
       "odds already rank them the same way, before learning from them. 50% = random. Should rise if the lessons take."},
-    {key: "teach_moved", optional: true, label: "Search picked another tile", avg: 20, fmt: v => pct(v), desc:
-      "How often the search's best tile wasn't the tile it actually played (sampled, so often not its top one)."},
     {key: "teach_outside", optional: true, label: "Search's best was a random tile", avg: 20, fmt: v => pct(v), desc:
       "Of the searches that also tried random tiles outside its own top 8, how often one of those did best. " +
       "Near their share of the tiles tried (2 of ~10 = 20%): as good as its own picks; above it, better - " +
       "places it hasn't found yet."},
-    {key: "teach_sure", optional: true, label: "Searches sure of a better tile", avg: 20, fmt: v => pct(v), desc:
-      "Searches where some tiles beat its own top tile by more than 2 standard errors over their copies. " +
-      "With sure-only lessons only those teach (those tiles, shared evenly); graded lessons use the next graph's."},
     {key: "teach_graded", optional: true, label: "Searches that teach", avg: 20, fmt: v => pct(v), desc:
       "Graded lessons: searches with a tile past the noise cut above or below its top tile; every tile tried " +
       "teaches, by how far. Ranking lessons: searches with two tiles clearly apart; better goes above worse."},
+    {key: "teach_left", optional: true, label: "Graded lessons left to learn", avg: 20, fmt: v => pct(v), desc:
+      "Graded lessons with a fixed target: of the labels it learned from in earlier updates, how much of the way " +
+      "to each one's target is still left. 100% = not moved toward it; 0% = there, pushing nothing. Falling: the lessons take."},
     {key: "teach_quiet", optional: true, label: "Clear pairs already ranked", avg: 20, fmt: v => pct(v), desc:
       "Ranking lessons: of the tile pairs new searches clearly told apart, how many it already ranks better above " +
       "worse by the margin, before learning. Those push nothing; rising means the lessons take."},
-    {key: "teach_new", optional: true, label: "Searches per update", avg: 20, fmt: v => v.toFixed(1), desc:
-      "Situations searched and learned from, per update (each is used in the next few updates' learning)."},
-    {key: "teach_loss", optional: true, label: "Lesson loss", avg: 20, fmt: v => v.toFixed(3), desc:
-      "How far its tile odds are from what the searches taught: cross-entropy for sure-only lessons; for graded " +
-      "ones, the KL over the tiles each search tried (much smaller); for ranking ones, each clear pair's shortfall " +
-      "below the margin, weighted by its gap."},
     {key: "teach_ce", optional: true, label: "Surprise at the search's best tile", avg: 20, fmt: v => v.toFixed(2), desc:
       "On new searches, before it learns from them: how unlikely it found the search's best tile among the " +
       "card's legal tiles (cross-entropy). Falling means it is picking up what the search finds, even before " +
       "that tile becomes its top one."},
-  ], "Tile searches run beside training on situations from its battles; it learns the best tile each found. From the search-teacher line."],
+    {key: "teach_c_pairs", optional: true, label: "Move choice: clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
+      "Move-choice searches (wait, save up, each card in hand): of the kinds of move one clearly told apart, how " +
+      "often its own odds already rank them the same way, before learning. 50% = random. Should rise if the lessons take."},
+    {key: "teach_c_best_play", optional: true, label: "Move choice: search's best was a card", avg: 20, fmt: v => pct(v), desc:
+      "Of the move-choice searches, how often playing a card did best (not waiting or saving up). Its own share " +
+      "at those decisions is in the note. Far above it for long: the lessons may make it spend too freely."},
+  ], "Tile searches run beside training on situations from its battles; it learns the best tile each found (and with the move-choice option, which kind of move). From the search-teacher line."],
   ["Win conditions", [
     {key: "golem_back", optional: true, card: "Golem", label: "Golems placed at the back", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Golem at the back, how often it did: it walks slowly while support builds behind it (behind the King Tower and right beside it). About 4% at random; 26% before the xbow-reach line, when it was the 5 back rows."},
@@ -1383,6 +1377,8 @@ const METRICS = [
   ], "Where and when it plays its defensive buildings, by deck: pick a deck above to see its graphs (not shown " +
      "with All decks; the decks without one show none). Measured by deck from update ~11720."],
   ["Speed", [
+    {key: "teach_new", optional: true, label: "Searches per update", avg: 20, fmt: v => v.toFixed(1), desc:
+      "Situations searched and learned from, per update (each is used in the next few updates' learning)."},
     {key: "bph", label: "Battles per hour", avg: 20, fmt: v => Math.round(v).toLocaleString(), desc:
       "Finished battles per hour over all battles running at once (28 at a time, each taking about half a minute)."},
     {key: "sps", label: "Decisions per second", avg: 20, fmt: v => Math.round(v).toLocaleString(), desc:
@@ -2448,11 +2444,17 @@ async function pollStats(cached) {
       // the search teacher's lesson settings now (from its last start)
       const tn = d.teach_now || {};
       if (m.key === "teach_graded" && tn.mode === "graded" && tn.shrink != null)
-        note += ` Now: graded, noise cut ${tn.shrink} standard errors.`;
+        note += ` Now: graded${tn.anchor ? " to a fixed target" : ""}, noise cut ${tn.shrink} standard errors.`;
       if (m.key === "teach_graded" && tn.mode === "rank" && tn.pair_z != null)
         note += ` Now: ranking, pairs over ${tn.pair_z} standard errors apart.`;
+      if (m.key === "teach_left" && tn.keep != null)
+        note += ` Each label is learned from in the ${tn.keep} updates after it comes in.`;
       if (m.key === "teach_quiet" && tn.margin != null)
         note += ` Margin now: ${tn.margin} in log-odds.`;
+      if (m.key === "teach_c_best_play") {
+        const own = rows.slice(-20).map(r => r.teach_c_picked_play).filter(v => v != null);
+        if (own.length) note += ` Its own pick was a card at ${pct(own.reduce((s, v) => s + v, 0) / own.length)} of them (last 20 updates).`;
+      }
       // an added layer's own learning rate (training logs it: layer_lr_x and its schedule; before
       // ~11720 only the units on tiles', as tiles_lr_x)
       const layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile", use_history: "play_hist",
