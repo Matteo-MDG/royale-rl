@@ -95,6 +95,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "tile-fall-search": "A third of tile searches go to its plays in the 15 s before one of its towers fell",
     "choice-lessons-30": "Move-choice lessons weigh like tile ones (30, was 0.5); half aimed at plays leaving 3 elixir or less",
     "new-wincon-save-tier": "Royal Hogs, Ram Rider and Giant Skeleton save-ups wake only for threats to towers",
     "rf-records-off": "Old recorded RoyaleFish battles dropped; RoyaleFish 15% of opponents (was 10%)",
@@ -543,6 +544,8 @@ def _new_episode(s, league, mix):
     s.pop("waits", None)
     s.pop("big", None)
     s.pop("fell", None)
+    # (--teach-tile-fall: its recent card plays, and how many towers it had lost, to tell a fall)
+    s["recent"], s["lost_n"] = collections.deque(maxlen=12), 0
     s["side"] = _W["rng"].randrange(2)
     seed = _W["rng"].randrange(2 ** 31)
     # (the opponent first: which kind of battle may start part way, and in a "families" stage one
@@ -772,6 +775,8 @@ def _rollout(args):
                 # (--teach: a teacher with nothing to do gets this play's situation, a copy of the
                 # battle as it stands; the battle goes on with the network's move as always)
                 _W["teach"].offer(s["env"], me, s["obs"][me], mask[me], mine[0], _W["deck_spec"], version)
+                if mine[0] >= PLAY_BASE and _W["teach"].want_fall is not None and "recent" in s:
+                    s["recent"].append((s["env"].battle.tick, s["obs"][me], mask[me], mine[0]))
             if s["opp_kind"] in ("heuristic", "random", "royalefish") and acting[op]:
                 t_o = time.perf_counter()
                 moves[op] = s["opp"](s["obs"][op], mask[op], s["info"][op])
@@ -781,6 +786,20 @@ def _rollout(args):
             s["big"] = s.get("big", 0.0) + s["env"].last_big[me]       # (logged)
             if "loss" in _W and "fell" not in s and s["env"].battle.crowns()[op]:
                 s["fell"] = s["env"].battle.tick          # (its first tower down: --loss-start-share)
+            if "teach" in _W and _W["teach"].want_fall is not None and "recent" in s:
+                # (--teach-tile-fall: one of its towers fell, or it lost: a teacher free for it gets one
+                # of its card plays shortly before, with what rebuilds that moment by replay)
+                b_, lost = s["env"].battle, s["env"].battle.crowns()[op]
+                if lost > s["lost_n"] or (done and b_.over and b_.winner() == op):
+                    s["lost_n"] = lost
+                    env_ = s["env"]
+                    if _W["teach"].want_fall.value > 0 and env_.play_log_whole and s.get("ep_seed") is not None:
+                        from rl.teach import fall_pick
+                        pick = fall_pick(s["recent"], b_.tick, _W["rng"])
+                        if pick is not None:
+                            _W["teach"].offer_fall(env_, me, pick, {"seed": s["ep_seed"], "decks": s["ep_decks"],
+                                                                    "plays": [p for p in env_.play_log if p[0] < pick[0]],
+                                                                    "until": pick[0]}, _W["deck_spec"], version)
             t_step += time.perf_counter() - t_c
             if "writer" in s:
                 s["writer"].frame(s["env"])
@@ -2075,6 +2094,12 @@ def ppo_update(net, opt, segs, a, n_actions):
                                                  "lp": [round(float(lp[c - PLAY_BASE - sl * CELLS]), 3) for c in r["cands"]],
                                                  "top": int(lp.argmax()) + PLAY_BASE + sl * CELLS}) + "\n")
             teach_out["teach_sure"] = round(float(np.mean([tw[i] is not None for i in fresh])), 4)
+            # (--teach-tile-fall: the searches at its plays shortly before a tower fell, apart: how many,
+            # and how often the search's best tile wasn't its own)
+            fall = [i for i in fresh if teach[i].get("aim") == "fall"]
+            if fall:
+                teach_out["teach_fall_n"] = len(fall)
+                teach_out["teach_fall_moved"] = round(float(np.mean([teach[i]["best"] != teach[i]["picked"] for i in fall])), 4)
             # (with random tiles tried besides its top K, --teach-search r: how often the search's best
             # was one of them)
             kb = [(teach[i].get("kinds") or [], teach[i]["cands"].index(teach[i]["best"])
@@ -3459,6 +3484,10 @@ def main(argv=None):
     ap.add_argument("--teach-choice-search", default="c4,h300",
                     help="the move-choice searches' settings (c copies each, h ticks: longer than the tile "
                          "search's, as spending elixir now shows its cost later)")
+    ap.add_argument("--teach-tile-fall", type=float, default=0.0,
+                    help="of the tile searches, the share aimed at one of its card plays in the 15 s before one of "
+                         "its towers fell or it lost (rl/teach.py FALL_BEFORE; not its last 1 s): the moment is "
+                         "rebuilt by replay in the teacher (rebuild_moment), skipped when the replay differs")
     ap.add_argument("--teach-choice-low", type=float, default=0.0,
                     help="of the move-choice searches, the share aimed at decisions where it plays a card that "
                          "leaves it 3 elixir or less (rl/teach.py LOW_LEFT, where it overspends); the rest at "
@@ -4027,6 +4056,8 @@ def main(argv=None):
     teach_want_choice = teach_ctx.Value("i", 0) if a.teach > 0 and a.teach_choice > 0 else None
     # (--teach-choice-low: of those, the ones aimed at plays leaving little elixir, counted apart)
     teach_want_low = teach_ctx.Value("i", 0) if teach_want_choice is not None and a.teach_choice_low > 0 else None
+    # (--teach-tile-fall: teachers free for a tile search before one of its towers fell)
+    teach_want_fall = teach_ctx.Value("i", 0) if a.teach > 0 and a.teach_tile_fall > 0 else None
     # (RoyaleFish plays here: whole battles when a stage's opponent mix has it, and / or the battles
     # begun from its records)
     rf_whole = any("royalefish" in m for m in [a.opponents] + list(per_stage.values()))
@@ -4041,7 +4072,7 @@ def main(argv=None):
                                str(run / "live") if a.watch else None,
                                (a.real_starts, a.real_start_share, a.loss_start_share,
                                 tuple(int(x) for x in a.loss_start_back.split(",")), rf_extra),
-                               (teach_want, teach_q, teach_want_choice, teach_want_low) if a.teach > 0 else None), a.stall_timeout, problem,
+                               (teach_want, teach_q, teach_want_choice, teach_want_low, teach_want_fall) if a.teach > 0 else None), a.stall_timeout, problem,
                    rf=rf_on)
     exam_pipes: list = []               # the exam's workers' pipes, served alongside the training workers'
     teachers: list = []                 # --teach: {"proc", "out" (its labels), "iconn" (its move requests)}
@@ -4085,7 +4116,8 @@ def main(argv=None):
         iparent, ichild = teach_ctx.Pipe()
         pr = teach_ctx.Process(target=teacher_main, args=(tid, teach_want, teach_q, out_w, ichild, a.teach_search,
                                                           a.seed, a.teach_choice, a.teach_choice_search,
-                                                          teach_want_choice, a.teach_choice_low, teach_want_low), daemon=True)
+                                                          teach_want_choice, a.teach_choice_low, teach_want_low,
+                                                          a.teach_tile_fall, teach_want_fall), daemon=True)
         pr.start()
         out_w.close()
         ichild.close()
@@ -4456,6 +4488,8 @@ def main(argv=None):
                     elif kind == "none":
                         tstat["teach_none"] += 1
                         tstat["teach_none_why"] = x
+                        if "replay" in str(x):          # (--teach-tile-fall: a moment the replay didn't rebuild)
+                            tstat["teach_fall_off"] = tstat.get("teach_fall_off", 0) + 1
                     else:
                         tstat["teach_fail"] += 1
                         tstat["teach_why"] = x

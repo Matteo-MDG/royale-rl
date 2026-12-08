@@ -1268,7 +1268,7 @@ const METRICS = [
   ], "Battles that begin part way, from a saved moment shortly before its first tower fell, so it practices the " +
      "moments that decided a battle it lost. Not counted in its other wins, the exams or the pass marks."],
   ["Search teacher", [
-    {key: "teach_pairs", optional: true, label: "Clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
+    {key: "teach_pairs", optional: true, sub: true, label: "Clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
       "Of the tile pairs a search clearly told apart (one 2+ standard errors above the other), how often its own " +
       "odds already rank them the same way, before learning from them. 50% = random. Should rise if the lessons take."},
     {key: "teach_outside", col: 2, optional: true, label: "Search's best was a random tile", avg: 20, fmt: v => pct(v), desc:
@@ -1855,21 +1855,26 @@ const deckOf = (r, deck) => {
 const SPAN = 300;
 // a graph whose number training has stopped logging - the thing it measured was removed or turned
 // off - goes away by itself (user 2026-12-07): last logged more than STALE_UPDATES updates before the
-// newest update. Not the exams, drift and RoyaleFish yardstick (logged now and then by design), nor
-// a number that was never logged (the graphs marked optional handle those)
-const STALE_UPDATES = 50;
+// newest update, and more than STALE_GAPS of its own usual gaps (the median between its last
+// logged updates), so a number logged only every 100 updates or per snapshot is never taken for
+// gone. Not the exams, drift and RoyaleFish match (their own files), nor a number that was never
+// logged (the graphs marked optional handle those)
+const STALE_UPDATES = 50, STALE_GAPS = 3;
 const yardSeen = new Map();     // RoyaleFish match: snapshot -> {done, at} when the page first saw it (its pace)
 function staleKey(rows, m) {
   if (!m.key || m.exam || m.drift || m.yard || !rows.length) return false;
   const c = staleKey.cache && staleKey.cache.rows === rows && staleKey.cache.n === rows.length ? staleKey.cache
           : (staleKey.cache = {rows, n: rows.length, seen: new Map()});
   if (!c.seen.has(m.key)) {
-    let at = null;
-    for (let i = rows.length - 1; i >= 0; i--) if (rows[i][m.key] !== undefined) { at = rows[i].it; break; }
-    c.seen.set(m.key, at);
+    const at = [];                                // (the updates it was logged at, newest first: up to 12)
+    for (let i = rows.length - 1; i >= 0 && at.length < 12; i--)
+      if (rows[i][m.key] !== undefined && typeof rows[i].it === "number") at.push(rows[i].it);
+    const gaps = at.slice(1).map((u, i) => at[i] - u).sort((p, q) => p - q);
+    // (judged only with 3+ times logged in the rows here: one or two could be a rare number's)
+    c.seen.set(m.key, {at: at.length >= 3 ? at[0] : null, gap: gaps.length ? gaps[Math.floor(gaps.length / 2)] : 0});
   }
-  const at = c.seen.get(m.key), newest = rows[rows.length - 1].it;
-  return typeof at === "number" && typeof newest === "number" && newest - at > STALE_UPDATES;
+  const {at, gap} = c.seen.get(m.key), newest = rows[rows.length - 1].it;
+  return typeof at === "number" && typeof newest === "number" && newest - at > Math.max(STALE_UPDATES, STALE_GAPS * gap);
 }
 function lastSpan(s, newest) {
   let i = Math.max(0, s.xs.length - SPAN);
@@ -2667,6 +2672,17 @@ async function pollStats(cached) {
         note += ` Now: ranking, pairs over ${tn.pair_z} standard errors apart.`;
       if (m.key === "teach_done" && tn.keep != null)
         note += ` Each label is learned from in the ${tn.keep} updates after it comes in.`;
+      if (m.key === "teach_pairs") {
+        // (--teach-tile-fall: the tile searches at its plays in the 15 s before one of its towers fell,
+        // the moment rebuilt by replay: how many an update, and how often the best tile wasn't its own)
+        const fn = avgOf(rows, "teach_fall_n", 20), fm = avgOf(rows, "teach_fall_moved", 20);
+        if (typeof fn === "number") {
+          subText.push(`${fn.toFixed(1)} an update before a tower fell` + (typeof fm === "number" ? `, ${pct(fm)} found better` : ""));
+          note += ` Of the tile searches, some are at its card plays in the 15 s before one of its towers fell or it ` +
+                  `lost (that moment rebuilt by replay): ${fn.toFixed(1)} an update` +
+                  (typeof fm === "number" ? `, and at ${pct(fm)} of them the search's best tile wasn't the one it played.` : ".");
+        }
+      }
       if (m.key === "teach_c_best_play") {
         const own = rows.slice(-20).map(r => r.teach_c_picked_play).filter(v => v != null);
         if (own.length) note += ` Its own pick was a card at ${pct(own.reduce((s, v) => s + v, 0) / own.length)} of them (last 20 updates).`;

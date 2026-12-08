@@ -4956,6 +4956,52 @@ class WithBackend(unittest.TestCase):
         self.assertEqual(len(short_t), len(set(short_t)))
         self.assertTrue(set(long_t) <= set(short_t))             # the decision frames among them
 
+    def test_teacher_rebuilds_a_moment_before_a_fall(self):
+        """--teach-tile-fall: a teacher rebuilds one of its card plays' moment from the battle's seed,
+        decks and plays before it (rl/teach.py rebuild_moment): the same tick, the same moves to pick
+        from and what it saw, on a copy with the opponent's unlanded plays hidden. A moment the
+        replay can't reach is skipped. fall_pick keeps to the 15 s before the fall, not its last 1 s."""
+        import random
+        from rl.agents import HeuristicAgent
+        from rl.env import TwoPlayerEnv
+        from rl.teach import FALL_BEFORE, FALL_LAND, fall_pick, pack_env, rebuild_moment, shared_objects, unpack_env
+        env, env2 = TwoPlayerEnv(seed=2), None
+        try:
+            obs, info = env.reset(seed=21, decks=(HOG, HOG))
+            b = env.battle
+            bots, mine = (HeuristicAgent(seed=3), HeuristicAgent(seed=4)), []
+            while b.tick < 1400 and not b.over:
+                m = env.action_masks()
+                acts = [bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else WAIT for t in (0, 1)]
+                if info[0]["acting"] and acts[0] >= PLAY_BASE:
+                    mine.append((b.tick, obs[0], m[0], int(acts[0])))
+                obs, _, _, info = env.step(acts)
+            self.assertGreater(len(mine), 3)
+            tick, ob, mask, act = mine[len(mine) // 2]
+            replay = {"seed": 21, "decks": (HOG, HOG), "plays": [p for p in env.play_log if p[0] < tick], "until": tick}
+            shared = shared_objects()
+            env2 = unpack_env(pack_env(env), shared)
+            self.assertIsNone(rebuild_moment(env2, 0, replay, mask))
+            self.assertEqual(env2.battle.tick, tick)
+            self.assertIsNotNone(env2.battle.proc)                       # (the copy, attached)
+            again = env2._obs(0)
+            for k in ob:
+                self.assertTrue(np.array_equal(np.asarray(again[k]), np.asarray(ob[k])), k)
+            env2.close()
+            # a moment the replay can't reach (a play it can't make): skipped
+            env2 = unpack_env(pack_env(env), shared)
+            bad = dict(replay, plays=[(p[0], p[1], "Golem", p[3], p[4]) for p in replay["plays"]])
+            self.assertEqual(rebuild_moment(env2, 0, bad, mask), "replay differs")
+        finally:
+            env.close()
+            if env2 is not None:
+                env2.close()
+        recent = [(t, None, None, PLAY_BASE) for t in (100, 500, 700, 960, 990)]
+        rng = random.Random(0)
+        got = {fall_pick(recent, 1000, rng)[0] for _ in range(50)}
+        self.assertEqual((FALL_BEFORE, FALL_LAND, got), (300, 20, {700, 960}))   # (15 s before, not the last 1 s)
+        self.assertIsNone(fall_pick(recent, 80, rng))
+
     def test_recorded_opening_played_again(self):
         """A battle's plays (tick, team, card, tile) sent again on their ticks from the same seed
         and decks give the same battle, tick for tick (TwoPlayerEnv.replay; train_selfplay
