@@ -230,6 +230,32 @@ FAMILIES = {f: ({f: ARCHETYPES[f], **ls} if f in ARCHETYPES else dict(ls)) for f
 # every list by its name, and the family each belongs to
 LISTS = {n: d for ls in FAMILIES.values() for n, d in ls.items()}
 FAMILY_OF = {n: f for f, ls in FAMILIES.items() for n in ls}
+# A family's name as shown (the viewer, reports): a broader one where its lists go beyond the main
+# list's own style (user 2026-12-07: "Hog EQ" also holds Hog Exenado, "LavaLoon" Lava Clone without a
+# Balloon). Only what is shown: the logs, exams and pass marks keep the family's own key, so a run's
+# history stays one line. A family not named here is shown as itself.
+FAMILY_NAMES = {
+    "Hog 2.6 Cycle": "Hog Cycle",
+    "Hog EQ": "Hog Control",
+    "Classic Log Bait": "Log Bait",
+    "X-Bow 3.0": "X-Bow",
+    "LavaLoon": "Lava Hound",
+    "Miner WB": "Miner",
+    "PEKKA Bridge Spam": "Bridge Spam",
+    "Royal Giant Fisherman": "Royal Giant",
+    "Splashyard": "Graveyard Control",
+    "Giant Double Prince": "Giant Beatdown",
+    "Mega Knight Miner": "Mega Knight",
+    "Goblin Giant Sparky": "Goblin Giant",
+    "Lumberloon Freeze": "Balloon",
+    "Royal Hogs Recruits": "Royal Hogs",
+    "Ram Rider Rush": "Ram Rider",
+    "Giant Skeleton Battle Ram": "Giant Skeleton",
+    "Rune Giant Berserker": "Rune Giant",
+    "Bush Bait": "Hyperbait",
+    "Minion Giant Control": "Minion Giant",
+    "Goblin Drill Cycle": "Goblin Drill",
+}
 
 # Earlier lists, so an exam can play a snapshot on the lists it trained with (era_spec): each
 # change as (the first update that trained on the new lists, {label: the list before it, by the

@@ -70,6 +70,32 @@ def far_below(dtype) -> float:
     return -3e4 if dtype == torch.float16 else -1e9
 
 
+def filled(there: torch.Tensor, rows: bool = False):
+    """The rows of a list that hold something, for working without the empty ones (the learning
+    step, ClashNet.row_trim): there [B, N] bool -> (flat [M]: where each of the M is in the list
+    laid end to end, B x N; pos [M]: where it goes in the packed list, each decision's own in a
+    row from 0 and the list cut to the fullest, R x K laid end to end; count [R]: how many each
+    decision has; K; which [R]: the decisions kept). rows: only the decisions that have any are
+    kept (decision 0 when none has, so every layer still takes part in the pass); else all B, and
+    which is None. Finding them waits for the GPU's queued work, so it is done before a pass
+    queues any."""
+    B, N = there.shape
+    flat = there.reshape(-1).nonzero().squeeze(1)
+    count = there.sum(1)
+    K = max(1, int(count.max())) if N else 1
+    b = torch.div(flat, max(N, 1), rounding_mode="floor")
+    rank = (there.long().cumsum(1) - 1).reshape(-1).index_select(0, flat)
+    which = None
+    if rows:
+        which = (count > 0).nonzero().squeeze(1)
+        if not which.numel():
+            which = which.new_zeros(1)
+        place = torch.zeros(B, dtype=torch.long, device=there.device).index_copy(
+            0, which, torch.arange(which.numel(), device=there.device))
+        b, count = place.index_select(0, b), count.index_select(0, which)
+    return flat, b * K + rank, count, K, which
+
+
 class TilePos(nn.Module):
     """Each tile's own learned features (POS_F x 32 x 18), for the tile head. Without them the
     head saw only the units within about a tile and a summary that is the same for every tile, so
@@ -175,12 +201,24 @@ class PlayHist(nn.Module):
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
 
-    def forward(self, x: torch.Tensor, cards: torch.Tensor, plays: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cards: torch.Tensor, plays: torch.Tensor, at=None) -> torch.Tensor:
         """x [B, width] the trunk's output, cards [B, N, 16] each play's card embedding, plays
-        [B, N, PLAY_F] (its first number: 1 for a play, 0 for an empty row) -> [B, width]."""
+        [B, N, PLAY_F] (its first number: 1 for a play, 0 for an empty row) -> [B, width].
+
+        at (the learning step, ClashNet.row_trim): the empty rows left out - filled(plays[..., 0]
+        > 0, True), and cards is then [M, 16], only the plays there are, in its order. The same
+        numbers come out (to rounding): an empty row is looked at by nothing and read by nothing,
+        and a decision with no play at all gets the last layer's constant, which is all the full
+        pass gives it."""
+        if at is not None:
+            return self._trimmed(x, cards, plays, at)
         present = plays[..., 0] > 0                                          # [B, N]
-        p = present.unsqueeze(-1).to(x.dtype)
         h = self.attn(self.inp(torch.cat([cards, plays.to(cards.dtype)], -1)), present)
+        return self.out(self._pooled(x, h, present))
+
+    def _pooled(self, x: torch.Tensor, h: torch.Tensor, present: torch.Tensor) -> torch.Tensor:
+        """The plays h [B, N, d] (present [B, N]) pooled three ways -> [B, 3 d]."""
+        p = present.unsqueeze(-1).to(x.dtype)
         any_play = (p.sum(1) > 0).to(x.dtype)                                # [B, 1]
         mean = (h * p).sum(1) / p.sum(1).clamp(min=1)
         top = (h * p - (1 - p) * 1e4).max(1).values * any_play
@@ -188,7 +226,19 @@ class PlayHist(nn.Module):
         score = (torch.einsum("bd,bnd->bn", self.query(x), h) / self.d ** 0.5
                  + (~present).to(h.dtype) * far_below(h.dtype))
         picked = torch.einsum("bn,bnd->bd", torch.softmax(score, -1) * p.squeeze(-1), h)
-        return self.out(torch.cat([mean, top, picked], -1))
+        return torch.cat([mean, top, picked], -1)
+
+    def _trimmed(self, x, cards, plays, at):
+        """forward without the empty rows: each play worked on alone as one flat list of the M
+        there are, then only the decisions that have any, each one's plays in a row from 0, the
+        list cut to the fullest."""
+        flat, pos, count, K, which = at
+        f = self.inp(torch.cat([cards, plays.reshape(-1, plays.shape[-1]).index_select(0, flat).to(cards.dtype)], -1))
+        h = f.new_zeros(which.numel() * K, self.d).index_copy(0, pos, f).view(-1, K, self.d)
+        here = torch.arange(K, device=x.device)[None] < count[:, None]
+        out = self.out(self._pooled(x.index_select(0, which), self.attn(h, here), here))
+        # (a decision with no play: nothing pooled, so the last layer's constant alone)
+        return self.out.bias.to(out.dtype).repeat(x.shape[0], 1).index_copy(0, which, out)
 
 
 class CoreBlock(nn.Module):
@@ -696,6 +746,10 @@ class ClashNet(nn.Module):
     # (as play_long's are): less of the GPU's memory for more of its time. Off: they fit (see Core)
     core_checkpoint = False
     core_trim = True                        # the learning step leaves the core's empty rows out (Core.forward)
+    # the learning step leaves the unit list's and the play history's empty rows out (_body: 64 unit
+    # rows hold ~12 units and 96 play rows ~29 plays, 2026-12-07): the same numbers, less work.
+    # False: every row, as when playing (the tests compare the two)
+    row_trim = True
 
     # while learning, score tiles only for the rows that have a playable slot (see forward); False:
     # every row, as when playing (the tests compare the two)
@@ -725,6 +779,21 @@ class ClashNet(nn.Module):
     def _body(self, obs: dict):
         """Everything before the tile scores, the same shapes whatever the decisions: -> (x the
         decision's vector, f1 the board's first layer, u each unit's vector, h each card's vector)."""
+        is_unit = obs["unit_ids"] > 0
+        past = obs.get("plays")                 # (an observation built without the history: as if no plays)
+        # While learning, the empty rows of the unit list and of the play history are left out: an
+        # empty row is looked at by nothing and read by nothing, so the same numbers come out (to
+        # rounding) for less work. Each unit is worked on alone as one flat list of the units there
+        # are, then they look at each other with each decision's units in a row from 0 and the list
+        # cut to the fullest; the plays likewise (PlayHist). Not while a pass is being recorded (its
+        # sizes are fixed), and not when playing (the move server's recorded fixed-size passes).
+        trim = (self.row_trim and torch.is_grad_enabled()
+                and not (is_unit.is_cuda and torch.cuda.is_current_stream_capturing()))
+        if trim:                                # (first: see filled)
+            at_u = filled(is_unit)
+            if past is not None:
+                there = past[..., 0] > 0
+                at_new, at_old = filled(there[:, :RECENT_PLAYS], True), filled(there[:, RECENT_PLAYS:], True)
         f1 = self.conv1(obs["grid"])
         g = self.cnn(f1)
         # each unit's and each card's code: its learned embedding plus its numbers from the game's data
@@ -733,23 +802,43 @@ class ClashNet(nn.Module):
         # one go - the plain index added them one by one, ~18% of a learning step, 2026-12-03 profile;
         # id 0 is padding, its row 0, so it takes no share)
         u_num = lambda ids: Fn.embedding(ids, unit_num, padding_idx=0)            # noqa: E731
-        emb = self.unit_emb(obs["unit_ids"]) + u_num(obs["unit_ids"])
         card_num = self.card_stat(self.stats_card_own, self.stats_card_a, self.stats_card_b, self.stats_card_real)
         cards = lambda ids: self.card_emb(ids) + Fn.embedding(ids, card_num, padding_idx=0)   # noqa: E731
-        e = torch.cat([emb, obs["units"]], -1)
-        is_unit = obs["unit_ids"] > 0
-        u = self.unit_mlp(e)
         fx = obs.get("unit_fx")                 # (an observation built without the effects: as if none)
-        if fx is not None:
-            u = u + self.unit_fx(emb, fx, obs["unit_bits"])
         us = obs.get("unit_state")              # (an observation built without the timers: as if none)
-        if us is not None:
-            u = u + self.unit_state(emb, us)
-        u = self.unit_attn(u, is_unit)
-        present = is_unit.unsqueeze(-1).float()
-        n = present.sum(1).clamp(min=1)
-        u_mean = (u * present).sum(1) / n
-        u_max = (u * present - (1 - present) * 1e4).max(1).values.clamp(min=0)
+        if trim:
+            flat, pos, count, K, _ = at_u
+            B, N = is_unit.shape
+            part = lambda t: t.reshape(B * N, -1).index_select(0, flat)           # noqa: E731 (the M units' rows of t)
+            ids = obs["unit_ids"].reshape(-1).index_select(0, flat)
+            emb = self.unit_emb(ids) + u_num(ids)                                # [M, 16]
+            uf = self.unit_mlp(torch.cat([emb, part(obs["units"])], -1))         # [M, 64]
+            if fx is not None:
+                uf = uf + self.unit_fx(emb, part(fx), part(obs["unit_bits"]))
+            if us is not None:
+                uf = uf + self.unit_state(emb, part(us))
+            d = uf.shape[-1]
+            here = torch.arange(K, device=is_unit.device)[None] < count[:, None]
+            uk = self.unit_attn(uf.new_zeros(B * K, d).index_copy(0, pos, uf).view(B, K, d), here)
+            present = here.unsqueeze(-1).float()
+            n = present.sum(1).clamp(min=1)
+            u_mean = (uk * present).sum(1) / n
+            u_max = (uk * present - (1 - present) * 1e4).max(1).values.clamp(min=0)
+            # (each unit back in its own row for what reads the list afterwards; the empty rows 0)
+            u = uk.new_zeros(B * N, d).index_copy(0, flat, uk.reshape(B * K, d).index_select(0, pos)).view(B, N, d)
+        else:
+            emb = self.unit_emb(obs["unit_ids"]) + u_num(obs["unit_ids"])
+            e = torch.cat([emb, obs["units"]], -1)
+            u = self.unit_mlp(e)
+            if fx is not None:
+                u = u + self.unit_fx(emb, fx, obs["unit_bits"])
+            if us is not None:
+                u = u + self.unit_state(emb, us)
+            u = self.unit_attn(u, is_unit)
+            present = is_unit.unsqueeze(-1).float()
+            n = present.sum(1).clamp(min=1)
+            u_mean = (u * present).sum(1) / n
+            u_max = (u * present - (1 - present) * 1e4).max(1).values.clamp(min=0)
         h = cards(torch.cat([obs["hand"], obs["cycle"], obs["opp"]], 1))             # 5 + 3 + 8 cards
         live = obs.get("card_live")             # (an observation built without the evolution cycles: as if none)
         if live is not None:
@@ -758,8 +847,17 @@ class ClashNet(nn.Module):
         if clv is not None:
             h = h + self.card_level(clv.to(h.dtype))
         x = self.trunk(torch.cat([g, u_mean, u_max, h.flatten(1), obs["scalars"]], -1))
-        past = obs.get("plays")                 # (an observation built without the history: as if no plays)
-        if past is not None:
+        pc = None
+        if past is not None and trim:
+            # (the plays there are, as the units above: the newest for play_hist, the older for play_long)
+            pid = obs["play_ids"]
+            new, old = pid[:, :RECENT_PLAYS].reshape(-1).index_select(0, at_new[0]), pid[:, RECENT_PLAYS:].reshape(-1).index_select(0, at_old[0])
+            x = x + self.play_hist(x, cards(new), past[:, :RECENT_PLAYS], at_new)
+            x = x + torch.utils.checkpoint.checkpoint(self.play_long, x, cards(old), past[:, RECENT_PLAYS:], at_old,
+                                                      use_reentrant=False, preserve_rng_state=False)
+            if self.core is not None and not self.core_off:
+                pc = cards(pid)
+        elif past is not None:
             pc = cards(obs["play_ids"])
             x = x + self.play_hist(x, pc[:, :RECENT_PLAYS], past[:, :RECENT_PLAYS])
             # (while learning, its in-between results are worked out again on the way back instead of

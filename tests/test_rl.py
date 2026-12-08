@@ -1086,6 +1086,124 @@ class Encoding(unittest.TestCase):
         self.assertTrue(torch.allclose(grads[True][1], grads[False][1], atol=1e-4))
         self.assertGreater(float(grads[True][1].abs().sum()), 0)
 
+    def test_learning_without_the_empty_unit_and_play_rows(self):
+        """While learning the unit list's and the play history's empty rows are left out
+        (ClashNet.row_trim, rl.model.filled): the same numbers come out as with every row, and the
+        same learning signal for every weight - with the units and the plays in any rows, for a
+        decision with no unit, with no play or with no older play, and for a batch with no play
+        at all; with the attention core on too (its own rows left out, Core.forward trim). Playing
+        (nothing learned) keeps every row."""
+        import copy
+        import torch
+        from rl.env import Vocab, RECENT_PLAYS, N_STATES
+        from rl.model import ClashNet, PlayHist, PLAY_F, filled, masked_dist, to_torch
+        torch.manual_seed(5)
+        same = lambda a, b: torch.allclose(a, b, rtol=1e-9, atol=1e-9)        # noqa: E731
+
+        # the play history alone, in double precision
+        ph = PlayHist(256).double()
+        with torch.no_grad():
+            ph.out.weight.normal_(0, 0.5)
+            ph.out.bias.normal_(0, 0.5)
+        B, N = 9, 32
+        x = torch.randn(B, 256).double().requires_grad_()
+        cards = torch.randn(B, N, 16).double().requires_grad_()
+        plays = torch.rand(B, N, PLAY_F).double() + 0.1
+        there = torch.zeros(B, N, dtype=torch.bool)
+        for i in range(B):
+            there[i, torch.randperm(N)[:4 * i]] = True                        # (0..32 plays, in any rows)
+        for case in ("some", "none"):
+            plays[..., 0] = there.double() if case == "some" else 0.0
+            got = {}
+            for trim in (False, True):
+                at = filled(plays[..., 0] > 0, True)
+                y = ph(x, cards.reshape(-1, 16)[at[0]], plays, at) if trim else ph(x, cards, plays)
+                got[trim] = [y] + list(torch.autograd.grad((y * y).sum(), [x, cards] + list(ph.parameters())))
+            self.assertTrue(all(same(a, c) for a, c in zip(got[False], got[True])), case)
+            self.assertGreater(float(got[True][0].detach().abs().sum()), 0)
+        self.assertTrue(same(got[True][0], ph.out.bias.expand(B, -1)))        # (no play: the last layer's constant)
+
+        # the whole network
+        enc, bt, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        B = 8
+        obs = to_torch([enc.observe(bt, 0)] * B)
+        mask = torch.as_tensor(enc.action_mask(bt, 0))[None].repeat(B, 1)
+        nu, nc = len(vocab.units), len(vocab.cards)
+        is_unit = torch.zeros(B, 64, dtype=torch.bool)
+        for i in range(B):
+            is_unit[i, torch.randperm(64)[:6 * i]] = True                     # (0..42 units, in any rows)
+        obs["unit_ids"] = torch.randint(1, nu, (B, 64)) * is_unit
+        for k in ("units", "unit_fx", "unit_state"):
+            obs[k] = torch.rand(obs[k].shape)                                 # (the empty rows too: nothing reads them)
+        obs["unit_bits"] = torch.stack([torch.randint(0, 2 ** 20, (B, 64)), torch.randint(0, N_STATES, (B, 64))], -1)
+        P = obs["plays"].shape[1]
+        there = torch.zeros(B, P, dtype=torch.bool)
+        there[1, :5] = True                                                   # a few, the newest first
+        there[2, :RECENT_PLAYS] = True                                        # exactly the newest ones
+        there[3, :RECENT_PLAYS + 8] = True                                    # some older ones too
+        there[4] = True                                                       # every row
+        there[5, torch.randperm(P)[:20]] = True                               # in any rows
+        there[6, RECENT_PLAYS + 3:RECENT_PLAYS + 6] = True                    # only older ones
+        there[7, :60] = True                                                  # (decision 0: none)
+        obs["plays"] = torch.rand(obs["plays"].shape) + 0.1
+        obs["play_ids"] = torch.randint(1, nc, (B, P))
+        for core in (False, True):             # (and with the attention core: its own rows left out too)
+            ClashNet.use_core = core
+            try:
+                net = ClashNet(nu, nc)
+            finally:
+                ClashNet.use_core = False
+            self.assertEqual(net.core is not None, core)
+            with torch.no_grad():                                                 # (as if every added layer had learned something)
+                for lin in (net.pi_type, net.unit_attn.out, net.unit_fx.net[-1], net.unit_state.net[-1],
+                            net.play_hist.out, net.play_long.out, net.unit_tiles.net[-1]):
+                    lin.weight.normal_(0, 0.3)
+                    lin.bias.normal_(0, 0.3)
+                    for q in (net.core.parameters() if core else ()):
+                        if not q.any():
+                            q.normal_(0, 0.3)                 # (the core starts as a no-op: give it a say)
+            for case in ("some plays", "no plays"):
+                obs["plays"][..., 0] = there.float() if case == "some plays" else 0.0
+                # its body in double precision: what the heads read, and every weight's learning signal
+                netd = copy.deepcopy(net).double()
+                obsd = {k: v.double() if v.is_floating_point() else v for k, v in obs.items()}
+                got = {}
+                for trim in (False, True):
+                    netd.row_trim = netd.core_trim = trim
+                    xb, f1, u, h = netd._body(obsd)
+                    loss = (xb * xb).sum() + (u[is_unit] ** 2).sum() + (h * h).sum()
+                    grads = torch.autograd.grad(loss, list(netd.parameters()), allow_unused=True)
+                    got[trim] = (xb, u, grads)
+                self.assertTrue(same(got[False][0], got[True][0]), (case, core))
+                self.assertTrue(same(got[False][1][is_unit], got[True][1][is_unit]), case)
+                self.assertTrue((got[True][1][~is_unit] == 0).all())
+                for (name, _), g0, g1 in zip(netd.named_parameters(), got[False][2], got[True][2]):
+                    self.assertEqual(g0 is None, g1 is None, name)
+                    if g0 is not None:
+                        self.assertTrue(same(g0, g1), (case, name))
+                for name in ("unit_mlp.0.weight", "unit_fx.net.0.weight", "unit_state.net.0.weight", "unit_attn.qkv.weight"):
+                    g = dict(zip((n for n, _ in netd.named_parameters()), got[True][2]))[name]
+                    self.assertGreater(float(g.abs().sum()), 0, name)
+                # learning (the rows left out) against every row, there and back, as the learning step runs it
+                got = {}
+                for trim in (True, False):
+                    net.row_trim = net.core_trim = trim
+                    logits, v = net(obs, mask)
+                    net.zero_grad()
+                    (masked_dist(logits, mask).log_prob(torch.zeros(B, dtype=torch.long)).sum() + v.sum()).backward()
+                    got[trim] = (logits.detach(), v.detach(), torch.cat([p.grad.reshape(-1) for p in net.parameters() if p.grad is not None]))
+                ok = mask.bool()
+                self.assertTrue(torch.allclose(got[True][0][ok], got[False][0][ok], atol=1e-4), case)
+                self.assertTrue(torch.allclose(got[True][1], got[False][1], atol=1e-4), case)
+                self.assertTrue(torch.allclose(got[True][2], got[False][2], atol=1e-4), case)
+                self.assertGreater(float(got[True][2].abs().sum()), 0)
+                # playing: every row, whatever the switch
+                with torch.no_grad():
+                    play = net(obs, mask)
+                    net.row_trim = net.core_trim = True
+                    again = net(obs, mask)
+                self.assertTrue(torch.equal(play[0], again[0]) and torch.equal(play[1], again[1]))
+
     def test_tile_positions(self):
         """The tile head has learned per-tile position features. A network from before them
         loads and plays exactly as it did; once the features move, empty tiles can differ."""
@@ -5009,6 +5127,74 @@ class WithBackend(unittest.TestCase):
         self.assertEqual((res["games"], res["resumed"]), (2, 1))
         self.assertEqual(sorted(res["by_matchup"]), ["Hog 2.6 Cycle vs Hog 2.6 Cycle"])
         self.assertEqual(res["wins"] + res["losses"] + res["draws"], 2)
+
+    def test_royalefish_server_rounds(self):
+        """RFServer's rounds (skipped without the RoyaleFish download): legal moves - a forced row never
+        waits, a card only from a playable slot, a tile only from that card's tiles, tile 0 otherwise -
+        on the CPU, and on the GPU (when the tests can see one) from its checked half-precision copy:
+        the audits' odds stay within HALF_TOL, and a failed audit turns half precision off for good,
+        its answers still legal."""
+        import os
+
+        import numpy as np
+        import torch
+
+        from rl.royalefish import RFServer
+        rf_dir = Path(os.environ.get("ROYALEFISH_DIR") or ROOT.parent / "RoyaleFish")
+        model = rf_dir / "models" / "B-general-12m-424k.pt"
+        if not model.exists():
+            self.skipTest("no RoyaleFish download")
+        rng = np.random.default_rng(5)
+
+        def batch(n):
+            E = np.zeros((n, 12, 20), np.float32)
+            N = rng.integers(1, 13, n)
+            E[..., 0], E[..., 1], E[..., 3:] = rng.integers(1, 100, (n, 12)), rng.integers(1, 238, (n, 12)), rng.random((n, 12, 17))
+            G = rng.random((n, 25)).astype(np.float32)
+            H = np.stack([rng.integers(1, 100, (n, 8)), np.zeros((n, 8), np.int64), rng.integers(1, 10, (n, 8)) * 100], -1)
+            M = rng.random((n, 6, 7)).astype(np.float32)
+            M[..., 0], M[..., 1], M[..., 6] = rng.integers(1, 100, (n, 6)), 0, 1
+            A = rng.random((n, 4)) < 0.6
+            A[:, 0] = True
+            C = rng.random((n, 4, 576)) < 0.3
+            X = rng.random(n) < 0.3
+            return E, N, G, H, M, np.zeros(n, np.int64), A, C, X
+
+        def legal(b, moves, cells):
+            A, C, X = b[6], b[7], b[8]
+            for k, (c, cell) in enumerate(zip(moves, cells)):
+                self.assertTrue(0 <= c <= 4)
+                if X[k]:
+                    self.assertNotEqual(c, 0)
+                if c:
+                    self.assertTrue(A[k, c - 1] and C[k, c - 1, cell])
+                else:
+                    self.assertEqual(cell, 0)
+
+        torch.manual_seed(0)
+        cpu = RFServer(lambda: [], str(model), "cpu", half=True)
+        self.assertFalse(cpu.half)                      # (half precision only on the GPU)
+        with torch.inference_mode():
+            for n in (1, 5):
+                b = batch(n)
+                legal(b, *cpu._round(*b))
+        if not torch.cuda.is_available():
+            return
+        gpu = RFServer(lambda: [], str(model), "cuda", half=True)
+        gpu.AUDIT_EVERY = 1
+        with torch.inference_mode(), torch.cuda.stream(gpu.stream):
+            for n in (1, 4, 16):
+                b = batch(n)
+                legal(b, *gpu._round(*b))
+            self.assertTrue(gpu.half and len(gpu.audits) == 3, (gpu.half_off, gpu.audits))
+            self.assertLess(max(gpu.audits), gpu.HALF_TOL)
+            gpu.HALF_TOL = -1.0                         # (an audit that fails: full precision from here on)
+            b = batch(6)
+            legal(b, *gpu._round(*b))
+            self.assertFalse(gpu.half)
+            self.assertIn("audit", gpu.half_off)
+            legal(b, *gpu._round(*b))
+            self.assertEqual(len(gpu.audits), 4)
 
     def test_royalefish_plays_on_in_a_replayed_battle(self):
         """--real-start-rf with the real RoyaleFish (skipped without its download, ../RoyaleFish):

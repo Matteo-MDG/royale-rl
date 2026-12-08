@@ -95,6 +95,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "core": "Attention core on: units, cards and plays look at each other (2 layers, starts as a no-op)",
     "search-teacher": "Search teacher: learns the tiles a tile search beside training finds best",
     "teach-sure": "Search teacher teaches only tiles clearly better than its own top tile",
     "teach-weight": "Search teacher: a label weighs like 20 decisions (was ~100); teachers no longer wait",
@@ -3500,6 +3501,11 @@ def main(argv=None):
                          "it (each worker keeps its last 60 whole ones): the same seed, decks and sides, both sides' plays "
                          "replayed to shortly before its first tower fell (--loss-start-back), then it tries again. 0 = off. "
                          "Measured only in their share (loss_starts), like --real-start-share")
+    ap.add_argument("--rf-half", type=int, default=0,
+                    help="1 = RoyaleFish's moves from a half-precision copy of its network, checked (rl/royalefish.py "
+                         "RFServer: every 25th round compared with full precision, odds that move by more than 0.05 or a "
+                         "number that is not finite turn it off for good; rf_half_gap logged). Measured 2026-12-07: "
+                         "no faster at its batch sizes beside training, so off by default")
     ap.add_argument("--royalefish", "--real-start-rf", dest="real_start_rf", default="",
                     help="a RoyaleFish model (../RoyaleFish/models/<name>.pt, rl/royalefish.py). With 'royalefish' in "
                          "the opponent mix (--opponents / --stage-opponents, e.g. royalefish:0.1) it is an opponent in "
@@ -3966,7 +3972,7 @@ def main(argv=None):
     server = PolicyServer(lambda: pool.infer_connections() + exam_pipes + [t["iconn"] for t in teachers],
                           lambda: _make_net(vocab), device=a.device)
     server.start()
-    rf_server, rf_served = None, [0]
+    rf_server, rf_served, rf_half_said = None, [0], [False]
     # (--real-start-rf: RoyaleFish's handicap [share of its plays waited out, the update it last
     # moved], from RF_HC_START or where the last start left it; its recent scores against it)
     rf_hc = [RF_HC_START, -10 ** 9]
@@ -3990,7 +3996,7 @@ def main(argv=None):
                 break
     if rf_on:                           # RoyaleFish's moves, answered on the GPU beside the move server
         from rl.royalefish import RFServer
-        rf_server = RFServer(pool.rf_connections, a.real_start_rf, a.device)
+        rf_server = RFServer(pool.rf_connections, a.real_start_rf, a.device, half=bool(a.rf_half))
         rf_server.start()
         print(f"RoyaleFish {Path(a.real_start_rf).stem} plays "
               + " and ".join(x for x in ("whole battles as an opponent" if rf_whole else "",
@@ -4508,6 +4514,13 @@ def main(argv=None):
             # pairing shares follow them) and battle numbers count whole battles only
             if rf_server is not None:           # (--real-start-rf: RoyaleFish's decisions this update)
                 row["rf_moves"], rf_served[0] = rf_server.served - rf_served[0], rf_server.served
+                if rf_server.audits:            # (--rf-half: the largest odds change of this update's checks)
+                    row["rf_half_gap"] = round(max(rf_server.audits), 5)
+                    rf_server.audits.clear()
+                if rf_server.half_off and not rf_half_said[0]:
+                    rf_half_said[0] = True
+                    print(f"RoyaleFish half precision turned off: {rf_server.half_off}", flush=True)
+                    row["rf_half_off"] = rf_server.half_off
             if any(e.get("start_tick") for e in eps):
                 row["real_starts"] = round(sum(1 for e in eps if e.get("start_tick") and not e.get("loss_start")) / len(eps), 4)
                 row["loss_starts"] = round(sum(1 for e in eps if e.get("start_tick") and e.get("loss_start")) / len(eps), 4)
@@ -4516,8 +4529,14 @@ def main(argv=None):
                 # score of RoyaleFish's side now that the AI plays it, and in the record
                 ls = [e for e in eps if e.get("start_tick") and e.get("loss_start")]
                 if ls:
-                    row["loss_start_won"] = [round(sum(e["won"] + 0.5 * e["draw"] for e in ls), 1), len(ls)]
                     loss_seen.extend(e["won"] + 0.5 * e["draw"] for e in ls)
+                # (its losses to the frozen copy and to RoyaleFish apart: loss_start_won, loss_start_rf_won)
+                for key, part in (("loss_start_won", [e for e in ls if e.get("opp") != "royalefish"]),
+                                  ("loss_start_rf_won", [e for e in ls if e.get("opp") == "royalefish"])):
+                    if part:
+                        row[key] = [round(sum(e["won"] + 0.5 * e["draw"] for e in part), 1), len(part)]
+                if any(e.get("opp") == "royalefish" for e in ls):
+                    row["loss_starts_rf"] = round(sum(1 for e in ls if e.get("opp") == "royalefish") / len(eps), 4)
                 rf = [e for e in eps if e.get("start_tick") and e.get("rf_now") is not None]
                 if rf:
                     row["rf_side_won"] = [round(sum(e["rf_now"] for e in rf), 1), len(rf)]

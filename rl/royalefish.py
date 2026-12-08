@@ -27,6 +27,7 @@ ability columns only where our engine says so (stun from the freeze-type buffs, 
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 import sys
@@ -285,9 +286,20 @@ class RoyaleFishAgent:
 
 class RFServer(threading.Thread):
     """Answers the workers' RoyaleFish requests in batches on the GPU. conns: a callable giving the
-    current request pipes (re-read every round: a replaced worker brings a new one)."""
+    current request pipes (re-read every round: a replaced worker brings a new one).
 
-    def __init__(self, conns, model_path, device: str):
+    On the GPU its rounds run on their own high-priority stream, so they no longer queue behind the
+    learning step's work, with one copy back per round. half: a half-precision copy of its network
+    answers (the full one stays for the checks), checked:
+    a round with a number that is not finite, or an audit (every AUDIT_EVERY-th round, run in full
+    precision too) whose move or tile odds move by more than HALF_TOL in total, is answered from full
+    precision and turns half precision off for good (half_off says why). Its moves are sampled as
+    before (Gumbel-max: the same odds, drawn without a sync)."""
+
+    AUDIT_EVERY = 25
+    HALF_TOL = 0.05
+
+    def __init__(self, conns, model_path, device: str, half: bool = False):
         super().__init__(daemon=True)
         import torch
         rf_dir = rf_dir_of(model_path)
@@ -300,80 +312,131 @@ class RFServer(threading.Thread):
         self.net = net.to(device).eval()
         self.tau = float(ck["tau"])
         self.torch, self.device, self.conns = torch, device, conns
+        cuda = torch.device(device).type == "cuda"
+        self.stream = torch.cuda.Stream(device=device, priority=-1) if cuda else None
+        self.half = bool(half and cuda)
+        self.net16 = copy.deepcopy(self.net).half() if self.half else None     # (its half-precision copy)
+        self.half_off = ""
+        self.audits: list = []                  # (each audit's largest odds change; read and cleared by training)
+        self.rounds = 0
         self.stopping = False
         self.served = 0
 
     def stop(self):
         self.stopping = True
 
+    def _odds(self, inp, Ac, Cc, X, half: bool):
+        """Move odds (log, [n, 1+4+...]) and, per row, the network's state for the tile head."""
+        torch = self.torch
+        F = torch.nn.functional
+        if half:
+            E, N, G, H, M, R = inp
+            h, lg = self.net16(E.half(), N, G.half(), H, M.half(), R)
+        else:
+            h, lg = self.net(*inp)
+        lg = lg.float().clone()
+        lg[:, 1:5] = lg[:, 1:5].masked_fill(~Ac, -1e4)
+        act = lg[:, 1:]
+        z = torch.logsumexp(act, -1) - (lg[:, 0] + WAIT_LOG)
+        x = (z - math.log(self.tau / (1 - self.tau))) / T
+        lp = torch.cat([F.logsigmoid(-x)[:, None], F.logsigmoid(x)[:, None] + F.log_softmax(act / T, -1)], 1)
+        lp[:, 0] = lp[:, 0].masked_fill(X, -1e4)        # (forced: the first card at full elixir)
+        lp[:, 5:] = -1e4                       # (no ability buttons in our decks)
+        return h, lp
+
+    def _tiles(self, h, sl, Cc, half: bool):
+        torch = self.torch
+        lg = (self.net16 if half else self.net).pos_logits(h, sl)
+        m = Cc[torch.arange(len(sl), device=sl.device), sl]
+        return torch.nn.functional.log_softmax((lg.float() / T).masked_fill(~m, -1e9), -1)
+
+    def _pick(self, lp):
+        u = self.torch.rand_like(lp).clamp_(1e-12, 1 - 1e-7)
+        return (lp - (-u.log()).log()).argmax(-1)
+
+    def _round(self, E, N, G, H, M, R, A, C, X):
+        """One batch: (move, tile) per row, from half precision when it is on and checked."""
+        torch = self.torch
+        d = self.device
+        t = lambda a, ty=torch.float32: torch.as_tensor(a, device=d).to(ty)      # noqa: E731
+        inp = (t(E), t(N, torch.long), t(G), t(H, torch.long), t(M), t(R, torch.long))
+        Ac, Cc, Xc = t(A, torch.bool), t(C, torch.bool), t(X, torch.bool)
+        half = self.half
+        audit = half and self.rounds % self.AUDIT_EVERY == 0
+        self.rounds += 1
+        h, lp = self._odds(inp, Ac, Cc, Xc, half)
+        c = self._pick(lp)
+        sl = (c - 1).clamp(0, 3)
+        tl = self._tiles(h, sl, Cc, half)
+        if half:
+            fine = torch.isfinite(lp).all() & torch.isfinite(tl).all()
+            if audit:
+                h32, lp32 = self._odds(inp, Ac, Cc, Xc, False)
+                tl32 = self._tiles(h32, sl, Cc, False)
+                gap = torch.maximum((lp.exp() - lp32.exp()).abs().sum(1).max(),
+                                    (tl.exp() - tl32.exp()).abs().sum(1).max()) / 2
+                gap = float(gap.masked_fill(~fine, 1.0))
+                self.audits.append(gap)
+                if gap > self.HALF_TOL:
+                    self.half, self.half_off = False, f"an audit's odds moved by {gap:.3f}"
+                    lp, tl = lp32, tl32
+                    c = self._pick(lp)
+                    tl = self._tiles(h32, (c - 1).clamp(0, 3), Cc, False)
+            elif not bool(fine):
+                self.half, self.half_off = False, "a number that was not finite"
+                h, lp = self._odds(inp, Ac, Cc, Xc, False)
+                c = self._pick(lp)
+                tl = self._tiles(h, (c - 1).clamp(0, 3), Cc, False)
+        cell = torch.where((c >= 1) & (c <= 4), self._pick(tl), torch.zeros_like(c))
+        return torch.stack([c, cell]).cpu().tolist()
+
     def run(self):
+        import contextlib
         from multiprocessing.connection import wait
 
         import numpy as np
         torch = self.torch
-        F = torch.nn.functional
         dead = set()
-        while not self.stopping:
-            live = [c for c in self.conns() if id(c) not in dead and not c.closed]
-            if not live:
-                threading.Event().wait(0.5)
-                continue
-            try:
-                ready = wait(live, timeout=0.5)
-            except (OSError, ValueError):               # (a pipe closed while waiting: read the list again)
-                continue
-            reqs = []
-            for c in ready:
+        on_stream = torch.cuda.stream(self.stream) if self.stream is not None else contextlib.nullcontext()
+        with on_stream:
+            while not self.stopping:
+                live = [c for c in self.conns() if id(c) not in dead and not c.closed]
+                if not live:
+                    threading.Event().wait(0.5)
+                    continue
                 try:
-                    reqs.append((c, c.recv()))
-                except (EOFError, OSError):
-                    dead.add(id(c))
-            if not reqs:
-                continue
-            n = len(reqs)
-            ne = max(1, max(r[0].shape[0] for _, r in reqs))
-            hl = max(1, max(r[3].shape[0] for _, r in reqs))
-            E = np.zeros((n, ne, 20), np.float32)
-            M = np.zeros((n, hl, 7), np.float32)
-            N = np.zeros(n, np.int64)
-            G = np.stack([r[1] for _, r in reqs])
-            H = np.stack([r[2] for _, r in reqs])
-            R = np.array([r[4] for _, r in reqs], np.int64)
-            A = np.stack([r[5] for _, r in reqs])
-            C = np.stack([r[6] for _, r in reqs])
-            X = np.array([r[7] for _, r in reqs], bool)
-            for i, (_, r) in enumerate(reqs):
-                E[i, :len(r[0])] = r[0]
-                M[i, :len(r[3])] = r[3]
-                N[i] = len(r[0])
-            d = self.device
-            with torch.no_grad():
-                t = lambda a, ty=torch.float32: torch.as_tensor(a, device=d).to(ty)      # noqa: E731
-                h, lg = self.net(t(E), t(N, torch.long), t(G), t(H, torch.long), t(M), t(R, torch.long))
-                lg = lg.float().clone()
-                lg[:, 1:5] = lg[:, 1:5].masked_fill(~t(A, torch.bool), -1e4)
-                act = lg[:, 1:]
-                z = torch.logsumexp(act, -1) - (lg[:, 0] + WAIT_LOG)
-                x = (z - math.log(self.tau / (1 - self.tau))) / T
-                lp = torch.cat([F.logsigmoid(-x)[:, None], F.logsigmoid(x)[:, None] + F.log_softmax(act / T, -1)], 1)
-                xf = t(X, torch.bool)
-                if xf.any():
-                    lp[xf, 0] = -1e4
-                    lp[xf, 5:] = -1e4
-                lp[:, 5:] = -1e4                       # (no ability buttons in our decks)
-                c = torch.distributions.Categorical(logits=lp, validate_args=False).sample()
-                cell = torch.zeros_like(c)
-                play = (c >= 1) & (c <= 4)
-                if play.any():
-                    i = play.nonzero().squeeze(1)
-                    sl = c[i] - 1
-                    m = t(C, torch.bool)[i, sl]
-                    logits = (self.net.pos_logits(h[i], sl).float() / T).masked_fill(~m, -1e9)
-                    cell[i] = torch.distributions.Categorical(logits=logits, validate_args=False).sample()
-            c, cell = c.cpu().tolist(), cell.cpu().tolist()
-            for k, (conn, _) in enumerate(reqs):
-                try:
-                    conn.send((c[k], cell[k]))
-                except (OSError, BrokenPipeError):
-                    pass
-            self.served += n
+                    ready = wait(live, timeout=0.5)
+                except (OSError, ValueError):               # (a pipe closed while waiting: read the list again)
+                    continue
+                reqs = []
+                for c in ready:
+                    try:
+                        reqs.append((c, c.recv()))
+                    except (EOFError, OSError):
+                        dead.add(id(c))
+                if not reqs:
+                    continue
+                n = len(reqs)
+                ne = max(1, max(r[0].shape[0] for _, r in reqs))
+                hl = max(1, max(r[3].shape[0] for _, r in reqs))
+                E = np.zeros((n, ne, 20), np.float32)
+                M = np.zeros((n, hl, 7), np.float32)
+                N = np.zeros(n, np.int64)
+                G = np.stack([r[1] for _, r in reqs])
+                H = np.stack([r[2] for _, r in reqs])
+                R = np.array([r[4] for _, r in reqs], np.int64)
+                A = np.stack([r[5] for _, r in reqs])
+                C = np.stack([r[6] for _, r in reqs])
+                X = np.array([r[7] for _, r in reqs], bool)
+                for i, (_, r) in enumerate(reqs):
+                    E[i, :len(r[0])] = r[0]
+                    M[i, :len(r[3])] = r[3]
+                    N[i] = len(r[0])
+                with torch.inference_mode():
+                    c, cell = self._round(E, N, G, H, M, R, A, C, X)
+                for k, (conn, _) in enumerate(reqs):
+                    try:
+                        conn.send((c[k], cell[k]))
+                    except (OSError, BrokenPipeError):
+                        pass
+                self.served += n

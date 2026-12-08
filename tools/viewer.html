@@ -94,8 +94,10 @@
   .train .problem { margin-top: 8px; padding: 6px 8px; border: 1px solid #d9a21b; border-left-width: 4px; border-radius: 4px;
                     font-size: 12px; line-height: 1.4; }
   .train .problem b { display: block; margin-bottom: 2px; }
-  .train .stage { margin-top: 8px; padding: 6px 8px; border-radius: 4px; background: var(--blue-soft); font-size: 12.5px; }
-  /* (the box is tinted blue: grey text on it was hard to read, user 2026-12-04) */
+  .train .stage { margin-top: 8px; padding: 6px 8px; border: 1px solid var(--blue); border-left-width: 4px; border-radius: 4px;
+                  background: color-mix(in srgb, var(--blue) 14%, transparent); font-size: 12.5px; line-height: 1.4; }
+  /* (the same box as the pass banner and the notes, tinted blue: a solid light fill stood out from the rest, user
+     2026-12-07; text in the page's own color, grey on a tint was hard to read, user 2026-12-04) */
   .train .stage .since { margin-top: 4px; font-size: 12px; color: var(--ink); opacity: .85; }
   .train .note { margin-top: 8px; padding: 6px 8px; border: 1px solid var(--ok); border-left-width: 4px; border-radius: 4px;
                  font-size: 12px; line-height: 1.4; }
@@ -1106,7 +1108,7 @@ const METRICS = [
     {key: "exam2", exam: "heuristic", decks: "archetypes", starts: "2", label: "Exam vs heuristic, 4 decks", fmt: v => pct(v), desc:
       "Stage 2's score: 200 battles against the rule-based bot, each side with one of 4 archetypes. Each pairing's mark allows for the matchup; it passes at the average, with each deck at its own mark less a margin for luck."},
     {key: "exam7", exam: "frozen", vs: "stage6", decks: "families:", n: 27, starts: "7", label: "Exam vs its stage 6 self", fmt: v => pct(v), desc:
-      "Stage 7's score against its frozen stage 6 self (snapshot {snap7}) and its 20 decks: every family against each, once a side. Passes when the last 3 exams average the dashed line, each family reaches its mark in one, and the Bot check holds."},
+      "Stage 7's score against its frozen stage 6 self (snapshot {snap7}): each family against its 20 decks once a side. Passes when the last 3 exams average the dashed line, every family meets its mark once and the Bot check holds."},
     {key: "exam6", exam: "frozen", vs: "stage5", decks: "archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0|LavaLoon",
      n: 20, starts: "6", label: "Exam vs its stage 5 self", fmt: v => pct(v), desc:
       "Stage 6's score against its frozen stage 5 self (snapshot {snap6}): every pairing of the 20 decks once a side. Passes when the last 3 exams average the dashed line, each deck reaches its mark in one, and the Bot check holds."},
@@ -1147,15 +1149,13 @@ const METRICS = [
       "so it is still improving."},
     {key: "win_vs_self", col: 2, label: "Wins vs itself", avg: 20, fmt: v => pct(v), desc:
       "Battles against itself as it is now. Under 50% with all decks, as its weakest decks and pairings play more often. With a deck picked: that deck's wins between equal players."},
-    {key: "win_vs_royalefish", col: 2, optional: true, rfBand: true, label: "Wins vs RoyaleFish, held back", avg: 20, fmt: v => pct(v), desc:
-      "Whole training battles against RoyaleFish, which waits out a share of its plays (next graph) to keep " +
-      "these winnable. Staying in its range is the aim here; the share RoyaleFish needs is the progress."},
-    {key: "rf_handicap", col: 2, optional: true, needs: "win_vs_royalefish", rfHold: true, label: "— RoyaleFish's plays held back", avg: 1, fmt: v => pct(v), desc:
-      "The share of its chosen plays RoyaleFish waits out. Raised while the AI wins too few of their battles, " +
-      "lowered when it wins too many. Falling: it needs less of a head start."},
+    {key: "win_vs_royalefish", col: 2, optional: true, rfBand: true, sub: true, label: "Wins vs RoyaleFish, held back", avg: 20, fmt: v => pct(v), desc:
+      "Whole training battles against RoyaleFish, which waits out a share of its plays (under the graph) to keep " +
+      "these in the range. The progress: that share falling."},
     {key: "ep_return", label: "Reward per battle", avg: 20, fmt: v => sgn(v, 2), desc:
       "Its average result: +1 a win, −1 a loss, −0.5 a draw. This is all it is trained on."},
-  ]],
+  ], "How well it plays: the stage's exam (a snapshot every 50 updates plays a fixed set of battles beside " +
+     "training), the checks a stage pass needs, and its wins in training against each kind of opponent."],
   ["Learning", [
     {key: "ent_choice", label: "Choice entropy", avg: 10, fmt: v => v.toFixed(2), desc:
       "How spread out its choices are between waiting and each card (0 = always the same). Below the floor (dashed line) training pushes it up, so it can't lock into one habit. Falling slowly is normal."},
@@ -1179,15 +1179,23 @@ const METRICS = [
       "Share of decisions where the update hit PPO's step limit. Up to ~20% is normal; much more means the steps are too big."},
     {key: "pg", label: "Policy loss", avg: 10, fmt: v => sgn(v, 4), desc:
       "What each update steers by: moves that went better than expected become more likely, worse ones less. It hovers around 0 and isn't a score; only a huge value would mean trouble."},
-    {key: "rf_side_won", flip: true, optional: true, counts: true, share: "real_starts", handicap: "rf_handicap",
-     label: "Replayed RoyaleFish battles: now won", fmt: v => pct(v), desc:
-      "A battle it played against RoyaleFish, replayed to before its first tower fell, then RoyaleFish plays on: " +
-      "how often it wins this time (a draw counts half)."},
-    {key: "loss_start_won", optional: true, counts: true, share: "loss_starts", back: "loss_back",
+  ], "How each learning step goes: how varied its choices are, how far an update moves them, how well it " +
+     "predicts who wins, and the pushes that keep it from locking into one habit."],
+  ["Replayed battles", [
+    {key: "loss_start_won", optional: true, counts: true, sub: true, share: "loss_starts", shareLess: "loss_starts_rf", back: "loss_back",
      label: "Replayed losses to the frozen copy: now won", fmt: v => pct(v), desc:
       "Its losses to the frozen copy, restarted before its first tower fell: how often it wins this " +
       "time (a draw counts half). Higher: more comebacks."},
-  ]],
+    {key: "loss_start_rf_won", optional: true, counts: true, sub: true, share: "loss_starts_rf", back: "loss_back", handicap: "rf_handicap",
+     label: "Replayed losses to RoyaleFish: now won", fmt: v => pct(v), desc:
+      "Its whole battles lost to RoyaleFish, restarted before its first tower fell, RoyaleFish playing on " +
+      "(held back as now): how often it wins this time (a draw counts half)."},
+    {key: "rf_side_won", flip: true, optional: true, counts: true, sub: true, share: "real_starts", handicap: "rf_handicap",
+     label: "Replayed RoyaleFish records: now won", fmt: v => pct(v), desc:
+      "A recorded battle between it and RoyaleFish, replayed to before its first tower fell, then RoyaleFish plays on: " +
+      "how often it wins this time (a draw counts half)."},
+  ], "Battles that begin part way, from a saved moment shortly before its first tower fell, so it practices the " +
+     "moments that decided a battle it lost. Not counted in its other wins, the exams or the pass marks."],
   ["Search teacher", [
     {key: "teach_pairs", optional: true, label: "Clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
       "Of the tile pairs a search clearly told apart (one 2+ standard errors above the other), how often its own " +
@@ -1200,9 +1208,8 @@ const METRICS = [
       "Graded lessons: searches with a tile past the noise cut above or below its top tile; every tile tried " +
       "teaches, by how far. Ranking lessons: searches with two tiles clearly apart; better goes above worse."},
     {key: "teach_done", col: 2, optional: true, label: "Graded lessons: share of the nudge made", avg: 20, fmt: v => pct(v), desc:
-      "Graded lessons with a fixed target: of the labels it learned from in earlier updates, how much of the shift " +
-      "each asks for its odds have made so far (along that shift only). 0% = not moved toward it, 100% = there; " +
-      "below 0, it moved the other way. Rising: the lessons take."},
+      "Graded lessons: of the labels it learned from in earlier updates, how much of the shift each asks for its " +
+      "odds have made so far (0% none, 100% all, below 0 the other way). Rising: the lessons take."},
     {key: "teach_ce", optional: true, label: "Surprise at the search's best tile", avg: 20, fmt: v => v.toFixed(2), desc:
       "On new searches, before it learns from them: how unlikely it found the search's best tile among the " +
       "card's legal tiles (cross-entropy). Falling means it is picking up what the search finds, even before " +
@@ -1295,7 +1302,8 @@ const METRICS = [
       "move the game doesn't allow."},
     {key: "crashed", onlyIfAny: true, label: "Crashed battles", sum: true, fmt: v => v.toFixed(0), bad: v => v > 5, desc:
       "Battles whose battle program died, all run. They are dropped (not counted as a win or loss)."},
-  ]],
+  ], "What its training battles look like: how long they last and how many cards, waits and save-ups it " +
+     "makes in one, plus two health checks that must stay at 0."],
   ["Win conditions", [
     {key: "golem_back", optional: true, card: "Golem", label: "Golems placed at the back", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Golem at the back, how often it did: it walks slowly while support builds behind it (behind the King Tower and right beside it). About 4% at random; 26% before the xbow-reach line, when it was the 5 back rows."},
@@ -1377,8 +1385,8 @@ const METRICS = [
     {key: "cannon_pull", optional: true, card: "Cannon", label: "Cannons placed to pull", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Cannon, how often it went to the pulling spot in the middle of its half, where it drags a Hog Rider or Golem into both towers' range. About 10% at random."},
     {key: "cannon_answer", optional: true, card: "Cannon", label: "Cannons played as an answer", avg: 20, fmt: v => pct(v), desc:
-      "Of the Cannons it played, how many it played with an enemy troop or building on its half (answering " +
-      "something), rather than ahead of time with nothing there. Only measured."},
+      "Of the Cannons it played, how many with an enemy troop or building on its half (an answer), rather " +
+      "than ahead of time. Only measured."},
     {key: "tesla_pull", optional: true, card: "Tesla", label: "Teslas placed to pull", avg: 20, fmt: v => pct(v), desc:
       "The same for the Tesla: how much of its chance of playing one went to the pulling spot. About 10% at random."},
     {key: "tesla_answer", optional: true, card: "Tesla", label: "Teslas played as an answer", avg: 20, fmt: v => pct(v), desc:
@@ -1403,8 +1411,8 @@ const METRICS = [
     {key: "cage_answer", optional: true, card: "GoblinCage", label: "Goblin Cages played as an answer", avg: 20, fmt: v => pct(v), desc:
       "Of the Goblin Cages it played, how many with an enemy troop or building on its half. Only measured."},
     {key: "collector_back", optional: true, card: "Elixir Collector", label: "Elixir Collectors placed at the back", avg: 20, fmt: v => pct(v), desc:
-      "When it could play an Elixir Collector, how much of that choice went to the back: at least 1 row " +
-      "farther back than the Princess Towers' center (a Collector is 3x3), any column. Only measured. Before update 15800, only the Golem's back tiles."},
+      "When it could play an Elixir Collector, how much of that choice went to the back: 1+ row behind the " +
+      "Princess Towers' center, any column. Only measured. Before update 15800, only the Golem's back tiles."},
   ], "Where and when it plays its defensive buildings, by deck: pick a deck above to see its graphs (not shown " +
      "with All decks; the decks without one show none). Measured by deck from update ~11720."],
   ["Speed", [
@@ -1664,7 +1672,8 @@ function buildTrain() {
       `data-tip="${esc(gdesc)}">?</span>` : "") + `</h3><div class="next" id="grpn_${gi}"></div><div class="grid2" id="grp_${gi}">`;
     const cell = m => `<div class="metric"><span class="name">${m.label}<span class="info" id="md_${m.key}" ` +
       `tabindex="0" aria-label="What this means">?</span></span><span class="val" id="mv_${m.key}">–</span>` +
-      `<canvas id="ms_${m.key}"></canvas>` + (m.exam ? `<span class="next" id="mn_${m.key}" hidden></span>` : "") + `</div>`;
+      `<canvas id="ms_${m.key}"></canvas>` + (m.exam ? `<span class="next" id="mn_${m.key}" hidden></span>` : "") +
+      (m.sub ? `<span class="next" id="mx_${m.key}" hidden></span>` : "") + `</div>`;
     // (a group with col: 2 rows: two fixed columns, so a row's parts - the "—" rows - stay under it
     // whatever the number of rows; otherwise the rows fill the columns left to right)
     if (ms.some(m => m.col))
@@ -1673,7 +1682,8 @@ function buildTrain() {
     else
       html += ms.map(cell).join("");
     html += `</div>`;
-    if (group === "Layers") html += dyn("Matchups", "pair") + `<div id="listSec" hidden>${dyn("Lists", "list")}</div>` + dyn("Cards played", "card");
+    if (group === "Progress") html += `<div id="listSec" hidden>${dyn("Lists", "list")}</div>`;
+    if (group === "Layers") html += dyn("Matchups", "pair") + dyn("Cards played", "card");
   }
   $("train").innerHTML = html;
   for (const c of document.querySelectorAll(".metric canvas")) {
@@ -1705,6 +1715,10 @@ function normShares(w) {
   const tot = Object.values(w).reduce((a, v) => a + v, 0);
   return tot > 0 ? Object.fromEntries(Object.entries(w).map(([k, v]) => [k, v / tot])) : w;
 }
+// a deck family's name as shown, from rl/decks.py FAMILY_NAMES (the server sends it): broader where its
+// lists go beyond the main list's style; the logs, exams and picks keep the family's own key
+let FAMNAME = {};
+const dn = k => FAMNAME[k] || k;
 let deckSel = (() => { try { return localStorage.getItem("deckSel") || ""; } catch (e) { return ""; } })();
 function deckPicker(decks, shares, pairs) {
   const box = $("deckPick"), sel = decks.includes(deckSel) ? deckSel : "";
@@ -1722,14 +1736,15 @@ function deckPicker(decks, shares, pairs) {
     const share = k => shares && shares[k] !== undefined ? ` <span class="dshare">${(shares[k] * 100).toFixed(1)}%</span>` : "";
     // tooltips: only what the page doesn't show already (the share is on the button, each pairing's
     // share under its graph with the deck picked; user 2026-12-02)
+    const own = k => dn(k) !== k ? `Its main list: ${k}. ` : "";
     const tip = k => !k ? "Every deck together, and the graphs that are one number for all decks"
-      : !share(k) ? ""
-      : pairs ? "The number: its share of the training battles now, its pairings added up. A pairing further below its " +
+      : !share(k) ? own(k)
+      : pairs ? own(k) + "The number: its share of the training battles now, its pairings added up. A pairing further below its " +
                 "mark in recent battles gets more (exams stay even)"
-      : "The number: its share of the training battles now, by its recent exams until every deck has enough battles " +
+      : own(k) + "The number: its share of the training battles now, by its recent exams until every deck has enough battles " +
         "against the bot, then by pairing (exams stay even)";
     box.innerHTML = ["", ...decks].map(k => `<button type="button" data-deck="${esc(k)}"${tip(k) ? ` data-tip="${tip(k)}"` : ""
-      }>${k ? esc(k) + share(k) : "All decks"}</button>`).join("");
+      }>${k ? esc(dn(k)) + share(k) : "All decks"}</button>`).join("");
     for (const b of box.querySelectorAll("button")) b.addEventListener("click", () => {
       deckSel = b.dataset.deck;
       try { localStorage.setItem("deckSel", deckSel); } catch (e) { /* not kept: fine */ }
@@ -1869,7 +1884,7 @@ function renderLists(rows, deck, stageStarts, events, familyLists) {
   dynRows("listRows", "l", "lists|" + deck + "|" + lists.join("|"), lists.map((n, i) => ({
     label: n, fmt: x => pct(x), sub: i ? "" : "main list",
     get: r => !r.list_frozen ? null : r.list_frozen[n] || [0, 0],
-    desc: (k, u) => `Its wins against its frozen self with ${n} (a list of the ${deck} family): its training battles ` +
+    desc: (k, u) => `Its wins against its frozen self with ${n} (a list of the ${dn(deck)} family): its training battles ` +
                     `in the last ${u || 20} updates added up` + (k ? ` (${k} battles now).` : ".")})), stageStarts, events);
 }
 
@@ -1891,7 +1906,7 @@ function renderCards(rows, deck, stageStarts, events, deckCards) {
     label: nameOf(c), fmt: x => x.toFixed(2),
     get: r => !r.deck_battles ? null : (deckB(r, deck) || {}).cards ? [deckB(r, deck).cards[c] || 0, deckB(r, deck).n]
                                      : deckB(r, deck) ? null : [0, 0],
-    desc: (n, u) => `How many times per battle it played ${nameOf(c)} with ${deck}: its battles in the last ${u || 20} updates ` +
+    desc: (n, u) => `How many times per battle it played ${nameOf(c)} with ${dn(deck)}: its battles in the last ${u || 20} updates ` +
                `added up` + (n ? ` (${n} battles now)` : "") + `, and so is each point of the line.`})), stageStarts, events);
 }
 
@@ -1919,7 +1934,7 @@ function renderSaves(rows, deck, stageStarts, events) {
     };
     items.push(
       {label: `Save-ups for ${n} per battle`, fmt: x => x.toFixed(2), get: g("started", "battles"),
-       desc: k => `How many times per battle it chose to save up for ${n} (with ${deck})` + (k ? `, over ${k} battles.` : ".")},
+       desc: k => `How many times per battle it chose to save up for ${n} (with ${dn(deck)})` + (k ? `, over ${k} battles.` : ".")},
       {label: `${n} save-ups that got there`, fmt: x => pct(x), get: g("reached", ["reached", "interrupted", "ended"]),
        desc: k => `Of its save-ups for ${n}, how many reached its cost before anything cut them short or the battle ended` +
                   (k ? ` (${k} save-ups).` : ".")});
@@ -1955,7 +1970,7 @@ function renderSpells(rows, deck, stageStarts, events, deckCards) {
     };
     items.push(
       {label: `${n}: enemy units in reach per cast`, fmt: x => x.toFixed(2), get: g("units", "casts"),
-       desc: k => `When it casts ${n} (with ${deck}), how many enemy troops and buildings are in its area, on average` +
+       desc: k => `When it casts ${n} (with ${dn(deck)}), how many enemy troops and buildings are in its area, on average` +
                   (k ? ` (${k} casts).` : ".") + " Higher is better: a spell is worth most on a group."},
       {label: `${n}: casts that reach nothing`, fmt: x => pct(x), get: g("empty", "casts"),
        desc: k => `Of its ${n} casts, how many had no enemy unit and no tower in their area: elixir thrown away` +
@@ -1995,7 +2010,7 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
   sectionNote("pair", !all.length ? "Only in a stage where each side draws its own deck (stage 2)."
     : !keys.length ? `Pick a deck above to see its ${new Set(all.map(k => k.split(" vs ")[1])).size} pairings.`
     : `Each pairing: the AI's deck vs ${frozen ? foe + "'s" : "the bot's"}. The line: its training wins against ${foe} over the last ${PW} ` +
-      `updates; dashed: its mark. Under the name: its share of training battles. Each (?) has its exam score and wins against itself.` +
+      `updates; dashed: its mark. Under the name: its share of training battles; each (?) has its exam score.` +
       (byPair ? "" : " Shares by pairing start once every deck has 30 battles in the window; until then by deck."),
     !keys.length);
   const snapOf = e => +((String(e.player).match(/snap_0*(\d+)/) || [])[1] || 0);
@@ -2016,14 +2031,14 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
     const tag = shares && shares[k] !== undefined ? `share ${(shares[k] * 100).toFixed(1)}%` : "";
     const exam = e && e.by_matchup[k] !== undefined ? pct(e.by_matchup[k]) : "none yet";
     const self = o && o[1] ? `${pct(o[0] / o[1])} of ${o[1]}` : "none yet";
-        return {label: `vs ${y}`, fmt: v => pct(v), goal: marks[k], window: PW, tag,
+        return {label: `vs ${dn(y)}`, fmt: v => pct(v), goal: marks[k], window: PW, tag,
             what: `Training wins vs ${frozen ? foe.replace("its frozen ", "its ") : "the bot"} (last ${PW} updates) · `,
             get: r => !("pair_stats" in r) ? null : (r.pair_stats[k] || [0, 0]),
-            desc: n => `AI with ${x} vs ${foe} with ${y}: training wins, last ${PW} updates` + (n ? ` (${n} battles)` : "") +
+            desc: n => `AI with ${dn(x)} vs ${foe} with ${dn(y)}: training wins, last ${PW} updates` + (n ? ` (${n} battles)` : "") +
                        `. Needs ${pct(marks[k])}: the odds as it plays both decks, plus its edge over ${foe}` +
                        // (lowered where the bot plays this deck well: the AI's mirror results against it, logged)
                        (last && last.bot_mirror && last.bot_mirror[y] !== undefined && last.bot_mirror[y] < 0.85
-                         ? ` (lowered: its ${y} mirror is ${pct(last.bot_mirror[y])})` : "") +
+                         ? ` (lowered: its ${dn(y)} mirror is ${pct(last.bot_mirror[y])})` : "") +
                        `. Newest exam` + (e ? ` (${snapOf(e)}, rough)` : "") + `: ${exam}. Vs itself (last 500 updates): ${self}.`};
   });
   dynRows("pairRows", "q", "pairs|" + keys.join("|"), items, stageStarts, events);
@@ -2044,7 +2059,7 @@ function renderEnds(rows, deck, stageStarts, events) {
     return t;
   };
   const has = rows.some(r => Object.entries(r.deck_battles || {}).some(([d, b]) => (!deck || d === deck) && b.ends));
-  const who = deck ? `with ${deck}` : "with any deck";
+  const who = deck ? `with ${dn(deck)}` : "with any deck";
   sectionNote("end", has ? "All its whole battles (until 2:30 AM 2026-12-07: against the bot only), " +
                             `each over the last 20 updates' battles, or further back until it has ${MIN_BATTLES}.`
                           : "Counted from the next update on.", !has);
@@ -2146,6 +2161,7 @@ async function pollStats(cached) {
             r.rows = had.concat(r.rows).slice(-(r.keep || 600));
           }
           d = lastStats = r; statsVer = r.version || null;
+          FAMNAME = r.family_names || FAMNAME;
         }
       } finally { fetching = false; }
     }
@@ -2225,7 +2241,7 @@ async function pollStats(cached) {
         for (const k of Object.keys(e.by_matchup)) decks.add(k.split(" vs ")[0]);
       for (const r of rows.slice(-50)) for (const k of Object.keys(r.deck_stats || r.deck_wins || {})) decks.add(k);
     }
-    const pick = deckPicker([...decks].sort(), last && normShares(last.deck_weights), last && last.pair_weights);
+    const pick = deckPicker([...decks].sort((a, b) => dn(a).localeCompare(dn(b))), last && normShares(last.deck_weights), last && last.pair_weights);
     // a win-condition / building graph's decks: the ones whose list has its card now (the server
     // reads rl/decks.py, again whenever it changes), so a deck's graph follows a change to its list
     for (const [, ms] of METRICS) for (const m of ms)
@@ -2259,6 +2275,7 @@ async function pollStats(cached) {
      for (const m of ms) {
       if (!await breather()) return;
       let v, ser, goal = m.line, note = "", what = "", wait, lineName = m.line !== undefined ? m.lineName || "Needs" : undefined, tagText = "";
+      const subText = [];                     // (m.sub: the line under the graph, its parts)
       // (the run's own cap, once it logs it; until then the default it runs with)
       if (m.key === "calm_shared_tile" && last && typeof last.calm_tile_cap === "number") goal = last.calm_tile_cap;
       const deck = pick;
@@ -2338,7 +2355,7 @@ async function pollStats(cached) {
           ser = {ys: dx.map(([, y]) => y), xs: dx.map(([x]) => x)};
           const lx = dx[dx.length - 1];
           v = lx ? lx[1] : null;
-          note = ` Showing ${deck} only: its` +
+          note = ` Showing ${dn(deck)} only: its` +
             (lx && lx[0].games ? ` ~${Math.round(lx[0].games / new Set(Object.keys(lx[0].by_matchup).map(k => k.split(" vs ")[0])).size)}` : "") +
             ` battles of each exam, so rougher.`;
           if (!dx.length) wait = "no exam yet";
@@ -2347,7 +2364,7 @@ async function pollStats(cached) {
           // (with matchup marks training logs {deck: its own}: --matchup-mirror)
           let each = (last && last.pass_each) || (/\||archetypes/.test(m.decks || "") ? 0.8 : null);
           if (each && typeof each === "object") each = each[deck];
-          if (each) { goal = each; lineName = `${deck} needs`; }
+          if (each) { goal = each; lineName = `${dn(deck)} needs`; }
           // a deck needs its line in just one of the last few exams: its best of them, under the name
           if (over && dx.length) {
             tagText = `best of last ${over}: ${pct(Math.max(...ser.ys.slice(-over)))}`;
@@ -2379,7 +2396,7 @@ async function pollStats(cached) {
         const n = m.avg || 20, s = deckSeries(rows, deck, m.key === "ep_return" ? null : m.key.slice(7), n);
         ser = s;
         v = s.ys.length ? s.ys[s.ys.length - 1] : null;
-        note = ` Showing ${deck} only: each point adds up its battles over the last ${s.n || n} updates${mins(s.n || n)}` +
+        note = ` Showing ${dn(deck)} only: each point adds up its battles over the last ${s.n || n} updates${mins(s.n || n)}` +
           (s.count ? `, ${s.count} now.` : ".") + widened(s.n, n);
         if (!s.ys.length) wait = "no battles yet";
         else if (s.ys.length === 1 && perUpdate) wait = `next ~${clock(d.now + perUpdate)}`;
@@ -2392,13 +2409,13 @@ async function pollStats(cached) {
           let acc = 0;
           const s = pooled(rows, r => r.deck_battles ? [(acc += (bat(r) || {})[m.key] || 0), 1] : null, 1);
           ser = s; v = s.ys.length ? s.ys[s.ys.length - 1] : null;
-          note = ` Showing ${deck} only: a running total since its battles were first logged by deck.`;
+          note = ` Showing ${dn(deck)} only: a running total since its battles were first logged by deck.`;
         } else {
           const s = pooled(rows, r => !r.deck_battles ? null : per === "update" ? [(bat(r) || {})[m.key] || 0, 1]
                                                                                  : bat(r) ? [bat(r)[m.key] || 0, bat(r).n] : [0, 0],
                             n, per === "update" ? 0 : MIN_BATTLES, MAX_WINDOW);
           ser = s; v = s.ys.length ? s.ys[s.ys.length - 1] : null;
-          note = ` Showing ${deck} only: ` + (per === "update"
+          note = ` Showing ${dn(deck)} only: ` + (per === "update"
             ? `its draws per update, averaged over the last ${n} updates${mins(n)}.`
             : `each point adds up its battles over the last ${s.n || n} updates${mins(s.n || n)}` + (s.count ? `, ${s.count} now.` : ".") +
               widened(s.n, n));
@@ -2412,7 +2429,7 @@ async function pollStats(cached) {
         const s = pooled(rows, r => one(r) && typeof one(r)[m.key] === "number" ? [one(r)[m.key], 1] : null, n);
         ser = s; v = s.ys.length ? s.ys[s.ys.length - 1] : null;
         const lastN = (rows.slice().reverse().find(one) || {}).deck_learn;
-        note = ` Showing ${deck} only: its own moves, last ${n} updates${mins(n)}.` +
+        note = ` Showing ${dn(deck)} only: its own moves, last ${n} updates${mins(n)}.` +
           (m.key === "ent_choice" ? " The floor is on all decks together." : "") +
           (m.key === "cards_low" ? " Counted on this deck's own decisions" +
             (lastN && lastN[deck].cards_low_names ? ` (now: ${lastN[deck].cards_low_names.map(nameOf).join(", ")})` : "") +
@@ -2445,7 +2462,7 @@ async function pollStats(cached) {
         ser = {ys, xs};
         v = ys.length ? ys[ys.length - 1] : null;
         goal = undefined;
-        note = ` Showing ${deck} only: its ${Object.keys(tot).filter(k => tot[k][1] > 0).length} pairings with battles, last ${WIN} updates` +
+        note = ` Showing ${dn(deck)} only: its ${Object.keys(tot).filter(k => tot[k][1] > 0).length} pairings with battles, last ${WIN} updates` +
           (n ? ` (${n} battles)` : "") + `; the line is for all decks.`;
         if (!ys.length) wait = "no battles yet";
         split = true;
@@ -2464,7 +2481,7 @@ async function pollStats(cached) {
         };
         ser = ans ? pooled(rows, get, n, MIN_BATTLES, MAX_WINDOW) : pooled(rows, get, n);
         v = ser.ys.length ? ser.ys[ser.ys.length - 1] : null;
-        note = ` Showing ${deck} only` + (m.cardDecks.length > 1 ? " (each deck with it has its own line)" : "") +
+        note = ` Showing ${dn(deck)} only` + (m.cardDecks.length > 1 ? " (each deck with it has its own line)" : "") +
                (ans ? `: its plays of it added up over the last ${ser.n || n} updates${mins(ser.n || n)}` +
                       (ser.n > n ? `, back until it has ${MIN_BATTLES} plays.` : ".")
                     : `: last ${n} updates${mins(n)}.`);
@@ -2483,18 +2500,18 @@ async function pollStats(cached) {
           const r = pooled(rows, get(m.vs), n, MIN_BATTLES, MAX_WINDOW);
           if (r.ys.length) { goal = r.ys[r.ys.length - 1]; lineName = m.vsName; }
         }
-        if (m.share) { const sh = avgOf(rows, m.share, 20); if (typeof sh === "number") note += ` About ${pct(sh)} of its battles.`; }
-        // (m.handicap: the share of RoyaleFish's plays it waits out now; training raises it while
-        // the AI wins under rf_band[0], lowers it over rf_band[1])
-        if (m.handicap) { const h = avgOf(rows, m.handicap, 1); if (typeof h === "number") {
-          const band = (rows.findLast(r => r.rf_band) || {}).rf_band;
-          note += ` RoyaleFish skips ${pct(h)} of plays, ${Math.max(0.5, 6 * h).toFixed(1)} s each` +
-            (band ? ` (both up under ${Math.round(band[0] * 100)}% wins).` : "."); } }
+        // (shown under the graph: how many of its battles these are, and where they begin now)
+        if (m.share) { const sh = avgOf(rows, m.share, 20), less = m.shareLess ? avgOf(rows, m.shareLess, 20) : 0;
+          if (typeof sh === "number") subText.push(`${pct(Math.max(0, sh - (typeof less === "number" ? less : 0)))} of its battles`); }
         // (m.back: where its replayed losses hand over now, in ticks before its first tower fell;
         // training moves it earlier while it wins under loss_band[0], later over loss_band[1])
         if (m.back) { const lr = rows.findLast(r => typeof r[m.back] === "number");
-          if (lr) note += ` Hands over ${lr[m.back] / 20}-${lr.loss_back_to / 20} s before now` +
-            (lr.loss_band ? ` (earlier under ${Math.round(lr.loss_band[0] * 100)}% wins).` : "."); }
+          if (lr) subText.push(`starts ${lr[m.back] / 20}-${lr.loss_back_to / 20} s before its first tower fell`);
+          if (lr && lr.loss_band) note += ` Its start moves earlier while it wins under ${Math.round(lr.loss_band[0] * 100)}% of these, later over ${Math.round(lr.loss_band[1] * 100)}%.`; }
+        // (m.handicap: the share of RoyaleFish's plays it waits out now; training raises it while
+        // the AI wins under rf_band[0], lowers it over rf_band[1])
+        if (m.handicap) { const h = avgOf(rows, m.handicap, 1);
+          if (typeof h === "number") subText.push(`RoyaleFish holds back ${pct(h)} of its plays`); }
         if (!s.ys.length) wait = "no battles yet";
       } else if (m.sum) {
         v = t[m.key] || 0;
@@ -2513,11 +2530,10 @@ async function pollStats(cached) {
                   `stage's bot reaches its pass mark.${(nx => nx ? " The next of those exams is expected about " + clock(nx.at) + "." : "")(nextResult(metricByKey(STAGE_EXAM[stage])))})`;
         // (the range training keeps its wins against RoyaleFish in, and how long a held-back play
         // holds RoyaleFish now: from the log, rf_band / rf_handicap)
-        if (m.rfBand || m.rfHold) {
-          const band = (rows.findLast(r => r.rf_band) || {}).rf_band;
-          if (m.rfBand && band) note += ` Range: ${Math.round(band[0] * 100)}-${Math.round(band[1] * 100)}% wins.`;
-          if (m.rfHold && typeof v === "number") note += ` Each one holds it back ${Math.max(0.5, 6 * v).toFixed(1)} s now` +
-            (band ? ` (up under ${Math.round(band[0] * 100)}% wins, down over ${Math.round(band[1] * 100)}%).` : ".");
+        if (m.rfBand) {
+          const band = (rows.findLast(r => r.rf_band) || {}).rf_band, h = avgOf(rows, "rf_handicap", 1);
+          if (typeof h === "number") subText.push(`RoyaleFish holds back ${pct(h)} of its plays (${Math.max(0.5, 6 * h).toFixed(1)} s each)`);
+          if (band) subText.push(`range ${Math.round(band[0] * 100)}-${Math.round(band[1] * 100)}% wins`);
         }
         if (m.avg > 1) {
           // why it is averaged, and over how much training
@@ -2599,6 +2615,8 @@ async function pollStats(cached) {
       el.classList.toggle("eta", typeof v === "string");
       el.classList.toggle("bad", !!(m.bad && v !== null && m.bad(v)));
       $("md_" + m.key)._desc = m.desc + note;
+      if (m.sub) { const sx = $("mx_" + m.key), txt = subText.join(" · ");
+        sx.textContent = txt ? txt.charAt(0).toUpperCase() + txt.slice(1) : ""; sx.hidden = !txt; }
       const {xs, ys} = lastSpan(ser, rows.length ? rows[rows.length - 1].it : undefined);
       spark($("ms_" + m.key), {ys, xs, goal, fmt: m.fmt, what, wait, marks: stageMarks(xs, d.stage_starts, d.events),
                                line: goal !== undefined && lineName ? `${lineName} (dashed line): ${m.fmt(goal)}` : ""});
@@ -2607,9 +2625,9 @@ async function pollStats(cached) {
     // a section with no graph showing (Win conditions and Buildings with All decks, Buildings with
     // Golem Beatdown picked): its title stays, with a line saying why, as Matchups and Cards played do
     const STUB = {
-      "Win conditions": d => d ? `None measured for ${d}'s cards yet.`
+      "Win conditions": d => d ? `None measured for ${dn(d)}'s cards yet.`
                                : "Pick a deck above to see where it places its win conditions.",
-      "Buildings": d => d ? `${d} has no defensive building.`
+      "Buildings": d => d ? `${dn(d)} has no defensive building.`
                           : "Pick a deck above to see where and when it plays its defensive buildings.",
     };
     METRICS.forEach(([group, ms], gi) => {
@@ -2618,7 +2636,7 @@ async function pollStats(cached) {
       box.hidden = !any;
       $("grpn_" + gi).textContent = any ? "" : STUB[group] ? STUB[group](pick)
         : pick && ms.some(m => m._allOnly) ? "One number for all decks together: pick All decks above to see these."
-        : pick ? `Nothing measured for ${pick} here yet.` : "Nothing measured yet.";
+        : pick ? `Nothing measured for ${dn(pick)} here yet.` : "Nothing measured yet.";
     });
     // (any section whose neighbouring group is missing: drawn now)
     if (!(await section("matchups", matchups) && await section("cards", cardsSec) &&
