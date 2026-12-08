@@ -53,6 +53,79 @@ class Decks(unittest.TestCase):
             with self.subTest(deck=label):
                 validate(DATA, to_internal(DATA, names))
 
+
+    def test_deck_families(self):
+        """The deck families (rl.decks.FAMILIES): every list is a legal deck without a champion, no
+        two lists are the same, each of the 20 archetypes is the main (first) list of the family
+        with its name, and between them the lists hold every base card in the game."""
+        from rl.decks import CHAMPION_SWAPS, FAMILIES, FAMILY_OF, LISTS
+        self.assertEqual(len(FAMILIES), 27)
+        self.assertEqual(sum(len(ls) for ls in FAMILIES.values()), len(LISTS))      # (no list name twice)
+        display = {c["display_name"]: c for c in DATA.cards.values()}
+        for label, names in ARCHETYPES.items():
+            self.assertEqual(next(iter(FAMILIES[label].items())), (label, names))
+        seen = {}
+        for family, lists in FAMILIES.items():
+            self.assertGreaterEqual(len(lists), 2, family)
+            for label, names in lists.items():
+                self.assertEqual(FAMILY_OF[label], family)
+                validate(DATA, to_internal(DATA, names))
+                self.assertTrue(all(n in display for n in names), label)             # (written in display names)
+                self.assertFalse([n for n in names if display[n]["Rarity"] == "Champion"], label)
+                self.assertNotIn(frozenset(names), seen, label)
+                seen[frozenset(names)] = label
+        base = {n for n, c in display.items() if c["Rarity"] != "Champion"}
+        self.assertEqual(base - {n for names in LISTS.values() for n in names}, set())
+        # a list with its champion swapped out says which base card stands in for which champion
+        for label, (stand_in, champion) in CHAMPION_SWAPS.items():
+            self.assertIn(stand_in, LISTS[label], label)
+            self.assertEqual(display[champion]["Rarity"], "Champion", label)
+
+    def test_family_stage_draws(self):
+        """A "families" deck stage: a deck is labelled with its family and named after its list; each
+        side draws a family, then one of its lists; an opponent from before these lists (frozen)
+        gets the main list of one of the 20 archetypes; with pairing shares for those 20 only, an
+        opponent that plays any list still meets the other families."""
+        from rl.decks import FAMILIES, LISTS, DeckStage
+        st = DeckStage.parse("families", DATA)
+        self.assertEqual((len(st.decks), len(st.mains), sum(len(ls) for ls in st.lists.values())), (27, 20, len(LISTS)))
+        self.assertEqual([(d.label, d.name) for d in st.decks], [(f, f) for f in FAMILIES])
+        for f, ls in st.lists.items():
+            self.assertEqual([(d.label, d.name) for d in ls], [(f, n) for n in FAMILIES[f]])
+        rng, seen, faced = random.Random(3), set(), set()
+        for i in range(6000):
+            side = i % 2
+            d = st.sample(rng, side)
+            for x in d:
+                self.assertIn(x.name, FAMILIES[x.label])
+                seen.add(x.name)
+            f = st.sample(rng, side, frozen=True)
+            self.assertIn(f[1 - side].label, ARCHETYPES)
+            self.assertEqual(f[1 - side].name, f[1 - side].label)          # (its main list)
+            faced.add(f[1 - side].label)
+            seen.add(f[side].name)
+        self.assertEqual(seen, set(LISTS))                                 # every list comes up
+        self.assertEqual(faced, set(ARCHETYPES))
+        # pairing shares (training): the learner's deck from the drawn pairing; a frozen opponent
+        # given a family it never played gets one of that deck's pairings it did play
+        by = {d.label: d for d in st.decks}
+        st.pair_weights = [(by["Bush Bait"], by["Giant Graveyard"], 1.0), (by["Bush Bait"], by["Golem Beatdown"], 0.0),
+                           (by["Bush Bait"], by["LavaLoon"], 0.5)]
+        for i in range(200):
+            d = st.sample(rng, 1, frozen=True)
+            self.assertEqual((d[1].label, d[0].name), ("Bush Bait", "LavaLoon"))
+            self.assertIn(st.sample(rng, 0)[1].label, ("Giant Graveyard", "LavaLoon"))
+        # shares for the 20 archetypes only (the stage's frozen AI plays those): the 7 other families
+        # at their even share against an opponent that plays any list
+        st.pair_weights = [(x, y, 1.0) for x in st.decks for y in st.mains]
+        new = [st.sample(rng, 0)[1].label not in ARCHETYPES for _ in range(4000)]
+        self.assertAlmostEqual(sum(new) / len(new), 7 / 27, delta=0.03)
+        self.assertFalse(any(st.sample(rng, 0, frozen=True)[1].label not in ARCHETYPES for _ in range(500)))
+        two = DeckStage.parse("families:Bush Bait|Hog 2.6 Cycle", DATA)
+        self.assertEqual(([d.label for d in two.decks], [d.label for d in two.mains]), (["Bush Bait", "Hog 2.6 Cycle"], ["Hog 2.6 Cycle"]))
+        with self.assertRaises(DeckError):
+            DeckStage.parse("families:Hog 2.6 Cycle|Bush Hyperbait", DATA)       # (a list's name, not a family's)
+
     def test_display_names_map_to_internal(self):
         self.assertEqual(to_internal(DATA, ["The Log", "Ice Golem", "Void", "Bandit"]),
                          ["Log", "IceGolemite", "DarkMagic", "Assassin"])

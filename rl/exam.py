@@ -4,7 +4,8 @@ Game g uses seed BASE_SEED + g for the battle and the deck draw, and the examine
 takes the bottom side on even games and the top side on odd ones. With 200 games a 50% score
 has a 95% interval of about +-7 points (the old 20-game check: +-22).
 
-Players are given as specs: "heuristic", "random", or the path of a saved policy (.pt). A policy
+Players are given as specs: "heuristic", "random", the path of a saved policy (.pt), or as the
+opponent "royalefish:<its model's path>" (RoyaleFish at full strength, rl/royalefish.py). A policy
 plays as it does in training: it samples its moves from its probabilities (it doesn't always take
 the single most likely one). A policy's path may end in "@<pick>" to pick its moves another way
 for a measurement (rl.model.pick_how: "@t0.3" sharper, "@greedy", "@split0.3" the card and tile
@@ -46,6 +47,11 @@ def load_agent(spec: str, cards, seed: int, client=None):
         return HeuristicAgent(seed=seed)
     if spec.startswith("random"):                   # "random", or "random@0.3": plays on 30% of its decisions
         return RandomAgent(act_prob=float(spec.split("@")[1]) if "@" in spec else 0.05, seed=seed)
+    if spec.startswith("royalefish:"):              # RoyaleFish, its moves from the exam's RF server
+        from .royalefish import Inputs, RoyaleFishAgent, build_tables, rf_dir_of, stun_buffs
+        if "rf_tables" not in _X:
+            _X["rf_tables"] = (build_tables(rf_dir_of(spec.partition(":")[2])), stun_buffs())
+        return RoyaleFishAgent(_X["rf_conn"], Inputs(*_X["rf_tables"]), random.Random(seed))
     from .infer import RemoteAgent
     spec, _, search = spec.partition("+search")
     path, how = policy_spec(spec)
@@ -66,15 +72,41 @@ def policy_spec(spec: str):
     return spec, False
 
 
-def draw_decks(stage, g: int, side: int, balanced: bool = False):
+def is_frozen(opponent) -> bool:
+    """Whether an exam's opponent is a saved AI of ours (a stage's frozen winner), which in a
+    "families" stage plays the 20 archetypes it knows; RoyaleFish and the bots play any list."""
+    return str(opponent).endswith(".pt") and not str(opponent).startswith("royalefish:")
+
+
+def draw_decks(stage, g: int, side: int, balanced: bool = False, frozen: bool = False):
     """Game g's decks (deck0, deck1), the examined player's at `side`: drawn from the game's seed,
-    or with `balanced` (a stage where each side draws its own deck) pairing (g // 2) mod n*n."""
+    or with `balanced` (a stage where each side draws its own deck) pairing (g // 2) mod n*n.
+    "families" (frozen: see is_frozen): every pairing of the families with the opponent's (the 20
+    archetypes' main lists when frozen, else every family), the examined player's list - and an
+    opponent's that isn't frozen - taken in turn inside its family, a step on every round."""
+    if balanced and stage.lists and not stage.mirror:
+        theirs = stage.mains if frozen and stage.mains else stage.decks
+        m = len(theirs)
+        k, rnd = (g // 2) % (len(stage.decks) * m), g // (2 * len(stage.decks) * m)
+        mine, other = stage.decks[k // m], theirs[k % m]
+        ls = stage.lists[mine.label]
+        mine = ls[(k % m + rnd) % len(ls)]
+        if not (frozen and stage.mains):
+            lo = stage.lists[other.label]
+            other = lo[(k // m + rnd) % len(lo)]
+        return (mine, other) if side == 0 else (other, mine)
     if balanced and stage.decks and not stage.mirror and not stage.theirs:
         n = len(stage.decks)
         k = (g // 2) % (n * n)
         mine, theirs = stage.decks[k // n], stage.decks[k % n]
         return (mine, theirs) if side == 0 else (theirs, mine)
-    return stage.sample(random.Random(BASE_SEED + g), side)
+    if balanced and stage.decks and stage.theirs and not stage.mirror:
+        # ("vs:A|B/C|D": every pairing of the examined player's decks with the opponent's)
+        m = len(stage.theirs)
+        k = (g // 2) % (len(stage.decks) * m)
+        mine, theirs = stage.decks[k // m], stage.theirs[k % m]
+        return (mine, theirs) if side == 0 else (theirs, mine)
+    return stage.sample(random.Random(BASE_SEED + g), side, frozen) if stage.lists else stage.sample(random.Random(BASE_SEED + g), side)
 
 
 # the code that decides how an exam battle goes: the game and its rules, what the players see, how
@@ -105,14 +137,14 @@ def partial_key(player: str, opponent: str, decks: str, games: int, balanced: bo
     return hashlib.sha1(what.encode()).hexdigest()[:12]
 
 
-def _init(player, opponent, decks, infer_conn=None, balanced=False):
+def _init(player, opponent, decks, infer_conn=None, balanced=False, rf_conn=None):
     from .cards import CardTable
     from .decks import DeckStage
     from .env import TwoPlayerEnv
     from .infer import PolicyClient
     cards = CardTable()
     _X.update(cards=cards, env=TwoPlayerEnv(cards), stage=DeckStage.parse(decks, cards),
-              player=player, opponent=opponent, agents={}, balanced=balanced,
+              player=player, opponent=opponent, agents={}, balanced=balanced, rf_conn=rf_conn,
               # (a tile search sends its battle copies' moves in many requests at once: rl/search.py)
               client=PolicyClient(infer_conn, slots=32 if "+search" in player else 1) if infer_conn is not None else None)
 
@@ -140,6 +172,12 @@ def _game(g: int) -> dict:
     seed = BASE_SEED + g
     me = _agent(_X["player"], seed, "player")
     op = _agent(_X["opponent"], seed + 7, "opponent")
+    opp = op
+    if hasattr(op, "history"):                  # (RoyaleFish reads the battle's play history: a new one each battle)
+        def opp(obs, mask, info):
+            if op.history is not env.history:
+                op.reset(env.history)
+            return op(obs, mask, info)
     side = g % 2
     # the examined player's moves counted: plays (cards), waits (a sharper pick can get stuck waiting)
     count = {"plays": 0, "waits": 0}
@@ -155,14 +193,14 @@ def _game(g: int) -> dict:
             count["waits"] += 1
         return a
 
-    decks = draw_decks(_X["stage"], g, side, _X["balanced"])     # (the examined player's deck at `side`)
+    decks = draw_decks(_X["stage"], g, side, _X["balanced"], is_frozen(_X["opponent"]))     # (the examined player's deck at `side`)
     env = _X["env"]
     for attempt in range(3):                    # a battle whose backend died is played again
         count.update(plays=0, waits=0)
         before = dict(search.stats) if search is not None else None
         if hasattr(me, "_next_ms"):
             me._next_ms = 0                     # (play_match does this for the agents it is given)
-        w, _ = play_match(*((counted, op) if side == 0 else (op, counted)), env=env, decks=decks, seed=seed)
+        w, _ = play_match(*((counted, opp) if side == 0 else (opp, counted)), env=env, decks=decks, seed=seed)
         if not env.battle.crashed:
             break
     else:
@@ -170,6 +208,8 @@ def _game(g: int) -> dict:
     labels = [d.label or d.source for d in env.decks]
     return {"game": g, "side": side, "won": w == side, "lost": w == 1 - side, "draw": w is None,
             "deck": labels[side], "opp_deck": labels[1 - side], "crowns": env.battle.crowns() if env.battle else None,
+            # (a "families" exam: the list played inside the deck's family)
+            **({"list": env.decks[side].name} if getattr(env.decks[side], "name", "") else {}),
             "plays": count["plays"], "waits": count["waits"]} | (
         {"search": {k: round(v - before[k], 2) for k, v in search.stats.items()}} if search is not None else {})
 
@@ -184,14 +224,14 @@ def wilson(k: float, n: int, z: float = 1.96) -> tuple[float, float]:
     return max(0.0, c - h), min(1.0, c + h)
 
 
-def _worker(conn, infer_conn, player, opponent, decks, games, balanced=False):
+def _worker(conn, infer_conn, player, opponent, decks, games, balanced=False, rf_conn=None):
     """An exam worker: play its share of the games, sending each result as it is done."""
     import signal
     # Ctrl+C reaches every process in the window: the exam (or the training run it belongs to)
     # stops its workers itself, so one dying on its own isn't taken for a failed exam
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
-        _init(player, opponent, decks, infer_conn, balanced)
+        _init(player, opponent, decks, infer_conn, balanced, rf_conn)
         for g in games:
             conn.send(("row", _game(g)))
         conn.send(("done", None))
@@ -244,17 +284,18 @@ def scored_specs(run_dir, opponent: str) -> dict:
     return out
 
 
-def record(res: dict, run_dir):
-    """Append an exam result to the run's exam.jsonl (what the viewer and tools/exam.py read)."""
+def record(res: dict, run_dir, log: str = "exam.jsonl"):
+    """Append an exam result to the run's exam.jsonl (what the viewer and tools/exam.py read; `log`:
+    another file, the yardstick's rf_exam.jsonl)."""
     import json
     import time
     from pathlib import Path
-    with (Path(run_dir) / "exam.jsonl").open("a", encoding="utf-8") as f:
+    with (Path(run_dir) / log).open("a", encoding="utf-8") as f:
         f.write(json.dumps(res | {"time": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
 
 
 def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: int = 200, workers: int = 2,
-              opponent="heuristic", report=print, since=None, balanced=False):
+              opponent="heuristic", report=print, since=None, balanced=False, between=None):
     """Score every snapshot of a run as it appears, newest first (so the score shown is current;
     older ones are filled in afterwards), on a running policy server. Until `stop` is set.
     opponent / decks: a player spec / deck spec, or a function giving it (read before each exam:
@@ -262,7 +303,8 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
     (older ones are skipped: the snapshots of an earlier stage). balanced: a bool or a function
     giving it (see the top). Each snapshot is examined on the deck lists it trained with
     (rl.decks.era_spec: the spec as it was at its update, tagged with that deck era), so a change
-    to the lists doesn't send the older snapshots back for another exam."""
+    to the lists doesn't send the older snapshots back for another exam. between: called whenever
+    no stage exam is left to run and after each one (the RoyaleFish yardstick, yardstick())."""
     import re
     from pathlib import Path
     from .decks import era_spec
@@ -293,7 +335,8 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
             todo = [max(resumable, key=update_of)] + [s for s in todo if s not in resumable]
         if not todo:
             _progress(run, {"waiting": True, "opponent": opp, "decks": decks})    # for the next snapshot
-            stop.wait(30)
+            if between is None or not between():
+                stop.wait(30)
             continue
         spec = spec_of(todo[0])
         partial = pdir / (todo[0].stem + "_" + partial_key(str(todo[0]), opp, spec, games, even) + ".jsonl")
@@ -310,6 +353,58 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
         record(res, run)
         partial.unlink(missing_ok=True)
         report(res)
+
+
+YARD_LOG = "rf_exam.jsonl"
+
+
+def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, workers: int, every: int,
+              first: int = 0, chunk: int = 40) -> bool:
+    """A match apart from the stage's exams, to measure against something outside the run: the
+    newest snapshot of a run saved at a multiple of `every` updates (from update `first`) that
+    rf_exam.jsonl doesn't have yet plays `opponent` ("royalefish:<model>") on `decks` ("vs:its
+    decks/the opponent's", every pairing once a side). At most `chunk` battles a call (the match
+    goes on at the next call, from exam_partial_rf/ - as after a restart), so a new snapshot's
+    stage exam never waits for more than those -> whether any were played. While it runs
+    exam_now.json still says the stage's exams are waiting (it isn't one), with the match's progress."""
+    import json
+    import re
+    from pathlib import Path
+    run = Path(run_dir)
+    if every <= 0 or stop.is_set():
+        return False
+    no = lambda p: int(re.search(r"snap_0*(\d+)", p.name).group(1))    # noqa: E731
+    log = run / YARD_LOG
+    done = set()
+    for ln in (log.read_text(encoding="utf-8").splitlines() if log.exists() else []):
+        try:
+            done.add(Path(json.loads(ln)["player"]).name)
+        except (ValueError, KeyError):
+            pass
+    todo = [s for s in sorted(run.glob("snap_*.pt"), reverse=True)
+            if no(s) % every == 0 and no(s) - 1 >= first and s.name not in done]
+    pdir = run / "exam_partial_rf"
+    if not todo:
+        return False
+    snap = todo[0]
+    partial = pdir / (snap.stem + "_" + partial_key(str(snap), opponent, decks, games, True) + ".jsonl")
+    for f in (list(pdir.glob("*.jsonl")) if pdir.exists() else []):
+        if f.name != partial.name:
+            f.unlink(missing_ok=True)
+    clock = {"started": time.time()}
+    tell = lambda n: _progress(run, {"waiting": True, "yardstick": {"player": snap.name, "games": games, "done": n,  # noqa: E731
+                                                                    "started": clock["started"]}})
+    try:
+        res = exam(str(snap), opponent, decks, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=True,
+                   partial=partial, clock=clock, limit=chunk)
+    except ExamStopped:
+        return False
+    if res is None:                             # (more of it left: on at the next call)
+        return True
+    res["seconds"] = round(time.time() - clock["started"])
+    record(res, run, YARD_LOG)
+    partial.unlink(missing_ok=True)
+    return True
 
 
 def _progress(run, state):
@@ -346,22 +441,33 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
     if pipes is None:
         raise_priority()
     ctx = mp.get_context("spawn")
-    procs, conns, iconns = [], [], []
+    procs, conns, iconns, rconns = [], [], [], []
+    rf = opponent.startswith("royalefish:")     # (its moves: an RF server of the exam's own, below)
     for k in range(workers):
         parent, child = ctx.Pipe()
         iparent, ichild = ctx.Pipe()
+        rparent, rchild = ctx.Pipe() if rf else (None, None)
         share = numbers[k::workers]
-        p = ctx.Process(target=_worker, args=(child, ichild, player, opponent, decks, share, balanced), daemon=True)
+        p = ctx.Process(target=_worker, args=(child, ichild, player, opponent, decks, share, balanced, rchild),
+                        daemon=True)
         p.start()
         child.close()
         ichild.close()
+        if rf:
+            rchild.close()
+            rconns.append(rparent)
         procs.append(p)
         conns.append(parent)
         iconns.append(iparent)
-    server = None
+    server = rf_server = None
+    if rf:
+        import torch
+        from .royalefish import RFServer
+        rf_server = RFServer(lambda: rconns, opponent.partition(":")[2], "cuda" if torch.cuda.is_available() else "cpu")
+        rf_server.start()
     if pipes is not None:
         pipes.extend(iconns)                    # the running server picks them up on its next round
-    elif any(s != "heuristic" and not s.startswith("random") for s in (player, opponent)):
+    elif any(s != "heuristic" and not s.startswith(("random", "royalefish:")) for s in (player, opponent)):
         import torch
         from .cards import CardTable
         from .env import Vocab
@@ -407,6 +513,8 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
     finally:
         if server is not None:
             server.stop()
+        if rf_server is not None:
+            rf_server.stop()
         if stop is not None and stop.is_set():
             for p in procs:                     # called off: don't wait for the battles to end
                 p.kill()
@@ -419,17 +527,20 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
                 if c in pipes:
                     pipes.remove(c)
                 c.close()
+        for c in rconns:
+            c.close()
     return sorted(rows, key=lambda r: r["game"])
 
 
 def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 Cycle", games: int = 200,
          workers: int = 4, pipes=None, stop=None, progress=None, balanced: bool = False, partial=None,
-         clock=None) -> dict:
+         clock=None, limit=None) -> dict:
     """Score `player` against `opponent` over the fixed games. Draws count half. pipes / stop /
     progress: see _run_games; balanced: see the top. partial: a file (see the top) the games are
     written to as they end, and read back first: those already there aren't played again. clock:
     {"started": time}, moved back by the time the earlier part took (so a resumed exam's pace and
-    duration are its whole own)."""
+    duration are its whole own). limit (with partial): play at most this many of the games still
+    missing; with more than that missing -> None (the rest another time, from the partial file)."""
     import json
     rows, spent = [], 0.0
     if partial is not None:
@@ -465,6 +576,10 @@ def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 
     if progress is not None:
         progress(len(rows))
     todo = [g for g in range(games) if g not in have]
+    if limit is not None and partial is not None and len(todo) > limit:
+        _run_games(player, opponent, decks, todo[:limit], workers, pipes, stop,
+                   (lambda n: progress(resumed + n)) if progress is not None else None, balanced, keep)
+        return None
     if todo:
         rows += _run_games(player, opponent, decks, todo, workers, pipes, stop,
                            (lambda n: progress(resumed + n)) if progress is not None else None, balanced, keep)
@@ -479,9 +594,15 @@ def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 
         k = f"{r['deck']} vs {r['opp_deck']}"
         by_deck[k][0] += r["won"] + 0.5 * r["draw"]
         by_deck[k][1] += 1
+    by_list = defaultdict(lambda: [0.0, 0])     # ("families": each list's own [score, games])
+    for r in rows:
+        if r.get("list"):
+            by_list[r["list"]][0] += r["won"] + 0.5 * r["draw"]
+            by_list[r["list"]][1] += 1
     return ({"player": player, "opponent": opponent, "decks": decks, "games": games, "wins": wins, "losses": losses,
             "draws": draws, "score": round(score, 4), "ci95": [round(lo, 4), round(hi, 4)],
             "by_matchup": {k: round(v[0] / v[1], 3) for k, v in sorted(by_deck.items())}}
+            | ({"by_list": {k: [round(v[0], 1), v[1]] for k, v in sorted(by_list.items())}} if by_list else {})
             | ({"plays": round(sum(r["plays"] for r in rows) / len(rows), 1),
                 "waits": round(sum(r["waits"] for r in rows) / len(rows), 1)}
                if rows and all("plays" in r for r in rows) else {})

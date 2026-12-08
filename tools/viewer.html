@@ -84,6 +84,13 @@
               letter-spacing: .08em; color: var(--ink); background: var(--blue-soft); border-left: 4px solid var(--blue);
               border-radius: 4px; }
   .train h3:first-of-type { margin-top: 8px; }
+  /* a stage passed and training stopped (train_selfplay --stop-on-pass): at the top of the Training
+     panel until it resumes (user 2026-12-07: there, not across the top of the page) */
+  .passbanner { margin-bottom: 8px; padding: 6px 8px; border: 1px solid var(--ok); border-left-width: 4px; border-radius: 4px;
+                background: color-mix(in srgb, var(--ok) 14%, transparent); font-size: 12.5px; line-height: 1.4; }
+  /* (the same box as the panel's notes, tinted green: a solid bright block was not the page's look, user 2026-12-07) */
+  .passbanner b { display: block; margin-bottom: 2px; }
+  .passbanner .sub { font-size: 12px; opacity: .85; }
   .train .problem { margin-top: 8px; padding: 6px 8px; border: 1px solid #d9a21b; border-left-width: 4px; border-radius: 4px;
                     font-size: 12px; line-height: 1.4; }
   .train .problem b { display: block; margin-bottom: 2px; }
@@ -178,6 +185,7 @@
   <div id="tip" hidden></div>
   <div class="col train" id="trainCol" hidden>
     <div class="panel">
+      <div class="passbanner" id="passBanner" hidden></div>
       <div class="who">Training <span id="trainName"></span></div>
       <div class="head" id="trainHead">loading…</div>
       <div class="stage" id="trainStage" hidden></div>
@@ -1097,6 +1105,8 @@ const METRICS = [
       "Stage 1.5's score: 200 battles against the rule-based bot, both sides with the same deck (one of 4 archetypes), so it measures play rather than deck strength. Pick a deck to see its own score and mark."},
     {key: "exam2", exam: "heuristic", decks: "archetypes", starts: "2", label: "Exam vs heuristic, 4 decks", fmt: v => pct(v), desc:
       "Stage 2's score: 200 battles against the rule-based bot, each side with one of 4 archetypes. Each pairing's mark allows for the matchup; it passes at the average, with each deck at its own mark less a margin for luck."},
+    {key: "exam7", exam: "frozen", vs: "stage6", decks: "families:", n: 27, starts: "7", label: "Exam vs its stage 6 self", fmt: v => pct(v), desc:
+      "Stage 7's score against its frozen stage 6 self (snapshot {snap7}) and its 20 decks: every family against each, once a side. Passes when the last 3 exams average the dashed line, each family reaches its mark in one, and the Bot check holds."},
     {key: "exam6", exam: "frozen", vs: "stage5", decks: "archetypes:Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0|LavaLoon",
      n: 20, starts: "6", label: "Exam vs its stage 5 self", fmt: v => pct(v), desc:
       "Stage 6's score against its frozen stage 5 self (snapshot {snap6}): every pairing of the 20 decks once a side. Passes when the last 3 exams average the dashed line, each deck reaches its mark in one, and the Bot check holds."},
@@ -1111,8 +1121,11 @@ const METRICS = [
     // (user 2026-12-03: its own graph under the exam's, All decks only)
     {key: "decks_reached", reached: true, optional: true, label: "Decks at their mark", fmt: v => v.toFixed(0), desc:
       "At each exam: how many decks reached their own mark (the dashed line on each deck's exam graph) in one of the stage's last 3 exams. The stage needs all of them (dashed line). Measured against today's marks."},
-    {key: "vs_bot", optional: true, starts: "3", only: ["3", "6"], line: 0.75, label: "Bot check", avg: 1, fmt: v => pct(v), desc:
+    {key: "vs_bot", optional: true, starts: "3", only: ["3", "6", "7"], line: 0.75, label: "Bot check", avg: 1, fmt: v => pct(v), desc:
       "Self-play stages: its training wins against the rule-based bot (a fifth of the battles), pairings counted equally as in the exam. The stage passes only while this is at the dashed line."},
+    {key: "rf_yard", yard: "score", optional: true, label: "Score vs full-strength RoyaleFish", fmt: v => pct(v), desc:
+      "A yardstick from outside the run: a snapshot plays RoyaleFish with nothing held back, every pairing of " +
+      "the decks RoyaleFish knows once a side. Exams against its own frozen copy can rise without this rising."},
     {key: "exam_random", until: "0.5", exam: "random", decks: "mirror:Hog 2.6 Cycle", exact: true, label: "Exam vs random bot", fmt: v => pct(v), desc:
       "Stage 0.5's score: 200 battles against the random bot (a random card now and then, otherwise it waits). Passing it moved training on to stage 1."},
     {key: "exam", until: "1", exam: "heuristic", decks: "mirror:Hog 2.6 Cycle", exact: true, starts: "1", label: "Exam vs heuristic, Hog mirror", fmt: v => pct(v), desc:
@@ -1126,7 +1139,7 @@ const METRICS = [
     {key: "win_vs_heuristic", col: 2, starts: "1", label: "Wins vs heuristic", avg: 20, fmt: v => pct(v), desc:
       "Training battles against the rule-based bot (stage 1): only a few per update and different " +
       "every time, so noisier than the exam."},
-    {key: "win_vs_frozen", col: 2, starts: "3", only: ["3", "6"], label: "Wins vs its frozen self", avg: 20, fmt: v => pct(v), desc:
+    {key: "win_vs_frozen", col: 2, starts: "3", only: ["3", "6", "7"], label: "Wins vs its frozen self", avg: 20, fmt: v => pct(v), desc:
       "Training battles against its frozen earlier self (stage 3: snapshot {snap3}; stage 6: {snap6}), a fifth of the " +
       "battles: few per update, so noisier than the exam."},
     {key: "win_vs_snapshot", col: 2, label: "Wins vs old selves", avg: 20, fmt: v => pct(v), desc:
@@ -1134,6 +1147,12 @@ const METRICS = [
       "so it is still improving."},
     {key: "win_vs_self", col: 2, label: "Wins vs itself", avg: 20, fmt: v => pct(v), desc:
       "Battles against itself as it is now. Under 50% with all decks, as its weakest decks and pairings play more often. With a deck picked: that deck's wins between equal players."},
+    {key: "win_vs_royalefish", col: 2, optional: true, rfBand: true, label: "Wins vs RoyaleFish, held back", avg: 20, fmt: v => pct(v), desc:
+      "Whole training battles against RoyaleFish, which waits out a share of its plays (next graph) to keep " +
+      "these winnable. Staying in its range is the aim here; the share RoyaleFish needs is the progress."},
+    {key: "rf_handicap", col: 2, optional: true, needs: "win_vs_royalefish", rfHold: true, label: "— RoyaleFish's plays held back", avg: 1, fmt: v => pct(v), desc:
+      "The share of its chosen plays RoyaleFish waits out. Raised while the AI wins too few of their battles, " +
+      "lowered when it wins too many. Falling: it needs less of a head start."},
     {key: "ep_return", label: "Reward per battle", avg: 20, fmt: v => sgn(v, 2), desc:
       "Its average result: +1 a win, −1 a loss, −0.5 a draw. This is all it is trained on."},
   ]],
@@ -1407,7 +1426,7 @@ const METRICS = [
 ];
 const pct = v => (100 * v).toFixed(1) + "%";
 // what each curriculum stage is (examples/train_selfplay.py --stages)
-const STAGE_EXAM = {"0.5": "exam_random", "1": "exam", "1.5": "exam15", "2": "exam2", "3": "exam3", "4": "exam4", "5": "exam5", "6": "exam6"};   // each stage's exam graph (--stages)
+const STAGE_EXAM = {"0.5": "exam_random", "1": "exam", "1.5": "exam15", "2": "exam2", "3": "exam3", "4": "exam4", "5": "exam5", "6": "exam6", "7": "exam7"};   // each stage's exam graph (--stages)
 const STAGE_LINE = "#e0a526";                   // the line on every graph where a stage began
 // the points of a graph where a stage began: [{i: its first point, stage}]. A point is an update's
 // row (.it) or an exam (its snapshot snap_N is saved after update N-1)
@@ -1466,11 +1485,14 @@ const STAGE_TEXT = {
   "6": "self-play on all 20 archetypes, from the stage 5 winner (snapshot {snap6}): against itself, its frozen stage 5 " +
        "winner, the rule-based bot and its recent snapshots; done once the last 3 exams beat the frozen winner by the " +
        "matchup marks while it still beats the bot (Bot check)",
+  "7": "self-play on 27 deck families (102 real lists, one of a family's lists drawn each battle), from the stage 6 " +
+       "winner (snapshot {snap7}), which plays the 20 decks it knows; done once the last 3 exams beat that frozen " +
+       "winner by the matchup marks while it still beats the bot (Bot check)",
 };
 // {snapN} in the texts above and the graphs' descriptions: the snapshot stage N's frozen opponent
 // is now (the trainer's notes, d.frozen; a stage that began again plays a new winner), else the one
 // it played first (logs from before the notes named it)
-const FROZEN_FIRST = {"3": 7050, "6": 16550};
+const FROZEN_FIRST = {"3": 7050, "6": 16550, "7": 21500};
 const FROZEN_TPL = [];
 function fillFrozen(fz) {
   if (!FROZEN_TPL.length) {
@@ -1482,7 +1504,7 @@ function fillFrozen(fz) {
     o[k] = t.replace(/\{snap([\d.]+)\}/g, (_, st) => String((fz && fz[st]) ?? FROZEN_FIRST[st] ?? "?"));
 }
 // the self-play stages' frozen opponent: the AI as it passed the stage before
-const FROZEN_FOE = {"3": "its frozen stage 2 self", "6": "its frozen stage 5 self"};
+const FROZEN_FOE = {"3": "its frozen stage 2 self", "6": "its frozen stage 5 self", "7": "its frozen stage 6 self"};
 // an exam result (or the exam in progress) belongs to graph m when its opponent and decks match
 // (a saved AI as the opponent, a .pt path: "frozen")
 const oppKind = o => /\.pt$/.test(o || "") ? "frozen" : (o || "heuristic").split("@")[0];
@@ -1651,7 +1673,7 @@ function buildTrain() {
     else
       html += ms.map(cell).join("");
     html += `</div>`;
-    if (group === "Layers") html += dyn("Matchups", "pair") + dyn("Cards played", "card");
+    if (group === "Layers") html += dyn("Matchups", "pair") + `<div id="listSec" hidden>${dyn("Lists", "list")}</div>` + dyn("Cards played", "card");
   }
   $("train").innerHTML = html;
   for (const c of document.querySelectorAll(".metric canvas")) {
@@ -1831,13 +1853,35 @@ function sectionNote(name, text, empty) {
 }
 const deckB = (r, deck) => r.deck_battles && r.deck_battles[deck];
 
+// a deck family's lists (stage 7: a battle draws one of them): how each does against the stage's
+// frozen AI in training (training logs list_frozen {list: [score, battles]}); hidden for a run
+// that logs none
+function renderLists(rows, deck, stageStarts, events, familyLists) {
+  rows_now = rows;
+  const any = rows.some(r => r.list_frozen);
+  $("listSec").hidden = !any;
+  if (!any) return;
+  const lists = !deck ? [] : (familyLists && familyLists[deck]) || [];
+  sectionNote("list", !deck ? "Pick a deck above to see how each of its family's lists does."
+    : lists.length ? `Its wins against its frozen self with each list of the family, each over the last 20 updates' battles, ` +
+                     `or further back until it has ${MIN_BATTLES} battles.`
+    : "No lists known for this deck.", !deck || !lists.length);
+  dynRows("listRows", "l", "lists|" + deck + "|" + lists.join("|"), lists.map((n, i) => ({
+    label: n, fmt: x => pct(x), sub: i ? "" : "main list",
+    get: r => !r.list_frozen ? null : r.list_frozen[n] || [0, 0],
+    desc: (k, u) => `Its wins against its frozen self with ${n} (a list of the ${deck} family): its training battles ` +
+                    `in the last ${u || 20} updates added up` + (k ? ` (${k} battles now).` : ".")})), stageStarts, events);
+}
+
 // how often it plays each card of the picked deck: per battle, its battles in the last 20 updates
 // added up (training logs deck_battles[deck].cards); with all decks, a note to pick one
 function renderCards(rows, deck, stageStarts, events, deckCards) {
   rows_now = rows;
   // the deck's 8 cards now (the server reads rl/decks.py), so a card swapped out of its list gets no
   // graph; for a deck it doesn't know, every card logged for it
-  const cards = deckCards && deckCards[deck] ? deckCards[deck]
+  // (a deck family, stage 7: the cards of its other lists too, once one has been played)
+  const cards = deckCards && deckCards[deck]
+    ? deckCards[deck].concat(((deckCards._more || {})[deck] || []).filter(c => rows.some(r => ((deckB(r, deck) || {}).cards || {})[c])))
     : [...new Set(rows.filter(r => (deckB(r, deck) || {}).cards).flatMap(r => Object.keys(deckB(r, deck).cards)))];
   sectionNote("card", !deck ? "Pick a deck above to see how often it plays each of its cards."
                        : cards.length ? "How many times per battle it plays each card of the picked deck, each over the " +
@@ -1893,7 +1937,7 @@ function renderSpells(rows, deck, stageStarts, events, deckCards) {
   const sp = r => (deckB(r, deck) || {}).spells;
   // the spells cast with this deck, only those in its list now (a spell swapped out - Golem's
   // Barbarian Barrel, LavaLoon's Arrows - gets no graph), in a fixed order
-  const now = deckCards && deckCards[deck];
+  const now = deckCards && deckCards[deck] && deckCards[deck].concat((deckCards._more || {})[deck] || []);
   const spells = [...new Set(rows.filter(sp).flatMap(r => Object.keys(sp(r))))]
     .filter(c => !now || now.includes(c)).sort();
   const hasX = rows.some(r => (deckB(r, deck) || {}).enemy_xbows);
@@ -2001,7 +2045,7 @@ function renderEnds(rows, deck, stageStarts, events) {
   };
   const has = rows.some(r => Object.entries(r.deck_battles || {}).some(([d, b]) => (!deck || d === deck) && b.ends));
   const who = deck ? `with ${deck}` : "with any deck";
-  sectionNote("end", has ? "All its whole battles (before the purple line \"How battles end: counted over all\": against the bot only), " +
+  sectionNote("end", has ? "All its whole battles (until 2:30 AM 2026-12-07: against the bot only), " +
                             `each over the last 20 updates' battles, or further back until it has ${MIN_BATTLES}.`
                           : "Counted from the next update on.", !has);
   const ALL = ["won", "lost", "draw"];
@@ -2185,7 +2229,10 @@ async function pollStats(cached) {
     // a win-condition / building graph's decks: the ones whose list has its card now (the server
     // reads rl/decks.py, again whenever it changes), so a deck's graph follows a change to its list
     for (const [, ms] of METRICS) for (const m of ms)
-      if (m.card) m.cardDecks = Object.keys(d.deck_cards || {}).filter(k => d.deck_cards[k].includes(m.card));
+      if (m.card) m.cardDecks = Object.keys(d.deck_cards || {}).filter(k => d.deck_cards[k].includes(m.card) ||
+                                                                        (+stage >= 7 && ((d.family_cards || {})[k] || []).includes(m.card)));
+    // (the families' other cards ride along with the decks' own for the card and spell graphs)
+    if (d.deck_cards) Object.defineProperty(d.deck_cards, "_more", {value: d.family_cards || {}, enumerable: false, configurable: true});
     // drawn in the page's own order (buildTrain: Battles right after Progress; Matchups and Cards
     // played below Layers; Spells and How battles end before Speed), so the top of the page is
     // redrawn first when a deck is picked (Matchups was drawn last of all and lagged behind)
@@ -2200,7 +2247,8 @@ async function pollStats(cached) {
       drawn.add(name); fn(); return true;
     };
     const matchups = () => renderMatchups(d, rows, pick, d.stage_starts, d.events);
-    const cardsSec = () => renderCards(rows, pick, d.stage_starts, d.events, d.deck_cards);
+    const cardsSec = () => { renderLists(rows, pick, d.stage_starts, d.events, d.family_lists);
+                             renderCards(rows, pick, d.stage_starts, d.events, d.deck_cards); };
     const spellsSec = () => renderSpells(rows, pick, d.stage_starts, d.events, d.deck_cards);
     const endsSec = () => renderEnds(rows, pick, d.stage_starts, d.events);
     let prevGroup = null;
@@ -2252,6 +2300,14 @@ async function pollStats(cached) {
         note = e ? ` Each point: a snapshot vs the one ${no(e.player) - no(e.prev)} updates before, on ${e.states} saved ` +
                    `situations; none right after a roll back.`
                  : " (None yet: tools/drift_watch.py measures it beside training.)";
+      } else if (m.yard) {
+        // its matches against full-strength RoyaleFish, one point per snapshot played (rf_exam.jsonl)
+        const yx = d.rf_exam || [], e = yx[yx.length - 1];
+        v = e ? e[m.yard] : null;
+        ser = {ys: yx.map(x => x[m.yard]), xs: yx};
+        what = "Match of ";
+        if (e) note = ` Latest: snapshot ${snapOf(e)}, ${e.games} battles` +
+          (e.ci95 ? `, 95% range ${pct(e.ci95[0])}-${pct(e.ci95[1])}.` : ".");
       } else if (m.exam) {
         const ex = examSeries(m);
         // the newest snapshot's exam (not the last one run: with nothing new to score the exam
@@ -2259,7 +2315,7 @@ async function pollStats(cached) {
         const e = ex[ex.length - 1];
         v = e ? e.score : null;
         // the score its stage needs: the run's own (logged) while it is the current stage
-        goal = (STAGE_EXAM[stage] === m.key && last && last.pass_at) || {exam2: 0.9, exam3: 0.645, exam4: 0.85, exam5: 0.85, exam6: 0.7}[m.key] || 0.95;
+        goal = (STAGE_EXAM[stage] === m.key && last && last.pass_at) || {exam2: 0.9, exam3: 0.645, exam4: 0.85, exam5: 0.85, exam6: 0.7, exam7: 0.7}[m.key] || 0.95;
         lineName = "Pass mark";
         ser = {ys: ex.map(e => e.score), xs: ex};
         what = "Exam of ";                       // (placeOf names the snapshot)
@@ -2455,6 +2511,14 @@ async function pollStats(cached) {
         if ((v === null || v === undefined) && m.starts && stage && +stage < +m.starts)
           note += ` (None yet: these battles start with stage ${m.starts}, once an exam against the current ` +
                   `stage's bot reaches its pass mark.${(nx => nx ? " The next of those exams is expected about " + clock(nx.at) + "." : "")(nextResult(metricByKey(STAGE_EXAM[stage])))})`;
+        // (the range training keeps its wins against RoyaleFish in, and how long a held-back play
+        // holds RoyaleFish now: from the log, rf_band / rf_handicap)
+        if (m.rfBand || m.rfHold) {
+          const band = (rows.findLast(r => r.rf_band) || {}).rf_band;
+          if (m.rfBand && band) note += ` Range: ${Math.round(band[0] * 100)}-${Math.round(band[1] * 100)}% wins.`;
+          if (m.rfHold && typeof v === "number") note += ` Each one holds it back ${Math.max(0.5, 6 * v).toFixed(1)} s now` +
+            (band ? ` (up under ${Math.round(band[0] * 100)}% wins, down over ${Math.round(band[1] * 100)}%).` : ".");
+        }
         if (m.avg > 1) {
           // why it is averaged, and over how much training
           // (the Layers numbers are measured every measure_every updates: the log says how often)
@@ -2528,6 +2592,7 @@ async function pollStats(cached) {
         !!(m.exam && stage && STAGE_EXAM[stage] && STAGE_EXAM[stage] !== m.key) ||
         // a health check that has stayed at 0 (refused plays, crashed battles): shown once one happens
         !!(m.onlyIfAny && !(t[m.key] > 0) && !rows.some(r => r[m.key] > 0)) ||
+        !!(m.needs && !rows.some(r => r[m.needs] !== undefined)) ||     // (a sub-graph: only with its parent)
         !!(m.optional && !m.cardDecks && (deck ? !rows.some(r => r[m.key] !== undefined) && !(m.exam && STAGE_EXAM[stage] === m.key)
                                : (v === null || v === undefined) && STAGE_EXAM[stage] !== m.key));   // (a setting the run has off: nothing logged)
       el.textContent = v === null || v === undefined ? "–" : typeof v === "string" ? v : m.fmt(v);
@@ -2574,7 +2639,8 @@ async function pollStats(cached) {
       // "stage" being the stage's own opponent
       const WHO = {stage: stage === "0.5" ? "the random bot" : FROZEN_FOE[stage] || "the rule-based bot",
                    heuristic: "the rule-based bot", random: "the random bot", self: "itself as it is now",
-                   snapshot: "its older selves (one of its last 20 snapshots)", frozen: "a frozen earlier self"};
+                   snapshot: "its older selves (one of its last 20 snapshots)", frozen: "a frozen earlier self",
+                   royalefish: "RoyaleFish, held back"};
       const mixNow = String((last && last.opponents) || "").split(",").map(x => x.split(":")).filter(x => x.length === 2 && +x[1] > 0)
         .sort((a, b) => +b[1] - +a[1]).map(([k, w]) => `<b>${Math.round(+w * 100)}%</b> ${esc(WHO[k] || k)}`).join(" · ");
       $("trainStage").innerHTML = `<b>Stage ${esc(stage)}</b> · ${esc(STAGE_TEXT[stage] || "")}` +
@@ -2582,6 +2648,20 @@ async function pollStats(cached) {
                                   (since ? `<div class="since">${since}</div>` : "");
     }
     $("trainNote").hidden = true;         // (said in the stage box)
+    // a stage passed and training stopped there (its note says stopped_after_pass): a banner at the
+    // top of the Training panel, until training goes on (an update logged after the note)
+    {
+      const notes = d.notes || [], stop = notes.filter(n => n.stopped_after_pass).pop();
+      const on = !!stop && t.updates <= stop.after_update;
+      $("passBanner").hidden = !on;
+      if (on) {
+        const pass = notes.filter(n => String(n.passed) === String(stop.stopped_after_pass)).pop();
+        const m = pass && String(pass.note).match(/\((snap_0*(\d+))\.pt: ([\d.]+%) against (.+?)\)/);
+        $("passBanner").innerHTML = `<b>Stage ${esc(stop.stopped_after_pass)} passed</b>` +
+          (m ? `The snapshot from update ${+m[2]} scored ${esc(m[3])} against ${esc(m[4].replace(/\S*_stage(\d+)_passed_snap0*(\d+)/, "stage $1 winner (snapshot $2)"))}` : "") +
+          `<div class="sub">Training stopped at ${esc(String(stop.time || "").replace(/^(\d\d):(\d\d)(:\d\d)?$/, (x, h, mi) => `${+h % 12 || 12}:${mi} ${+h < 12 ? "AM" : "PM"}`))} · ${esc(String(stop.note).replace(/^training stopped: stage \S+ passed; resuming /, "starting it again "))}</div>`;
+      }
+    }
     // the last problem the run logged (a worker or the exam had to be restarted), on its own:
     // when, how long ago in updates, and whether training carried on; one more than 100 updates
     // ago (~20 min) is history and isn't shown

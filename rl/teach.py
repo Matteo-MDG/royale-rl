@@ -189,7 +189,8 @@ def teacher_main(tid: int, want, queue, out, infer_conn, cfg_text: str, seed: in
                 env.battle.attach(port, hide=1 - team)
                 if deck_spec not in decks:
                     st = DeckStage.parse(deck_spec, shared["cards"])
-                    decks[deck_spec] = [list(d.cards) for d in list(st.decks) + list(getattr(st, "theirs", []) or [])]
+                    decks[deck_spec] = [list(d.cards) for d in list(st.decks) + list(getattr(st, "theirs", []) or [])
+                                        + [d for ls in st.lists.values() for d in ls[1:]]]     # ("families": every list)
                 search.decks = decks[deck_spec]
                 search.rows.clear()
                 before = dict(search.stats)

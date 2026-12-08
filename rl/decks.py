@@ -61,6 +61,176 @@ ARCHETYPES = {
     "Hog EQ": ["Hog Rider", "Earthquake", "Valkyrie", "Firecracker", "Skeletons", "Ice Spirit", "Tesla", "The Log"],
 }
 
+# Deck families (stage 7's decks): lists that share a win condition and a game plan, under the name of
+# the family's main list. The 20 archetypes are the main lists of their own families (ARCHETYPES above
+# holds their cards); here are each family's other lists, and seven new families for cards and decks
+# that had no home (Ram Rider, Giant Skeleton, Rune Giant, Suspicious Bush, Minion Giant, Goblin
+# Drill, Giant Graveyard), whose first list is the main one. Between them the lists hold every base
+# card in the game (all but the champions). Every list is a deck that exists outside this project
+# (user 2026-12-07: real, well known decks built around their cards, never a known list with a new
+# card dropped in). Collected 2026-12-07:
+#   * [official]     a named deck in the game's own files (decoded/csv_logic/predefined_decks.csv:
+#                    Classic Decks, challenge and tournament decks), as it stands there
+#   * [played N]     a list played on the ladder now, with its battles in the last 7 days (DeckShop's
+#                    card pages, 2026-12-07) or where it is listed; its evolutions and heroes as their
+#                    base cards, no champion in it. For the newer cards these are the most played
+#                    decks holding them
+#   * [adapted N]    a played list with its one champion swapped for a base card: CHAMPION_SWAPS says
+#                    which, to put the champion back once champions are in
+#   * [classic]      an older well known list that is in none of the above
+# The number in front is how many cards differ from the family's main list.
+FAMILY_LISTS = {
+    "Hog 2.6 Cycle": {
+        "Hog 2.8 Cycle": ["Hog Rider", "Musketeer", "Knight", "Fire Spirit", "Skeletons", "Cannon", "Fireball", "The Log"],   # 2 [played 319: DeckShop's 2.8 Hog Cycle]
+    },
+    "Hog EQ": {
+        "Hog EQ Royal Delivery": ["Hog Rider", "Earthquake", "Knight", "Firecracker", "Skeletons", "Cannon", "Royal Delivery", "The Log"],   # 3 [played 3.8K]
+        "Hog EQ Valkyrie Delivery": ["Hog Rider", "Earthquake", "Valkyrie", "Firecracker", "Skeletons", "Royal Delivery", "Tesla", "The Log"],   # 1 [played 1.7K]
+        "Hog-Quake": ["Hog Rider", "Earthquake", "Valkyrie", "Archers", "Skeletons", "Inferno Tower", "Barbarian Barrel", "Giant Snowball"],   # 4 [official]
+        "Hog Exenado": ["Hog Rider", "Executioner", "Tornado", "Valkyrie", "Goblins", "Ice Spirit", "Rocket", "The Log"],   # 4 [official]
+    },
+    "Classic Log Bait": {
+        "Log Bait Valkyrie": ["Goblin Barrel", "Princess", "Goblin Gang", "Valkyrie", "Inferno Tower", "Rocket", "The Log", "Ice Spirit"],   # 1 [official]
+        "Log Bait Dart Goblin": ["Goblin Barrel", "Princess", "Dart Goblin", "Knight", "Inferno Tower", "Rocket", "The Log", "Skeletons"],   # 2 [official]
+        "Prince Bait": ["Goblin Barrel", "Princess", "Goblin Gang", "Prince", "Dart Goblin", "Rascals", "Rocket", "The Log"],   # 3 [official]
+        "Mirror Bait": ["Goblin Barrel", "Goblin Gang", "Bowler", "Flying Machine", "Furnace", "Mirror", "Rocket", "The Log"],   # 4 [official]
+    },
+    "Golem Beatdown": {
+        "Golem Pump": ["Golem", "Night Witch", "Baby Dragon", "Mega Minion", "Lumberjack", "Tornado", "Lightning", "Elixir Collector"],   # 1 [official]
+        "Golem Guards Poison": ["Golem", "Night Witch", "Lumberjack", "Mega Minion", "Guards", "Elixir Collector", "Poison", "Zap"],   # 3 [official]
+        "Golem Phoenix": ["Golem", "Night Witch", "Phoenix", "Elite Barbarians", "Mini P.E.K.K.A", "Bomber", "Zap", "Arrows"],   # 5 [played 161.2K]
+        "Golem Miner Goblin Curse": ["Golem", "Miner", "Night Witch", "Inferno Dragon", "Skeleton Army", "Lumberjack", "Goblin Curse", "Zap"],   # 4 [adapted 169.8K: Lumberjack for Skeleton King]
+    },
+    "X-Bow 3.0": {
+        "Ice Bow": ["X-Bow", "Tesla", "Archers", "Ice Golem", "Ice Spirit", "Skeletons", "Fireball", "The Log"],   # 1 [official]
+        "X-Bow Mega Minion": ["X-Bow", "Tesla", "Archers", "Ice Golem", "Ice Spirit", "Mega Minion", "Fireball", "The Log"],   # 2 [official]
+    },
+    "LavaLoon": {
+        "LavaLoon Void": ["Lava Hound", "Balloon", "Mega Minion", "Skeleton Dragons", "Barbarians", "Tombstone", "Void", "Giant Snowball"],   # 3 [official]
+        "LavaLoon Spirit Empress": ["Lava Hound", "Balloon", "Spirit Empress", "Skeleton Dragons", "Valkyrie", "Tombstone", "Fireball", "Zap"],   # 3 [played 2.5K]
+        "Lava Spirit Empress": ["Lava Hound", "Spirit Empress", "Skeleton Dragons", "Dark Prince", "Goblin Cage", "Fireball", "Zap", "Barbarian Barrel"],   # 5 [played 14K]
+        "Lava Miner Goblin Curse": ["Lava Hound", "Miner", "Phoenix", "Flying Machine", "Barbarians", "Tombstone", "Goblin Curse", "Zap"],   # 4 [played 22.2K]
+        "Lava Clone": ["Lava Hound", "Baby Dragon", "Flying Machine", "Lumberjack", "Bats", "Skeleton Army", "Clone", "Zap"],   # 6 [official]
+    },
+    "Miner WB": {
+        "Miner WB Cycle": ["Wall Breakers", "Miner", "Dart Goblin", "Ice Golem", "Bats", "Skeletons", "Ice Spirit", "The Log"],   # 5 [official]
+        "Miner Poison Control": ["Miner", "Poison", "Valkyrie", "Inferno Tower", "Bats", "Skeletons", "Ice Spirit", "The Log"],   # 5 [classic: the Miner Poison cycle list this project trained on to update 8732]
+        "Miner Poison Magic Archer": ["Miner", "Poison", "Magic Archer", "Valkyrie", "Electro Wizard", "Tesla", "Zap", "The Log"],   # 4 [official]
+    },
+    "PEKKA Bridge Spam": {
+        "PEKKA Bridge Spam Dark Prince": ["P.E.K.K.A", "Battle Ram", "Bandit", "Dark Prince", "Electro Wizard", "Minions", "Poison", "Zap"],   # 2 [official]
+        "Bridge Spam Cannon Cart": ["Battle Ram", "Bandit", "Royal Ghost", "Electro Wizard", "Magic Archer", "Cannon Cart", "Heal Spirit", "Barbarian Barrel"],   # 3 [official]
+    },
+    "Royal Giant Fisherman": {
+        "Royal Giant Fisher Hunter": ["Royal Giant", "Fisherman", "Hunter", "Heal Spirit", "Skeleton Dragons", "Skeletons", "Fireball", "The Log"],   # 3 [official]
+        "Royal Giant Furnace": ["Royal Giant", "Electro Wizard", "Baby Dragon", "Mega Minion", "Furnace", "Guards", "Lightning", "Barbarian Barrel"],   # 6 [official]
+        "Royal Giant Huts": ["Royal Giant", "Barbarian Hut", "Goblin Hut", "Archers", "Goblins", "Minions", "Poison", "Arrows"],   # 7 [official]
+    },
+    "Splashyard": {
+        "Splashyard Bomb Tower": ["Graveyard", "Poison", "Baby Dragon", "Ice Wizard", "Knight", "Tornado", "Barbarian Barrel", "Bomb Tower"],   # 1 [official]
+        "Graveyard Control Goblin Cage": ["Graveyard", "Poison", "Baby Dragon", "Ice Wizard", "Knight", "Skeletons", "Barbarian Barrel", "Goblin Cage"],   # 2 [played 40.6K]
+        "Splashyard Cannon Cart": ["Graveyard", "Poison", "Baby Dragon", "Ice Wizard", "Cannon Cart", "Tornado", "Barbarian Barrel", "Goblin Cage"],   # 2 [official]
+        "Bowler Graveyard": ["Graveyard", "Poison", "Baby Dragon", "Ice Wizard", "Bowler", "Tornado", "Ice Golem", "Guards"],   # 3 [official]
+    },
+    "Mortar Bait": {
+        "Mortar Miner Rascals": ["Mortar", "Miner", "Rascals", "Minion Horde", "Goblin Gang", "Spear Goblins", "Fireball", "The Log"],   # 3 [official]
+        "Mortar Bait Berserker": ["Mortar", "Skeleton Barrel", "Berserker", "Cannon Cart", "Rascals", "Minions", "Fireball", "Barbarian Barrel"],   # 5 [played 53.2K]
+        "Mortar Bait Demolisher": ["Mortar", "Skeleton Barrel", "Goblin Demolisher", "Ice Wizard", "Rascals", "Goblin Gang", "Fireball", "Barbarian Barrel"],   # 4 [played 6.1K]
+        "Mortar Bait Ronin": ["Mortar", "Skeleton Barrel", "Ronin", "Goblins", "Rascals", "Minions", "Fireball", "Barbarian Barrel"],   # 5 [played 2.9K]
+    },
+    "Giant Double Prince": {
+        "Giant Prince Electro Dragon": ["Giant", "Prince", "Electro Dragon", "Mega Minion", "Miner", "Fireball", "Zap", "The Log"],   # 2 [official]
+        "Giant Double Prince Magic Archer": ["Giant", "Prince", "Dark Prince", "Magic Archer", "Archers", "Goblins", "Fireball", "Zap"],   # 3 [official]
+        "Giant Witch": ["Giant", "Witch", "Musketeer", "Mega Minion", "Miner", "Fireball", "Zap", "The Log"],   # 3 [official]
+    },
+    "Mega Knight Miner": {
+        "Mega Knight Miner Snowball": ["Mega Knight", "Miner", "Inferno Dragon", "Goblin Gang", "Spear Goblins", "Skeleton Barrel", "Bats", "Giant Snowball"],   # 1 [official]
+        "Mega Knight Goblin Hut": ["Mega Knight", "Miner", "Inferno Dragon", "Royal Ghost", "Zappies", "Skeleton Barrel", "Goblin Hut", "Zap"],   # 3 [official]
+    },
+    "Giant Sparky": {
+        "Giant Sparky Goblin Barrel": ["Giant", "Sparky", "Goblin Barrel", "Ice Wizard", "Minion Horde", "Minions", "Skeleton Army", "Zap"],   # 3 [official]
+    },
+    "Three Musketeers": {
+        "Three Musketeers Lumberjack": ["Three Musketeers", "Elixir Collector", "Lumberjack", "Ice Golem", "Miner", "Minion Horde", "Goblin Gang", "Zap"],   # 2 [official]
+        "Three Musketeers Bandit": ["Three Musketeers", "Elixir Collector", "Bandit", "Valkyrie", "Miner", "Minion Horde", "Goblin Gang", "Barbarian Barrel"],   # 3 [official]
+        "Giant Three Musketeers": ["Three Musketeers", "Elixir Collector", "Battle Ram", "Giant", "Bats", "Minion Horde", "Goblin Gang", "Zap"],   # 3 [official]
+    },
+    "Goblin Giant Sparky": {
+        "Goblin Giant Sparky Rage": ["Goblin Giant", "Sparky", "Wizard", "Electro Wizard", "Mini P.E.K.K.A", "Minions", "Rage", "Arrows"],   # 5 [official]
+        "Goblin Giant PEKKA Machine": ["Goblin Giant", "Goblin Machine", "P.E.K.K.A", "Electro Wizard", "Bomber", "Rage", "Goblin Curse", "Arrows"],   # 6 [played 1.2K]
+        "Goblin Giant Demolisher": ["Goblin Giant", "Goblin Demolisher", "Dart Goblin", "Knight", "Goblins", "Goblin Cage", "Arrows", "The Log"],   # 6 [official]
+    },
+    "Lumberloon Freeze": {
+        "Lumberloon Freeze Electro Dragon": ["Balloon", "Lumberjack", "Freeze", "Bowler", "Electro Dragon", "Tornado", "Inferno Dragon", "Barbarian Barrel"],   # 1 [played: RoyaleTracker's list at 9,000+ trophies]
+        "PEKKA Lumberloon Freeze": ["Balloon", "Lumberjack", "Freeze", "P.E.K.K.A", "Electro Dragon", "Tornado", "Ice Wizard", "Barbarian Barrel"],   # 3 [played 629]
+        "Lumberloon Freeze Phoenix": ["Balloon", "Lumberjack", "Freeze", "Baby Dragon", "Phoenix", "Guards", "Goblin Cage", "Barbarian Barrel"],   # 3 [played 3.4K]
+        "Lumberloon Cycle": ["Balloon", "Lumberjack", "Musketeer", "Ice Golem", "Bats", "Ice Spirit", "Giant Snowball", "Barbarian Barrel"],   # 5 [official]
+        "Miner Balloon": ["Balloon", "Miner", "Inferno Dragon", "Princess", "Ice Golem", "Guards", "Tornado", "Zap"],   # 5 [official]
+    },
+    "Electro Giant": {
+        "Electro Giant Phoenix": ["Electro Giant", "Phoenix", "Bowler", "Bomber", "Knight", "Cannon", "Lightning", "Tornado"],   # 4 [official]
+        "Electro Giant Bowler": ["Electro Giant", "Bowler", "Baby Dragon", "Goblin Demolisher", "Goblin Hut", "Lightning", "Tornado", "Barbarian Barrel"],   # 5 [played 4.3K]
+    },
+    "Royal Hogs Recruits": {
+        "Royal Hogs Recruits Berserker": ["Royal Hogs", "Royal Recruits", "Flying Machine", "Zappies", "Goblin Cage", "Berserker", "Barbarian Barrel", "Arrows"],   # 2 [played 1.1K]
+        "Royal Hogs EQ": ["Royal Hogs", "Earthquake", "Musketeer", "Royal Delivery", "Cannon", "Goblins", "Ice Spirit", "The Log"],   # 7 [adapted 4K: Musketeer for Archer Queen]
+    },
+    "Elixir Golem": {
+        "Elixir Golem Night Witch": ["Elixir Golem", "Battle Healer", "Electro Dragon", "Elite Barbarians", "Inferno Dragon", "Night Witch", "Rage", "Arrows"],   # 1 [played: the Clash Royale wiki's Elixir Golem Ebarbs Rage]
+        "Elixir Golem Goblin Curse": ["Elixir Golem", "Battle Healer", "Night Witch", "Witch", "Skeleton Army", "Goblin Curse", "Lightning", "Arrows"],   # 5 [adapted 98.3K: Battle Healer for Skeleton King]
+        "Double Golem": ["Elixir Golem", "Golem", "Witch", "Mini P.E.K.K.A", "Inferno Dragon", "Goblin Curse", "Arrows", "Zap"],   # 4 [played 20.9K]
+    },
+    # new families: the first list is the family's main list
+    "Ram Rider Rush": {
+        "Ram Rider Rush": ["Ram Rider", "Bandit", "Lumberjack", "Musketeer", "Ice Golem", "Minions", "Giant Snowball", "Barbarian Barrel"],   # [official]
+        "PEKKA Ram Rider": ["Ram Rider", "P.E.K.K.A", "Bandit", "Electro Wizard", "Firecracker", "Minions", "Poison", "Arrows"],   # 5 [official]
+    },
+    "Giant Skeleton Battle Ram": {
+        "Giant Skeleton Battle Ram": ["Giant Skeleton", "Battle Ram", "Bandit", "Lumberjack", "Electro Wizard", "Mother Witch", "Furnace", "Heal Spirit"],   # [played 49.1K]
+        "Giant Skeleton Ronin": ["Giant Skeleton", "Battle Ram", "Ronin", "Lumberjack", "Electro Wizard", "Royal Ghost", "Furnace", "Arrows"],   # 3 [played 1.4K]
+        "Giant Skeleton Balloon": ["Giant Skeleton", "Balloon", "Miner", "Fisherman", "Hunter", "Bats", "Skeletons", "Giant Snowball"],   # 7 [official]
+        "Giant Skeleton Graveyard": ["Giant Skeleton", "Graveyard", "Ice Wizard", "Dark Prince", "Mega Minion", "Goblin Hut", "Tornado", "Poison"],   # 7 [official]
+    },
+    "Rune Giant Berserker": {
+        "Rune Giant Berserker": ["Rune Giant", "Berserker", "Dart Goblin", "Musketeer", "Baby Dragon", "Bats", "Fireball", "The Log"],   # [official]
+        "Rune Giant Lumberjack": ["Rune Giant", "Berserker", "Dart Goblin", "Lumberjack", "Baby Dragon", "Bats", "Fireball", "The Log"],   # 1 [official]
+        "Rune Giant Elite Barbarians": ["Rune Giant", "Elite Barbarians", "Goblin Demolisher", "Inferno Dragon", "Skeleton Dragons", "Tombstone", "Freeze", "Arrows"],   # 7 [played 2.4K]
+    },
+    "Bush Bait": {
+        "Bush Bait": ["Suspicious Bush", "Skeleton Barrel", "Rascals", "Dart Goblin", "Royal Ghost", "Goblins", "Rocket", "The Log"],   # [played 49.9K]
+        "Bush Bait Freeze": ["Suspicious Bush", "Skeleton Barrel", "Rascals", "Dart Goblin", "Royal Ghost", "Goblins", "Freeze", "The Log"],   # 1 [played 16K]
+        "Bush Hyperbait": ["Suspicious Bush", "Skeleton Barrel", "Rascals", "Dart Goblin", "Wall Breakers", "Goblin Gang", "Mini P.E.K.K.A", "The Log"],   # 3 [played 21.9K]
+        "Hyperbait Vines": ["Skeleton Barrel", "Rascals", "Dart Goblin", "Wall Breakers", "Goblin Gang", "Royal Ghost", "Vines", "The Log"],   # 3 [played 2K]
+    },
+    "Minion Giant Control": {
+        "Minion Giant Control": ["Minion Giant", "Ice Wizard", "Knight", "Bats", "Skeletons", "Cannon", "Lightning", "Barbarian Barrel"],   # [played 250.8K]
+        "Minion Giant Fireball": ["Minion Giant", "Ice Wizard", "Knight", "Bats", "Skeletons", "Cannon", "Fireball", "Barbarian Barrel"],   # 1 [played 93.4K]
+        "Minion Giant Poison": ["Minion Giant", "Ice Wizard", "Knight", "Baby Dragon", "Skeletons", "Goblin Cage", "Poison", "Barbarian Barrel"],   # 3 [played 10.4K]
+    },
+    "Goblin Drill Cycle": {
+        "Goblin Drill Cycle": ["Goblin Drill", "Knight", "Goblin Demolisher", "Skeletons", "Fire Spirit", "Tesla", "Poison", "The Log"],   # [played 12.2K]
+        "Goblin Drill Cannon": ["Goblin Drill", "Knight", "Goblin Demolisher", "Skeletons", "Fire Spirit", "Cannon", "Poison", "The Log"],   # 1 [played 1.1K]
+        "Goblin Drill Mirror": ["Goblin Drill", "Knight", "Bowler", "Furnace", "Goblin Hut", "Mirror", "Barbarian Barrel", "Giant Snowball"],   # 6 [played 18.3K]
+    },
+    "Giant Graveyard": {
+        "Giant Graveyard": ["Giant", "Graveyard", "Witch", "Bowler", "Mini P.E.K.K.A", "Minions", "Giant Snowball", "Arrows"],   # [played 743: the Clash Royale wiki's Giant Graveyard]
+        "Giant Graveyard Zappies": ["Giant", "Graveyard", "Witch", "Bowler", "Zappies", "Minions", "Giant Snowball", "Arrows"],   # 1 [played 1.7K: RoyaleTracker's most played]
+        "Giant Graveyard Guards": ["Giant", "Graveyard", "Witch", "Bowler", "Zappies", "Guards", "Giant Snowball", "Arrows"],   # 2 [played 895]
+    },
+}
+# [adapted] lists: list name -> (the base card standing in, the champion the real list plays there).
+# When champions are added to training, these go back in (user 2026-12-07)
+CHAMPION_SWAPS = {
+    "Golem Miner Goblin Curse": ("Lumberjack", "Skeleton King"),
+    "Elixir Golem Goblin Curse": ("Battle Healer", "Skeleton King"),
+    "Royal Hogs EQ": ("Musketeer", "Archer Queen"),
+}
+# family -> {list name: cards}, the main list first
+FAMILIES = {f: ({f: ARCHETYPES[f], **ls} if f in ARCHETYPES else dict(ls)) for f, ls in FAMILY_LISTS.items()}
+# every list by its name, and the family each belongs to
+LISTS = {n: d for ls in FAMILIES.values() for n, d in ls.items()}
+FAMILY_OF = {n: f for f, ls in FAMILIES.items() for n in ls}
+
 # Earlier lists, so an exam can play a snapshot on the lists it trained with (era_spec): each
 # change as (the first update that trained on the new lists, {label: the list before it, by the
 # label it had then}, {old label: new label} renamed at it). Only stage 4's decks: the other
@@ -111,7 +281,7 @@ def era_spec(spec: str, update: int) -> str:
     kind, colon, rest = spec.partition(":")
     kind = kind.split("@")[0]
     if kind not in ("mirror", "archetypes", "vs"):
-        return spec
+        return spec                                # ("families" too: its lists are from after every change)
     sides = [[x.strip() for x in side.split("|") if x.strip()] for side in rest.split("/")] if rest else []
     for u, _, renames in sorted(DECK_CHANGES, key=lambda c: -c[0]):   # (newest first: a label renamed
         if update < u:                                                # twice goes back one step at a time)
@@ -226,6 +396,7 @@ class DeckEntry:
     weight: float = 1.0
     tower: str = ""                  # its tower troop (a TOWER_TROOPS name); "" = the Tower Princess
     levels: list[int] | None = None  # each card's in-game level (11 = tournament standard); None = all 11
+    name: str = ""                   # the list's own name where the label is its family's (DeckStage "families")
 
 
 @dataclass
@@ -292,6 +463,12 @@ class DeckStage:
       "archetypes"                 each side draws from all ARCHETYPES
       "vs:A|B/C|D"                 the learning side draws from A|B, its opponent from C|D
                                    (sample(rng, side): `side` is the learning side's team)
+      "families:A|B|C"             each side draws a deck family (FAMILIES), then one of its lists:
+      "families"                   all of them. A deck's label is its family's name (what results,
+                                   pass marks and shares are kept by), its .name the list's own.
+                                   An opponent from before these lists (sample(frozen=True): a
+                                   stage's frozen AI, a snapshot older than the stage) is given
+                                   the main list of one of the 20 archetypes, the decks it knows
     """
     spec: str
     decks: list[DeckEntry] = field(default_factory=list)
@@ -301,16 +478,32 @@ class DeckStage:
     # training only, "archetypes": how often each pairing is drawn, [(learning side's deck, the
     # other's, weight)]; when set it replaces `weights`
     pair_weights: list | None = None
+    # "families": {family: its lists, the main one first} (each labelled with the family, .name the
+    # list's own), and `decks` = their main lists; mains: those of the 20 archetypes
+    lists: dict = field(default_factory=dict)
+    mains: list[DeckEntry] = field(default_factory=list)
+    _rest: tuple = (None, [])        # (the families the pairing shares leave out as an opponent's: see sample)
 
     @classmethod
     def parse(cls, spec: str, data) -> "DeckStage":
         kind, _, rest = spec.partition(":")
         kind, _, era = kind.partition("@")         # (an exam's era tag: that era's lists, see era_spec)
-        known = lists_at(int(era)) if era else ARCHETYPES
+        known = lists_at(int(era)) if era else LISTS       # (any family list by its name; none named: the 20 archetypes)
         if kind == "pool":
             return cls(spec)
+        if kind == "families":
+            labels = [x.strip() for x in rest.split("|") if x.strip()] or list(FAMILIES)
+            missing = [lb for lb in labels if lb not in FAMILIES]
+            if missing:
+                raise DeckError(f"unknown deck families {missing}; known: {sorted(FAMILIES)}")
+            lists = {f: [DeckEntry(validate(data, to_internal(data, cards)), "archetype", f,
+                                   tower=ARCHETYPE_TOWERS.get(f, ""), name=n) for n, cards in FAMILIES[f].items()]
+                     for f in labels}
+            decks = [lists[f][0] for f in labels]
+            return cls(spec, decks, lists=lists, mains=[d for d in decks if d.label in ARCHETYPES])
         if kind not in ("mirror", "archetypes", "vs"):
-            raise DeckError(f"unknown deck stage {spec!r} (pool | mirror:NAMES | archetypes[:NAMES] | vs:NAMES/NAMES)")
+            raise DeckError(f"unknown deck stage {spec!r} "
+                            "(pool | mirror:NAMES | archetypes[:NAMES] | vs:NAMES/NAMES | families[:NAMES])")
 
         def entries(part):
             labels = [s.strip() for s in part.split("|") if s.strip()] or list(ARCHETYPES)
@@ -327,10 +520,42 @@ class DeckStage:
             return cls(spec, entries(mine), theirs=entries(theirs))
         return cls(spec, entries(rest), mirror=kind == "mirror")
 
-    def sample(self, rng: random.Random, side: int = 0):
-        """(deck0, deck1); `side`: the learning side's team (only "vs" tells the sides apart)."""
+    def sample(self, rng: random.Random, side: int = 0, frozen: bool = False):
+        """(deck0, deck1); `side`: the learning side's team (only "vs" and "families" tell the sides
+        apart). frozen ("families"): the opponent is from before these lists (see the top)."""
         if not self.decks:
             return None
+        if self.lists:
+            if self.pair_weights:
+                mine, other, _ = rng.choices(self.pair_weights, weights=[w for _, _, w in self.pair_weights])[0]
+            else:
+                mine = rng.choices(self.decks, weights=self.weights)[0] if self.weights else rng.choice(self.decks)
+                other = rng.choice(self.decks)
+            if not frozen and self.pair_weights:
+                # (pairing shares for the decks the stage's frozen AI plays, the 20 archetypes: an
+                # opponent that plays any list gets each other family at its even share)
+                key = id(self.pair_weights)
+                if self._rest[0] != key:
+                    known = {d.label for d in self.mains}
+                    only = all(o.label in known for _, o, _ in self.pair_weights)
+                    self._rest = (key, [d for d in self.decks if d.label not in known] if only else [])
+                rest = self._rest[1]
+                if rest and rng.random() < len(rest) / len(self.decks):
+                    other = rng.choice(rest)
+            if frozen and self.mains:
+                known = {d.label: d for d in self.mains}
+                if other.label not in known:
+                    # (a family it never played: one of the learner's deck's pairings that it did,
+                    # as often as those are drawn)
+                    left = [(o, w) for m, o, w in self.pair_weights or []
+                            if m.label == mine.label and o.label in known and w > 0]
+                    other = (rng.choices([o for o, _ in left], weights=[w for _, w in left])[0] if left
+                             else rng.choice(self.mains))
+                other = known[other.label]
+            else:
+                other = rng.choice(self.lists[other.label])
+            mine = rng.choice(self.lists[mine.label])
+            return (mine, other) if side == 0 else (other, mine)
         if self.pair_weights and not self.mirror and not self.theirs:
             mine, other, _ = rng.choices(self.pair_weights, weights=[w for _, _, w in self.pair_weights])[0]
             return (mine, other) if side == 0 else (other, mine)

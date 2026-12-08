@@ -103,13 +103,14 @@ CHANGES = {
     "teach-outside": "Search teacher option: also tries random tiles outside its top 8",
     "teach-choice": "Search teacher option: also compares wait, save-up and each card (--teach-choice)",
     "teach-anchor": "Graded lessons option: a fixed target (its odds when the search came in), reached then still",
-    "ends-all": "How battles end: counted over all its whole battles (was: against the bot only)",
     "loss-back": "Replayed losses to the frozen copy hand over earlier while it wins under 35% of them",
     "rf-band": "RoyaleFish's handicap now aims for 35-65% AI wins (was 20-50%)",
     "rf-skip-scaled": "RoyaleFish's skips last 6 s x its handicap (3 s at 50%), so both shrink as the AI wins",
     "rf-skip-3s": "RoyaleFish's skipped plays hold it back 3 s (was 0.5 s, too weak to matter)",
     "rf-handicap": "RoyaleFish's replayed battles: it skips some plays, adjusted so the AI wins 20-50% (hand-over fixed)",
     "rf-plays-on": "RoyaleFish plays on in its replayed battles, from shortly before the AI's first tower fell",
+    "families": "Stage 7 decks: 27 families, one of a family's lists drawn each battle (102 lists)",
+    "loss-starts-rf": "Battles lost to RoyaleFish restart too, like its losses to the frozen copy",
     "loss-starts": "Some battles vs the frozen copy restart shortly before one of its recent losses to it",
     "splash-air": "New card number: splash / death bomb reaches air (Balloon, Wall Breakers, Bomb Tower...)",
     "spell-targets":"Spell data: Earthquake ground-only, area spells hit air + ground; aim graphs count real targets",
@@ -195,15 +196,19 @@ CHANGES = {
 }
 
 
-def exam_draws(spec: str, games: int, cards, balanced: bool = False) -> dict:
-    """How often the fixed exam of `games` battles draws each pairing (rl/exam.py _game)."""
+OWN_DECKS = ("archetypes:", "families:")       # deck specs where each side draws its own deck (see rl.decks.DeckStage)
+
+
+def exam_draws(spec: str, games: int, cards, balanced: bool = False, frozen: bool = False) -> dict:
+    """How often the fixed exam of `games` battles draws each pairing (rl/exam.py _game; frozen:
+    its opponent is a saved AI, which in a "families" stage plays the 20 archetypes)."""
     from collections import Counter
     from rl.exam import draw_decks
     stage = DeckStage.parse(spec, cards)
     drawn = Counter()
     for g in range(games):
         side = g % 2
-        d = draw_decks(stage, g, side, balanced)
+        d = draw_decks(stage, g, side, balanced, frozen)
         drawn[(d[side].label, d[1 - side].label)] += 1
     return dict(drawn)
 
@@ -241,7 +246,7 @@ def matchup_targets(spec: str, mirror: float, games: int, cards, odds: dict | No
     fixed exam of `games` battles draws each (`drawn`, exam_draws), as its score weights them).
     `bot_edge` ({bot's deck: log-odds edge}): the edge for the pairings against that deck instead
     of the mirror's (bot_edges: lower where the bot plays the deck well; never higher)."""
-    if not mirror or not spec.startswith("archetypes:"):
+    if not mirror or not spec.startswith(OWN_DECKS):
         return None
     from rl.decks import MATCHUP_ODDS
     logit = lambda p: math.log(p / (1 - p))                   # noqa: E731
@@ -249,10 +254,13 @@ def matchup_targets(spec: str, mirror: float, games: int, cards, odds: dict | No
     labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
     src = odds if odds is not None else MATCHUP_ODDS
     be = bot_edge or {}
-    marks = {(x, y): 1 / (1 + math.exp(-(logit(src.get((x, y), 0.5)) + min(edge, be.get(y, edge)))))
-             for x in labels for y in labels}
-    per_deck = {x: sum(marks[(x, y)] for y in labels) / len(labels) for x in labels}
     drawn = drawn if drawn is not None else exam_draws(spec, games, cards)
+    # ("families" against a frozen AI: it plays 20 of the families, the only ones with a mark against them)
+    theirs = [y for y in labels if y in {k[1] for k in drawn}] if spec.startswith("families:") else []
+    theirs = theirs or labels
+    marks = {(x, y): 1 / (1 + math.exp(-(logit(src.get((x, y), 0.5)) + min(edge, be.get(y, edge)))))
+             for x in labels for y in theirs}
+    per_deck = {x: sum(marks[(x, y)] for y in theirs) / len(theirs) for x in labels}
     overall = sum(marks[k] * n for k, n in drawn.items()) / max(1, sum(drawn.values()))
     return marks, per_deck, overall
 
@@ -455,7 +463,8 @@ def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, real=N
         from rl.replay import load_starts
         _W["real"] = (load_starts(real[0]), float(real[1]))
     if real and len(real) > 2 and real[2] > 0:  # (--loss-start-share: its own recent losses to the frozen AI)
-        _W["loss"] = {"share": float(real[2]), "back": tuple(real[3]), "pool": collections.deque(maxlen=LOSS_KEEP)}
+        _W["loss"] = {"share": float(real[2]), "back": tuple(real[3]), "pool": collections.deque(maxlen=LOSS_KEEP),
+                      "rf_pool": collections.deque(maxlen=LOSS_KEEP)}       # (its whole battles lost to RoyaleFish)
     if real and len(real) > 4 and real[4] and rf_conn is not None:
         # --real-start-rf: in battles begun from a RoyaleFish record RoyaleFish plays on (its tables
         # and stun buffs: real[4]), handing over shortly before the AI's first tower fell (real[3])
@@ -482,6 +491,8 @@ def _pick_opponent(league, mix):
         return "frozen", kind
     if kind == "heuristic":
         return "heuristic", HeuristicAgent(seed=rng.randrange(2 ** 31))
+    if kind == "royalefish":                    # (a whole battle against RoyaleFish: _new_episode sets it up)
+        return ("royalefish", None) if "rf" in _W else ("self", None)
     if kind.startswith("random"):
         # "random@0.2": plays a random card on 20% of its decisions (plain "random": 5%)
         p = float(kind.split("@")[1]) if "@" in kind else 0.05
@@ -494,8 +505,9 @@ def _pick_opponent(league, mix):
 REAL_START_FROM, REAL_START_TO = 200, 0.8
 # --loss-start-share: each worker keeps its last LOSS_KEEP whole battles lost to the frozen AI
 LOSS_KEEP = 60
-# --real-start-rf: RoyaleFish's handicap (the share of its plays it waits out) goes up RF_HC_STEP
-# while it wins under RF_WIN_LOW of its last RF_SEEN battles against RoyaleFish, down again over
+# --royalefish: RoyaleFish's handicap (the share of its plays it waits out) goes up RF_HC_STEP
+# while it wins under RF_WIN_LOW of its last RF_SEEN battles against RoyaleFish (whole battles when
+# "royalefish" is in the opponent mix, else the ones replayed from its records), down again over
 # RF_WIN_HIGH, at most once every RF_STEP_EVERY updates, from RF_HC_START, within 0..RF_HC_MAX
 # (first values, not measured: so these battles stay ones it can win; 2026-12-06 moving the hand-over
 # earlier instead couldn't: it wins ~6% against RoyaleFish from the start of a battle too)
@@ -528,13 +540,19 @@ def _new_episode(s, league, mix):
     s.pop("fell", None)
     s["side"] = _W["rng"].randrange(2)
     seed = _W["rng"].randrange(2 ** 31)
-    decks = _W["stage"].sample(_W["rng"], s["side"])
-    real, loss, start, opp = _W.get("real"), _W.get("loss"), None, None
+    # (the opponent first: which kind of battle may start part way, and in a "families" stage one
+    # from before its lists - the stage's frozen AI, a snapshot older than the stage - is given
+    # one of the 20 decks it knows)
+    opp = _pick_opponent(league, mix)
+    old = opp[0] == "frozen"
+    if opp[0] == "snapshot" and _W.get("since") is not None:
+        m = re.search(r"snap_0*(\d+)", str(opp[1]))
+        old = bool(m) and int(m.group(1)) - 1 < _W["since"]
+    decks = _W["stage"].sample(_W["rng"], s["side"], frozen=old)
+    real, loss, start = _W.get("real"), _W.get("loss"), None
     s["loss_start"] = False
     s["rf_side"] = s["rf_rec"] = None          # (a RoyaleFish record's: its side, and how it did there)
     s["rf_play"] = False                       # (--real-start-rf: RoyaleFish plays on in this one)
-    if real or loss:
-        opp = _pick_opponent(league, mix)       # (picked first: which kind of battle may start part way)
     if real:
         # --real-starts: a share of its battles against itself begin part way through a recorded
         # battle with the same two decks (the record's opening is played again, then both sides are
@@ -562,14 +580,32 @@ def _new_episode(s, league, mix):
             seed, decks, s["side"] = rec["seed"], rec["decks"], rec["side"]
             start = {"plays": rec["plays"], "until": _W["rng"].randrange(*loss_start_window(rec, loss["back"]))}
             s["loss_start"] = True
+    if loss and opp[0] == "royalefish" and loss["rf_pool"] and _W["rng"].random() < loss["share"]:
+        # the same for its whole battles lost to RoyaleFish (user 2026-12-07): replayed to shortly
+        # before its first tower fell, then RoyaleFish plays on with its side (held back as now)
+        rec = _W["rng"].choice(loss["rf_pool"])
+        seed, decks, s["side"] = rec["seed"], rec["decks"], rec["side"]
+        start = {"plays": rec["plays"], "until": _W["rng"].randrange(*loss_start_window(rec, loss["back"]))}
+        s["loss_start"] = s["rf_play"] = True
+    elif opp[0] == "royalefish":
+        # a whole battle against RoyaleFish ("royalefish" in the opponent mix): it plays any of the
+        # deck families' lists (rl.royalefish.rf_plays); another deck drawn for it is swapped for one of those
+        from rl.royalefish import rf_plays
+        known = [d for d in _W["stage"].decks if rf_plays(d.label)]
+        if decks is None or not known:
+            opp = ("self", None)                # (no deck here that it plays: against itself instead)
+        else:
+            if not rf_plays(decks[1 - s["side"]].label):
+                decks = tuple(decks[t] if t == s["side"] else _W["rng"].choice(known) for t in (0, 1))
+            s["rf_play"] = True
     s["obs"], s["info"] = s["env"].reset(seed=seed, decks=decks, start=start)
     if start and s["env"].battle.over:         # (the record ended before the take-over: a whole battle instead)
         seed = _W["rng"].randrange(2 ** 31)
         s["obs"], s["info"] = s["env"].reset(seed=seed, decks=decks)
-        s["loss_start"] = s["rf_play"] = False
+        s["loss_start"], s["rf_play"] = False, opp[0] == "royalefish"
         s["rf_side"] = s["rf_rec"] = None
     s["ep_seed"], s["ep_decks"] = seed, decks   # (to start from this battle again: --loss-start-share)
-    s["opp_kind"], s["opp"] = opp or _pick_opponent(league, mix)
+    s["opp_kind"], s["opp"] = opp
     if s["rf_play"]:
         if "rf_agent" not in s:                 # (one RoyaleFish player per battle slot, all on the worker's pipe)
             from rl.royalefish import Inputs, RoyaleFishAgent
@@ -584,7 +620,8 @@ def _new_episode(s, league, mix):
         names = ["policy" if t == s["side"] else s["opp_kind"] for t in (0, 1)]
         # its place in the run: battles finished before its batch began (28 play at once, so it
         # is about the next one), and the update it started in
-        s["writer"].start(env, {"names": names, "decks": [env.decks[t].label or env.decks[t].source for t in (0, 1)],
+        s["writer"].start(env, {"names": names, "decks": [getattr(env.decks[t], "name", "") or env.decks[t].label
+                                                           or env.decks[t].source for t in (0, 1)],
                                 "version": _W["version"], "battle_no": _W.get("battles", 0) + 1,
                                 "update": _W["version"]})
 
@@ -636,6 +673,8 @@ def _rollout(args):
         pw, by = more[3], {d.label: d for d in _W["stage"].decks}
         _W["stage"].pair_weights = ([(by[k.split(" vs ")[0]], by[k.split(" vs ")[1]], v) for k, v in pw.items()
                                      if k.split(" vs ")[0] in by and k.split(" vs ")[1] in by] if pw else None)
+    if len(more) > 6:
+        _W["since"] = more[6]                   # (the first update of the stage now: which snapshots are from before it)
     if len(more) > 5 and more[5] is not None and "loss" in _W:
         # (--loss-start-share: where its replayed losses hand over now, moved to keep them open)
         _W["loss"]["back"] = tuple(more[5])
@@ -780,6 +819,8 @@ def _rollout(args):
                                      "big_plays": sum(1 for _, _, c in b.played[me] if (c or 0) >= 5),
                                      "deck": s["env"].decks[me].label or s["env"].decks[me].source,
                                      "opp_deck": s["env"].decks[1 - me].label or s["env"].decks[1 - me].source,
+                                     # (a "families" stage: the list it played inside its deck's family)
+                                     "list": getattr(s["env"].decks[me], "name", ""),
                                      # how often it played each card of its deck (0 for one it never did)
                                      "cards": _card_counts(s["env"].decks[me].cards, b.played[me]),
                                      # its save-ups for big cards: how they ended, what came next
@@ -803,11 +844,15 @@ def _rollout(args):
                                      "rf_rec": s.get("rf_rec"),
                                      "refused": len(b.refused)})
                     env_ = s["env"]
-                    if ("loss" in _W and s["opp_kind"] == "frozen" and w not in (None, -1, me)
+                    if ("loss" in _W and s["opp_kind"] in ("frozen", "royalefish") and w not in (None, -1, me)
                             and not getattr(env_, "started_at", 0) and env_.play_log_whole and s.get("ep_seed") is not None):
-                        # (--loss-start-share: a whole battle lost to the frozen AI, kept to begin from again)
-                        _W["loss"]["pool"].append({"seed": s["ep_seed"], "decks": s["ep_decks"], "side": me, "opp": s["opp"],
-                                                   "plays": list(env_.play_log), "ticks": b.tick, "fell": s.get("fell")})
+                        # (--loss-start-share: a whole battle lost to the frozen AI or to RoyaleFish,
+                        # kept to begin from again; each kind its own last LOSS_KEEP, so the older
+                        # ones drop out as new losses come in)
+                        rf_ = s["opp_kind"] == "royalefish"
+                        _W["loss"]["rf_pool" if rf_ else "pool"].append(
+                            {"seed": s["ep_seed"], "decks": s["ep_decks"], "side": me, "opp": "royalefish" if rf_ else s["opp"],
+                             "plays": list(env_.play_log), "ticks": b.tick, "fell": s.get("fell")})
                 s.pop("carry", None)
                 if "writer" in s:
                     s["writer"].end_battle(s["env"])
@@ -1384,9 +1429,15 @@ def regroup_opt_state(so: dict, layout: list, opt, net) -> dict:
     return {"state": {i: v for i, v in so["state"].items() if i in used}, "param_groups": groups}
 
 
-def half_check(net, scaler, ob, m, act, old_logp, adv, ret, a) -> dict:
+# --half: the two learning signals count as the same from this cosine up (passes measure 0.997-1.0;
+# the failures seen 0.87-0.99), and a later update's audit compares this many rows (a quarter of a
+# minibatch: ~0.1 s and no more GPU memory than the update's own pass)
+HALF_COS, HALF_AUDIT_ROWS = 0.98, 256
+
+
+def half_check(net, scaler, ob, m, act, old_logp, adv, ret, a, reps: int = 3) -> dict:
     """One minibatch through the network and back both ways, in full and in half precision (--half),
-    nothing learned from it: -> {ms32, ms16: the time of each (the best of 3), finite: no number went
+    nothing learned from it: -> {ms32, ms16: the time of each (the best of `reps`), finite: no number went
     wrong in half, grad_cos: how alike the two learning signals are (the cosine between the two
     gradients, 1 = the same direction), grad_norm_ratio: their sizes, logp_diff / logp_diff_max: how
     far the log chance of the move played is off in half}. The loss here is PPO's own two parts
@@ -1400,7 +1451,7 @@ def half_check(net, scaler, ob, m, act, old_logp, adv, ret, a) -> dict:
             torch.cuda.synchronize()
     for name, on in (("32", False), ("16", True)):
         best = None
-        for _ in range(3):
+        for _ in range(reps):
             done()
             t0 = time.perf_counter()
             with torch.autocast(kind, dtype=torch.float16, enabled=on):
@@ -1724,25 +1775,68 @@ def ppo_update(net, opt, segs, a, n_actions):
     stats = []
     too_far = False
     # --half: the pass through the network in half precision (16-bit numbers; the losses stay in
-    # full). Checked once at the first update against full precision on one minibatch (half_check):
-    # anything not a number, or a learning signal that points elsewhere, and it stays in full
+    # full). Nothing may be learned from a signal that half precision got wrong (user 2026-12-07),
+    # so it is compared with full precision before anything is learned, and any minibatch that
+    # differs (a number gone wrong, or a learning signal that points elsewhere: HALF_COS) ends
+    # half precision for the session:
+    # - at a start's first update on a whole minibatch (its first rows). One that fails is saved
+    #   with the network (a._half_dump: the run's half_check_fail.pt) and two more are compared
+    #   (rows drawn at random), only to tell a single odd minibatch from a pass that is off
+    #   everywhere: about 1 start in 50 met one (2 of run3's 95), the cause not found yet
+    # - at every --half-audit'th update after it on HALF_AUDIT_ROWS rows drawn at random, once each
+    #   way (logged as half_audit: the two signals' cosine)
+    # Only the rows compared are known to match: checking every minibatch would cost what full
+    # precision costs. --half 0 is the setting with nothing to check.
     half = (bool(getattr(a, "half", 0)) and (dev.type == "cuda" or a.half == 2)      # (2: off the GPU too, for the tests)
             and not getattr(a, "_half_off", False))
     scaler = getattr(a, "_scaler", None)
-    if half and scaler is None:
-        scaler = a._scaler = torch.amp.GradScaler(dev.type)
-        idx = torch.arange(min(n, a.minibatch), device=dev)
-        ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
+
+    def compare(idx, reps):
+        ob = {k_: obs[k_][idx].float() if obs[k_].dtype == torch.float16 else obs[k_][idx] for k_ in OBS_KEYS}
         ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
         try:
-            chk = half_check(net, scaler, ob, mask[idx], act[idx], old_logp[idx], adv[idx], ret[idx], a)
+            chk = half_check(net, scaler, ob, mask[idx], act[idx], old_logp[idx], adv[idx], ret[idx], a, reps)
         except Exception as e:                  # noqa: BLE001 (full precision still works)
             chk = {"finite": False, "error": f"{type(e).__name__}: {e}"[:200]}
-        opt.zero_grad()
-        if not chk.get("finite") or chk.get("grad_cos", 0.0) < 0.98:
+        return bool(chk.get("finite")) and chk.get("grad_cos", 0.0) >= HALF_COS, chk, ob
+
+    def keep(chk, ob, idx, **more):
+        dump = getattr(a, "_half_dump", None)
+        if not dump:
+            return
+        try:
+            torch.save({"net": {k_: v.detach().cpu() for k_, v in net.state_dict().items()},
+                        "ob": {k_: v.cpu() for k_, v in ob.items()}, "m": mask[idx].cpu(), "act": act[idx].cpu(),
+                        "old": old_logp[idx].cpu(), "adv": adv[idx].cpu(), "ret": ret[idx].cpu(),
+                        "clip": a.clip, "vf": a.vf, "check": chk, **more}, dump)
+            chk["saved"] = str(dump)
+        except Exception as e:                  # noqa: BLE001 (the look at it is a nicety)
+            chk["saved"] = f"not saved: {type(e).__name__}"
+    if half and scaler is None:
+        scaler = a._scaler = torch.amp.GradScaler(dev.type)
+        a._half_updates = 0
+        idx = torch.arange(min(n, a.minibatch), device=dev)
+        ok, chk, ob = compare(idx, 3)
+        if not ok:
+            keep(chk, ob, idx, first_rows=True)
+            chk["again"] = [compare(torch.randperm(n, device=dev)[:a.minibatch], 3)[1] for _ in range(2)]
             a._half_off, half = True, False
+        opt.zero_grad()
         a._half_check = chk
         print(f"half precision check: {chk}" + ("" if half else " -> staying in full precision"), flush=True)
+    elif half:
+        a._half_updates = getattr(a, "_half_updates", 0) + 1
+        every = int(getattr(a, "half_audit", 1) or 0)
+        if every > 0 and a._half_updates % every == 0:
+            idx = torch.randperm(n, device=dev)[:min(a.minibatch, HALF_AUDIT_ROWS)]
+            ok, chk, ob = compare(idx, 1)
+            opt.zero_grad()
+            a._half_audit = chk.get("grad_cos")
+            if not ok:
+                keep(chk, ob, idx, audit=True)
+                chk["audit"] = True
+                a._half_off, half, a._half_check = True, False, chk
+                print(f"half precision audit: {chk} -> full precision from here", flush=True)
     # --graph-learn: the network's body recorded for a full minibatch (rl.model.graph_body), once, and
     # checked against the plain pass (graph_check); a learning signal that differs and it is taken out
     if (half and dev.type == "cuda" and getattr(a, "graph_learn", 0) and n >= a.minibatch
@@ -2150,6 +2244,8 @@ def ppo_update(net, opt, segs, a, n_actions):
             a._times["half_scale"] = scaler.get_scale()
         if getattr(a, "_half_check", None):
             a._times["half_check"], a._half_check = a._half_check, None
+        if getattr(a, "_half_audit", None) is not None:              # (this update's audit: the two signals' cosine)
+            a._times["half_audit"], a._half_audit = a._half_audit, None
         if getattr(a, "_graph_check", None):
             a._times["graph_check"], a._graph_check = a._graph_check, None
         a._times["graph_on"] = int(getattr(net, "_graphed", None) is not None)
@@ -2967,7 +3063,7 @@ def bot_check(window, labels: list) -> tuple:
         return None, n
     return sum(tot[k][0] / tot[k][1] for k in keys) / len(keys), n
 
-STAGE_SETS = ("with-1.5", "with-3", "with-4", "with-5", "with-6")
+STAGE_SETS = ("with-1.5", "with-3", "with-4", "with-5", "with-6", "with-7")
 
 
 def expand_stages(spec: str) -> str:
@@ -2990,6 +3086,11 @@ def expand_stages(spec: str) -> str:
     # stage 6: self-play on the 20 decks, against itself as it passed stage 5 frozen, as stage 3 was
     # on 4 (user 2026-12-04; started from that winner, snap_016550: the 114 updates after it drifted
     # into waiting more and lost 46.6% to it head to head)
+    # stage 7: the deck families (27 families, 102 lists: one of a family's lists each battle),
+    # against itself as it passed stage 6 frozen - which plays the 20 archetypes it knows - the
+    # bot, RoyaleFish held back, and its snapshots (user 2026-12-07)
+    from rl.decks import FAMILIES
+    families = "|".join(FAMILIES)
     upto = STAGE_SETS.index(spec)
     return ("0.5=random@0.2:0.95,1=heuristic:0.95,"
             f"1.5=heuristic:0.9;mirror:{four},"
@@ -2997,7 +3098,8 @@ def expand_stages(spec: str) -> str:
             + (f",3=winner@2:0.7;archetypes:{four}" if upto >= 1 else "")
             + (f",4=heuristic:0.9;archetypes:{eight}" if upto >= 2 else "")
             + (f",5=heuristic:0.9;archetypes:{twenty}" if upto >= 3 else "")
-            + (f",6=winner@5:0.7;archetypes:{twenty}" if upto >= 4 else ""))
+            + (f",6=winner@5:0.7;archetypes:{twenty}" if upto >= 4 else "")
+            + (f",7=winner@6:0.7;families:{families}" if upto >= 5 else ""))
 
 
 def stage_winner(run: Path, stage: str) -> Path:
@@ -3178,11 +3280,13 @@ def main(argv=None):
                          "their marks in one exam about half the time (simulated 2026-12-01: passes 38%% -> 53%% of "
                          "exams at goal, 2%% -> 3%% four points under; user OK)")
     ap.add_argument("--stage-opponents", default="3=stage:0.2,heuristic:0.2,self:0.5,snapshot:0.1;"
-                                                 "6=stage:0.2,heuristic:0.2,self:0.5,snapshot:0.1",
+                                                 "6=stage:0.2,heuristic:0.2,self:0.5,snapshot:0.1;"
+                                                 "7=self:0.45,stage:0.2,heuristic:0.15,royalefish:0.1,snapshot:0.1",
                     help="league mixes for chosen stages, NAME=kind:weight,...;NAME=... (as --opponents, which the "
                          "other stages keep). Stages 3 and 6 (self-play): 20%% the stage before's winner frozen "
                          "('stage'), 20%% the heuristic bot (so what beats it isn't forgotten), 50%% itself, 10%% its "
-                         "recent snapshots")
+                         "recent snapshots. Stage 7 (the deck families): 45%% itself, 20%% the stage 6 winner frozen, 15%% "
+                         "the bot, 10%% RoyaleFish held back (with --royalefish; else itself), 10%% its snapshots")
     ap.add_argument("--bot-guard", type=float, default=0.75,
                     help="in a stage whose opponent is a frozen AI (stages 3, 6), an exam passes only while the AI "
                          "also still beats the heuristic bot this often in its training battles (the last --pair-window "
@@ -3300,12 +3404,18 @@ def main(argv=None):
                          "the busy CPU slows it less. Same maths; checked at the first update against the plain "
                          "pass (logged as graph_check), plain passes if it differs. ~0.5 GB more GPU memory. Off "
                          "by default: run3 18574-18636 it gave no real gain (13.02 -> 12.95 s a step; the GPU, not "
-                         "the CPU, paced it), but -22% in a test with the CPU the limit. 0: plain passes")
+                         "the CPU, paced it), but -22%% in a test with the CPU the limit. 0: plain passes")
     ap.add_argument("--half", type=int, default=0,
                     help="1: the learning step's pass through the network in half precision (16-bit numbers on the "
                          "GPU, about half the work; the losses, the weights and everything that plays stay in full "
                          "precision). Checked at the first update against full precision on one minibatch (logged "
-                         "as half_check): if a number goes wrong or the learning signal differs, it stays in full")
+                         "as half_check) and on a few rows at later updates (--half-audit): if a number goes wrong "
+                         "or the learning signal differs on any of them, it stays in full for the session")
+    ap.add_argument("--half-audit", type=int, default=1,
+                    help="--half: every this many updates, rows drawn at random go through the network in full and "
+                         "in half precision before anything is learned (logged as half_audit, the cosine between "
+                         "the two learning signals); one that differs ends half precision for the session. 0 = "
+                         "only the check at the first update")
     ap.add_argument("--free-gpu-cache", action=argparse.BooleanOptionalAction, default=True,
                     help="hand PyTorch's spare GPU memory back after each update (logged as gpu_cache_mb): on Windows "
                          "the driver reserves system memory for GPU memory, so a full cache grew pagefile.sys")
@@ -3360,6 +3470,9 @@ def main(argv=None):
     ap.add_argument("--stop-after-pass", default="",
                     help="stop training once this stage (by name, e.g. 5) is passed: after its winner is kept "
                          "(runs/snapshots) and the next stage's start is saved, so resuming begins that stage")
+    ap.add_argument("--stop-on-pass", action=argparse.BooleanOptionalAction, default=True,
+                    help="stop training whenever a stage is passed (after its winner is kept and the next stage's start "
+                         "saved), so each new stage begins only when started by hand (user 2026-12-07)")
     ap.add_argument("--move-to", default="",
                     help="on resuming, move to this stage now (by name, e.g. 2) without passing the one the run is "
                          "in; logged as a note. Saved in trainer.pt, so later restarts need not repeat it. (run3 "
@@ -3387,12 +3500,24 @@ def main(argv=None):
                          "it (each worker keeps its last 60 whole ones): the same seed, decks and sides, both sides' plays "
                          "replayed to shortly before its first tower fell (--loss-start-back), then it tries again. 0 = off. "
                          "Measured only in their share (loss_starts), like --real-start-share")
-    ap.add_argument("--real-start-rf", default="",
-                    help="a RoyaleFish model (../RoyaleFish/models/<name>.pt, rl/royalefish.py): in battles begun from a "
-                         "RoyaleFish record (--real-starts) RoyaleFish plays on with its own side and the AI takes the side "
+    ap.add_argument("--royalefish", "--real-start-rf", dest="real_start_rf", default="",
+                    help="a RoyaleFish model (../RoyaleFish/models/<name>.pt, rl/royalefish.py). With 'royalefish' in "
+                         "the opponent mix (--opponents / --stage-opponents, e.g. royalefish:0.1) it is an opponent in "
+                         "whole battles, on any list of the deck families (rl.royalefish.rf_plays: another deck drawn for it "
+                         "is swapped for one of them). With --real-starts: in battles begun from a "
+                         "RoyaleFish record RoyaleFish plays on with its own side and the AI takes the side "
                          "it played, from shortly before the AI's first tower fell (--loss-start-back; a record with none "
-                         "down: anywhere, as without this). RoyaleFish waits out a share of its plays, each for 6 s x that share (rf_handicap), "
-                         "moved so the AI wins 35-65%% of these")
+                         "down: anywhere, as without this). Either way RoyaleFish waits out a share of its plays, each for "
+                         "6 s x that share (rf_handicap), moved so the AI wins 35-65%% (of the whole battles when it "
+                         "plays those, else of the replayed ones)")
+    ap.add_argument("--rf-exam-every", type=int, default=0,
+                    help="every this many updates the snapshot saved then plays RoyaleFish (--royalefish) at full "
+                         "strength, between the stage's exams: every pairing of the decks it knows once a side "
+                         "(--rf-exam-games). Measured only (rf_exam.jsonl, the viewer's 'Score vs full-strength "
+                         "RoyaleFish'): a yardstick from outside the run, where exams against its own frozen copy can "
+                         "rise without it. 0 = off")
+    ap.add_argument("--rf-exam-games", type=int, default=338,
+                    help="the yardstick match's battles (338 = the 13 x 13 pairings of RoyaleFish's decks, once a side)")
     ap.add_argument("--loss-start-back", default="200,400",
                     help="--loss-start-share hands over between these many ticks before its first tower fell (20 a "
                          "second: 200,400 = 10-20 s) at first, then moved 5 s earlier while it wins under 35%% of these, later "
@@ -3441,6 +3566,7 @@ def main(argv=None):
                 if card in vocab.card_id}
     a.chance_ids = {name: vocab.card_id[card] for name, card in CHANCES.items() if card in vocab.card_id}
     a.card_names = {i: card for card, i in vocab.card_id.items()}     # (for the cards under the floor by deck)
+    a._half_dump = run / "half_check_fail.pt"                      # (a minibatch that fails --half's check is saved here)
     a.spell_kernels = spell_kernels(vocab, a.device)          # (the spell-aim floor, and its logged shares)
     a.card_save_ids = {vocab.card_id[c]: float(f) for c, f in (kv.split(":") for kv in a.save_floors.split(",") if kv)
                        if c in vocab.card_id}                   # (--save-floors)
@@ -3642,9 +3768,14 @@ def main(argv=None):
         draws its own deck, when the exam's games split evenly over the pairings and sides (192 with
         4 decks, 384 with 8; stage 2's 200 drew them by seed, as before)."""
         spec = decks_now()
-        if not spec.startswith("archetypes:"):
+        if not spec.startswith(OWN_DECKS):
             return False
         n = len([x for x in spec.partition(":")[2].split("|") if x.strip()])
+        if spec.startswith("families:") and frozen_now():
+            # (the frozen AI plays the 20 archetypes among them: families x those)
+            from rl.decks import ARCHETYPES
+            m = sum(1 for x in spec.partition(":")[2].split("|") if x.strip() in ARCHETYPES) or n
+            return a.exam_games % (2 * n * m) == 0
         return a.exam_games % (2 * n * n) == 0
 
     def big_weight(it):
@@ -3792,8 +3923,9 @@ def main(argv=None):
                 continue
             for f in keep_milestones(run):          # a copy of the AI that passed, kept for good
                 print(f"  kept {f}", flush=True)
-            if a.stop_after_pass and name == a.stop_after_pass:
-                stop_now[0] = name                  # (--stop-after-pass: the loop ends after this update)
+            if a.stop_on_pass or (a.stop_after_pass and name == a.stop_after_pass):
+                stop_now[0] = name                  # (--stop-on-pass, on by default since 2026-12-07 (user):
+                                                    # the loop ends after this update; --stop-after-pass: only that stage)
             # a stage that plays this one's winner ("winner@5") plays the AI that just passed (its newest
             # kept copy), not the one it was looked up as at the start (2026-12-04: stage 5 passed again)
             for k, of in winner_of.items():
@@ -3813,7 +3945,12 @@ def main(argv=None):
     teach_want, teach_q = (teach_ctx.Value("i", 0), teach_ctx.Queue()) if a.teach > 0 else (None, None)
     # (--teach-choice: teachers free for a move-choice search, counted apart)
     teach_want_choice = teach_ctx.Value("i", 0) if a.teach > 0 and a.teach_choice > 0 else None
-    rf_on = bool(a.real_start_rf and a.real_starts and a.real_start_share > 0)
+    # (RoyaleFish plays here: whole battles when a stage's opponent mix has it, and / or the battles
+    # begun from its records)
+    rf_whole = any("royalefish" in m for m in [a.opponents] + list(per_stage.values()))
+    if rf_whole and not a.real_start_rf:
+        raise SystemExit("'royalefish' in the opponent mix needs its model: --royalefish <RoyaleFish/models/name.pt>")
+    rf_on = bool(a.real_start_rf and (rf_whole or (a.real_starts and a.real_start_share > 0)))
     rf_extra = None
     if rf_on:                           # --real-start-rf: RoyaleFish's tables for the workers (plain lists)
         from rl.royalefish import build_tables, rf_dir_of, stun_buffs
@@ -3855,7 +3992,10 @@ def main(argv=None):
         from rl.royalefish import RFServer
         rf_server = RFServer(pool.rf_connections, a.real_start_rf, a.device)
         rf_server.start()
-        print(f"RoyaleFish {Path(a.real_start_rf).stem} plays on in battles begun from its records", flush=True)
+        print(f"RoyaleFish {Path(a.real_start_rf).stem} plays "
+              + " and ".join(x for x in ("whole battles as an opponent" if rf_whole else "",
+                                         "on in battles begun from its records"
+                                         if a.real_starts and a.real_start_share > 0 else "") if x), flush=True)
 
     def start_teacher(tid):
         from rl.teach import teacher_main
@@ -3910,6 +4050,19 @@ def main(argv=None):
                               "of": res["games"], "score": res["score"], "ci95": res["ci95"]}), flush=True)
             exam_results.append(res)
 
+        def rf_yardstick():
+            # --rf-exam-every: a snapshot against full-strength RoyaleFish, on the stage's decks it
+            # knows, whenever no stage exam is waiting (one match a call; rl.exam.yardstick)
+            if not (a.rf_exam_every > 0 and a.real_start_rf):
+                return False
+            from rl.exam import yardstick
+            from rl.royalefish import RF_DECKS
+            names = "|".join(x.strip() for x in decks_now().partition(":")[2].split("|") if x.strip() in RF_DECKS)
+            if not names:
+                return False
+            return yardstick(run, exam_pipes, exam_stop, "royalefish:" + a.real_start_rf, f"vs:{names}/{names}",
+                             a.rf_exam_games, a.exam_workers, a.rf_exam_every, first=cur["since"])
+
         def exam_loop():
             # the run's snapshots, scored as they appear against the current stage's opponent (only
             # snapshots saved in this stage); a failure is logged and tried again later
@@ -3917,7 +4070,7 @@ def main(argv=None):
                 try:
                     watch_run(run, exam_pipes, exam_stop, decks_now, a.exam_games, a.exam_workers, report=report,
                               opponent=lambda: stages[cur["stage"]][1], since=lambda: cur["since"],
-                              balanced=balanced_now)
+                              balanced=balanced_now, between=rf_yardstick)
                 except Exception as e:          # noqa: BLE001
                     # Ctrl+C reaches the exam's battle programs too: when training is stopping, a
                     # battle that died with it isn't a problem
@@ -4030,12 +4183,12 @@ def main(argv=None):
         plays against itself (self_odds, --matchup-source self) or the guides'; recomputed when
         new battles against itself come in."""
         spec = decks_now()
-        if not a.matchup_mirror or not spec.startswith("archetypes:"):
+        if not a.matchup_mirror or not spec.startswith(OWN_DECKS):
             return None
         even = balanced_now()
         mirror = stages[cur["stage"]][2] if frozen_now() else a.matchup_mirror     # (against a frozen AI: the stage's mark)
         if (spec, even) not in draws_cache:
-            draws_cache[(spec, even)] = exam_draws(spec, a.exam_games, CardTable(), even)
+            draws_cache[(spec, even)] = exam_draws(spec, a.exam_games, CardTable(), even, frozen_now())
         labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
         mirrors = bot_mirrors(labels) if a.bot_mirror_weight and not frozen_now() else {}
         key = (spec, cur["stage"], self_version[0] if a.matchup_source == "self" else -1,
@@ -4168,7 +4321,7 @@ def main(argv=None):
         save_atomic(cpu_state(), latest)
         pool.submit((it, league, mix, a.steps, battles_done[0], decks_now(), big_weight(it), weights_now(),
                      pair_weights_now(), rf_hc[0] if rf_on else None,
-                     (loss_back[0], loss_back[0] + loss_back[1]) if loss_on else None))
+                     (loss_back[0], loss_back[0] + loss_back[1]) if loss_on else None, cur["since"]))
         return True
 
     def batch(pending, it):
@@ -4318,6 +4471,12 @@ def main(argv=None):
             # part, and the move server: the share of the time it was busy, its GPU time per round
             # and the requests it answered per round
             row.update(getattr(a, "_times", None) or {})
+            if row.get("half_check") and not row.get("half_on"):
+                # (--half refused, at this start's check or at a later update's audit: said where
+                # it is seen, not only in the console)
+                problem(f"half precision {'audit' if row['half_check'].get('audit') else 'check'} failed "
+                        f"({row['half_check']}): the learning step runs in full precision until the next start "
+                        "(slower, more GPU memory)")
             row["after_s"] = round(t0 - t_prev, 2)
             if worker_time:
                 row["worker_time"] = worker_time
@@ -4365,9 +4524,12 @@ def main(argv=None):
                 rr = [e for e in rf if e.get("rf_rec") is not None]
                 if rr:
                     row["rf_side_rec"] = [round(sum(e["rf_rec"] for e in rr), 1), len(rr)]
-                if rf_server is not None and rf:
+                if rf_server is not None and rf and "royalefish" not in mix:
                     rf_seen.extend(1.0 - e["rf_now"] for e in rf)      # (its own score against RoyaleFish)
                 eps = [e for e in eps if not e.get("start_tick")]
+            if rf_server is not None and "royalefish" in mix:
+                # (whole battles against RoyaleFish: these set its handicap, not the replayed ones)
+                rf_seen.extend(e["won"] + 0.5 * e["draw"] for e in eps if e["opp"] == "royalefish")
             if rf_server is not None:
                 # keep RoyaleFish's battles winnable: a bigger handicap while it wins under
                 # RF_WIN_LOW of its last RF_SEEN, smaller again over RF_WIN_HIGH (one step at most
@@ -4475,6 +4637,17 @@ def main(argv=None):
                 if pairs:
                     row["pair_stats"] = pairs
                     pair_window.append(pairs)
+                # a "families" stage, measured only: each list's own [score, battles] against the
+                # stage's frozen AI and against the bot (which of a family's lists lags)
+                for kind, key in (("frozen", "list_frozen"), ("heuristic", "list_bot")):
+                    ls_ = {}
+                    for e in eps:
+                        if e.get("list") and e["opp"] == kind:
+                            t = ls_.setdefault(e["list"], [0.0, 0])
+                            t[0] += e["won"] + 0.5 * e["draw"]
+                            t[1] += 1
+                    if ls_:
+                        row[key] = ls_
                 if frozen_now():                    # against a frozen AI: the bot battles too (--bot-guard)
                     vb = {}
                     for e in eps:
@@ -4587,8 +4760,10 @@ def main(argv=None):
                 elif ux < 0.01:
                     gap_alarm_on[0] = False
             if stop_now[0]:
-                note(f"training stopped: stage {stop_now[0]} passed (--stop-after-pass); resuming begins "
-                     f"stage {stages[cur['stage']][0]}", at_update=it)
+                nxt_name = stages[cur["stage"]][0]
+                note(f"training stopped: stage {stop_now[0]} passed; resuming "
+                     + (f"begins stage {nxt_name}" if nxt_name != stop_now[0] else f"trains stage {nxt_name} on (the last stage)"),
+                     at_update=it, stopped_after_pass=stop_now[0])     # (the viewer's banner reads it)
                 break
     except KeyboardInterrupt:
         print("stopped by the user; resume with the same command", flush=True)

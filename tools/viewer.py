@@ -59,12 +59,15 @@ CARD_KEYS = CardTable().playable_cards()
 # rl/decks.py whenever that file changes (until 2026-12-02 read once at start, so a viewer left running
 # through a deck change kept the old cards)
 _DECKS_PY = ROOT / "rl" / "decks.py"
-_decks = {"mtime": None, "lists": ARCHETYPES, "changes": DECK_CHANGES, "cards": {}}
+_decks = {"mtime": None, "lists": ARCHETYPES, "changes": DECK_CHANGES, "cards": {}, "family_cards": {}, "family_lists": {}}
 
 
 def decks_now() -> dict:
     """{"lists": ARCHETYPES, "changes": DECK_CHANGES, "cards": {label: internal names}} as rl/decks.py
-    has them now (reloaded when the file's time changes; the last good one kept if it fails to load)."""
+    has them now (reloaded when the file's time changes; the last good one kept if it fails to load).
+    The deck families (stage 7) too: "cards" also holds the main list of each family that is no
+    archetype, "family_lists" {family: its lists' names, the main one first} and "family_cards"
+    {family: the cards only its other lists hold}."""
     try:
         m = _DECKS_PY.stat().st_mtime
     except OSError:
@@ -76,8 +79,14 @@ def decks_now() -> dict:
             if _decks["mtime"] is not None:
                 importlib.reload(mod)
             ct = CardTable()
+            inner = lambda names: validate(ct, to_internal(ct, names))
+            fams = {f: {n: inner(c) for n, c in ls.items()} for f, ls in mod.FAMILIES.items()}
+            main = {f: next(iter(ls.values())) for f, ls in fams.items()}
             _decks.update(mtime=m, lists=dict(mod.ARCHETYPES), changes=list(mod.DECK_CHANGES),
-                          cards={lb: validate(ct, to_internal(ct, names)) for lb, names in mod.ARCHETYPES.items()})
+                          cards={**main, **{lb: inner(names) for lb, names in mod.ARCHETYPES.items()}},
+                          family_lists={f: list(ls) for f, ls in fams.items()},
+                          family_cards={f: list(dict.fromkeys(c for cs in ls.values() for c in cs if c not in main[f]))
+                                        for f, ls in fams.items()})
         except Exception as e:                  # (a half-saved file: keep the lists it had)
             print(f"viewer: rl/decks.py not reloaded ({e})", flush=True)
             _decks["mtime"] = m
@@ -292,7 +301,8 @@ def follow_run(rec: Recorder, folder: Path):
 _STAGE_SETS = {"with-1.5": ["0.5", "1", "1.5", "2"], "with-3": ["0.5", "1", "1.5", "2", "3"],
                "with-4": ["0.5", "1", "1.5", "2", "3", "4"],
                "with-5": ["0.5", "1", "1.5", "2", "3", "4", "5"],
-               "with-6": ["0.5", "1", "1.5", "2", "3", "4", "5", "6"]}
+               "with-6": ["0.5", "1", "1.5", "2", "3", "4", "5", "6"],
+               "with-7": ["0.5", "1", "1.5", "2", "3", "4", "5", "6", "7"]}
 
 
 def _stages_line(a, b) -> str:
@@ -464,6 +474,9 @@ class RunStats:
                   "rf-band": "real_start_rf"}
     _SPEED_ONLY = {"server-speed-2", "server-stream", "tiles-playable-rows", "server-side-by-side",
                    "aim-first-pass", "graph-learn", "graph-learn-off", "learn-no-waits"}
+    # changes to what is measured only, not to the AI or its training: no line on the graphs either
+    # (user 2026-12-07)
+    _NOT_AI = {"ends-all"}
 
     def _started(self, d: dict):
         """A training start (train_selfplay logs its settings and CHANGES): a line at its first
@@ -495,7 +508,7 @@ class RunStats:
                 ev["added"] = _stages_added(old.get(k), new.get(k))
             self.events.append(ev)
         for cid, what in (d.get("changes") or {}).items():
-            if cid not in (prev.get("changes") or {}) and cid not in self._SPEED_ONLY:
+            if cid not in (prev.get("changes") or {}) and cid not in self._SPEED_ONLY and cid not in self._NOT_AI:
                 if cid in self._OPTION_OF and not new.get(self._OPTION_OF[cid]):
                     continue                # (an option left off: nothing changed in training)
                 self.events.append({"it": d["start"], "what": what, "cid": cid})
@@ -681,9 +694,10 @@ class RunStats:
         return out
 
     def version(self) -> str:
-        """Which state of the run's logs (log.jsonl, exam.jsonl, drift.jsonl) a snapshot shows: their sizes."""
+        """Which state of the run's logs (log.jsonl, exam.jsonl, drift.jsonl, rf_exam.jsonl) a snapshot shows:
+        their sizes."""
         out = []
-        for name in ("log.jsonl", "exam.jsonl", "drift.jsonl"):
+        for name in ("log.jsonl", "exam.jsonl", "drift.jsonl", "rf_exam.jsonl"):
             try:
                 out.append(str((self.folder / name).stat().st_size))
             except OSError:
@@ -740,12 +754,31 @@ class RunStats:
             except OSError:
                 pass
             drift.sort(key=lambda e: str(e.get("player")))
+            # its matches against full-strength RoyaleFish (training's --rf-exam-every, rl.exam.yardstick)
+            yard = []
+            try:
+                for ln in (self.folder / "rf_exam.jsonl").read_text(encoding="utf-8").splitlines():
+                    try:
+                        e = json.loads(ln)
+                    except ValueError:
+                        continue
+                    m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
+                    if m and isinstance(e.get("score"), (int, float)):
+                        row = {k: e.get(k) for k in ("player", "games", "score", "ci95", "time")}
+                        row["it"] = int(m.group(1)) - 1         # (its update: the same span as the other graphs)
+                        if row["it"] in self.at:
+                            row["at_s"], row["at_battles"] = self.at[row["it"]]
+                        yard.append(row)
+            except OSError:
+                pass
+            yard.sort(key=lambda e: e["it"])
             log = self.folder / "log.jsonl"
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
             return {"run": self.folder.name, **self._rows_for(since, token), "seq": self.count, "token": self.token,
-                    "keep": self.KEEP, "older": self._older(), "totals": self.totals, "exam": exam, "drift": drift,
+                    "keep": self.KEEP, "older": self._older(), "totals": self.totals, "exam": exam, "drift": drift, "rf_exam": yard,
                     "stage_starts": self.stage_starts, "frozen": self.frozen, "events": self._events(), "deck_cards": decks_now()["cards"],
+                    "family_cards": decks_now()["family_cards"], "family_lists": decks_now()["family_lists"],
                     "deck_eras": [u for u, _, _ in decks_now()["changes"]],
                     # each learning rate's stretch and the average update size / clipped share it gave
                     "lr_periods": [{"from": p["from"], "to": p["to"], "lr": p["lr"], "n": p["n"],

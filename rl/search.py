@@ -71,7 +71,7 @@ class SearchConfig:
     share: float = 0.25         # of the network's plays searched
     seed: int = 0
     # the opponent's unseen cards guessed from "decks" (training decks holding what it played) or
-    # "all" cards (guess_cards)
+    # "all": any cards the training decks hold between them (guess_cards)
     guess: str = "decks"
     keep_rows: bool = False
     # random legal tiles of the card tried besides the top K (user 2026-12-06: the top K alone only
@@ -171,8 +171,11 @@ class TileSearch:
     def _hide_cards(self, b, opp: int) -> bool:
         """In battle copy b, the opponent's cards as the searching side knows them (guess_cards)."""
         decks = self.decks if self.cfg.guess == "decks" else ()
+        cards = self.cards
+        if self.cfg.guess == "all" and self.decks:      # (the cards the stage's decks hold between them: no
+            cards = sorted({c for d in self.decks for c in d})  # card the network never met in a battle)
         g = guess_cards(list(b.decks[opp]), [c for _, c, _ in b.played[opp]], list(b.players[opp].queue),
-                        self.rng, decks, self.cards)
+                        self.rng, decks, cards)
         if g is None:
             return False
         b.recard(opp, *g)

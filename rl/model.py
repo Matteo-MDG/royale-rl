@@ -203,11 +203,15 @@ class CoreBlock(nn.Module):
         self.proj = nn.Linear(d, d)
         self.ff = nn.Sequential(nn.Linear(d, 2 * d), nn.ReLU(), nn.Linear(2 * d, d))
 
-    def forward(self, t: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    def forward(self, t: torch.Tensor, bias: torch.Tensor, keep: int | None = None) -> torch.Tensor:
+        """keep: only the first `keep` items are worked out (they still look at every item) - the
+        last layer's case, where nothing reads the others afterwards. -> [B, keep or N, d]."""
         B, N, d = t.shape
         h = self.heads
         q, k, v = self.qkv(self.n1(t)).view(B, N, 3, h, d // h).permute(2, 0, 3, 1, 4)      # each [B, h, N, d/h]
-        t = t + self.proj(Fn.scaled_dot_product_attention(q, k, v, attn_mask=bias).transpose(1, 2).reshape(B, N, d))
+        if keep is not None and keep < N:
+            q, t = q[:, :, :keep], t[:, :keep]
+        t = t + self.proj(Fn.scaled_dot_product_attention(q, k, v, attn_mask=bias).transpose(1, 2).reshape(B, -1, d))
         return t + self.ff(self.n2(t))
 
 
@@ -248,24 +252,67 @@ class Core(nn.Module):
             nn.init.zeros_(lin.weight)
             nn.init.zeros_(lin.bias)
 
-    def forward(self, x, u, is_unit, h, card_ids, pc, plays):
+    GROUPS = 3                              # trimmed: the decisions go through in this many groups, by how many items they hold
+
+    def forward(self, x, u, is_unit, h, card_ids, pc, plays, trim: bool = False):
         """x [B, width] the decision's vector, u [B, N, 64] the units (is_unit [B, N]), h [B, 16, 16]
         the cards (card_ids [B, 16]: 0 = an empty place), pc [B, P, 16] / plays [B, P, PLAY_F] the
-        newest plays (None: no history in the observation) -> (what to add to x, what to add to u)."""
+        newest plays (None: no history in the observation) -> (what to add to x, what to add to u).
+
+        trim (the learning step): the empty rows are left out. The list has 1 + 64 + 16 + 32 = 113
+        places but a decision fills ~46 of them (2026-12-07: 12 units, 13 cards, 20 plays on
+        average), and an empty row is looked at by nothing and read by nothing, so each decision's
+        own items are moved to the front and the decisions go through in GROUPS groups of like
+        size, each cut to its fullest list. The same numbers come out (to rounding) for less than
+        half the work; the sizes follow the data, so playing (the move server's recorded
+        fixed-size passes) keeps every row."""
         k = self.kind.to(x.dtype)
         toks = [self.x_in(x)[:, None] + k[0], self.u_in(u) + k[1], self.c_in(h) + self.place.to(x.dtype) + k[2]]
         there = [is_unit.new_ones(x.shape[0], 1), is_unit, card_ids > 0]
         if plays is not None:
             toks.append(self.p_in(torch.cat([pc, plays.to(pc.dtype)], -1)) + k[3])
             there.append(plays[..., 0] > 0)
-        t = torch.cat(toks, 1)
+        t, there = torch.cat(toks, 1), torch.cat(there, 1)
+        n = u.shape[1]
+        if trim:
+            return self._trimmed(t, there, is_unit)
+        dx, du = self._layers(t, there, 1 + n)
+        return dx, du * is_unit.unsqueeze(-1).to(du.dtype)
+
+    def _layers(self, t, there, keep: int):
+        """The list t [B, N, d] (there [B, N]: the rows that hold something) through the layers ->
+        (the decision's output [B, width], the output of the rows 1..keep-1 [B, keep-1, 64]: the
+        units). The last layer works out only those first `keep` rows: nothing reads the others."""
         # (an added far-below number, as in UnitAttn; the decision's own item is always there, so no
         # row is ever all ruled out)
-        bias = (~torch.cat(there, 1)).to(t.dtype)[:, None, None, :] * far_below(t.dtype)
-        for blk in self.blocks:
+        bias = (~there).to(t.dtype)[:, None, None, :] * far_below(t.dtype)
+        for blk in self.blocks[:-1]:
             t = blk(t, bias)
-        n = u.shape[1]
-        return self.x_out(self.x_norm(t[:, 0])), self.u_out(self.u_norm(t[:, 1:1 + n])) * is_unit.unsqueeze(-1).to(t.dtype)
+        t = self.blocks[-1](t, bias, keep)
+        return self.x_out(self.x_norm(t[:, 0])), self.u_out(self.u_norm(t[:, 1:keep]))
+
+    def _trimmed(self, t, there, is_unit):
+        """forward's trim: -> the same (dx, du) with the empty rows left out of the work."""
+        B, n = is_unit.shape
+        count = there.sum(1)                                                 # [B] items each decision holds
+        # each decision's own items first, in their order (so its units stay right behind the decision's item)
+        front = torch.argsort(there.to(torch.uint8), dim=1, descending=True, stable=True)
+        n_units = is_unit.sum(1)
+        by_size = torch.argsort(count)
+        dxs, dus = [], []
+        for idx in torch.tensor_split(by_size, min(self.GROUPS, B)):
+            K, ku = int(count[idx].max()), int(n_units[idx].max())
+            tg = t[idx].gather(1, front[idx, :K, None].expand(-1, -1, t.shape[-1]))
+            here = torch.arange(K, device=t.device)[None] < count[idx, None]
+            dx, du = self._layers(tg, here, 1 + ku)
+            dxs.append(dx)
+            dus.append(Fn.pad(du, (0, 0, 0, n - ku)))
+        back = torch.argsort(by_size)
+        dx, du = torch.cat(dxs)[back], torch.cat(dus)[back]                  # du [B, n, 64]: a decision's units in a row from 0
+        # each unit's output back in the unit's own row (they are packed from row 0 as rl.env fills
+        # them, but nothing here counts on it)
+        rank = (is_unit.long().cumsum(1) - 1).clamp(min=0)
+        return dx, du.gather(1, rank[..., None].expand(-1, -1, du.shape[-1])) * is_unit.unsqueeze(-1).to(du.dtype)
 
 
 class UnitFx(nn.Module):
@@ -648,6 +695,7 @@ class ClashNet(nn.Module):
     # while learning, the core's in-between results worked out again on the way back instead of kept
     # (as play_long's are): less of the GPU's memory for more of its time. Off: they fit (see Core)
     core_checkpoint = False
+    core_trim = True                        # the learning step leaves the core's empty rows out (Core.forward)
 
     # while learning, score tiles only for the rows that have a playable slot (see forward); False:
     # every row, as when playing (the tests compare the two)
@@ -736,10 +784,14 @@ class ClashNet(nn.Module):
             # the attention core, last: everything above looked at together (rl.model.Core)
             ids = torch.cat([obs["hand"], obs["cycle"], obs["opp"]], 1)
             args = (x, u, is_unit, h, ids) + ((pc[:, :RECENT_PLAYS], past[:, :RECENT_PLAYS]) if past is not None else (None, None))
+            # (while learning the list's empty rows are left out - Core.forward's trim; not while a
+            # pass is being recorded, whose sizes are fixed)
+            trim = (self.core_trim and torch.is_grad_enabled()
+                    and not (x.is_cuda and torch.cuda.is_current_stream_capturing()))
             if torch.is_grad_enabled() and self.core_checkpoint:
-                dx, du = torch.utils.checkpoint.checkpoint(self.core, *args, use_reentrant=False, preserve_rng_state=False)
+                dx, du = torch.utils.checkpoint.checkpoint(self.core, *args, trim, use_reentrant=False, preserve_rng_state=False)
             else:
-                dx, du = self.core(*args)
+                dx, du = self.core(*args, trim)
             x, u = x + dx, u + du
         return x, f1, u, h
 

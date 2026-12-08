@@ -41,6 +41,23 @@ MAXE, MAXH = 64, 160
 T = 0.5
 WAIT_LOG = math.log(4.0)
 RF_TABLE = "client160635007_20261103"
+# our archetypes its league played (11 with the same 8 cards, LavaLoon and Royal Giant Fisherman 7 of
+# 8): the decks it is given as an opponent
+RF_DECKS = ("Hog 2.6 Cycle", "Classic Log Bait", "X-Bow 3.0", "LavaLoon", "Miner WB", "PEKKA Bridge Spam",
+            "Royal Giant Fisherman", "Splashyard", "Mega Knight Miner", "Giant Sparky", "Lumberloon Freeze",
+            "Royal Hogs Recruits", "Hog EQ")
+
+
+def rf_plays(label: str) -> bool:
+    """Whether RoyaleFish is given this deck as a training opponent: any list of the deck families
+    (rl.decks.LISTS: the 20 archetypes and every list added beside them). Its league played 13 of
+    the archetypes (RF_DECKS, which the yardstick match keeps to), but it is no weaker elsewhere.
+    The stage 6 winner against it at full strength, 2026-12-07: 5.6% on the 13; 1.6% on the other
+    7 archetypes (3 wins in 182 battles); 4.1% on the 82 added lists (27 wins in 656: four of our
+    decks against each list once a side), 1.8% on those with 3+ cards no archetype holds. Its
+    card table names every card of ours."""
+    from .decks import LISTS
+    return label in LISTS
 
 
 def rf_dir_of(model_path) -> Path:

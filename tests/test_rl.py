@@ -1027,6 +1027,65 @@ class Encoding(unittest.TestCase):
             self.assertTrue(torch.allclose(again(obs, mask)[0], lc, atol=1e-5))
         self.assertTrue(torch.isfinite(masked_dist(lc, mask).probs).all())
 
+    def test_attention_core_without_its_empty_rows(self):
+        """While learning the core leaves its list's empty rows out (Core.forward's trim: each
+        decision's own items moved to the front, the decisions in groups of like size, the last
+        layer only on the rows read after it): the same numbers come out as with every row, with
+        the units in any rows, for a decision with no unit or play at all, and through the whole
+        network there and back (ClashNet.core_trim)."""
+        import torch
+        from rl.env import Vocab
+        from rl.model import Core, ClashNet, PLAY_F, masked_dist, to_torch
+        torch.manual_seed(3)
+        core = Core(256).double()
+        with torch.no_grad():
+            for lin in (core.x_out, core.u_out):                      # (as if it had learned something)
+                lin.weight.normal_(0, 0.5)
+        B, N, P = 11, 64, 32
+        x, u, h = torch.randn(B, 256).double(), torch.randn(B, N, 64).double(), torch.randn(B, 16, 16).double()
+        pc, plays = torch.randn(B, P, 16).double(), torch.rand(B, P, PLAY_F).double() + 0.1
+        is_unit, ids = torch.zeros(B, N, dtype=torch.bool), torch.zeros(B, 16, dtype=torch.long)
+        for i in range(B):
+            is_unit[i, torch.randperm(N)[:3 * i]] = True              # (0..30 units, in any rows)
+            ids[i, :5 + i] = 1 + i
+            plays[i, 2 * i:, 0] = 0.0                                 # (0..20 plays, the newest first)
+        is_unit[1], plays[1, :, 0] = False, 0.0                       # (nothing on the board, nothing played)
+        for groups in (1, 3, 40):
+            core.GROUPS = groups
+            with torch.no_grad():
+                dx, du = core(x, u, is_unit, h, ids, pc, plays)
+                tx, tu = core(x, u, is_unit, h, ids, pc, plays, True)
+                nx, nu = core(x, u, is_unit, h, ids, None, None, True)   # (an observation without the plays)
+                fx, fu = core(x, u, is_unit, h, ids, None, None)
+            self.assertTrue(torch.allclose(dx, tx, atol=1e-9) and torch.allclose(du, tu, atol=1e-9), groups)
+            self.assertTrue(torch.allclose(fx, nx, atol=1e-9) and torch.allclose(fu, nu, atol=1e-9), groups)
+            self.assertTrue((tu[~is_unit] == 0).all() and tu[is_unit].abs().sum() > 0)
+        del core.GROUPS
+        # the whole network: learning (trimmed) against playing (every row), and the learning signal
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs = to_torch([enc.observe(b, 0)] * 4)
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None].repeat(4, 1)
+        try:
+            ClashNet.use_core = True
+            net = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_core = False
+        with torch.no_grad():
+            net.pi_type.weight.normal_(0, 0.5)
+            for lin in (net.core.x_out, net.core.u_out):
+                lin.weight.normal_(0, 0.5)
+        grads = {}
+        for trim in (True, False):
+            net.core_trim = trim
+            logits, v = net(obs, mask)
+            net.zero_grad()
+            (masked_dist(logits, mask).log_prob(torch.zeros(4, dtype=torch.long)).sum() + v.sum()).backward()
+            grads[trim] = (logits.detach(), torch.cat([p.grad.reshape(-1) for p in net.parameters() if p.grad is not None]))
+        ok = mask.bool()
+        self.assertTrue(torch.allclose(grads[True][0][ok], grads[False][0][ok], atol=1e-4))
+        self.assertTrue(torch.allclose(grads[True][1], grads[False][1], atol=1e-4))
+        self.assertGreater(float(grads[True][1].abs().sum()), 0)
+
     def test_tile_positions(self):
         """The tile head has learned per-tile position features. A network from before them
         loads and plays exactly as it did; once the features move, empty tiles can differ."""
@@ -2393,17 +2452,60 @@ class Encoding(unittest.TestCase):
         self.assertTrue(all(torch.isfinite(p).all() for p in net.parameters()))
         self.assertTrue(any(not torch.equal(p, q) for p, q in zip(net.parameters(), before)))
         train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
-        self.assertNotIn("half_check", a._times)                            # (checked once)
-        # a check that fails: the update runs in full precision, now and after
+        self.assertNotIn("half_check", a._times)                            # (the whole check: once)
+        self.assertGreater(a._times["half_audit"], 0.98)                    # (then a few rows every update)
+        self.assertEqual(a._times["half_on"], 1)
+        # a check that fails: the update runs in full precision, now and after; two more
+        # minibatches are compared for the record and the one that failed is saved with the network
+        import tempfile
         real = train_selfplay.half_check
-        train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.5}
+        for answers in ([0.5, 0.5, 0.5], [0.5, 1.0, 0.99]):                 # (one odd minibatch is enough)
+            it = iter(answers)
+            train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": next(it)}
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    a = opts()
+                    a._half_dump = Path(tmp) / "half_check_fail.pt"
+                    train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+                    kept = torch.load(a._half_dump, weights_only=False)
+            finally:
+                train_selfplay.half_check = real
+            self.assertEqual(a._times["half_on"], 0)
+            self.assertTrue(a._half_off)
+            self.assertEqual([c["grad_cos"] for c in a._times["half_check"]["again"]], answers[1:])
+            self.assertEqual(kept["check"]["grad_cos"], 0.5)
+        # a later update's audit that fails: full precision from that update on
+        a = opts()
+        train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+        self.assertEqual(a._times["half_on"], 1)
+        train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.9}
+        try:
+            train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+        finally:
+            train_selfplay.half_check = real
+        self.assertEqual(a._times["half_on"], 0)
+        self.assertTrue(a._times["half_check"]["audit"])
+        self.assertEqual(a._times["half_audit"], 0.9)
+        train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+        self.assertEqual(a._times["half_on"], 0)                            # (and it stays there)
+        a = opts()
+        a.half_audit = 0                                                    # (--half-audit 0: the first check only)
+        for _ in range(2):
+            train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+        self.assertNotIn("half_audit", a._times)
+        self.assertEqual(set(kept["net"]), set(net.state_dict()))
+        self.assertEqual(len(kept["act"]), 8)
+        self.assertTrue(kept["first_rows"])
+        # the first passes: no more are asked
+        calls = []
+        train_selfplay.half_check = lambda *args: calls.append(1) or {"finite": True, "grad_cos": 1.0}
         try:
             a = opts()
             train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
         finally:
             train_selfplay.half_check = real
-        self.assertEqual(a._times["half_on"], 0)
-        self.assertTrue(a._half_off)
+        self.assertEqual((len(calls), a._times["half_on"]), (1, 1))
+        self.assertNotIn("again", a._times["half_check"])
 
     def test_save_actions(self):
         """Saving up for a slot is offered only for a card it can't pay for yet, the bank only
@@ -3235,6 +3337,34 @@ class CardGuess(unittest.TestCase):
         self.assertTrue(set(swaps.values()) <= set("BCDEFGHIJKLMN"))
         self.assertIsNone(guess_cards(deck, ["A"], [4, 5, 6, 1], rng, [other]))
 
+    def test_all_means_the_cards_the_decks_hold(self):
+        """SearchConfig guess "all" (gall): the unseen cards come from the cards the training decks hold
+        between them, in any mix - not from one deck that fits, and never a card outside them."""
+        from rl.search import SearchConfig, TileSearch
+        deck = list("ABCDEFGH")
+
+        class P:
+            queue = [4, 5, 6, 7]
+
+        class B:
+            decks, played, players = [deck, deck], [[], []], [P(), P()]
+
+            def recard(self, opp, hand, queue, swaps):
+                self.got = swaps
+
+        decks = [list("ABCDEFGH"), list("IJKLMNOP")]
+        for how, mixed in (("gall", True), ("gdecks", False)):
+            s = TileSearch(None, "play", SearchConfig.parse(how), decks=decks, cards=list("ABCDEFGHIJKLMNOPXYZ"))
+            seen, both = set(), 0
+            for _ in range(60):
+                b = B()
+                self.assertTrue(s._hide_cards(b, 1))
+                new = {b.got.get(i, deck[i]) for i in range(8)}
+                seen |= new
+                both += bool(new & set("ABCDEFGH")) and bool(new & set("IJKLMNOP"))
+            self.assertTrue(seen <= set("ABCDEFGHIJKLMNOP"))
+            self.assertEqual(both > 0, mixed)
+
 
 def _copy_state(b):
     """What a battle copy must agree on: tick, units (id, name, team, place, hp), towers, hands, elixir."""
@@ -3723,8 +3853,25 @@ class WithBackend(unittest.TestCase):
                          ("frozen", "random", "heuristic"))
         self.assertEqual(opp_text("runs/snapshots/run3_stage2_passed_snap007050.pt"),
                          "the frozen run3_stage2_passed_snap007050")
+        # "vs:A|B/C|D" balanced: every pairing of the examined player's decks with the opponent's, once a side
+        vs = DeckStage.parse("vs:" + "|".join(D[:3]) + "/" + "|".join(D[1:]), CardTable())
+        seen = {}
+        for g in range(36):
+            d = draw_decks(vs, g, g % 2, balanced=True)
+            k = (d[g % 2].label, d[1 - g % 2].label, g % 2)
+            seen[k] = seen.get(k, 0) + 1
+        self.assertEqual((len(seen), set(seen.values())), (18, {2}))
+        self.assertTrue(all(x in D[:3] and y in D[1:] for x, y, _ in seen))
         ts._W["rng"] = random.Random(1)
         self.assertEqual(ts._pick_opponent([], {"a/b.pt": 1.0}), ("frozen", "a/b.pt"))
+        # "royalefish" in the mix: a whole battle against it where its player is set up (--royalefish), else itself
+        ts._W.pop("rf", None)
+        self.assertEqual(ts._pick_opponent([], {"royalefish": 1.0}), ("self", None))
+        ts._W["rf"] = {}
+        try:
+            self.assertEqual(ts._pick_opponent([], {"royalefish": 1.0}), ("royalefish", None))
+        finally:
+            ts._W.pop("rf")
         self.assertTrue((ts._ONE_HOT["frozen"] == ts._ONE_HOT["snapshot"]).all())
         with tempfile.TemporaryDirectory() as tmp:
             snaps = Path(tmp) / "snapshots"
@@ -3758,6 +3905,43 @@ class WithBackend(unittest.TestCase):
         self.assertEqual(n, 8)
         self.assertAlmostEqual(score, (0.5 + 1.0 + 0.0) / 3)                     # (A vs B: none, left out)
         self.assertEqual(bot_check([], D), (None, 0))
+
+    def test_stage7_setup(self):
+        """Stage 7: 'with-7' adds self-play on the 27 deck families against the frozen stage 6 winner,
+        which plays the 20 archetypes' main lists; its exam is balanced at 1080 games (each family
+        against each archetype once a side), every list of a family taking its turn; a deck has a
+        mark against the 20 archetypes only, and its own mark is their average."""
+        from examples.train_selfplay import exam_draws, expand_stages, matchup_targets
+        from rl.decks import ARCHETYPES, FAMILIES, LISTS, DeckStage
+        from rl.exam import draw_decks, is_frozen
+        six, seven = expand_stages("with-6"), expand_stages("with-7")
+        spec = "families:" + "|".join(FAMILIES)
+        self.assertEqual(seven, six + ",7=winner@6:0.7;" + spec)
+        self.assertTrue(is_frozen("runs/snapshots/run3_stage6_passed_snap021500.pt"))
+        self.assertFalse(is_frozen("heuristic") or is_frozen("royalefish:models/B.pt"))
+        even = exam_draws(spec, 1080, CardTable(), balanced=True, frozen=True)
+        self.assertEqual((len(even), set(even.values())), (27 * 20, {2}))
+        self.assertEqual({y for _, y in even}, set(ARCHETYPES))
+        stage = DeckStage.parse(spec, CardTable())
+        lists, sides = {}, set()
+        for g in range(1080):
+            d = draw_decks(stage, g, g % 2, balanced=True, frozen=True)
+            mine, other = d[g % 2], d[1 - g % 2]
+            self.assertEqual(other.name, other.label)                     # (the frozen AI: main lists)
+            lists[mine.name] = lists.get(mine.name, 0) + 1
+            sides.add((mine.label, other.label, g % 2))
+        self.assertEqual(len(sides), 1080)
+        self.assertEqual(set(lists), set(LISTS))
+        self.assertGreaterEqual(min(lists.values()), 4)
+        # (an opponent that plays any list - the bot, RoyaleFish: every family against every family)
+        both = exam_draws(spec, 2 * 27 * 27, CardTable(), balanced=True)
+        self.assertEqual((len(both), set(both.values())), (27 * 27, {2}))
+        marks, per_deck, overall = matchup_targets(spec, 0.7, 1080, CardTable(), None, even)
+        self.assertEqual(set(marks), set(even))
+        self.assertEqual(set(per_deck), set(FAMILIES))
+        self.assertAlmostEqual(marks[("Bush Bait", "Golem Beatdown")], 0.7)       # (no odds listed: an even pairing)
+        self.assertAlmostEqual(per_deck["Golem Beatdown"], sum(marks[("Golem Beatdown", y)] for y in ARCHETYPES) / 20)
+        self.assertAlmostEqual(overall, sum(marks.values()) / len(marks))
 
     def test_self_odds(self):
         """Matchup odds from the AI against itself: both directions of a pairing count, a mirror is
@@ -4665,7 +4849,7 @@ class WithBackend(unittest.TestCase):
             import random
 
             class Stage:
-                def sample(self, rng, side):
+                def sample(self, rng, side, frozen=False):
                     return (PUMP, HOG)
             W = train_selfplay._W
             old = dict(W)
@@ -4687,7 +4871,7 @@ class WithBackend(unittest.TestCase):
                 # from a RoyaleFish record (--real-starts, against itself): RoyaleFish's side and how
                 # it did in the record kept for the finished battle's numbers (rf_side_won/rec)
                 W["real"] = ({(HOG.label, PUMP.label): [dict(rec, rf_side=1 - loser, rf_result=1.0)]}, 1.0)
-                Stage.sample = lambda self, rng, side: (HOG, PUMP)
+                Stage.sample = lambda self, rng, side, frozen=False: (HOG, PUMP)
                 train_selfplay._new_episode(s, [], {"self": 1.0})
                 self.assertGreater(env.started_at, 0)
                 self.assertFalse(s["loss_start"])
@@ -4719,6 +4903,22 @@ class WithBackend(unittest.TestCase):
                 del W["real"]
                 train_selfplay._new_episode(s, [], {"self": 1.0})
                 self.assertEqual((s["opp_kind"], s["rf_play"], env.started_at), ("self", False, 0))
+                # a whole battle it lost to RoyaleFish begins again the same way (the loser's side,
+                # shortly before its first tower fell, RoyaleFish playing on); none kept: a whole battle
+                Stage.decks = [HOG, PUMP]
+                import rl.royalefish as rfm
+                plays, rfm.rf_plays = rfm.rf_plays, lambda label: True     # (these two stand-in decks count as its own)
+                self.addCleanup(setattr, rfm, "rf_plays", plays)
+                W["loss"]["rf_pool"] = collections.deque()
+                train_selfplay._new_episode(s, [], {"royalefish": 1.0})
+                self.assertEqual((s["opp_kind"], s["rf_play"], s["loss_start"], env.started_at), ("royalefish", True, False, 0))
+                W["loss"]["rf_pool"].append(dict(rec, opp="royalefish"))
+                train_selfplay._new_episode(s, [], {"royalefish": 1.0})
+                self.assertEqual((s["opp_kind"], s["rf_play"], s["loss_start"], s["side"]), ("royalefish", True, True, loser))
+                self.assertEqual((env.decks, s["ep_seed"]), ((HOG, PUMP), rec["seed"]))
+                self.assertTrue(lo <= env.started_at < hi)
+                train_selfplay._new_episode(s, [], {"f.pt": 1.0})          # (the frozen AI's losses: its own pool)
+                self.assertEqual((s["opp_kind"], s["rf_play"], s["loss_start"]), ("frozen", False, True))
             finally:
                 W.clear()
                 W.update(old)
@@ -4733,6 +4933,82 @@ class WithBackend(unittest.TestCase):
             self.assertGreater(env.battle.crowns()[1 - loser], 0)
         finally:
             env.close()
+
+    def test_yardstick_takes_the_newest_snapshot_due(self):
+        """rl.exam.yardstick (training's --rf-exam-every): one match a call, of the newest snapshot saved
+        at a multiple of `every` updates since `first` that rf_exam.jsonl doesn't have; its result goes
+        there, not to the stage's exam.jsonl."""
+        import json
+        import tempfile
+        import threading
+
+        import rl.exam as ex
+        calls = []
+        real = ex.exam
+
+        def fake(player, opponent, decks, games, workers, **kw):
+            calls.append((Path(player).name, opponent, decks, games, kw["balanced"]))
+            kw["progress"](1)                           # (as the real one: after each battle)
+            return {"player": player, "opponent": opponent, "decks": decks, "games": games, "score": 0.05}
+        ex.exam = fake
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                run = Path(tmp)
+                for n in (21500, 21550, 21600, 21750, 21800):
+                    (run / f"snap_{n:06d}.pt").write_bytes(b"")
+                stop = threading.Event()
+                go = lambda: ex.yardstick(run, [], stop, "royalefish:m.pt", "vs:A/B", 338, 2, 250, first=21550)  # noqa: E731
+                self.assertTrue(go())                   # 21750: the newest one saved at a multiple of 250
+                self.assertFalse(go())                  # (21500 is from before `first`)
+                (run / "snap_022000.pt").write_bytes(b"")
+                self.assertTrue(go())
+                rows = [json.loads(ln) for ln in (run / "rf_exam.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual([Path(r["player"]).name for r in rows], ["snap_021750.pt", "snap_022000.pt"])
+                self.assertEqual(calls[0], ("snap_021750.pt", "royalefish:m.pt", "vs:A/B", 338, True))
+                self.assertFalse((run / "exam.jsonl").exists())
+                self.assertTrue(json.loads((run / "exam_now.json").read_text(encoding="utf-8"))["waiting"])
+                (run / "snap_022250.pt").write_bytes(b"")
+                stop.set()
+                self.assertFalse(go())                  # (training is stopping: none started)
+                # a match is played a few battles a call (the stage's exams go first in between): exam's
+                # `limit` plays that many of the missing games and says None while more are left
+                stop.clear()
+                calls.clear()
+                left = [3]
+
+                def some(player, opponent, decks, games, workers, **kw):
+                    calls.append(kw["limit"])
+                    left[0] -= 1
+                    return None if left[0] else {"player": player, "opponent": opponent, "games": games, "score": 0.1}
+                ex.exam = some
+                self.assertEqual([go(), go()], [True, True])
+                self.assertEqual(len((run / "rf_exam.jsonl").read_text(encoding="utf-8").splitlines()), 2)
+                self.assertTrue(go())                   # (the last part: now it is recorded)
+                self.assertEqual(len((run / "rf_exam.jsonl").read_text(encoding="utf-8").splitlines()), 3)
+                self.assertEqual(calls, [40, 40, 40])
+        finally:
+            ex.exam = real
+
+    def test_exam_against_royalefish(self):
+        """An exam's opponent "royalefish:<model>" (the yardstick; skipped without its download): its
+        own RoyaleFish server answers the exam workers, and the battles end with RoyaleFish playing."""
+        import os
+
+        from rl.exam import exam
+        rf_dir = Path(os.environ.get("ROYALEFISH_DIR") or ROOT.parent / "RoyaleFish")
+        model = rf_dir / "models" / "B-general-12m-424k.pt"
+        if not model.exists():
+            self.skipTest("no RoyaleFish download")
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:      # (in two parts: `limit`, then the rest from the partial file)
+            part = Path(tmp) / "p.jsonl"
+            args = ("heuristic", "royalefish:" + str(model), "vs:Hog 2.6 Cycle|X-Bow 3.0/Hog 2.6 Cycle")
+            self.assertIsNone(exam(*args, games=2, workers=2, balanced=True, partial=part, limit=1))
+            self.assertEqual(len(part.read_text(encoding="utf-8").splitlines()), 1)
+            res = exam(*args, games=2, workers=2, balanced=True, partial=part, limit=1)
+        self.assertEqual((res["games"], res["resumed"]), (2, 1))
+        self.assertEqual(sorted(res["by_matchup"]), ["Hog 2.6 Cycle vs Hog 2.6 Cycle"])
+        self.assertEqual(res["wins"] + res["losses"] + res["draws"], 2)
 
     def test_royalefish_plays_on_in_a_replayed_battle(self):
         """--real-start-rf with the real RoyaleFish (skipped without its download, ../RoyaleFish):
@@ -4758,6 +5034,12 @@ class WithBackend(unittest.TestCase):
         env = TwoPlayerEnv(seed=3)
         try:
             rf = RoyaleFishAgent(child, Inputs(build_tables(rf_dir_of(model)), stun_buffs()))
+            # (its server draws its moves from torch's own random numbers, which the tests before
+            # this one have moved on: against a side that only waits it chooses a play about once
+            # in 40 asks, so a whole battle of ~240 without one can come up - it did, after the GPU
+            # tests, every time in that order. Seeded here, each part plays the same battle always)
+            import torch
+            torch.manual_seed(0)
             obs, info = env.reset(seed=rec["seed"], decks=decks,
                                   start={"plays": [tuple(p) for p in rec["plays"]], "until": 1200})
             self.assertTrue(env.start_matched)
@@ -4777,19 +5059,20 @@ class WithBackend(unittest.TestCase):
             self.assertGreater(len(env.battle.played[op]), plays0)        # (it played on after the take-over)
             self.assertEqual(rf.stats["off_tile"], 0)
             # with the whole handicap (--real-start-rf's rf_handicap 1) it waits out every play it chooses
+            torch.manual_seed(0)
             obs, info = env.reset(seed=rec["seed"], decks=decks,
                                   start={"plays": [tuple(p) for p in rec["plays"]], "until": 1200})
             rf.reset(env.history, handicap=1.0)
             t0 = env.battle.tick
-            for _ in range(400):
+            for _ in range(3000):               # (until it has chosen a play: how soon is its own draw)
                 m = env.action_masks()
                 acts = [WAIT, WAIT]
                 if info[op]["acting"]:
                     acts[op] = rf(obs[op], m[op], info[op])
                 obs, _, done, info = env.step(acts)
-                if done:
+                if done or rf.stats["held_back"]:
                     break
-            self.assertGreater(rf.stats["held_back"], 0)
+            self.assertGreater(rf.stats["held_back"], 0, (rf.stats, env.battle.tick - t0, done))
             # (each one holds it back 6 s x the handicap: no more than one per rf.hold ticks)
             self.assertEqual(rf.hold, 120)
             self.assertLessEqual(rf.stats["held_back"], (env.battle.tick - t0) // rf.hold + 1)
