@@ -257,6 +257,40 @@ FAMILY_NAMES = {
     "Goblin Drill Cycle": "Goblin Drill",
 }
 
+# A list's name as shown (the viewer: battles, replays, a family's lists), where its own name doesn't tell
+# it apart from the family's other lists (user 2026-12-07: "Hog EQ" and "Hog-Quake" sounded the same):
+# each named by the cards that set it apart. Only what is shown: the logs keep the list's own key. A
+# list not named here is shown as itself.
+LIST_NAMES = {
+    "Hog EQ": "Hog EQ Classic",
+    "Hog EQ Royal Delivery": "Hog EQ Knight Cannon",
+    "Hog-Quake": "Hog EQ Inferno Tower",
+    "LavaLoon": "LavaLoon Classic",
+    "Lava Spirit Empress": "Lava Dark Prince",
+    "Miner WB": "Miner WB Magic Archer",
+    "PEKKA Bridge Spam": "PEKKA Bridge Spam Royal Ghost",
+    "Royal Giant Fisherman": "Royal Giant Fisherman Lightning",
+    "Royal Giant Fisher Hunter": "Royal Giant Fisherman Fireball",
+    "Splashyard": "Splashyard Tombstone",
+    "Mortar Bait": "Mortar Bait Musketeer",
+    "Giant Double Prince": "Giant Double Prince Electro Wizard",
+    "Mega Knight Miner": "Mega Knight Miner Zap",
+    "Giant Sparky": "Giant Sparky Mini PEKKA",
+    "Three Musketeers": "Three Musketeers Battle Ram",
+    "Goblin Giant Sparky": "Goblin Giant Sparky Cage",
+    "Lumberloon Freeze": "Lumberloon Freeze Baby Dragon",
+    "Electro Giant": "Electro Giant Mother Witch",
+    "Electro Giant Bowler": "Electro Giant Demolisher",
+    "Royal Hogs Recruits": "Royal Hogs Recruits Fireball",
+    "Elixir Golem": "Elixir Golem Zap",
+    "Giant Skeleton Battle Ram": "Giant Skeleton Bandit",
+    "Rune Giant Berserker": "Rune Giant Musketeer",
+    "Bush Bait": "Bush Bait Rocket",
+    "Minion Giant Control": "Minion Giant Lightning",
+    "Goblin Drill Cycle": "Goblin Drill Tesla",
+    "Giant Graveyard": "Giant Graveyard Mini PEKKA",
+}
+
 # Earlier lists, so an exam can play a snapshot on the lists it trained with (era_spec): each
 # change as (the first update that trained on the new lists, {label: the list before it, by the
 # label it had then}, {old label: new label} renamed at it). Only stage 4's decks: the other

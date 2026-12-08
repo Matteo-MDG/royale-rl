@@ -3026,6 +3026,12 @@ class Encoding(unittest.TestCase):
         from rl.env import SAVE_TIERS
         self.assertEqual((SAVE_TIERS["Golem"], SAVE_TIERS["Xbow"], SAVE_TIERS["Rocket"], SAVE_TIERS.get("InfernoTower", 0)),
                          (1, 1, 2, 0))
+        # (the new families' win conditions, stage 7: named as the battle names them)
+        self.assertEqual([SAVE_TIERS.get(c) for c in ("RoyalHogs", "RamRider", "GiantSkeleton")], [1, 1, 1])
+        from rl.decks import LISTS, LIST_NAMES
+        shown = [LIST_NAMES.get(n, n) for n in LISTS]
+        self.assertTrue(set(LIST_NAMES) <= set(LISTS))
+        self.assertEqual(len(set(shown)), len(shown))         # every list told apart by its shown name
 
     def test_ability_ready_ends_a_wait(self):
         """A champion's ability coming off cooldown ends a normal wait on that tick (the run stops

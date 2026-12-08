@@ -95,6 +95,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "new-wincon-save-tier": "Royal Hogs, Ram Rider and Giant Skeleton save-ups wake only for threats to towers",
     "rf-records-off": "Old recorded RoyaleFish battles dropped; RoyaleFish 15% of opponents (was 10%)",
     "two-passes": "Two learning passes over each batch (was 3): ~30% more updates an hour",
     "core": "Attention core on: units, cards and plays look at each other (2 layers, starts as a no-op)",

@@ -1662,6 +1662,8 @@ class _Base:
              coming up there, not one of its units dying;
           0, anything else (defensive buildings like Inferno Tower, cheap cards, banking to 9):
              that, and one of its units dying.
+        (stage 7: Royal Hogs, Ram Rider and Giant Skeleton too, the new families' 5+ win conditions:
+        83-88% of their save-ups were cut short on the wide list.)
         (run3: with one wide list 98% of the Golem's save-ups were cut short; tier 1 for every
         5+ card, ~3880-3990, also delayed Inferno Tower's and Log Bait fell ~9 points.)
         A normal wait ends for a card played on either side, any new enemy unit, one crossing
@@ -1972,7 +1974,8 @@ class ClashEnv(_Base, gym.Env):
 # Recruits a battle, 2.8% / 13.8% / 18.5% of its save-ups reached. (Checked and left as they are:
 # Three Musketeers tier 1 49 wins vs 44 / 44 at 0 / 2; Mega Knight tier 0 54 wins vs 51 / 51.)
 SAVE_TIERS = {**{c: 1 for c in ("Golem", "Xbow", "LavaHound", "ElectroGiant", "ThreeMusketeers", "Giant",
-                                "RoyalGiant", "GoblinGiant", "Balloon", "Mortar", "Pekka", "RoyalRecruits")},
+                                "RoyalGiant", "GoblinGiant", "Balloon", "Mortar", "Pekka", "RoyalRecruits",
+                                "RoyalHogs", "RamRider", "GiantSkeleton")},
               **{c: 2 for c in ("Rocket", "Lightning", "Graveyard")}}
 
 

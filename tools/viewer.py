@@ -59,7 +59,7 @@ CARD_KEYS = CardTable().playable_cards()
 # rl/decks.py whenever that file changes (until 2026-12-02 read once at start, so a viewer left running
 # through a deck change kept the old cards)
 _DECKS_PY = ROOT / "rl" / "decks.py"
-_decks = {"mtime": None, "lists": ARCHETYPES, "changes": DECK_CHANGES, "cards": {}, "family_cards": {}, "family_lists": {}, "family_names": {}}
+_decks = {"mtime": None, "lists": ARCHETYPES, "changes": DECK_CHANGES, "cards": {}, "family_cards": {}, "family_lists": {}, "family_names": {}, "list_names": {}}
 
 
 def decks_now() -> dict:
@@ -67,7 +67,7 @@ def decks_now() -> dict:
     has them now (reloaded when the file's time changes; the last good one kept if it fails to load).
     The deck families (stage 7) too: "cards" also holds the main list of each family that is no
     archetype, "family_lists" {family: its lists' names, the main one first} and "family_cards"
-    {family: the cards only its other lists hold}, and "family_names" {family: the name it is shown by}."""
+    {family: the cards only its other lists hold}, and "family_names" {family: the name it is shown by}, "list_names" {list: the name it is shown by}."""
     try:
         m = _DECKS_PY.stat().st_mtime
     except OSError:
@@ -87,7 +87,8 @@ def decks_now() -> dict:
                           family_lists={f: list(ls) for f, ls in fams.items()},
                           family_cards={f: list(dict.fromkeys(c for cs in ls.values() for c in cs if c not in main[f]))
                                         for f, ls in fams.items()},
-                          family_names=dict(getattr(mod, "FAMILY_NAMES", {})))
+                          family_names=dict(getattr(mod, "FAMILY_NAMES", {})),
+                          list_names=dict(getattr(mod, "LIST_NAMES", {})))
         except Exception as e:                  # (a half-saved file: keep the lists it had)
             print(f"viewer: rl/decks.py not reloaded ({e})", flush=True)
             _decks["mtime"] = m
@@ -780,7 +781,7 @@ class RunStats:
                     "keep": self.KEEP, "older": self._older(), "totals": self.totals, "exam": exam, "drift": drift, "rf_exam": yard,
                     "stage_starts": self.stage_starts, "frozen": self.frozen, "events": self._events(), "deck_cards": decks_now()["cards"],
                     "family_cards": decks_now()["family_cards"], "family_lists": decks_now()["family_lists"],
-                    "family_names": decks_now()["family_names"],
+                    "family_names": decks_now()["family_names"], "list_names": decks_now()["list_names"],
                     "deck_eras": [u for u, _, _ in decks_now()["changes"]],
                     # each learning rate's stretch and the average update size / clipped share it gave
                     "lr_periods": [{"from": p["from"], "to": p["to"], "lr": p["lr"], "n": p["n"],
@@ -894,7 +895,7 @@ def make_handler(rec: Recorder, a):
                 self._send(json.dumps({"off": OFF_BOARD}).encode(), "application/json")
             elif u.path == "/names":
                 self._send(json.dumps({"names": NAMES, "cards": CARD_KEYS, "spells": SPELL_KEYS, "radius": RADIUS, "roll": ROLL, "life": LIFE,
-                                       "buff_speed": BUFF_SPEED, "size": SIZE}).encode(), "application/json")
+                                       "buff_speed": BUFF_SPEED, "size": SIZE, "list_names": decks_now()["list_names"]}).encode(), "application/json")
             elif u.path == "/stats":
                 # the whole answer only when the run's logs have changed since the version the page
                 # has (?v=); otherwise just the exam's progress (the page asks every 5 s, training

@@ -390,7 +390,7 @@ let airScan = 0;
 let SIZE = {radius: {}, tiles: {}, deploy: {}};   // unit name -> collision radius / building footprint in tiles, deploy time ms
 fetch("/names").then(r => r.json()).then(n => {
   NAMES = n.names; CARDS = new Set(n.cards); RADIUS = n.radius || {}; ROLL = n.roll || {}; SIZE = n.size || SIZE;
-  LIFE = n.life || {}; BUFF_SPEED = n.buff_speed || {}; SPELLS = new Set(n.spells || []); lastShown = -1;
+  LIFE = n.life || {}; BUFF_SPEED = n.buff_speed || {}; SPELLS = new Set(n.spells || []); LISTNAME = n.list_names || LISTNAME; lastShown = -1;
 }).catch(() => {});
 
 // the first frame (searching back from fi) in which test(frame) still holds, cached per key
@@ -878,7 +878,7 @@ function panels(F) {
     const cards = p.hand.map((c, i) => `<span class="card ${p.ready[i] ? "ready" : ""}" id="hc${t}_${i}" data-tip="${esc(nameOf(c))}"><span class="c">${p.cost[i] ?? ""}</span>${esc(nameOf(c))}</span>`).join("");
     const next = p.next ? `<span class="card next muted" data-tip="next: ${esc(nameOf(p.next))}">${esc(nameOf(p.next))}</span>` : "";
     $("p" + t).innerHTML = `<div class="row"><span class="who t${t}">${t ? "Top" : "Bottom"}: ${esc(info.names[t])}</span>
-      <span class="muted">${esc(info.decks[t])} · towers ${(p.towers * 100).toFixed(0)}%</span></div>
+      <span class="muted">${esc(ln(info.decks[t]))}</span></div>
       <div class="row" style="margin-top:6px"><div class="bar" data-tip="Its elixir. A card takes its elixir when it lands, about 1 s after it is placed, as in the game."><i id="eb${t}" style="width:${e * 10}%"></i><b id="et${t}">${(Math.floor(e * 100) / 100).toFixed(2)}</b></div></div>
       <div class="hand">${cards}${next}</div>`;
   }
@@ -905,7 +905,7 @@ async function refreshList() {
   const sel = $("battle"), want = games.map(g => g.id + ":" + g.done).join(",");
   if (sel.dataset.key !== want) {
     sel.dataset.key = want;
-    sel.innerHTML = games.map(g => `<option value="${g.id}">${esc(battleLabel(g, g.id))} · ${esc(g.decks[0])} vs ${esc(g.decks[1])} · ${resultText(g)}</option>`).join("");
+    sel.innerHTML = games.map(g => `<option value="${g.id}">${esc(battleLabel(g, g.id))} · ${esc(ln(g.decks[0]))} vs ${esc(ln(g.decks[1]))} · ${resultText(g)}</option>`).join("");
   }
   // the battle watched is never left here, only when it ends (frame(): the next one, or the newest
   // with "Jump to newest" ticked). Not in the list any more: a restarted viewer numbers battles
@@ -1724,6 +1724,10 @@ function normShares(w) {
 // lists go beyond the main list's style; the logs, exams and picks keep the family's own key
 let FAMNAME = {};
 const dn = k => FAMNAME[k] || k;
+// a deck list's name as shown, from rl/decks.py LIST_NAMES (/names and /stats send it): each list told
+// apart from its family's others by its cards; the logs keep the list's own key
+var LISTNAME = {};
+function ln(k) { return LISTNAME[k] || k; }
 let deckSel = (() => { try { return localStorage.getItem("deckSel") || ""; } catch (e) { return ""; } })();
 function deckPicker(decks, shares, pairs) {
   const box = $("deckPick"), sel = decks.includes(deckSel) ? deckSel : "";
@@ -1886,10 +1890,10 @@ function renderLists(rows, deck, stageStarts, events, familyLists) {
     : lists.length ? `Its wins against its frozen self with each list of the family, each over the last 20 updates' battles, ` +
                      `or further back until it has ${MIN_BATTLES} battles.`
     : "No lists known for this deck.", !deck || !lists.length);
-  dynRows("listRows", "l", "lists|" + deck + "|" + lists.join("|"), lists.map((n, i) => ({
-    label: n, fmt: x => pct(x), sub: i ? "" : "main list",
+  dynRows("listRows", "l", "lists|" + deck + "|" + lists.map(ln).join("|"), lists.map((n, i) => ({
+    label: ln(n), fmt: x => pct(x), sub: i ? "" : "main list",
     get: r => !r.list_frozen ? null : r.list_frozen[n] || [0, 0],
-    desc: (k, u) => `Its wins against its frozen self with ${n} (a list of the ${dn(deck)} family): its training battles ` +
+    desc: (k, u) => `Its wins against its frozen self with ${ln(n)} (a list of the ${dn(deck)} family): its training battles ` +
                     `in the last ${u || 20} updates added up` + (k ? ` (${k} battles now).` : ".")})), stageStarts, events);
 }
 
@@ -2167,7 +2171,7 @@ async function pollStats(cached) {
             r.rows = had.concat(r.rows).slice(-(r.keep || 600));
           }
           d = lastStats = r; statsVer = r.version || null;
-          FAMNAME = r.family_names || FAMNAME;
+          FAMNAME = r.family_names || FAMNAME; LISTNAME = r.list_names || LISTNAME;
         }
       } finally { fetching = false; }
     }
