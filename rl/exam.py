@@ -110,30 +110,54 @@ def draw_decks(stage, g: int, side: int, balanced: bool = False, frozen: bool = 
 
 
 # the code that decides how an exam battle goes: the game and its rules, what the players see, how
-# a policy picks its moves, the decks. A half-done exam is kept across a restart only while these
-# are unchanged (any edit counts, to be safe)
+# a policy picks its moves, the decks. A half-done exam is kept across a restart only while their
+# code is unchanged (_code_of: any change to the code counts, to be safe; comments, docstrings,
+# layout and SHOWN_ONLY's names don't, user 2026-12-07)
 CODE_FILES = ("engine.py", "env.py", "cards.py", "decks.py", "agents.py", "model.py", "infer.py", "exam.py")
+# the RoyaleFish yardstick's battles also go by RoyaleFish's own moves
+YARD_FILES = CODE_FILES + ("royalefish.py",)
+# names in a file that only change what is shown (the viewer, reports), never how a battle goes
+SHOWN_ONLY = {"decks.py": ("FAMILY_NAMES", "LIST_NAMES")}
 
 
-def code_print() -> str:
-    """A short fingerprint of CODE_FILES' contents."""
+def _code_of(name: str, src: bytes) -> bytes:
+    """A file's code as its parsed tree, without its docstrings and SHOWN_ONLY's top-level names
+    (a comment or a blank line is not in the tree at all); its text when it doesn't parse."""
+    import ast
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return src
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if (isinstance(body, list) and body and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str)):
+            node.body = body[1:] or [ast.Pass()]
+    skip = SHOWN_ONLY.get(name, ())
+    named = lambda n: [n.target] if isinstance(n, ast.AnnAssign) else n.targets if isinstance(n, ast.Assign) else []  # noqa: E731
+    tree.body = [n for n in tree.body if not any(isinstance(t, ast.Name) and t.id in skip for t in named(n))]
+    return ast.dump(tree).encode()
+
+
+def code_print(files=CODE_FILES) -> str:
+    """A short fingerprint of the code in `files` (rl/; _code_of)."""
     import hashlib
     from pathlib import Path
     h = hashlib.sha1()
     here = Path(__file__).resolve().parent
-    for name in CODE_FILES:
+    for name in files:
         f = here / name
-        h.update(name.encode() + (f.read_bytes() if f.exists() else b"-"))
+        h.update(name.encode() + (_code_of(name, f.read_bytes()) if f.exists() else b"-"))
     return h.hexdigest()[:10]
 
 
-def partial_key(player: str, opponent: str, decks: str, games: int, balanced: bool) -> str:
+def partial_key(player: str, opponent: str, decks: str, games: int, balanced: bool, files=CODE_FILES) -> str:
     """What a half-done exam must match to be picked up again: the same snapshot (by name),
-    opponent, decks, number of games and draw, and the same battle code (code_print)."""
+    opponent, decks, number of games and draw, and the same battle code (code_print of `files`)."""
     import hashlib
     import json
     from pathlib import Path
-    what = json.dumps([Path(player).name, opponent, decks, games, bool(balanced), code_print()])
+    what = json.dumps([Path(player).name, opponent, decks, games, bool(balanced), code_print(files)])
     return hashlib.sha1(what.encode()).hexdigest()[:12]
 
 
@@ -387,7 +411,7 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
     if not todo:
         return False
     snap = todo[0]
-    partial = pdir / (snap.stem + "_" + partial_key(str(snap), opponent, decks, games, True) + ".jsonl")
+    partial = pdir / (snap.stem + "_" + partial_key(str(snap), opponent, decks, games, True, YARD_FILES) + ".jsonl")
     for f in (list(pdir.glob("*.jsonl")) if pdir.exists() else []):
         if f.name != partial.name:
             f.unlink(missing_ok=True)

@@ -95,6 +95,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "choice-lessons-30": "Move-choice lessons weigh like tile ones (30, was 0.5); half aimed at plays leaving 3 elixir or less",
     "new-wincon-save-tier": "Royal Hogs, Ram Rider and Giant Skeleton save-ups wake only for threats to towers",
     "rf-records-off": "Old recorded RoyaleFish battles dropped; RoyaleFish 15% of opponents (was 10%)",
     "two-passes": "Two learning passes over each batch (was 3): ~30% more updates an hour",
@@ -1974,6 +1975,11 @@ def ppo_update(net, opt, segs, a, n_actions):
             # watch for a lesson that makes it play too much - HastyCR's search at waits did)
             teach_out["teach_c_best_play"] = round(float(np.mean([chosen[i]["best"] >= PLAY_BASE for i in c_fresh])), 4)
             teach_out["teach_c_picked_play"] = round(float(np.mean([chosen[i]["picked"] >= PLAY_BASE for i in c_fresh])), 4)
+            # (the ones aimed at low elixir apart: how often the search's best there is still a card play)
+            low = [i for i in c_fresh if chosen[i].get("aim") == "low"]
+            if low:
+                teach_out["teach_c_low_best_play"] = round(float(np.mean([chosen[i]["best"] >= PLAY_BASE for i in low])), 4)
+                teach_out["teach_c_low_n"] = len(low)
             teach_out["teach_c_moved"] = round(float(np.mean([chosen[i]["best"] != chosen[i]["picked"] for i in c_fresh])), 4)
             teach_out["teach_c_search_s"] = round(float(np.mean([chosen[i]["seconds"] for i in c_fresh])), 2)
             teach_out["teach_c_new"] = len(c_fresh)
@@ -3092,8 +3098,9 @@ def prune_snapshots(run: Path, every: int, last: int, keep=()) -> list:
     newest `last` (the league and the exams of the last while), the names in `keep` (the stage's best
     exam, a --roll-back), and any with a half-done exam. Returns the names deleted."""
     snaps = sorted(run.glob("snap_*.pt"))
-    pdir = run / "exam_partial"
-    busy = {"_".join(f.name.split("_")[:2]) + ".pt" for f in pdir.glob("snap_*.jsonl")} if pdir.exists() else set()
+    # (a half-done stage exam's or RoyaleFish yardstick's snapshot)
+    busy = {"_".join(f.name.split("_")[:2]) + ".pt" for d in ("exam_partial", "exam_partial_rf")
+            for f in ((run / d).glob("snap_*.jsonl") if (run / d).exists() else [])}
     gone = []
     for s in (snaps[:-last] if last > 0 else snaps):
         m = re.match(r"snap_0*(\d+)\.pt$", s.name)
@@ -3452,6 +3459,10 @@ def main(argv=None):
     ap.add_argument("--teach-choice-search", default="c4,h300",
                     help="the move-choice searches' settings (c copies each, h ticks: longer than the tile "
                          "search's, as spending elixir now shows its cost later)")
+    ap.add_argument("--teach-choice-low", type=float, default=0.0,
+                    help="of the move-choice searches, the share aimed at decisions where it plays a card that "
+                         "leaves it 3 elixir or less (rl/teach.py LOW_LEFT, where it overspends); the rest at "
+                         "any decision where a card or the ability could be used")
     ap.add_argument("--teach-choice-weight", type=float, default=0.5,
                     help="the weight of the move-choice ranking lesson (as --teach-weight for --teach-mode rank)")
     ap.add_argument("--teach-keep", type=int, default=4,
@@ -4014,6 +4025,8 @@ def main(argv=None):
     teach_want, teach_q = (teach_ctx.Value("i", 0), teach_ctx.Queue()) if a.teach > 0 else (None, None)
     # (--teach-choice: teachers free for a move-choice search, counted apart)
     teach_want_choice = teach_ctx.Value("i", 0) if a.teach > 0 and a.teach_choice > 0 else None
+    # (--teach-choice-low: of those, the ones aimed at plays leaving little elixir, counted apart)
+    teach_want_low = teach_ctx.Value("i", 0) if teach_want_choice is not None and a.teach_choice_low > 0 else None
     # (RoyaleFish plays here: whole battles when a stage's opponent mix has it, and / or the battles
     # begun from its records)
     rf_whole = any("royalefish" in m for m in [a.opponents] + list(per_stage.values()))
@@ -4028,7 +4041,7 @@ def main(argv=None):
                                str(run / "live") if a.watch else None,
                                (a.real_starts, a.real_start_share, a.loss_start_share,
                                 tuple(int(x) for x in a.loss_start_back.split(",")), rf_extra),
-                               (teach_want, teach_q, teach_want_choice) if a.teach > 0 else None), a.stall_timeout, problem,
+                               (teach_want, teach_q, teach_want_choice, teach_want_low) if a.teach > 0 else None), a.stall_timeout, problem,
                    rf=rf_on)
     exam_pipes: list = []               # the exam's workers' pipes, served alongside the training workers'
     teachers: list = []                 # --teach: {"proc", "out" (its labels), "iconn" (its move requests)}
@@ -4072,7 +4085,7 @@ def main(argv=None):
         iparent, ichild = teach_ctx.Pipe()
         pr = teach_ctx.Process(target=teacher_main, args=(tid, teach_want, teach_q, out_w, ichild, a.teach_search,
                                                           a.seed, a.teach_choice, a.teach_choice_search,
-                                                          teach_want_choice), daemon=True)
+                                                          teach_want_choice, a.teach_choice_low, teach_want_low), daemon=True)
         pr.start()
         out_w.close()
         ichild.close()

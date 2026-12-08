@@ -791,6 +791,8 @@ class RunStats:
                     "pair_marks": self._pair_marks(),
                     # the updates training scores each pairing over (its --pair-window, from its last start)
                     "pair_window": ((self._start_prev or {}).get("settings") or {}).get("pair_window"),
+                    # how often the RoyaleFish match runs (its last start), for that graph's counter
+                    "rf_exam_every": ((self._start_prev or {}).get("settings") or {}).get("rf_exam_every"),
                     # the search teacher's lesson settings (its last start), for the teacher graphs' notes
                     "teach_now": {k: ((self._start_prev or {}).get("settings") or {}).get("teach_" + k)
                                   for k in ("mode", "shrink", "pair_z", "margin", "keep", "anchor")},

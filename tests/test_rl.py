@@ -776,6 +776,32 @@ class MoveChoice(unittest.TestCase):
         self.assertFalse(link.offer(env, 0, {}, only, 3, "d", 0))                  # (wait vs save up, nothing to play)
         self.assertEqual(want_c.value, 1)
 
+    def test_low_elixir_choice_searches(self):
+        """A teacher free for a low-elixir move-choice search takes only a card play that leaves it
+        LOW_LEFT elixir or less; the other decisions stay with the rest."""
+        import multiprocessing as mp
+        import pickle
+        import types
+        from rl.env import CELLS, PLAY_BASE
+        from rl.teach import TeachLink
+        n = PLAY_BASE + 4 * CELLS
+        mask = np.zeros(n, bool)
+        mask[[0, 3, PLAY_BASE + 7, PLAY_BASE + CELLS + 7]] = True
+        sent, free = [], [7.0]
+        pl = types.SimpleNamespace(cost=[3, 5, 2, 4])
+        env = types.SimpleNamespace(battle=types.SimpleNamespace(fork_port=lambda seed, hide: 1234,
+                                                                 players=[pl, pl], free_elixir=lambda t: free[0]))
+        q = types.SimpleNamespace(put=sent.append)
+        want, want_c, want_low = mp.Value("i", 0), mp.Value("i", 0), mp.Value("i", 1)
+        link = TeachLink(want, q, want_c, want_low)
+        self.assertFalse(link.offer(env, 0, {}, mask, PLAY_BASE + 7, "d", 0))            # (7 - 3 = 4 left: not low)
+        self.assertFalse(link.offer(env, 0, {}, mask, 3, "d", 0))                        # (a wait)
+        self.assertTrue(link.offer(env, 0, {}, mask, PLAY_BASE + CELLS + 7, "d", 0))     # (7 - 5 = 2 left)
+        self.assertEqual((pickle.loads(sent[-1])[-1], want_low.value), ("choice_low", 0))
+        want_c.value = 1
+        self.assertTrue(link.offer(env, 0, {}, mask, PLAY_BASE + 7, "d", 0))             # (the rest: any decision)
+        self.assertEqual(pickle.loads(sent[-1])[-1], "choice")
+
     def test_choice_lesson_ranks_kinds_of_move(self):
         """Clear pairs name kinds of move; the lesson lifts the better kind's moves together (each by
         its share of the kind) and lowers the worse kind's, until the margin."""
@@ -3752,8 +3778,17 @@ class WithBackend(unittest.TestCase):
             self.assertEqual(again, whole)
             self.assertEqual(len(part.read_text(encoding="utf-8").splitlines()), 5)   # (the 2 new ones appended)
         k1 = ex.partial_key("runs/x/snap_000100.pt", "heuristic", spec, 4, True)
-        with mock.patch.object(ex, "code_print", lambda: "changed"):
+        with mock.patch.object(ex, "code_print", lambda files=ex.CODE_FILES: "changed"):
             self.assertNotEqual(k1, ex.partial_key("runs/x/snap_000100.pt", "heuristic", spec, 4, True))
+        # (the yardstick's key also covers RoyaleFish's code)
+        self.assertNotEqual(k1, ex.partial_key("runs/x/snap_000100.pt", "heuristic", spec, 4, True, ex.YARD_FILES))
+        # only a change to the code counts: not a comment, a docstring, the layout or a shown name
+        src = b'"""Doc."""\nX = 1\nLIST_NAMES = {"a": "b"}\ndef f(y):\n    """Its doc."""\n    return y + X\n'
+        same = (b'"""Other doc."""\n# a comment\nX = 1\nLIST_NAMES = {"a": "c"}\n\n\ndef f(y):\n'
+                b'    return (y +\n            X)   # sum\n')
+        self.assertEqual(ex._code_of("decks.py", src), ex._code_of("decks.py", same))
+        self.assertNotEqual(ex._code_of("decks.py", src), ex._code_of("decks.py", src.replace(b"X = 1", b"X = 2")))
+        self.assertNotEqual(ex._code_of("env.py", src), ex._code_of("env.py", same))     # (LIST_NAMES counts there)
 
     def test_gymnasium_checker(self):
         from gymnasium.utils.env_checker import check_env

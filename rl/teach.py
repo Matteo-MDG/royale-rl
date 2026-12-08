@@ -34,7 +34,20 @@ import types
 
 import numpy as np
 
-from .env import PLAY_BASE
+from .env import CELLS, PLAY_BASE
+
+# --teach-choice-low: a move-choice search aimed at a card play that would leave this much elixir or
+# less free (user 2026-12-07: where it overspends), besides the ones at any decision
+LOW_LEFT = 3
+
+
+def leaves_low(env, team: int, action: int) -> bool:
+    """Is `action` a card play that leaves LOW_LEFT elixir or less free to spend?"""
+    if action < PLAY_BASE:
+        return False
+    slot = (action - PLAY_BASE) // CELLS
+    cost = env.battle.players[team].cost
+    return slot < len(cost) and env.battle.free_elixir(team) - cost[slot] <= LOW_LEFT
 
 
 def _shared_kinds():
@@ -96,10 +109,12 @@ def shared_objects():
 class TeachLink:
     """A worker's end: hands a teacher with nothing to do the next learner card play (offer), or
     for a move-choice search (want_choice, --teach-choice) the next decision where a card or the
-    ability could be used instead of waiting or saving up (choice_worth_searching)."""
+    ability could be used instead of waiting or saving up (choice_worth_searching); for one aimed at
+    low elixir (want_low, --teach-choice-low) the next such decision where it plays a card that leaves
+    it LOW_LEFT elixir or less (leaves_low)."""
 
-    def __init__(self, want, queue, want_choice=None):
-        self.want, self.queue, self.want_choice = want, queue, want_choice
+    def __init__(self, want, queue, want_choice=None, want_low=None):
+        self.want, self.queue, self.want_choice, self.want_low = want, queue, want_choice, want_low
         self.sent = self.failed = 0
         self.seconds = 0.0
 
@@ -115,7 +130,10 @@ class TeachLink:
 
     def offer(self, env, team: int, obs, mask, action: int, deck_spec: str, version) -> bool:
         from .search import choice_worth_searching
-        if self.want_choice is not None and self.want_choice.value > 0 and choice_worth_searching(mask) \
+        if self.want_low is not None and self.want_low.value > 0 and leaves_low(env, team, action) \
+                and choice_worth_searching(mask) and self._take(self.want_low):
+            kind, counter = "choice_low", self.want_low
+        elif self.want_choice is not None and self.want_choice.value > 0 and choice_worth_searching(mask) \
                 and self._take(self.want_choice):
             kind, counter = "choice", self.want_choice
         elif action >= PLAY_BASE and self._take(self.want):
@@ -139,7 +157,7 @@ class TeachLink:
             self.seconds += time.perf_counter() - t0
 
 
-def label_of(row: dict, obs, version, seconds: float) -> dict:
+def label_of(row: dict, obs, version, seconds: float, aim: str = "any") -> dict:
     """What the trainer gets from one search (TileSearch row)."""
     return {"obs": {k: (v.astype(np.float16) if v.dtype == np.float32 else v) for k, v in obs.items()},
             "mask": np.packbits(row["mask"]), "best": int(row["best"]), "picked": int(row["picked"]),
@@ -147,14 +165,16 @@ def label_of(row: dict, obs, version, seconds: float) -> dict:
             "kinds": list(row.get("kinds") or ["top"] * len(row["cands"])),
             "kind": row.get("kind", "tile"), "groups": [int(g) for g in row.get("groups") or []],
             "se": [float(s) for s in row.get("se") or [float("inf")] * len(row["cands"])],
-            "version": version, "seconds": round(seconds, 2)}
+            "version": version, "seconds": round(seconds, 2), "aim": aim}
 
 
 def teacher_main(tid: int, want, queue, out, infer_conn, cfg_text: str, seed: int,
-                 choice_share: float = 0.0, choice_text: str = "c4,h300", want_choice=None):
+                 choice_share: float = 0.0, choice_text: str = "c4,h300", want_choice=None,
+                 low_share: float = 0.0, want_low=None):
     """A teacher process: search what the workers hand it (TeachLink), send each label on `out`.
     choice_share: of its searches, the share that are move-choice searches (ChoiceSearch, settings
-    choice_text), counted out exactly (each free turn adds the share; a whole one is a choice)."""
+    choice_text), counted out exactly (each free turn adds the share; a whole one is a choice).
+    low_share: of those, the share aimed at plays leaving little elixir (want_low), counted the same way."""
     from .decks import DeckStage
     from .infer import PolicyClient
     from .search import ChoiceSearch, SearchConfig, TileSearch
@@ -167,7 +187,7 @@ def teacher_main(tid: int, want, queue, out, infer_conn, cfg_text: str, seed: in
     ccfg.share, ccfg.keep_rows, ccfg.seed = 1.0, True, seed * 100 + tid + 50
     choices = ChoiceSearch(client, "play", ccfg, cards=shared["cards"].playable_cards())
     decks: dict = {}
-    owed = 0.0
+    owed = owed_low = 0.0
     try:
         while True:
             owed += choice_share if want_choice is not None else 0.0
@@ -175,13 +195,17 @@ def teacher_main(tid: int, want, queue, out, infer_conn, cfg_text: str, seed: in
             if owed >= 1.0:
                 owed -= 1.0
                 counter = want_choice
+                owed_low += low_share if want_low is not None else 0.0
+                if owed_low >= 1.0:
+                    owed_low -= 1.0
+                    counter = want_low
             with counter.get_lock():
                 counter.value += 1
             item = queue.get()
             if item is None:
                 break
             port, blob, team, obs, mask, action, deck_spec, version, kind = pickle.loads(item)
-            search = choices if kind == "choice" else tiles
+            search = choices if kind.startswith("choice") else tiles
             t0 = time.perf_counter()
             env = None
             try:
@@ -196,11 +220,12 @@ def teacher_main(tid: int, want, queue, out, infer_conn, cfg_text: str, seed: in
                 before = dict(search.stats)
                 search.choose(env, team, obs, mask, action)
                 if search.rows:
-                    out.send(("label", label_of(search.rows[-1], obs, version, time.perf_counter() - t0)))
+                    out.send(("label", label_of(search.rows[-1], obs, version, time.perf_counter() - t0,
+                                                "low" if kind == "choice_low" else "any")))
                 else:
                     # (why: "failed" no copy could be made, else fewer than 2 legal candidate tiles)
                     out.send(("none", "failed" if search.stats["failed"] > before["failed"]
-                              else "one kind of move" if kind == "choice" else "one tile"))
+                              else "one kind of move" if kind.startswith("choice") else "one tile"))
             except Exception as e:              # noqa: BLE001 (reported; the next situation is searched)
                 out.send(("fail", f"{type(e).__name__}: {e}"[:200]))
             finally:

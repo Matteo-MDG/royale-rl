@@ -213,7 +213,7 @@ const readColors = () => { colors = {bg: css("--bg"), blue: css("--blue"), red: 
 
 // playback state: the recorded frames of one battle, a play head (in frames, fractional)
 const P = {game: null, info: null, frames: [], done: false, total: 0, head: 0, want: 0, speed: __SPEED__, paused: false,
-           endAt: 0, fetching: false, allPlays: [], playKeys: new Set(), bursts: [], sentAll: [], shotsLive: new Map()};
+           endAt: 0, fetching: false, allPlays: [], playKeys: new Set(), bursts: [], sentAll: [], shotsLive: new Map(), splashLive: new Map(), prevUnits: null, lastHit: new Map()};
 // every play of the battle so far, from the frames loaded (each frame carries only its last 12:
 // rl/replay.py), for the Cards played list
 function addPlays(f) {
@@ -245,6 +245,65 @@ function addBursts(f) {
     P.bursts.push({tick: hit, x: e[8][0], y: e[8][1], team: e[2], name: e[3]});    // (radius: when drawn)
   }
   for (const [id, e] of now) P.shotsLive.set(id, [e, f.tick]);
+  troopBursts(f);
+}
+// troop splash (user 2026-12-07), drawn like a spell's hit but lighter and shorter (SPLASH_TICKS), so
+// the spells still stand out: each at its real radius (the game's data), from what the frames show
+//   * a splash shot (Wizard, Baby Dragon, Bomber, Princess, Mortar...; not the spells, the rolling and
+//     the piercing ones): where it hit, the enemy nearest the stretch it flew between its last frame
+//     and the one it is gone from
+//   * a melee splash troop's hit (Valkyrie round itself; Dark Prince, Mega Knight, Royal Ghost round
+//     their target): attacking, and its target's HP fell since the last frame (at most one a second)
+//   * Mega Knight's jump where it lands (its DashRadius); a death bomb going off (Balloon, Giant
+//     Skeleton, Skeleton Barrel) where it lay
+// The piercing shots (Bowler's boulder, Executioner's axe) carry their reach round them instead (drawFx)
+const SPLASH_TICKS = 8, PIERCE = /^(Bowler|AxeMan)/;
+const MELEE_SPLASH = {Valkyrie: [2.0, true], DarkPrince: [1.1, false], MegaKnight: [1.3, false], Ghost: [1.0, false]};
+const DEATH_BLAST = {BalloonBomb: "BalloonBombExplosion", GiantSkeletonBomb: "GiantSkeletonExplosion",
+                     SkeletonContainerNew: "SkeletonBalloonExplosion"};
+const splashShot = n => (RADIUS[n] || 0) >= 0.5 && !ROLL[n] && !PIERCE.test(n) && !isSpellShot(n);
+function segDist(px_, py_, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy;
+  const t = L > 0 ? Math.max(0, Math.min(1, ((px_ - ax) * dx + (py_ - ay) * dy) / L)) : 0;
+  return Math.hypot(px_ - ax - t * dx, py_ - ay - t * dy);
+}
+function troopBursts(f) {
+  const units = f.units || [];
+  const live = new Map((f.fx || []).filter(e => e[1] === 4 && !e[8] && splashShot(e[3])).map(e => [e[0], e]));
+  for (const [id, [e, tick]] of P.splashLive) {
+    if (live.has(id)) continue;
+    P.splashLive.delete(id);
+    const vx = e[6] || 0, vy = e[7] || 0, v = Math.hypot(vx, vy), dt = f.tick - tick;
+    const ex = e[4] + vx * dt, ey = e[5] + vy * dt;
+    let hit = null, bd = 1500;
+    for (const u of units) {
+      if (u[1] === e[2] || u[5] === -1) continue;
+      const d = segDist(u[3], u[4], e[4], e[5], ex, ey);
+      if (d < bd) { bd = d; hit = u; }
+    }
+    if (hit) P.bursts.push({tick: v > 0 ? Math.min(f.tick, tick + Math.ceil(Math.hypot(hit[3] - e[4], hit[4] - e[5]) / v)) : f.tick,
+                           x: hit[3], y: hit[4], team: e[2], name: e[3], splash: true});
+  }
+  for (const [id, e] of live) P.splashLive.set(id, [e, f.tick]);
+  const prev = P.prevUnits, now = new Map(units.map(u => [u[0], u]));
+  if (prev) {
+    for (const u of units) {
+      const m = MELEE_SPLASH[u[2]], u0 = prev.get(u[0]);
+      if (m && u[10] === 2) {
+        const t = now.get(u[11]), t0 = prev.get(u[11]);
+        if (t && t0 && t[5] < t0[5] && f.tick - (P.lastHit.get(u[0]) ?? -99) >= 20) {
+          P.lastHit.set(u[0], f.tick);
+          P.bursts.push({tick: f.tick, x: m[1] ? u[3] : t[3], y: m[1] ? u[4] : t[4], team: u[1], name: u[2], r: m[0], splash: true});
+        }
+      }
+      if (u[2] === "MegaKnight" && u0 && u0[10] === 3 && u[10] !== 3)
+        P.bursts.push({tick: f.tick, x: u[3], y: u[4], team: u[1], name: u[2], r: 2.2, splash: true});
+    }
+    for (const [id, u0] of prev)
+      if (DEATH_BLAST[u0[2]] && !now.has(id))
+        P.bursts.push({tick: f.tick, x: u0[3], y: u0[4], team: u0[1], name: DEATH_BLAST[u0[2]], splash: true});
+  }
+  P.prevUnits = now;
 }
 function landedBurst([tick, team, card]) {
   if (!INSTANT[card]) return;
@@ -757,9 +816,16 @@ function drawFx(F, N, frac, Pv, fi = 0) {
   // the hits too short to be recorded (addBursts): a ring at its real radius, fading out
   const tAt = F.tick + (N ? frac * (N.tick - F.tick) : 0);
   for (const b of P.bursts) {
-    const age = tAt - b.tick, r = RADIUS[b.name];
-    if (age < 0 || age > BURST_TICKS || !r) continue;
-    const k = age / BURST_TICKS, X = px(b.x), Y = py(b.y), col = b.team ? red : blue;
+    const age = tAt - b.tick, r = b.r || RADIUS[b.name], dur = b.splash ? SPLASH_TICKS : BURST_TICKS;
+    if (age < 0 || age > dur || !r) continue;
+    const k = age / dur, X = px(b.x), Y = py(b.y), col = b.team ? red : blue;
+    if (b.splash) {                                          // a troop's splash: lighter, thinner, no name
+      setA(0.22 * (1 - k)); ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(X, Y, r * S, 0, 7); ctx.fill();
+      setA(0.8 * (1 - k)); ctx.strokeStyle = "#fff3a0"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(X, Y, r * S, 0, 7); ctx.stroke();
+      continue;
+    }
     setA(0.35 * (1 - k)); ctx.fillStyle = col;
     ctx.beginPath(); ctx.arc(X, Y, r * S, 0, 7); ctx.fill();
     setA(1 - k); ctx.strokeStyle = b.name === "Zap" ? "#bfe6ff" : "#ff9a3c"; ctx.lineWidth = 3;
@@ -807,6 +873,10 @@ function drawFx(F, N, frac, Pv, fi = 0) {
       continue;
     }
     const big = isSpellShot(name);                          // a spell card's shot: bigger, orange
+    if (PIERCE.test(name) && RADIUS[name]) {                 // a piercing shot: its reach round it as it flies
+      setA(0.18); ctx.fillStyle = col; ctx.beginPath(); ctx.arc(X, Y, RADIUS[name] * S, 0, 7); ctx.fill();
+      setA(0.7); ctx.strokeStyle = "#fff3a0"; ctx.lineWidth = 1.5; ctx.stroke(); setA(1);
+    }
     if (e[8]) {                                              // where a spell from the king tower lands
       const LX = px(e[8][0]), LY = py(e[8][1]);
       ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([3, 3]); setA(0.85);
@@ -925,7 +995,7 @@ const gameAfter = id => games.find(g => g.id > id) || null;
 
 function load(g) {
   Object.assign(P, {game: g.id, info: g, frames: [], allPlays: [], playKeys: new Set(), bursts: [], sentAll: [],
-                   shotsLive: new Map(), done: false, gone: false, total: g.frames, head: 0, want: 0, endAt: 0,
+                   shotsLive: new Map(), splashLive: new Map(), prevUnits: null, lastHit: new Map(), done: false, gone: false, total: g.frames, head: 0, want: 0, endAt: 0,
                    pw: undefined, pt: undefined, ptHead: -1, grew: performance.now()});
   $("battle").value = String(g.id);
   lastShown = -1;
@@ -1195,10 +1265,6 @@ const METRICS = [
      label: "Replayed losses to RoyaleFish: now won", fmt: v => pct(v), desc:
       "Its whole battles lost to RoyaleFish, restarted before its first tower fell, RoyaleFish playing on " +
       "(held back as now): how often it wins this time (a draw counts half)."},
-    {key: "rf_side_won", flip: true, optional: true, counts: true, sub: true, share: "real_starts", handicap: "rf_handicap",
-     label: "Replayed RoyaleFish records: now won", fmt: v => pct(v), desc:
-      "A recorded battle between it and RoyaleFish, replayed to before its first tower fell, then RoyaleFish plays on: " +
-      "how often it wins this time (a draw counts half)."},
   ], "Battles that begin part way, from a saved moment shortly before its first tower fell, so it practices the " +
      "moments that decided a battle it lost. Not counted in its other wins, the exams or the pass marks."],
   ["Search teacher", [
@@ -1222,7 +1288,7 @@ const METRICS = [
     {key: "teach_c_pairs", col: 2, optional: true, label: "Move choice: clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
       "Move-choice searches (wait, save up, each card in hand): of the kinds of move one clearly told apart, how " +
       "often its own odds already rank them the same way, before learning. 50% = random. Should rise if the lessons take."},
-    {key: "teach_c_best_play", col: 2, optional: true, label: "Move choice: search's best was a card", avg: 20, fmt: v => pct(v), desc:
+    {key: "teach_c_best_play", col: 2, optional: true, sub: true, label: "Move choice: search's best was a card", avg: 20, fmt: v => pct(v), desc:
       "Of the move-choice searches, how often playing a card did best (not waiting or saving up). Its own share " +
       "at those decisions is in the note. Far above it for long: the lessons may make it spend too freely."},
     {key: "drift_tile", drift: "tile_kl", label: "Tile change between snapshots", fmt: v => v.toFixed(2), desc:
@@ -1677,7 +1743,7 @@ function buildTrain() {
       `data-tip="${esc(gdesc)}">?</span>` : "") + `</h3><div class="next" id="grpn_${gi}"></div><div class="grid2" id="grp_${gi}">`;
     const cell = m => `<div class="metric"><span class="name">${m.label}<span class="info" id="md_${m.key}" ` +
       `tabindex="0" aria-label="What this means">?</span></span><span class="val" id="mv_${m.key}">–</span>` +
-      `<canvas id="ms_${m.key}"></canvas>` + (m.exam ? `<span class="next" id="mn_${m.key}" hidden></span>` : "") +
+      `<canvas id="ms_${m.key}"></canvas>` + (m.exam || m.yard ? `<span class="next" id="mn_${m.key}" hidden></span>` : "") +
       (m.sub ? `<span class="next" id="mx_${m.key}" hidden></span>` : "") + `</div>`;
     // (a group with col: 2 rows: two fixed columns, so a row's parts - the "—" rows - stay under it
     // whatever the number of rows; otherwise the rows fill the columns left to right)
@@ -1787,6 +1853,24 @@ const deckOf = (r, deck) => {
 // points - the Layers numbers come every 2nd update, so 300 of their points reached twice as far
 // back (user 2026-12-04). Points with no update number (exams) still count as points.
 const SPAN = 300;
+// a graph whose number training has stopped logging - the thing it measured was removed or turned
+// off - goes away by itself (user 2026-12-07): last logged more than STALE_UPDATES updates before the
+// newest update. Not the exams, drift and RoyaleFish yardstick (logged now and then by design), nor
+// a number that was never logged (the graphs marked optional handle those)
+const STALE_UPDATES = 50;
+const yardSeen = new Map();     // RoyaleFish match: snapshot -> {done, at} when the page first saw it (its pace)
+function staleKey(rows, m) {
+  if (!m.key || m.exam || m.drift || m.yard || !rows.length) return false;
+  const c = staleKey.cache && staleKey.cache.rows === rows && staleKey.cache.n === rows.length ? staleKey.cache
+          : (staleKey.cache = {rows, n: rows.length, seen: new Map()});
+  if (!c.seen.has(m.key)) {
+    let at = null;
+    for (let i = rows.length - 1; i >= 0; i--) if (rows[i][m.key] !== undefined) { at = rows[i].it; break; }
+    c.seen.set(m.key, at);
+  }
+  const at = c.seen.get(m.key), newest = rows[rows.length - 1].it;
+  return typeof at === "number" && typeof newest === "number" && newest - at > STALE_UPDATES;
+}
 function lastSpan(s, newest) {
   let i = Math.max(0, s.xs.length - SPAN);
   if (typeof newest === "number")
@@ -2335,6 +2419,22 @@ async function pollStats(cached) {
         what = "Match of ";
         if (e) note = ` Latest: snapshot ${snapOf(e)}, ${e.games} battles` +
           (e.ci95 ? `, 95% range ${pct(e.ci95[0])}-${pct(e.ci95[1])}.` : ".");
+        // its counter, as the exam's (user 2026-12-07): how far the match is (rl/exam.py yardstick
+        // writes it into exam_now.json) and when it should end, at the pace seen since the page saw it
+        // start (it plays only while no stage exam runs, so its pace takes the exams in); else when
+        // the next one starts (every rf_exam_every updates, from the log's settings)
+        const nxEl = $("mn_" + m.key), y = d.exam_now && d.exam_now.yardstick;
+        let txt = "";
+        if (y && y.games) {
+          const sn = +((String(y.player).match(/snap_0*(\d+)/) || [])[1] || 0), seen = yardSeen.get(sn);
+          if (!seen || y.done < seen.done) yardSeen.set(sn, {done: y.done, at: d.now});
+          const s0 = yardSeen.get(sn), rate = d.now - s0.at > 120 && y.done > s0.done ? (y.done - s0.done) / (d.now - s0.at) : 0;
+          txt = `Snapshot ${sn}: ${y.done}/${y.games} battles in` + (rate ? ` · result ~${clock(d.now + (y.games - y.done) / rate)}` : "");
+        } else if (last && perUpdate && (d.rf_exam_every || 0) > 0) {
+          const ev = d.rf_exam_every, at = Math.ceil((last.it + 2) / ev) * ev;
+          txt = `Next match: snapshot ${at}, from ~${clock(d.now + (at - last.it - 1) * perUpdate)}`;
+        }
+        nxEl.hidden = !txt; nxEl.textContent = txt;
       } else if (m.exam) {
         const ex = examSeries(m);
         // the newest snapshot's exam (not the last one run: with nothing new to score the exam
@@ -2570,6 +2670,14 @@ async function pollStats(cached) {
       if (m.key === "teach_c_best_play") {
         const own = rows.slice(-20).map(r => r.teach_c_picked_play).filter(v => v != null);
         if (own.length) note += ` Its own pick was a card at ${pct(own.reduce((s, v) => s + v, 0) / own.length)} of them (last 20 updates).`;
+        // (--teach-choice-low: the searches at plays that would leave it 3 elixir or less, where it
+        // played a card every time: how often the search agreed)
+        const low = avgOf(rows, "teach_c_low_best_play", 20);
+        if (typeof low === "number") {
+          subText.push(`${pct(low)} at plays leaving 3 elixir or less`);
+          note += ` Of the searches at its plays that would leave it 3 elixir or less (it played a card at all of ` +
+                  `them), the search's best was a card at ${pct(low)}: below 100%, it spends too soon there.`;
+        }
       }
       // an added layer's own learning rate (training logs it: layer_lr_x and its schedule; before
       // ~11720 only the units on tiles', as tiles_lr_x)
@@ -2602,6 +2710,7 @@ async function pollStats(cached) {
       // a graph that belongs to stages the run has finished isn't shown (stage 0.5's random bot,
       // stage 1's Hog mirror exam once the run is past them)
       el.closest(".metric").hidden = other ||       // (another deck's card while a deck is picked)
+        staleKey(rows, m) ||                        // (a number training stopped logging: its feature was removed)
         shared ||                                   // (one number for all decks: on All decks only)
         !!(m.until && stage && +stage > +m.until) ||
         !!(m.only && stage && !m.only.includes(String(stage))) ||      // (graphs of some stages only: the self-play ones)
