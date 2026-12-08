@@ -95,6 +95,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "rf-own-handover": "Replayed losses to RoyaleFish get their own start time, moved by their own wins",
     "tile-fall-search": "A third of tile searches go to its plays in the 15 s before one of its towers fell",
     "choice-lessons-30": "Move-choice lessons weigh like tile ones (30, was 0.5); half aimed at plays leaving 3 elixir or less",
     "new-wincon-save-tier": "Royal Hogs, Ram Rider and Giant Skeleton save-ups wake only for threats to towers",
@@ -520,9 +521,10 @@ LOSS_KEEP = 60
 RF_WIN_LOW, RF_WIN_HIGH, RF_SEEN, RF_STEP_EVERY = 0.35, 0.65, 100, 10   # (35-65%: around 50%, where a
                                                                         # battle's result says the most)
 RF_HC_START, RF_HC_STEP, RF_HC_MAX = 0.3, 0.05, 0.9
-# --loss-start-share: the hand-over in its replayed losses to the frozen copy moves LOSS_BACK_STEP
-# ticks earlier while it wins under RF_WIN_LOW of its last RF_SEEN of them, later again over
-# RF_WIN_HIGH (the same pace as the handicap), from --loss-start-back, within LOSS_BACK_MIN..MAX
+# --loss-start-share: the hand-over in its replayed losses moves LOSS_BACK_STEP ticks earlier while
+# it wins under RF_WIN_LOW of its last RF_SEEN of them, later again over RF_WIN_HIGH (the same pace
+# as the handicap), from --loss-start-back, within LOSS_BACK_MIN..MAX; losses to the frozen copy and
+# to RoyaleFish each have their own (user 2026-12-07: RoyaleFish's moved with the frozen copy's results)
 # (2026-12-07: ~15% came back from 10-20 s before; it wins ~60% of whole battles against it, so
 # earlier finds where the loss was still open)
 LOSS_BACK_STEP, LOSS_BACK_MIN, LOSS_BACK_MAX = 100, 0, 3000
@@ -537,6 +539,24 @@ def loss_start_window(rec: dict, back) -> tuple[int, int]:
         lo = max(REAL_START_FROM, rec["fell"] - back[1])
         return lo, max(lo + 1, rec["fell"] - back[0])
     return REAL_START_FROM, max(REAL_START_FROM + 1, int(rec["ticks"] * REAL_START_TO))
+
+
+def step_loss_back(lb: list, seen, it: int) -> int:
+    """--loss-start-share: where replayed losses hand over after update `it` (lb = [ticks before the
+    first tower fell, window width, the update it last moved]; seen = their recent scores): earlier
+    by LOSS_BACK_STEP while they're won under RF_WIN_LOW of the last RF_SEEN, later over RF_WIN_HIGH,
+    at most once every RF_STEP_EVERY updates (the count starts again after a step)."""
+    step = 0
+    if len(seen) >= RF_SEEN and it - lb[2] >= RF_STEP_EVERY:
+        won = sum(seen) / len(seen)
+        if won < RF_WIN_LOW and lb[0] < LOSS_BACK_MAX:
+            step = LOSS_BACK_STEP
+        elif won > RF_WIN_HIGH and lb[0] > LOSS_BACK_MIN:
+            step = -LOSS_BACK_STEP
+    if step:
+        lb[2] = it
+        seen.clear()
+    return min(LOSS_BACK_MAX, max(LOSS_BACK_MIN, lb[0] + step))
 
 
 def _new_episode(s, league, mix):
@@ -593,7 +613,8 @@ def _new_episode(s, league, mix):
         # before its first tower fell, then RoyaleFish plays on with its side (held back as now)
         rec = _W["rng"].choice(loss["rf_pool"])
         seed, decks, s["side"] = rec["seed"], rec["decks"], rec["side"]
-        start = {"plays": rec["plays"], "until": _W["rng"].randrange(*loss_start_window(rec, loss["back"]))}
+        back = loss.get("rf_back", loss["back"])
+        start = {"plays": rec["plays"], "until": _W["rng"].randrange(*loss_start_window(rec, back))}
         s["loss_start"] = s["rf_play"] = True
     elif opp[0] == "royalefish":
         # a whole battle against RoyaleFish ("royalefish" in the opponent mix): it plays any of the
@@ -686,6 +707,8 @@ def _rollout(args):
     if len(more) > 5 and more[5] is not None and "loss" in _W:
         # (--loss-start-share: where its replayed losses hand over now, moved to keep them open)
         _W["loss"]["back"] = tuple(more[5])
+    if len(more) > 7 and more[7] is not None and "loss" in _W:
+        _W["loss"]["rf_back"] = tuple(more[7])  # (the same for its replayed losses to RoyaleFish)
     if len(more) > 4 and more[4] is not None and "rf" in _W:
         # (--real-start-rf: RoyaleFish's handicap now, moved to keep its battles winnable)
         _W["rf"]["handicap"] = float(more[4])
@@ -3630,7 +3653,7 @@ def main(argv=None):
     ap.add_argument("--loss-start-back", default="200,400",
                     help="--loss-start-share hands over between these many ticks before its first tower fell (20 a "
                          "second: 200,400 = 10-20 s) at first, then moved 5 s earlier while it wins under 35%% of these, later "
-                         "over 65%% (loss_back); a loss with no tower down, anywhere from 10 s in to 80%% of it")
+                         "over 65%% (loss_back; losses to RoyaleFish by their own: loss_back_rf); a loss with no tower down, anywhere from 10 s in to 80%% of it")
     ap.add_argument("--watch", action=argparse.BooleanOptionalAction, default=True,
                     help="save one worker's battles to runs/<name>/live/ for: python -I tools/viewer.py --run runs/<name>")
     ap.add_argument("--exam-workers", type=int, default=2,
@@ -4091,16 +4114,24 @@ def main(argv=None):
                 break
     # (--loss-start-share: where its replayed losses hand over [ticks before its first tower fell,
     # window width, the update it last moved], from --loss-start-back or where the last start left
-    # it; its recent scores in them)
+    # it; its recent scores in them - losses to the frozen copy, and to RoyaleFish apart: loss_back_rf,
+    # first from where the shared one was)
     lb0 = tuple(int(x) for x in a.loss_start_back.split(","))
     loss_on = a.loss_start_share > 0
     loss_back = [lb0[0], lb0[1] - lb0[0], -10 ** 9]
+    loss_back_rf = [lb0[0], lb0[1] - lb0[0], -10 ** 9]
     loss_seen: collections.deque = collections.deque(maxlen=RF_SEEN)
+    loss_seen_rf: collections.deque = collections.deque(maxlen=RF_SEEN)
     if loss_on and (run / "log.jsonl").exists():
+        got = {}
         for ln in reversed((run / "log.jsonl").read_text(encoding="utf-8").splitlines()[-400:]):
-            if '"loss_back"' in ln:
-                loss_back[0] = json.loads(ln)["loss_back"]
+            for k in ("loss_back", "loss_back_rf"):
+                if k not in got and f'"{k}"' in ln:
+                    got[k] = json.loads(ln)[k]
+            if len(got) == 2:
                 break
+        loss_back[0] = got.get("loss_back", loss_back[0])
+        loss_back_rf[0] = got.get("loss_back_rf", loss_back[0])
     if rf_on:                           # RoyaleFish's moves, answered on the GPU beside the move server
         from rl.royalefish import RFServer
         rf_server = RFServer(pool.rf_connections, a.real_start_rf, a.device, half=bool(a.rf_half))
@@ -4435,7 +4466,8 @@ def main(argv=None):
         save_atomic(cpu_state(), latest)
         pool.submit((it, league, mix, a.steps, battles_done[0], decks_now(), big_weight(it), weights_now(),
                      pair_weights_now(), rf_hc[0] if rf_on else None,
-                     (loss_back[0], loss_back[0] + loss_back[1]) if loss_on else None, cur["since"]))
+                     (loss_back[0], loss_back[0] + loss_back[1]) if loss_on else None, cur["since"],
+                     (loss_back_rf[0], loss_back_rf[0] + loss_back_rf[1]) if loss_on else None))
         return True
 
     def batch(pending, it):
@@ -4638,8 +4670,8 @@ def main(argv=None):
                 # from its losses to the frozen copy, its own score; from a RoyaleFish record, the
                 # score of RoyaleFish's side now that the AI plays it, and in the record
                 ls = [e for e in eps if e.get("start_tick") and e.get("loss_start")]
-                if ls:
-                    loss_seen.extend(e["won"] + 0.5 * e["draw"] for e in ls)
+                loss_seen.extend(e["won"] + 0.5 * e["draw"] for e in ls if e.get("opp") != "royalefish")
+                loss_seen_rf.extend(e["won"] + 0.5 * e["draw"] for e in ls if e.get("opp") == "royalefish")
                 # (its losses to the frozen copy and to RoyaleFish apart: loss_start_won, loss_start_rf_won)
                 for key, part in (("loss_start_won", [e for e in ls if e.get("opp") != "royalefish"]),
                                   ("loss_start_rf_won", [e for e in ls if e.get("opp") == "royalefish"])):
@@ -4678,20 +4710,12 @@ def main(argv=None):
                 row["rf_band"] = [RF_WIN_LOW, RF_WIN_HIGH]     # (the viewer's note reads it)
             if loss_on:
                 # keep its replayed losses open: hand over earlier while it wins under RF_WIN_LOW
-                # of its last RF_SEEN, later over RF_WIN_HIGH (as the handicap above)
-                lb_step = 0
-                if len(loss_seen) >= RF_SEEN and it - loss_back[2] >= RF_STEP_EVERY:
-                    won = sum(loss_seen) / len(loss_seen)
-                    if won < RF_WIN_LOW and loss_back[0] < LOSS_BACK_MAX:
-                        lb_step = LOSS_BACK_STEP
-                    elif won > RF_WIN_HIGH and loss_back[0] > LOSS_BACK_MIN:
-                        lb_step = -LOSS_BACK_STEP
-                if lb_step:
-                    loss_back[0] = min(LOSS_BACK_MAX, max(LOSS_BACK_MIN, loss_back[0] + lb_step))
-                    loss_back[2] = it
-                    loss_seen.clear()
-                row["loss_back"] = loss_back[0]
-                row["loss_back_to"] = loss_back[0] + loss_back[1]
+                # of its last RF_SEEN, later over RF_WIN_HIGH (as the handicap above), losses to the
+                # frozen copy and to RoyaleFish each by their own results
+                for key, lb, seen in (("loss_back", loss_back, loss_seen), ("loss_back_rf", loss_back_rf, loss_seen_rf)):
+                    lb[0] = step_loss_back(lb, seen, it)
+                    row[key] = lb[0]
+                    row[key + "_to"] = lb[0] + lb[1]
                 row["loss_band"] = [RF_WIN_LOW, RF_WIN_HIGH]
             if eps:
                 row["ep_return"] = round(float(np.mean([e["ret"] for e in eps])), 3)
@@ -4767,11 +4791,12 @@ def main(argv=None):
                     row["pair_stats"] = pairs
                     pair_window.append(pairs)
                 # a "families" stage, measured only: each list's own [score, battles] against the
-                # stage's frozen AI and against the bot (which of a family's lists lags)
-                for kind, key in (("frozen", "list_frozen"), ("heuristic", "list_bot")):
+                # stage's frozen AI, against the bot, and in all its whole battles (list_all: every
+                # list of a family meets the same mix, and ~6x the battles - the viewer's list graphs)
+                for kind, key in (("frozen", "list_frozen"), ("heuristic", "list_bot"), (None, "list_all")):
                     ls_ = {}
                     for e in eps:
-                        if e.get("list") and e["opp"] == kind:
+                        if e.get("list") and (kind is None or e["opp"] == kind):
                             t = ls_.setdefault(e["list"], [0.0, 0])
                             t[0] += e["won"] + 0.5 * e["draw"]
                             t[1] += 1

@@ -517,6 +517,27 @@ class TileLesson(unittest.TestCase):
         self.assertEqual(w({"fell": 250, "ticks": 4000}, (200, 400)), (200, 201))     # (a tower down that early)
         self.assertEqual(w({"fell": None, "ticks": 4000}, (200, 400)), (200, 3200))
 
+    def test_loss_back_steps_by_its_own_results(self):
+        """Replayed losses hand over LOSS_BACK_STEP earlier when won under RF_WIN_LOW of RF_SEEN,
+        later over RF_WIN_HIGH, not before RF_STEP_EVERY updates since its last step; each kind
+        (frozen copy, RoyaleFish) moves only by its own scores."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import collections
+        import train_selfplay as t
+        frozen, rf = [1500, 200, -10 ** 9], [1500, 200, -10 ** 9]
+        seen_f = collections.deque([0.2] * t.RF_SEEN, maxlen=t.RF_SEEN)
+        seen_r = collections.deque([0.5] * t.RF_SEEN, maxlen=t.RF_SEEN)
+        frozen[0], rf[0] = t.step_loss_back(frozen, seen_f, 100), t.step_loss_back(rf, seen_r, 100)
+        self.assertEqual((frozen[0], rf[0]), (1500 + t.LOSS_BACK_STEP, 1500))
+        self.assertEqual((frozen[2], len(seen_f), len(seen_r)), (100, 0, t.RF_SEEN))
+        seen_f.extend([0.9] * t.RF_SEEN)
+        self.assertEqual(t.step_loss_back(frozen, seen_f, 100 + t.RF_STEP_EVERY - 1), frozen[0])   # (too soon)
+        frozen[0] = t.step_loss_back(frozen, seen_f, 100 + t.RF_STEP_EVERY)
+        self.assertEqual(frozen[0], 1500)
+        seen_r.extend([0.0] * t.RF_SEEN)
+        rf[0] = t.LOSS_BACK_MAX
+        self.assertEqual(t.step_loss_back(rf, seen_r, 200), t.LOSS_BACK_MAX)                  # (at the end)
+
     def test_graded_progress_along_the_nudge(self):
         """The share of a fixed target's nudge made: halfway 0.5, there 1, a shift of all its tiles 0,
         the wrong way below 0; padding and other labels' sizes don't skew it (totals)."""

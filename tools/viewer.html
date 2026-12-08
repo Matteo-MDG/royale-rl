@@ -1226,7 +1226,7 @@ const METRICS = [
       "Battles against itself as it is now. Under 50% with all decks, as its weakest decks and pairings play more often. With a deck picked: that deck's wins between equal players."},
     {key: "win_vs_royalefish", col: 2, optional: true, rfBand: true, sub: true, label: "Wins vs RoyaleFish, held back", avg: 20, fmt: v => pct(v), desc:
       "Whole training battles against RoyaleFish, which waits out a share of its plays (under the graph) to keep " +
-      "these in the range. The progress: that share falling."},
+      "these battles close. The progress: that share falling."},
     {key: "ep_return", label: "Reward per battle", avg: 20, fmt: v => sgn(v, 2), desc:
       "Its average result: +1 a win, −1 a loss, −0.5 a draw. This is all it is trained on."},
   ], "How well it plays: the stage's exam (a snapshot every 50 updates plays a fixed set of battles beside " +
@@ -1261,7 +1261,7 @@ const METRICS = [
      label: "Replayed losses to the frozen copy: now won", fmt: v => pct(v), desc:
       "Its losses to the frozen copy, restarted before its first tower fell: how often it wins this " +
       "time (a draw counts half). Higher: more comebacks."},
-    {key: "loss_start_rf_won", optional: true, counts: true, sub: true, share: "loss_starts_rf", back: "loss_back", handicap: "rf_handicap",
+    {key: "loss_start_rf_won", optional: true, counts: true, sub: true, share: "loss_starts_rf", back: "loss_back_rf", handicap: "rf_handicap",
      label: "Replayed losses to RoyaleFish: now won", fmt: v => pct(v), desc:
       "Its whole battles lost to RoyaleFish, restarted before its first tower fell, RoyaleFish playing on " +
       "(held back as now): how often it wins this time (a draw counts half)."},
@@ -1896,6 +1896,23 @@ function pooled(rows, get, n, min = 0, max = n) {
   }
   return {ys, xs, count, n: used};
 }
+// a pairing's results as training weighs them (blend_pairs in train_selfplay.py): over the last `n`
+// updates, its own wins blended with `prior` battles' worth of its deck's average gap below the marks
+// (get -> [wins, battles] of the pairing, deck -> [gap in battles, battles] of its deck's pairings)
+function pooledBlend(rows, get, deck, n, prior, mark) {
+  const ys = [], xs = [], buf = [];
+  let count = 0;
+  for (const r of rows) {
+    const g = get(r);
+    if (!g) continue;
+    buf.push([...g, ...deck(r)]); if (buf.length > n) buf.shift();
+    let W = 0, N = 0, G = 0, M = 0;
+    for (const b of buf) { W += b[0]; N += b[1]; G += b[2]; M += b[3]; }
+    count = N;
+    if (M) { ys.push(Math.min(1, Math.max(0, (W + prior * (mark - G / M)) / (N + prior)))); xs.push(r); }
+  }
+  return {ys, xs, count, n: buf.length};
+}
 // a deck's graphs: each point at least MIN_BATTLES of its battles (or plays), up to MAX_WINDOW updates back
 const MIN_BATTLES = 60, MAX_WINDOW = 250;
 const widened = (n, base) => n > base ? ` (Not ${base}: back until it has ${MIN_BATTLES}.)` : "";
@@ -1942,7 +1959,9 @@ function dynRows(boxId, prefix, key, items, stageStarts, events) {
     // (optional: it.window updates per point instead of 20, it.goal a dashed line, it.tag the
     // small text under the name)
     // (it.window: a fixed window, as the pairings'; else 20 updates, widened to MIN_BATTLES)
-    const s = it.window ? pooled(rows_now, it.get, it.window) : pooled(rows_now, it.get, 20, MIN_BATTLES, MAX_WINDOW);
+    // (it.series: its own points, e.g. the pairings' blended results)
+    const s = it.series ? it.series() : it.window ? pooled(rows_now, it.get, it.window)
+                                                  : pooled(rows_now, it.get, 20, MIN_BATTLES, MAX_WINDOW);
     const v = s.ys.length ? s.ys[s.ys.length - 1] : null;
     $(prefix + "v_" + i).textContent = v === null ? "–" : it.fmt(v);
     $(prefix + "d_" + i)._desc = it.desc(s.count, s.n) + (it.window ? "" : widened(s.n, 20));
@@ -1966,23 +1985,28 @@ function sectionNote(name, text, empty) {
 }
 const deckB = (r, deck) => r.deck_battles && r.deck_battles[deck];
 
-// a deck family's lists (stage 7: a battle draws one of them): how each does against the stage's
-// frozen AI in training (training logs list_frozen {list: [score, battles]}); hidden for a run
-// that logs none
+// a deck family's lists (stage 7: a battle draws one of them): how each does in training (training
+// logs list_all {list: [score, battles]} over all its whole battles from 2026-12-07 ~21960; before
+// that list_frozen, against the stage's frozen AI only: ~13 battles a list in 250 updates, too few
+// - user 2026-12-07); hidden for a run that logs neither
 function renderLists(rows, deck, stageStarts, events, familyLists) {
   rows_now = rows;
-  const any = rows.some(r => r.list_frozen);
+  // (updates from before list_all count their battles against the frozen copy: the line keeps its past)
+  const since = (rows.find(r => r.list_all) || {}).it, all = since !== undefined;
+  const any = rows.some(r => r.list_all || r.list_frozen);
   $("listSec").hidden = !any;
   if (!any) return;
   const lists = !deck ? [] : (familyLists && familyLists[deck]) || [];
   sectionNote("list", !deck ? "Pick a deck above to see how each of its family's lists does."
-    : lists.length ? `Its wins against its frozen self with each list of the family, each over the last 20 updates' battles, ` +
+    : lists.length ? `Its wins with each list of the family, ` + (all ? "in all its whole battles (every list meets the same opponents), " : "against its frozen self, ") +
+                     `each over the last 20 updates' battles, ` +
                      `or further back until it has ${MIN_BATTLES} battles.`
     : "No lists known for this deck.", !deck || !lists.length);
   dynRows("listRows", "l", "lists|" + deck + "|" + lists.map(ln).join("|"), lists.map((n, i) => ({
     label: ln(n), fmt: x => pct(x), sub: i ? "" : "main list",
-    get: r => !r.list_frozen ? null : r.list_frozen[n] || [0, 0],
-    desc: (k, u) => `Its wins against its frozen self with ${ln(n)} (a list of the ${dn(deck)} family): its training battles ` +
+    get: r => { const x = r.list_all || (!all || r.it < since ? r.list_frozen : null); return !x ? null : x[n] || [0, 0]; },
+    desc: (k, u) => `Its wins with ${ln(n)} (a list of the ${dn(deck)} family) ` +
+                    (all ? `in all its whole battles (before update ${since}: against its frozen self)` : "against its frozen self") + `: its training battles ` +
                     `in the last ${u || 20} updates added up` + (k ? ` (${k} battles now).` : ".")})), stageStarts, events);
 }
 
@@ -2087,7 +2111,14 @@ function renderSpells(rows, deck, stageStarts, events, deckCards) {
 // deck's 4 pairings, or all 16
 function renderMatchups(d, rows, deck, stageStarts, events) {
   rows_now = rows;
-  const marks = d.pair_marks || {}, last = rows[rows.length - 1], PW = d.pair_window || 100;
+  const marks = d.pair_marks || {}, last = rows[rows.length - 1], PW = d.pair_window || 100, PRIOR = d.pair_prior || 0;
+  // (the picked deck's gap below its marks over all its pairings, in battles, and its battles: one update)
+  const gapOf = r => {
+    let g = 0, m = 0;
+    for (const [k, [w, n]] of Object.entries(r.pair_stats || {}))
+      if (k.startsWith(deck + " vs ") && marks[k] !== undefined) { g += n * marks[k] - w; m += n; }
+    return [g, m];
+  };
   // the shares of training battles by pairing: pair_weights once pairing shares run, until then from
   // the AI's deck shares (deck_weights as shares: normShares; the opponent's deck drawn evenly)
   let shares = (last && last.pair_weights) || null;
@@ -2109,7 +2140,8 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
   sectionNote("pair", !all.length ? "Only in a stage where each side draws its own deck (stage 2)."
     : !keys.length ? `Pick a deck above to see its ${new Set(all.map(k => k.split(" vs ")[1])).size} pairings.`
     : `Each pairing: the AI's deck vs ${frozen ? foe + "'s" : "the bot's"}. The line: its training wins against ${foe} over the last ${PW} ` +
-      `updates; dashed: its mark. Under the name: its share of training battles; each (?) has its exam score.` +
+      `updates` + (PRIOR ? `, blended with ${PRIOR} battles' worth of its deck's average (as training weighs them: a pairing gets only a few)` : "") +
+      `; dashed: its mark. Under the name: its share of training battles; each (?) has its exam score.` +
       (byPair ? "" : " Shares by pairing start once every deck has 30 battles in the window; until then by deck."),
     !keys.length);
   const snapOf = e => +((String(e.player).match(/snap_0*(\d+)/) || [])[1] || 0);
@@ -2130,11 +2162,16 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
     const tag = shares && shares[k] !== undefined ? `share ${(shares[k] * 100).toFixed(1)}%` : "";
     const exam = e && e.by_matchup[k] !== undefined ? pct(e.by_matchup[k]) : "none yet";
     const self = o && o[1] ? `${pct(o[0] / o[1])} of ${o[1]}` : "none yet";
-        return {label: `vs ${dn(y)}`, fmt: v => pct(v), goal: marks[k], window: PW, tag,
-            what: `Training wins vs ${frozen ? foe.replace("its frozen ", "its ") : "the bot"} (last ${PW} updates) · `,
-            get: r => !("pair_stats" in r) ? null : (r.pair_stats[k] || [0, 0]),
-            desc: n => `AI with ${dn(x)} vs ${foe} with ${dn(y)}: training wins, last ${PW} updates` + (n ? ` (${n} battles)` : "") +
-                       `. Needs ${pct(marks[k])}: the odds as it plays both decks, plus its edge over ${foe}` +
+    const get = r => !("pair_stats" in r) ? null : (r.pair_stats[k] || [0, 0]);
+    // (its own battles alone, for the (?): a pairing gets only a few)
+    const raw = PRIOR ? pooled(rows, get, PW) : null, rawW = raw && raw.ys.length ? raw.ys[raw.ys.length - 1] : null;
+        return {label: `vs ${dn(y)}`, fmt: v => pct(v), goal: marks[k], window: PW, tag, get,
+            series: PRIOR ? () => pooledBlend(rows, get, gapOf, PW, PRIOR, marks[k]) : undefined,
+            what: `Training wins vs ${frozen ? foe.replace("its frozen ", "its ") : "the bot"} (last ${PW} updates${PRIOR ? ", blended" : ""}) · `,
+            desc: n => `AI with ${dn(x)} vs ${foe} with ${dn(y)}: training wins, last ${PW} updates` +
+                       (PRIOR ? ` blended with ${PRIOR} battles of its deck's average` +
+                                (rawW !== null ? ` (its own ${n}: ${pct(rawW)})` : "") : n ? ` (${n} battles)` : "") +
+                       `. Needs ${pct(marks[k])} (the matchup odds plus its edge)` +
                        // (lowered where the bot plays this deck well: the AI's mirror results against it, logged)
                        (last && last.bot_mirror && last.bot_mirror[y] !== undefined && last.bot_mirror[y] < 0.85
                          ? ` (lowered: its ${dn(y)} mirror is ${pct(last.bot_mirror[y])})` : "") +
@@ -2620,7 +2657,7 @@ async function pollStats(cached) {
         // (m.back: where its replayed losses hand over now, in ticks before its first tower fell;
         // training moves it earlier while it wins under loss_band[0], later over loss_band[1])
         if (m.back) { const lr = rows.findLast(r => typeof r[m.back] === "number");
-          if (lr) subText.push(`${lr[m.back] / 20}-${lr.loss_back_to / 20} s before 1st tower`);
+          if (lr) subText.push(`${lr[m.back] / 20}-${lr[m.back + "_to"] / 20} s before 1st tower`);
           if (lr && lr.loss_band) note += ` Its start moves earlier while it wins under ${Math.round(lr.loss_band[0] * 100)}% of these, later over ${Math.round(lr.loss_band[1] * 100)}%.`; }
         // (m.handicap: the share of RoyaleFish's plays it waits out now; training raises it while
         // the AI wins under rf_band[0], lowers it over rf_band[1])
@@ -2742,12 +2779,10 @@ async function pollStats(cached) {
       el.classList.toggle("eta", typeof v === "string");
       el.classList.toggle("bad", !!(m.bad && v !== null && m.bad(v)));
       $("md_" + m.key)._desc = m.desc + note;
-      // (the share of RoyaleFish's plays it holds back now and the range training keeps its wins
-      // against it in: rf_handicap / rf_band - with or without a deck picked)
+      // (the share of RoyaleFish's plays it holds back now: rf_handicap - with or without a deck picked)
       if (m.rfBand) {
-        const band = (rows.findLast(r => r.rf_band) || {}).rf_band, h = avgOf(rows, "rf_handicap", 1);
+        const h = avgOf(rows, "rf_handicap", 1);
         if (typeof h === "number") subText.push(`${pct(h)} held back`);
-        if (band) subText.push(`aim ${Math.round(band[0] * 100)}-${Math.round(band[1] * 100)}% wins`);
       }
       if (m.sub) { const sx = $("mx_" + m.key), txt = subText.join(" · ");
         sx.textContent = txt ? txt.charAt(0).toUpperCase() + txt.slice(1) : ""; sx.hidden = !txt; }
