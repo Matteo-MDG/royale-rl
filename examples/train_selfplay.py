@@ -95,6 +95,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "rf-records-off": "Old recorded RoyaleFish battles dropped; RoyaleFish 15% of opponents (was 10%)",
     "two-passes": "Two learning passes over each batch (was 3): ~30% more updates an hour",
     "core": "Attention core on: units, cards and plays look at each other (2 layers, starts as a no-op)",
     "search-teacher": "Search teacher: learns the tiles a tile search beside training finds best",
@@ -3343,7 +3344,7 @@ def main(argv=None):
                          "exams at goal, 2%% -> 3%% four points under; user OK)")
     ap.add_argument("--stage-opponents", default="3=stage:0.2,heuristic:0.2,self:0.5,snapshot:0.1;"
                                                  "6=stage:0.2,heuristic:0.2,self:0.5,snapshot:0.1;"
-                                                 "7=self:0.45,stage:0.2,heuristic:0.15,royalefish:0.1,snapshot:0.1",
+                                                 "7=self:0.4,stage:0.2,heuristic:0.15,royalefish:0.15,snapshot:0.1",
                     help="league mixes for chosen stages, NAME=kind:weight,...;NAME=... (as --opponents, which the "
                          "other stages keep). Stages 3 and 6 (self-play): 20%% the stage before's winner frozen "
                          "('stage'), 20%% the heuristic bot (so what beats it isn't forgotten), 50%% itself, 10%% its "

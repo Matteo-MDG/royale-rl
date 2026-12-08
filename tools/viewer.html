@@ -2506,9 +2506,8 @@ async function pollStats(cached) {
           const r = pooled(rows, get(m.vs), n, MIN_BATTLES, MAX_WINDOW);
           if (r.ys.length) { goal = r.ys[r.ys.length - 1]; lineName = m.vsName; }
         }
-        // (shown under the graph: how many of its battles these are, and where they begin now)
-        if (m.share) { const sh = avgOf(rows, m.share, 20), less = m.shareLess ? avgOf(rows, m.shareLess, 20) : 0;
-          if (typeof sh === "number") subText.push(`${pct(Math.max(0, sh - (typeof less === "number" ? less : 0)))} of battles`); }
+        // (shown under the graph: where they begin now. Their share of battles is in the log -
+        // loss_starts / real_starts - and not shown: user 2026-12-07)
         // (m.back: where its replayed losses hand over now, in ticks before its first tower fell;
         // training moves it earlier while it wins under loss_band[0], later over loss_band[1])
         if (m.back) { const lr = rows.findLast(r => typeof r[m.back] === "number");
@@ -2534,13 +2533,6 @@ async function pollStats(cached) {
         if ((v === null || v === undefined) && m.starts && stage && +stage < +m.starts)
           note += ` (None yet: these battles start with stage ${m.starts}, once an exam against the current ` +
                   `stage's bot reaches its pass mark.${(nx => nx ? " The next of those exams is expected about " + clock(nx.at) + "." : "")(nextResult(metricByKey(STAGE_EXAM[stage])))})`;
-        // (the range training keeps its wins against RoyaleFish in, and how long a held-back play
-        // holds RoyaleFish now: from the log, rf_band / rf_handicap)
-        if (m.rfBand) {
-          const band = (rows.findLast(r => r.rf_band) || {}).rf_band, h = avgOf(rows, "rf_handicap", 1);
-          if (typeof h === "number") subText.push(`${pct(h)} held back, ${Math.max(0.5, 6 * h).toFixed(1)} s each`);
-          if (band) subText.push(`aim ${Math.round(band[0] * 100)}-${Math.round(band[1] * 100)}% wins`);
-        }
         if (m.avg > 1) {
           // why it is averaged, and over how much training
           // (the Layers numbers are measured every measure_every updates: the log says how often)
@@ -2621,6 +2613,13 @@ async function pollStats(cached) {
       el.classList.toggle("eta", typeof v === "string");
       el.classList.toggle("bad", !!(m.bad && v !== null && m.bad(v)));
       $("md_" + m.key)._desc = m.desc + note;
+      // (the share of RoyaleFish's plays it holds back now and the range training keeps its wins
+      // against it in: rf_handicap / rf_band - with or without a deck picked)
+      if (m.rfBand) {
+        const band = (rows.findLast(r => r.rf_band) || {}).rf_band, h = avgOf(rows, "rf_handicap", 1);
+        if (typeof h === "number") subText.push(`${pct(h)} held back`);
+        if (band) subText.push(`aim ${Math.round(band[0] * 100)}-${Math.round(band[1] * 100)}% wins`);
+      }
       if (m.sub) { const sx = $("mx_" + m.key), txt = subText.join(" · ");
         sx.textContent = txt ? txt.charAt(0).toUpperCase() + txt.slice(1) : ""; sx.hidden = !txt; }
       const {xs, ys} = lastSpan(ser, rows.length ? rows[rows.length - 1].it : undefined);
