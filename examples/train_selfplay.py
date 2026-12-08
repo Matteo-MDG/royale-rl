@@ -95,6 +95,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "two-passes": "Two learning passes over each batch (was 3): ~30% more updates an hour",
     "core": "Attention core on: units, cards and plays look at each other (2 layers, starts as a no-op)",
     "search-teacher": "Search teacher: learns the tiles a tile search beside training finds best",
     "teach-sure": "Search teacher teaches only tiles clearly better than its own top tile",
@@ -1436,6 +1437,47 @@ def regroup_opt_state(so: dict, layout: list, opt, net) -> dict:
 HALF_COS, HALF_AUDIT_ROWS = 0.98, 256
 
 
+def step_nudge_cos(net, ob, m, act, old_logp, adv, ret, a, lrs: dict, draws: int = 5) -> list:
+    """How alike full precision's own learning signal on these rows stays when every weight moves by
+    about one learning step (a random nudge of its group's learning rate, the size of an Adam step),
+    `draws` times: [cosine against the signal before the nudge]. The weights move like that between
+    any two minibatches anyway. The tile head's ReLUs make the signal jumpy: a hidden unit sitting
+    at 0 on one tile switches on or off with a change that small and the signal swings with it (run3
+    21713: one row of 256, one unit on one tile at -0.0004 in full precision and +0.0001 in half;
+    nudges of 0.00005 gave full precision against itself 0.81-0.83 in 3 of 4 draws, the same swing).
+    The weights are put back exactly."""
+    import torch
+
+    from rl.model import masked_dist
+
+    def grad():
+        logits, v = net(ob, m)
+        logp = masked_dist(logits.float(), m).log_prob(act)
+        ratio = torch.exp(logp - old_logp)
+        loss = (-torch.min(ratio * adv, ratio.clamp(1 - a.clip, 1 + a.clip) * adv).mean()
+                + a.vf * 0.5 * (v.float() - ret).pow(2).mean())
+        net.zero_grad()
+        loss.backward()
+        return torch.cat([p.grad.reshape(-1).float() for p in net.parameters() if p.grad is not None])
+    params = list(net.parameters())
+    saved = [p.detach().clone() for p in params]
+    gen = torch.Generator(device=saved[0].device).manual_seed(0)
+    out = []
+    try:
+        g0 = grad()
+        for _ in range(draws):
+            with torch.no_grad():
+                for p, s in zip(params, saved):
+                    p.copy_(s + lrs.get(id(p), a.lr) * torch.randn(p.shape, generator=gen, device=p.device, dtype=p.dtype))
+            out.append(round(float(torch.nn.functional.cosine_similarity(g0, grad(), dim=0)), 5))
+    finally:
+        with torch.no_grad():
+            for p, s in zip(params, saved):
+                p.copy_(s)
+        net.zero_grad()
+    return out
+
+
 def half_check(net, scaler, ob, m, act, old_logp, adv, ret, a, reps: int = 3) -> dict:
     """One minibatch through the network and back both ways, in full and in half precision (--half),
     nothing learned from it: -> {ms32, ms16: the time of each (the best of `reps`), finite: no number went
@@ -1799,7 +1841,21 @@ def ppo_update(net, opt, segs, a, n_actions):
             chk = half_check(net, scaler, ob, mask[idx], act[idx], old_logp[idx], adv[idx], ret[idx], a, reps)
         except Exception as e:                  # noqa: BLE001 (full precision still works)
             chk = {"finite": False, "error": f"{type(e).__name__}: {e}"[:200]}
-        return bool(chk.get("finite")) and chk.get("grad_cos", 0.0) >= HALF_COS, chk, ob
+        ok = bool(chk.get("finite")) and chk.get("grad_cos", 0.0) >= HALF_COS
+        if chk.get("finite") and not ok:
+            # (under HALF_COS: is half precision further from full than full precision is from itself
+            # one learning step away? Not further: the tile head's own jump (a ReLU at 0), which full
+            # precision takes too between minibatches - half stays on, logged as a kink. Further: it
+            # really differs, and the learning step goes to full precision for the session)
+            lrs = {id(p): g["lr"] for g in opt.param_groups for p in g["params"]}
+            try:
+                chk["full_nudged"] = step_nudge_cos(net, ob, mask[idx], act[idx], old_logp[idx], adv[idx], ret[idx], a, lrs)
+            except Exception as e:              # noqa: BLE001 (then it stands as a failure)
+                chk["full_nudged"] = f"{type(e).__name__}: {e}"[:120]
+            ref = chk["full_nudged"]
+            if isinstance(ref, list) and ref and chk["grad_cos"] >= min(ref):
+                ok = chk["kink"] = True
+        return ok, chk, ob
 
     def keep(chk, ob, idx, **more):
         dump = getattr(a, "_half_dump", None)
@@ -1833,6 +1889,11 @@ def ppo_update(net, opt, segs, a, n_actions):
             ok, chk, ob = compare(idx, 1)
             opt.zero_grad()
             a._half_audit = chk.get("grad_cos")
+            if chk.get("kink"):                 # (logged with the update: half_check)
+                chk["audit"] = True
+                a._half_check = chk
+                print(f"half precision audit: {chk} -> no further from full precision than full precision is "
+                      "from itself one learning step away: staying in half", flush=True)
             if not ok:
                 keep(chk, ob, idx, audit=True)
                 chk["audit"] = True
@@ -4478,11 +4539,11 @@ def main(argv=None):
             # and the requests it answered per round
             row.update(getattr(a, "_times", None) or {})
             if row.get("half_check") and not row.get("half_on"):
-                # (--half refused, at this start's check or at a later update's audit: said where
-                # it is seen, not only in the console)
-                problem(f"half precision {'audit' if row['half_check'].get('audit') else 'check'} failed "
-                        f"({row['half_check']}): the learning step runs in full precision until the next start "
-                        "(slower, more GPU memory)")
+                # (--half refused, at this start's check or at a later update's audit)
+                # (logged with the update as half_check; not a problem box: user 2026-12-07)
+                print(f"half precision {'audit' if row['half_check'].get('audit') else 'check'} failed "
+                      f"({row['half_check']}): the learning step runs in full precision until the next start "
+                      "(slower, more GPU memory)", flush=True)
             row["after_s"] = round(t0 - t_prev, 2)
             if worker_time:
                 row["worker_time"] = worker_time

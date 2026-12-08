@@ -2592,17 +2592,33 @@ class Encoding(unittest.TestCase):
             self.assertTrue(a._half_off)
             self.assertEqual([c["grad_cos"] for c in a._times["half_check"]["again"]], answers[1:])
             self.assertEqual(kept["check"]["grad_cos"], 0.5)
-        # a later update's audit that fails: full precision from that update on
+        # a later update's audit under HALF_COS: compared with full precision against itself one
+        # learning step away (step_nudge_cos). No further from full than that: the tile head's own
+        # jump, half precision stays on, logged; further: full precision from that update on
+        nudge = train_selfplay.step_nudge_cos
+        a = opts()
+        train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+        train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.9}
+        train_selfplay.step_nudge_cos = lambda *args: [0.99, 0.85, 0.97]
+        try:
+            train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+        finally:
+            train_selfplay.half_check, train_selfplay.step_nudge_cos = real, nudge
+        self.assertEqual(a._times["half_on"], 1)
+        self.assertTrue(a._times["half_check"]["kink"] and a._times["half_check"]["audit"])
+        self.assertEqual(a._times["half_check"]["full_nudged"], [0.99, 0.85, 0.97])
         a = opts()
         train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
         self.assertEqual(a._times["half_on"], 1)
         train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.9}
+        train_selfplay.step_nudge_cos = lambda *args: [0.99, 0.95]
         try:
             train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
         finally:
-            train_selfplay.half_check = real
+            train_selfplay.half_check, train_selfplay.step_nudge_cos = real, nudge
         self.assertEqual(a._times["half_on"], 0)
         self.assertTrue(a._times["half_check"]["audit"])
+        self.assertNotIn("kink", a._times["half_check"])
         self.assertEqual(a._times["half_audit"], 0.9)
         train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
         self.assertEqual(a._times["half_on"], 0)                            # (and it stays there)
@@ -2624,6 +2640,37 @@ class Encoding(unittest.TestCase):
             train_selfplay.half_check = real
         self.assertEqual((len(calls), a._times["half_on"]), (1, 1))
         self.assertNotIn("again", a._times["half_check"])
+
+    def test_full_precision_one_step_away(self):
+        """step_nudge_cos: full precision's learning signal against itself with every weight nudged by
+        its learning rate (`draws` cosines); the weights come back exactly, and with no nudge it is
+        the same signal."""
+        import types
+        import torch
+        from rl.env import Vocab
+        from rl.model import ClashNet, to_torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        enc, vocab, b = Encoder(CARDS), Vocab(CARDS), FakeBattle(elixir=10.0)
+        torch.manual_seed(4)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            for p in net.parameters():
+                p.add_(torch.randn_like(p) * 0.05)
+        ob = to_torch([enc.observe(b, 0)] * 6)
+        m = torch.as_tensor(enc.action_mask(b, 0))[None].repeat(6, 1)
+        act = torch.as_tensor(np.random.default_rng(4).choice(np.flatnonzero(m[0].numpy()), 6))
+        old, adv, ret = torch.full((6,), -3.0), torch.randn(6), torch.randn(6)
+        a = types.SimpleNamespace(clip=0.2, vf=0.5, lr=1e-3)
+        before = {k: v.clone() for k, v in net.state_dict().items()}
+        cos = train_selfplay.step_nudge_cos(net, ob, m, act, old, adv, ret, a, {}, draws=3)
+        self.assertEqual(len(cos), 3)
+        self.assertTrue(all(-1.0 <= c <= 1.0001 for c in cos) and min(cos) < 0.9999, cos)
+        self.assertTrue(all(torch.equal(before[k], v) for k, v in net.state_dict().items()))
+        self.assertTrue(all(p.grad is None or not p.grad.any() for p in net.parameters()))
+        same = train_selfplay.step_nudge_cos(net, ob, m, act, old, adv, ret, a, {id(p): 0.0 for p in net.parameters()}, draws=2)
+        self.assertEqual(len(same), 2)
+        self.assertTrue(all(abs(c - 1.0) < 1e-4 for c in same), same)        # (the same signal, to rounding)
 
     def test_save_actions(self):
         """Saving up for a slot is offered only for a card it can't pay for yet, the bank only

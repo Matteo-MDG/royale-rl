@@ -376,6 +376,11 @@ let BUFF_SPEED = {};            // buff -> its speed change in % (-100 stopped, 
 // underground unit id -> its path so far: {from, to, pts: [[frame, x, y]...]} over the frames it digs
 // (the engine routes it by the bridge on its side first, so the trail bends)
 const digPath = new Map();
+// a logged clock time ("16:48:19", or "2026-12-07 16:48:19") in 12-hour AM/PM, as every time in the
+// viewer is shown (user 2026-12-01, again 2026-12-07)
+function ampm(t) {
+  return String(t || "").replace(/\b(\d{1,2}):(\d\d)(?::\d\d)?\b/, (x, h, mi) => `${+h % 12 || 12}:${mi} ${+h < 12 ? "AM" : "PM"}`);
+}
 const since = new Map();        // "kind:id" -> the frame a unit started deploying / an area appeared
 let digGame = null;
 // unit names seen flying in this battle (frames scanned once, as they arrive): one of them on the
@@ -2002,8 +2007,9 @@ function renderMatchups(d, rows, deck, stageStarts, events) {
   // only the picked deck's pairings (with 8 decks all of them would be 64 graphs): with all decks, a
   // note to pick one (each deck's share of the training battles is on its button)
   const all = Object.keys(marks);
-  // (in the deck tabs' order: alphabetical by the opponent's deck)
-  const keys = deck ? all.filter(k => k.startsWith(deck + " vs ")).sort() : [];
+  // (in the deck tabs' order: alphabetical by the opponent's deck as shown - its family name, dn)
+  const keys = deck ? all.filter(k => k.startsWith(deck + " vs "))
+                         .sort((p, q) => dn(p.split(" vs ")[1]).localeCompare(dn(q.split(" vs ")[1]))) : [];
   // the stage's opponent: the bot, or in a self-play stage its frozen earlier self (pair_stats are against it)
   const frozen = !!last && String(last.stage) in FROZEN_FOE, foe = frozen ? FROZEN_FOE[String(last.stage)] : "the bot";
   const stageExam = last && metricByKey(STAGE_EXAM[last.stage]);
@@ -2193,7 +2199,7 @@ async function pollStats(cached) {
     const perUpdate = recent.length ? recent.reduce((a, r) => a + r.steps / r.sps, 0) / recent.length : 0;
     const mins = n => perUpdate ? ` (~${Math.max(1, Math.round(n * perUpdate / 60))} min)` : "";
     const stage = last && last.stage;
-    const clock = s => new Date(s * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
+    const clock = s => new Date(s * 1000).toLocaleTimeString("en-US", {hour: "numeric", minute: "2-digit", hour12: true});
     // when the next exam result should come: the exam in progress at its pace so far (rl/exam.py
     // writes how far it is), else (no exam running: waiting for the next snapshot, saved every 50
     // updates) that snapshot plus an exam's usual ~20 min
@@ -2502,16 +2508,16 @@ async function pollStats(cached) {
         }
         // (shown under the graph: how many of its battles these are, and where they begin now)
         if (m.share) { const sh = avgOf(rows, m.share, 20), less = m.shareLess ? avgOf(rows, m.shareLess, 20) : 0;
-          if (typeof sh === "number") subText.push(`${pct(Math.max(0, sh - (typeof less === "number" ? less : 0)))} of its battles`); }
+          if (typeof sh === "number") subText.push(`${pct(Math.max(0, sh - (typeof less === "number" ? less : 0)))} of battles`); }
         // (m.back: where its replayed losses hand over now, in ticks before its first tower fell;
         // training moves it earlier while it wins under loss_band[0], later over loss_band[1])
         if (m.back) { const lr = rows.findLast(r => typeof r[m.back] === "number");
-          if (lr) subText.push(`starts ${lr[m.back] / 20}-${lr.loss_back_to / 20} s before its first tower fell`);
+          if (lr) subText.push(`${lr[m.back] / 20}-${lr.loss_back_to / 20} s before 1st tower`);
           if (lr && lr.loss_band) note += ` Its start moves earlier while it wins under ${Math.round(lr.loss_band[0] * 100)}% of these, later over ${Math.round(lr.loss_band[1] * 100)}%.`; }
         // (m.handicap: the share of RoyaleFish's plays it waits out now; training raises it while
         // the AI wins under rf_band[0], lowers it over rf_band[1])
         if (m.handicap) { const h = avgOf(rows, m.handicap, 1);
-          if (typeof h === "number") subText.push(`RoyaleFish holds back ${pct(h)} of its plays`); }
+          if (typeof h === "number") subText.push(`${pct(h)} held back`); }
         if (!s.ys.length) wait = "no battles yet";
       } else if (m.sum) {
         v = t[m.key] || 0;
@@ -2532,8 +2538,8 @@ async function pollStats(cached) {
         // holds RoyaleFish now: from the log, rf_band / rf_handicap)
         if (m.rfBand) {
           const band = (rows.findLast(r => r.rf_band) || {}).rf_band, h = avgOf(rows, "rf_handicap", 1);
-          if (typeof h === "number") subText.push(`RoyaleFish holds back ${pct(h)} of its plays (${Math.max(0.5, 6 * h).toFixed(1)} s each)`);
-          if (band) subText.push(`range ${Math.round(band[0] * 100)}-${Math.round(band[1] * 100)}% wins`);
+          if (typeof h === "number") subText.push(`${pct(h)} held back, ${Math.max(0.5, 6 * h).toFixed(1)} s each`);
+          if (band) subText.push(`aim ${Math.round(band[0] * 100)}-${Math.round(band[1] * 100)}% wins`);
         }
         if (m.avg > 1) {
           // why it is averaged, and over how much training
@@ -2650,7 +2656,7 @@ async function pollStats(cached) {
       const began = notes.filter(n => n.stage === stage).pop();
       const pass = notes.filter(n => n.passed).pop();
       const m = pass && String(pass.note).match(/\((snap_0*(\d+))\.pt: ([\d.]+%)/);
-      const since = began ? `Began ${esc(began.time || "")} · ${(t.updates - began.after_update).toLocaleString()} updates ago` +
+      const since = began ? `Began ${esc(ampm(began.time))} · ${(t.updates - began.after_update).toLocaleString()} updates ago` +
         (m && pass.passed !== stage ? `, after stage ${esc(pass.passed)} was passed by the snapshot from update ${+m[2]} (${esc(m[3])})` : "")
         : "";
       // who it plays in training now: the newest update's mix (logged as "stage:0.7,self:0.2,..."),
@@ -2677,13 +2683,15 @@ async function pollStats(cached) {
         const m = pass && String(pass.note).match(/\((snap_0*(\d+))\.pt: ([\d.]+%) against (.+?)\)/);
         $("passBanner").innerHTML = `<b>Stage ${esc(stop.stopped_after_pass)} passed</b>` +
           (m ? `The snapshot from update ${+m[2]} scored ${esc(m[3])} against ${esc(m[4].replace(/\S*_stage(\d+)_passed_snap0*(\d+)/, "stage $1 winner (snapshot $2)"))}` : "") +
-          `<div class="sub">Training stopped at ${esc(String(stop.time || "").replace(/^(\d\d):(\d\d)(:\d\d)?$/, (x, h, mi) => `${+h % 12 || 12}:${mi} ${+h < 12 ? "AM" : "PM"}`))} · ${esc(String(stop.note).replace(/^training stopped: stage \S+ passed; resuming /, "starting it again "))}</div>`;
+          `<div class="sub">Training stopped at ${esc(ampm(stop.time))} · ${esc(String(stop.note).replace(/^training stopped: stage \S+ passed; resuming /, "starting it again "))}</div>`;
       }
     }
     // the last problem the run logged (a worker or the exam had to be restarted), on its own:
     // when, how long ago in updates, and whether training carried on; one more than 100 updates
     // ago (~20 min) is history and isn't shown
-    let pr = d.problems[d.problems.length - 1];
+    // (half precision's check results are logged with their update, not shown here: user 2026-12-07)
+    const probs = d.problems.filter(p => !/^half precision/.test(p.problem || ""));
+    let pr = probs[probs.length - 1];
     if (pr && pr.after_update !== undefined && t.updates - pr.after_update > 100) pr = null;
     const box = $("trainProblem");
     box.hidden = !pr;
@@ -2694,7 +2702,7 @@ async function pollStats(cached) {
       const after = ago === null ? "" : ago > 0
         ? ` · ${ago.toLocaleString()} updates ago, ` + (stopped ? "training stopped here and was restarted later" : "training carried on")
         : stopped ? " · training stopped" : " · just now";
-      box.innerHTML = `<b>Last problem · ${esc(pr.time || "")}${esc(after)}</b><span class="msg">${esc(pr.problem)}</span>`;
+      box.innerHTML = `<b>Last problem · ${esc(ampm(pr.time))}${esc(after)}</b><span class="msg">${esc(pr.problem)}</span>`;
     }
   } catch (e) { /* the server is busy or gone: try again next time */ }
 }
