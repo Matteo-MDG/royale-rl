@@ -542,6 +542,9 @@ class DeckStage:
     # list's own), and `decks` = their main lists; mains: those of the 20 archetypes
     lists: dict = field(default_factory=dict)
     mains: list[DeckEntry] = field(default_factory=list)
+    # training only, "families": {list name: how often it is drawn inside its family for the learning
+    # side's deck} (train_selfplay --list-focus); None or a family left out: its lists alike
+    list_weights: dict | None = None
     _rest: tuple = (None, [])        # (the families the pairing shares leave out as an opponent's: see sample)
 
     @classmethod
@@ -614,7 +617,11 @@ class DeckStage:
                 other = known[other.label]
             else:
                 other = rng.choice(self.lists[other.label])
-            mine = rng.choice(self.lists[mine.label])
+            ls, lw = self.lists[mine.label], self.list_weights
+            if lw and all(d.name in lw for d in ls):
+                mine = rng.choices(ls, weights=[lw[d.name] for d in ls])[0]
+            else:
+                mine = rng.choice(ls)
             return (mine, other) if side == 0 else (other, mine)
         if self.pair_weights and not self.mirror and not self.theirs:
             mine, other, _ = rng.choices(self.pair_weights, weights=[w for _, _, w in self.pair_weights])[0]

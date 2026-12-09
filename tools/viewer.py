@@ -649,7 +649,9 @@ class RunStats:
                 self._set[k] = v
             if self.rows:                           # (the page reads these from the newest update only)
                 for k in self._NEWEST_ONLY:
-                    self.rows[-1].pop(k, None)
+                    v = self.rows[-1].pop(k, None)
+                    if k not in d and v is not None:
+                        d[k] = v                    # (training logs them every 10th update: the newest carried on)
             self.rows.append(d)
             if len(self.rows) > 2 * self.KEEP:      # (a long log read at once: don't hold all of it)
                 del self.rows[:-self.KEEP]
@@ -708,7 +710,7 @@ class RunStats:
 
     # numbers the page reads from the newest update only (big per-pairing tables, ~16 KB each):
     # left out of the older ones
-    _NEWEST_ONLY = ("pair_weights", "pair_marks")
+    _NEWEST_ONLY = ("pair_weights", "pair_marks", "list_weights")
 
     def _rows_for(self, since, token) -> dict:
         """The updates for the page: those after the first `since` it has when it has some of this
@@ -791,8 +793,6 @@ class RunStats:
                     "pair_marks": self._pair_marks(),
                     # the updates training scores each pairing over (its --pair-window, from its last start)
                     "pair_window": ((self._start_prev or {}).get("settings") or {}).get("pair_window"),
-                    # (and how many battles' worth of its deck's average each pairing is blended with: --pair-prior)
-                    "pair_prior": ((self._start_prev or {}).get("settings") or {}).get("pair_prior"),
                     # how often the RoyaleFish match runs (its last start), for that graph's counter
                     "rf_exam_every": ((self._start_prev or {}).get("settings") or {}).get("rf_exam_every"),
                     # the search teacher's lesson settings (its last start), for the teacher graphs' notes

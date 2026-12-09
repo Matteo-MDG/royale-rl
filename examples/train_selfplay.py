@@ -95,6 +95,10 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "roll-back-21850": "Rolled back again, to snapshot 21850: fully before the stronger move-choice lessons",
+    "roll-back-21900": "Rolled back to snapshot 21900: move-choice lessons back to 0.5, no 3-elixir aim, no pre-tower-fall tile searches",
+    "aux-damage": "Also learns to predict the tower damage it takes in the next 30 s (shapes what it sees, not a reward)",
+    "lower-share-floors": "Behind decks played more: even floor 32% of battles (was 80%), pairing floor 16% (was 32%)",
     "rf-own-handover": "Replayed losses to RoyaleFish get their own start time, moved by their own wins",
     "tile-fall-search": "A third of tile searches go to its plays in the 15 s before one of its towers fell",
     "choice-lessons-30": "Move-choice lessons weigh like tile ones (30, was 0.5); half aimed at plays leaving 3 elixir or less",
@@ -361,6 +365,32 @@ def blend_pairs(pairs: dict, prior: float, min_battles: int) -> dict | None:
     return out
 
 
+def list_shares(stats: dict, families: dict, focus: float, prior: float, min_frac: float,
+                min_battles: int) -> dict | None:
+    """{list: its share of its family's battles as the AI's deck} from {list: (score, battles)}
+    (score: wins + half the draws) and {family: its lists}. Inside a family a list is drawn by how
+    often it loses, (1 - q) ** focus, q its win rate blended with `prior` battles' worth of the
+    family's (so a few battles move it little); each list gets at least min_frac of its even share,
+    the rest by that weight. A family's own share of battles is not changed (the pairing / deck
+    shares pick the family, this only the list inside it). A family with one list, or with a list
+    under min_battles, is left out (drawn evenly). None when no family is in. (2026-12-08: inside 8
+    of the 27 families one list lagged far beyond chance, Royal Hogs EQ 10% against Royal Hogs
+    Recruits 73%, while the family's results only showed the average)"""
+    out = {}
+    for _fam, names in families.items():
+        if len(names) < 2:
+            continue
+        st = [tuple(stats.get(n, (0.0, 0))) for n in names]
+        if min(b for _, b in st) < max(1, min_battles):
+            continue
+        p = sum(s for s, _ in st) / sum(b for _, b in st)
+        w = [max(1e-6, 1.0 - (s + prior * p) / (b + prior)) ** focus for s, b in st]
+        floor = min(1.0, max(0.0, min_frac)) / len(names)
+        rest = 1.0 - floor * len(names)
+        out.update({n: round(floor + rest * x / sum(w), 4) for n, x in zip(names, w)})
+    return out or None
+
+
 def deck_weights(exams: list, decks: list, mark, min_share: float, focus: float) -> dict | None:
     """{deck: share of training battles} from recent exams' per-deck scores (`exams`: a list of
     {deck: score}): each deck gets min_share, the rest goes to the decks below `mark` (one for all,
@@ -559,6 +589,35 @@ def step_loss_back(lb: list, seen, it: int) -> int:
     return min(LOSS_BACK_MAX, max(LOSS_BACK_MIN, lb[0] + step))
 
 
+# --aux-damage: each decision's target is how much of its own towers' health (the share of all three,
+# as the observation's tower_fraction) it lost in the next DMG_AHEAD_MS of battle, or until the battle
+# ended if sooner (user 2026-12-07: so it connects an overcommit to the counter-push that follows);
+# a decision whose window runs past its batch's end has none (NaN)
+DMG_AHEAD_MS = 30000
+
+
+def settle_dmg(wait: list, out: list, now_ms: int, frac_now: float, final: bool = False) -> None:
+    """--aux-damage: the decisions in `wait` [(index in out, battle ms, own tower share then)] whose
+    DMG_AHEAD_MS are up at `now_ms` (all of them when `final`: the battle is over) get out[index] =
+    the share lost since; the rest stay waiting."""
+    keep = []
+    for i, t0, f0 in wait:
+        if final or now_ms - t0 >= DMG_AHEAD_MS:
+            out[i] = max(0.0, f0 - frac_now)
+        else:
+            keep.append((i, t0, f0))
+    wait[:] = keep
+
+
+def aux_damage_loss(pred, tgt):
+    """--aux-damage: the damage-taken prediction's squared error over the decisions that have a
+    target (tgt not NaN) -> (mean loss, the mask of those)."""
+    ok = ~torch.isnan(tgt)
+    if not bool(ok.any()):
+        return pred.new_zeros(()), ok
+    return (pred[ok].float() - tgt[ok]).pow(2).mean(), ok
+
+
 def _new_episode(s, league, mix):
     s.pop("saves", None)
     s.pop("waits", None)
@@ -702,6 +761,9 @@ def _rollout(args):
         pw, by = more[3], {d.label: d for d in _W["stage"].decks}
         _W["stage"].pair_weights = ([(by[k.split(" vs ")[0]], by[k.split(" vs ")[1]], v) for k, v in pw.items()
                                      if k.split(" vs ")[0] in by and k.split(" vs ")[1] in by] if pw else None)
+    if len(more) > 8:
+        # (--list-focus: how often each list is drawn inside its family for the AI's deck; None: evenly)
+        _W["stage"].list_weights = more[8]
     if len(more) > 6:
         _W["since"] = more[6]                   # (the first update of the stage now: which snapshots are from before it)
     if len(more) > 5 and more[5] is not None and "loss" in _W:
@@ -720,7 +782,8 @@ def _rollout(args):
         if s["obs"] is None:
             _new_episode(s, league, mix)
         s["buf"] = {k: [] for k in OBS_KEYS}
-        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck", "wall")}
+        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck", "wall", "dmg")}
+        s["dmg_wait"] = []                      # (--aux-damage: this segment's decisions waiting for their target)
     finished, crashed = [], 0
     client = _W["client"]
     t_ask, t_all = [0.0], time.perf_counter()
@@ -839,6 +902,8 @@ def _rollout(args):
                 tr["deck"].append(dk.label or dk.source)            # (its learning numbers per deck)
                 tr["rew"].append(r[me] + s.pop("carry", 0.0)); tr["done"].append(done)
                 tr["mask"].append(np.packbits(mask[me]))
+                tr["dmg"].append(float("nan"))
+                s["dmg_wait"].append((len(tr["dmg"]) - 1, s["info"][me]["t_ms"], float(s["obs"][me]["scalars"][11])))
             elif tr["rew"]:
                 # while the learner waits, what comes in belongs to its last decision
                 tr["rew"][-1] += r[me]
@@ -846,6 +911,13 @@ def _rollout(args):
             else:
                 s["carry"] = s.get("carry", 0.0) + r[me]
             s["ep_ret"] += r[me]
+            if s["dmg_wait"]:                   # (--aux-damage: the waiting decisions whose 30 s are up)
+                b_ = s["env"].battle
+                if done and b_.crashed:
+                    s["dmg_wait"] = []
+                else:
+                    settle_dmg(s["dmg_wait"], tr["dmg"], ninfo[me]["t_ms"], b_.tower_fraction(me) if b_.towers else 0.0,
+                               final=done)
             if done:
                 b = s["env"].battle
                 if b.crashed:
@@ -934,7 +1006,8 @@ def _rollout(args):
                      "rew": np.array(tr["rew"], np.float32), "done": np.array(tr["done"]),
                      "mask": np.stack(tr["mask"]), "last_val": float(lv),
                      "t_ms": np.array(tr["t_ms"], np.int64), "t_end": int(s["info"][s["side"]]["t_ms"]),
-                     "deck": tr["deck"], "wall": np.array(tr["wall"], np.float64)})
+                     "deck": tr["deck"], "wall": np.array(tr["wall"], np.float64),
+                     "dmg": np.array(tr["dmg"], np.float32)})
     # where this worker's time went (WORKER_PARTS; seconds): the steps' battle-program, reading and
     # observation time, less what starting new battles took of them
     eng, par, ob = (x - b - n for x, b, n in zip(spent(), base, t_x["new_in"]))
@@ -1844,6 +1917,16 @@ def ppo_update(net, opt, segs, a, n_actions):
     adv = (adv - adv.mean()) / (adv.std() + 1e-8)
     adv, ret = torch.as_tensor(adv, device=dev).float(), torch.as_tensor(ret, device=dev).float()
     n = len(act)
+    # (--aux-damage: each decision's tower health lost in the next 30 s, NaN where unknown; its
+    # prediction's first-pass error and the targets' spread, for the log: [sq error, n, sum, sum sq])
+    dmg_on = getattr(a, "aux_damage", 0.0) > 0 and getattr(net, "dmg", None) is not None
+    if dmg_on:
+        dmg = torch.as_tensor(np.concatenate([s.get("dmg", np.full(len(s["act"]), np.nan, np.float32)) for s in segs]),
+                              device=dev).float()
+        d_sum = [0.0, 0, 0.0, 0.0]
+    # (the win prediction's first-pass error and its targets' spread, logged the same way as the
+    # damage prediction's: [sq error, n, sum, sum sq])
+    v_sum = [0.0, 0, 0.0, 0.0]
     # each decision's deck, for the per-deck learning numbers (decks[K]: none recorded)
     decks = sorted({x for s in segs for x in s.get("deck", ()) if x})
     K = len(decks)
@@ -2242,6 +2325,12 @@ def ppo_update(net, opt, segs, a, n_actions):
             ad = adv[idx]
             pg_each = -torch.min(ratio * ad, ratio.clamp(1 - a.clip, 1 + a.clip) * ad)
             vl_each = 0.5 * (v - ret[idx]).pow(2)
+            if epoch == 0:
+                vt = ret[idx]
+                v_sum[0] = v_sum[0] + (v.detach() - vt).pow(2).sum()
+                v_sum[1] += m_rows
+                v_sum[2] = v_sum[2] + vt.sum()
+                v_sum[3] = v_sum[3] + vt.pow(2).sum()
             ent_each = d.entropy()                  # over all actions (logged)
             ch_each = choice_entropy(d.probs)
             pg, vl, ent, ent_choice = pg_each.mean(), vl_each.mean(), ent_each.mean(), ch_each.mean()
@@ -2269,6 +2358,16 @@ def ppo_update(net, opt, segs, a, n_actions):
                     + a.big_floor_coef * bigf_loss + a.xbow_coef * xb_loss + getattr(a, "spell_aim_coef", 0.0) * aim_loss
                     + getattr(a, "card_save_coef", 0.0) * csave_loss + getattr(a, "place_coef_now", 0.0) * place_loss
                     + getattr(a, "calm_tile_coef", 0.0) * calm_loss)
+            if dmg_on and net.last_dmg is not None:
+                pred, net.last_dmg = net.last_dmg[:m_rows], None    # (not left on the network: it can't be copied with it)
+                d_loss, d_ok = aux_damage_loss(pred, dmg[idx])
+                loss = loss + a.aux_damage * d_loss
+                if epoch == 0 and bool(d_ok.any()):
+                    tg = dmg[idx][d_ok]
+                    d_sum[0] = d_sum[0] + (pred[d_ok].detach().float() - tg).pow(2).sum()
+                    d_sum[1] += int(d_ok.sum())
+                    d_sum[2] = d_sum[2] + tg.sum()
+                    d_sum[3] = d_sum[3] + tg.pow(2).sum()
             if cpick is not None and len(cpick):
                 c_ce = choice_lesson(f_logits[m_rows + n_tile:], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
                                      c_tw[2][cpick], getattr(a, "teach_margin", 0.5))
@@ -2351,6 +2450,21 @@ def ppo_update(net, opt, segs, a, n_actions):
         teach_out["teach_loss"] = round(float(teach_sum[0]) / max(1, teach_sum[1]), 4)       # (all passes, mean per label)
     if c_on and c_sum[1]:
         teach_out["teach_c_loss"] = round(float(c_sum[0]) / c_sum[1], 4)
+    if dmg_on and d_sum[1]:
+        # (--aux-damage, first pass: the prediction's typical miss in tower share, and the share of the
+        # targets' spread it explains - 0: no better than always guessing the average, 1: exact)
+        m_, n_ = float(d_sum[2]) / d_sum[1], d_sum[1]
+        var = float(d_sum[3]) / n_ - m_ * m_
+        teach_out["aux_dmg_err"] = round((float(d_sum[0]) / n_) ** 0.5, 4)
+        teach_out["aux_dmg_r2"] = round(1 - float(d_sum[0]) / n_ / var, 4) if var > 0 else None
+        teach_out["aux_dmg_n"] = round(n_ / n, 4)
+    if v_sum[1]:
+        # (the win prediction, the same two numbers: its typical miss of the return it learns toward,
+        # and the share of the returns' spread it explains - the damage prediction's way, user 2026-12-09)
+        m_, n_ = float(v_sum[2]) / v_sum[1], v_sum[1]
+        var = float(v_sum[3]) / n_ - m_ * m_
+        teach_out["win_err"] = round((float(v_sum[0]) / n_) ** 0.5, 4)
+        teach_out["win_r2"] = round(1 - float(v_sum[0]) / n_ / var, 4) if var > 0 else None
     a._times.update(teach_out)
     a._times.update(getattr(a, "_teach_stat", None) or {})
     a._teach_stat = None
@@ -3108,6 +3222,31 @@ def save_atomic(obj, path: Path):
 STAGE_SNAP = re.compile(r"\((snap_\d+\.pt): ([\d.]+)%")
 
 
+def log_lines(path: Path):
+    """A log's lines one at a time, not the whole file in memory (run3's log.jsonl was 770 MB on
+    2026-12-08, and a start read it whole ~10 times: ~1.5 GB each). Nothing when it doesn't exist."""
+    if not path.exists():
+        return
+    with path.open(encoding="utf-8") as f:
+        for ln in f:
+            yield ln.rstrip("\r\n")
+
+
+def log_tail(path: Path, n: int) -> list:
+    """A log's last `n` lines, read from its end."""
+    if not path.exists():
+        return []
+    with path.open("rb") as f:
+        pos = f.seek(0, 2)
+        data = b""
+        while pos > 0 and data.count(b"\n") <= n:
+            step = min(1 << 20, pos)
+            pos -= step
+            f.seek(pos)
+            data = f.read(step) + data
+    return [x.decode("utf-8", "replace") for x in data.splitlines()[-n:]]
+
+
 def keep_milestones(run: Path) -> list:
     """Copy every snapshot that passed a stage to runs/snapshots/<run>_stage<N>_passed_<snap>.pt,
     with a line in runs/snapshots/index.jsonl. Kept for good, out of the way: the league and the
@@ -3119,7 +3258,9 @@ def keep_milestones(run: Path) -> list:
         return []
     out_dir = run.parent / "snapshots"
     made = []
-    for ln in log.read_text(encoding="utf-8").splitlines():
+    for ln in log_lines(log):
+        if '"passed"' not in ln:
+            continue
         try:
             row = json.loads(ln)
         except ValueError:
@@ -3268,6 +3409,9 @@ def main(argv=None):
                          "of its 31.9 GB commit limit) from then on"),
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf", type=float, default=0.5)
+    ap.add_argument("--aux-damage", type=float, default=0.0,
+                    help="weight of the damage-taken prediction: beside the win prediction it learns how much of its "
+                         "own towers' health it loses in the next 30 s (0: off, the network has no such output)")
     ap.add_argument("--ent", type=float, default=0.01,
                     help="strength of the bonus for varied choices (wait / which card, not the tile), which only "
                          "pushes below --ent-floor (see entropy_term). 0 = off")
@@ -3353,6 +3497,16 @@ def main(argv=None):
     ap.add_argument("--new-layer-taper", type=int, default=300)
     ap.add_argument("--pair-window", type=int, default=100,
                     help="the updates whose battles against the bot score each pairing (~1 battle per pairing per update)")
+    ap.add_argument("--list-focus", type=float, default=0.0,
+                    help="a \"families\" stage: inside each family, draw the AI's own list by how often it loses "
+                         "(over the last --pair-window updates' whole battles), to the power of this; 0 = every list "
+                         "of a family alike (as until 2026-12-08). The family's own share is not changed (list_shares)")
+    ap.add_argument("--list-prior", type=float, default=30.0,
+                    help="--list-focus: each list's results blended with this many battles' worth of its family's")
+    ap.add_argument("--list-min", type=float, default=0.5,
+                    help="--list-focus: each list keeps at least this much of its even share inside its family")
+    ap.add_argument("--list-min-battles", type=int, default=15,
+                    help="--list-focus: a family's lists are weighted once each has this many battles in the window")
     ap.add_argument("--pair-prior", type=float, default=15.0,
                     help="pairing shares: each pairing's results in the window blended with this many battles' worth of "
                          "its deck's (the AI's deck against every opponent) average gap below the marks, so a pairing with "
@@ -3711,6 +3865,9 @@ def main(argv=None):
                   any(k.startswith("core.") for k in torch.load(run / "trainer.pt", map_location="cpu", weights_only=False)["net"])):
         from rl.model import ClashNet
         ClashNet.use_core = True
+    if a.aux_damage > 0:                # (--aux-damage: the damage-taken prediction built in before the optimizer's groups)
+        from rl.model import ClashNet
+        ClashNet.use_dmg = True
     net = _make_net(vocab).to(a.device)
     # parameter groups: the network, then each layer that can be added switched off (ADDED_LAYERS),
     # which learns faster for a while after it goes in (layer_boost)
@@ -3834,7 +3991,7 @@ def main(argv=None):
             # saved by position only (or under a name no longer in the list): the stage at that
             # position, from now on, if it isn't the one the log was last in
             last = None
-            for ln in (run / "log.jsonl").read_text(encoding="utf-8").splitlines() if (run / "log.jsonl").exists() else []:
+            for ln in log_lines(run / "log.jsonl"):
                 if '"it"' in ln:
                     try:
                         last = json.loads(ln).get("stage", last)
@@ -3850,7 +4007,9 @@ def main(argv=None):
         # Only a pass since the run last entered the stage counts (2026-12-04: a stage gone back to by
         # hand, --move-to, is passed again before the run moves on - its earlier pass is history)
         passed = set()
-        for ln in (run / "log.jsonl").read_text(encoding="utf-8").splitlines() if (run / "log.jsonl").exists() else []:
+        for ln in log_lines(run / "log.jsonl"):
+            if '"passed"' not in ln:
+                continue
             try:
                 row = json.loads(ln)
             except ValueError:
@@ -3928,7 +4087,9 @@ def main(argv=None):
     # battles finished in this run so far, restarts included (for the viewer's battle numbers)
     battles_done = [0]
     if (run / "log.jsonl").exists() and not a.smoke:
-        for ln in (run / "log.jsonl").read_text(encoding="utf-8").splitlines():
+        for ln in log_lines(run / "log.jsonl"):
+            if '"episodes"' not in ln:
+                continue
             try:
                 battles_done[0] += json.loads(ln).get("episodes", 0) or 0
             except ValueError:
@@ -4038,6 +4199,7 @@ def main(argv=None):
                 cur["since"] = it + 1
                 mix = mix_for(cur["stage"])
                 pair_window.clear()                 # (the pairing scores start over with the stage)
+                list_window.clear()
                 bot_window.clear()
                 if len(carried(cur["stage"])) == 1:     # (else the matchups as it plays them carry on)
                     self_totals.clear()
@@ -4108,7 +4270,7 @@ def main(argv=None):
     rf_hc = [RF_HC_START, -10 ** 9]
     rf_seen: collections.deque = collections.deque(maxlen=RF_SEEN)
     if rf_on and (run / "log.jsonl").exists():
-        for ln in reversed((run / "log.jsonl").read_text(encoding="utf-8").splitlines()[-400:]):
+        for ln in reversed(log_tail(run / "log.jsonl", 400)):
             if '"rf_handicap"' in ln:
                 rf_hc[0] = json.loads(ln)["rf_handicap"]
                 break
@@ -4124,7 +4286,7 @@ def main(argv=None):
     loss_seen_rf: collections.deque = collections.deque(maxlen=RF_SEEN)
     if loss_on and (run / "log.jsonl").exists():
         got = {}
-        for ln in reversed((run / "log.jsonl").read_text(encoding="utf-8").splitlines()[-400:]):
+        for ln in reversed(log_tail(run / "log.jsonl", 400)):
             for k in ("loss_back", "loss_back_rf"):
                 if k not in got and f'"{k}"' in ln:
                     got[k] = json.loads(ln)[k]
@@ -4270,8 +4432,7 @@ def main(argv=None):
     # played the ones before. Older ones dropped every battle before them)
     self_gaps: list = []
     if (run / "log.jsonl").exists() and not a.smoke:
-        lines = (run / "log.jsonl").read_text(encoding="utf-8").splitlines()
-        for ln in lines:
+        for ln in log_lines(run / "log.jsonl"):
             if '"rolled_back"' in ln and '"note"' in ln:
                 try:
                     rb = json.loads(ln)
@@ -4294,7 +4455,7 @@ def main(argv=None):
             for lb in list(before) + list(renames.values()):
                 lb = renames.get(lb, lb)
                 changed_at[lb] = max(changed_at.get(lb, 0), u)
-        for ln in lines:
+        for ln in log_lines(run / "log.jsonl"):
             if '"pair_self"' not in ln:
                 continue
             try:
@@ -4388,7 +4549,7 @@ def main(argv=None):
             lb = renames.get(lb, lb)
             list_from[lb] = max(list_from.get(lb, 0), u)
     if (run / "log.jsonl").exists() and not a.smoke:
-        for ln in (run / "log.jsonl").read_text(encoding="utf-8").splitlines():
+        for ln in log_lines(run / "log.jsonl"):
             if '"pair_stats"' not in ln:
                 continue
             try:
@@ -4399,11 +4560,25 @@ def main(argv=None):
                 pair_window.append({k: v for k, v in r["pair_stats"].items()
                                     if r["it"] >= max(list_from.get(x, 0) for x in k.split(" vs "))})
 
+    # in a "families" stage: the last --pair-window updates' whole battles by the AI's list
+    # ({list: [score, battles]}, logged as list_all), for --list-focus
+    list_window: deque = deque(maxlen=max(1, a.pair_window))
+    if not a.smoke:
+        for ln in log_lines(run / "log.jsonl"):
+            if '"list_all"' not in ln:
+                continue
+            try:
+                r = json.loads(ln)
+            except ValueError:
+                continue
+            if r.get("it", -1) >= cur["since"] and r.get("stage") == stages[cur["stage"]][0]:
+                list_window.append(r["list_all"])
+
     # in a stage against a frozen AI: the last --pair-window updates' battles against the heuristic
     # bot, by pairing (logged as pair_bot), for --bot-guard
     bot_window: deque = deque(maxlen=max(1, a.pair_window))
     if (run / "log.jsonl").exists() and not a.smoke:
-        for ln in (run / "log.jsonl").read_text(encoding="utf-8").splitlines():
+        for ln in log_lines(run / "log.jsonl"):
             if '"pair_bot"' not in ln:
                 continue
             try:
@@ -4447,6 +4622,37 @@ def main(argv=None):
                            a.pair_min_share * min(1.0, f), a.pair_max_share * min(1.0, f), a.pair_focus, a.pair_teach,
                            a.pair_teach_floor)
 
+    # the pairing tables (pair_marks, pair_weights: 540 pairings each in stage 7, ~47 KB of a ~90 KB
+    # row) are logged in full every TABLE_EVERY updates, and when one appears or goes (null); only the
+    # viewer reads them, the newest only, and carries them on between (2026-12-08: ~26 marks and ~120
+    # shares of 540 moved an update)
+    TABLE_EVERY, tables_said = 10, {}
+
+    def table(key, it, value) -> dict:
+        """{key: value} for this update's log row when it's due, {key: None} the update it goes, else {}."""
+        had, has = tables_said.get(key), bool(value)
+        tables_said[key] = has
+        if has and (it % TABLE_EVERY == 0 or not had):
+            return {key: value}
+        return {key: None} if had and not has else {}
+
+    def list_weights_now():
+        """--list-focus: {list: its share inside its family} (list_shares over list_window) for the
+        stage's families; None when off, not a "families" stage, or no family has the battles yet."""
+        spec = decks_now()
+        if not a.list_focus or not spec.startswith("families"):
+            return None
+        from rl.decks import FAMILIES
+        labels = [x.strip() for x in spec.partition(":")[2].split("|") if x.strip()] or list(FAMILIES)
+        tot = {}
+        for ls in list_window:
+            for n, (s, b) in ls.items():
+                t = tot.setdefault(n, [0.0, 0])
+                t[0] += s
+                t[1] += b
+        return list_shares(tot, {f: list(FAMILIES[f]) for f in labels if f in FAMILIES}, a.list_focus,
+                           a.list_prior, a.list_min, a.list_min_battles)
+
     def deck_shares_now():
         """Each deck's share of training battles as drawn now: its pairings' shares added up when
         pairings are weighted, else weights_now(), else even (for the viewer's deck picker)."""
@@ -4455,8 +4661,9 @@ def main(argv=None):
             out = {}
             for k, v in pw.items():
                 d = k.split(" vs ")[0]
-                out[d] = round(out.get(d, 0.0) + v, 3)
-            return out
+                out[d] = out.get(d, 0.0) + v
+            # (rounded once added up: 540 pairings at 0.0003 each rounded on the way added up to 0)
+            return {d: round(v, 4) for d, v in out.items()}
         return weights_now() or even_shares()
 
     def collect(it):
@@ -4467,7 +4674,8 @@ def main(argv=None):
         pool.submit((it, league, mix, a.steps, battles_done[0], decks_now(), big_weight(it), weights_now(),
                      pair_weights_now(), rf_hc[0] if rf_on else None,
                      (loss_back[0], loss_back[0] + loss_back[1]) if loss_on else None, cur["since"],
-                     (loss_back_rf[0], loss_back_rf[0] + loss_back_rf[1]) if loss_on else None))
+                     (loss_back_rf[0], loss_back_rf[0] + loss_back_rf[1]) if loss_on else None,
+                     list_weights_now()))
         return True
 
     def batch(pending, it):
@@ -4607,7 +4815,9 @@ def main(argv=None):
                    # (even until the stage's first exam: logged too, so the viewer shows them;
                    # with pairing shares, each deck's pairings added up)
                    **({"deck_weights": deck_shares_now()} if deck_shares_now() else {}),
-                   **({"pair_weights": pair_weights_now()} if pair_weights_now() else {}),
+                   **table("pair_weights", it, pair_weights_now()),
+                   # (--list-focus: each list's share inside its family as drawn for the AI's deck)
+                   **table("list_weights", it, list_weights_now()),
                    # the AI's mirror results against the bot by deck, that its marks allow for (bot_edges)
                    **({"bot_mirror": {d: round(w / n, 4) for d, (w, n) in bot_mirrors(list(targets_now()[1])).items()},
                        "bot_mirror_weight": a.bot_mirror_weight}
@@ -4802,6 +5012,8 @@ def main(argv=None):
                             t[1] += 1
                     if ls_:
                         row[key] = ls_
+                        if key == "list_all":
+                            list_window.append(ls_)
                 if frozen_now():                    # against a frozen AI: the bot battles too (--bot-guard)
                     vb = {}
                     for e in eps:
@@ -4827,8 +5039,9 @@ def main(argv=None):
                     row["pair_self"] = own
                     add_self(own)                   # (the matchup marks follow: --matchup-source self)
                 tg_now = targets_now()
-                if tg_now:                          # each pairing's mark now (the viewer draws them)
-                    row["pair_marks"] = {f"{x} vs {y}": round(m, 4) for (x, y), m in tg_now[0].items()}
+                # (each pairing's mark now: the viewer draws them)
+                row.update(table("pair_marks", it, {f"{x} vs {y}": round(m, 4) for (x, y), m in tg_now[0].items()}
+                                                   if tg_now else None))
                 # per deck, summed over its battles (the viewer divides): battles, seconds, cards
                 # played, save-ups, big cards played, big-card damage, draws, refused plays
                 bat = {}

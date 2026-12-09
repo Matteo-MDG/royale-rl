@@ -1027,6 +1027,59 @@ class Encoding(unittest.TestCase):
             self.assertEqual(on, 1.0 if push else 0.0)
             self.assertEqual(x.grad.item(), -1.0 if push else 0.0)   # lower loss = higher entropy
 
+    def test_damage_taken_prediction(self):
+        """--aux-damage: the damage-taken output is built only when asked for (ClashNet.use_dmg),
+        changes no move and no value, is read only while learning, loads from a network without it
+        and is dropped by one without it; each decision's target is its own towers' health lost in
+        the next 30 s (or to the battle's end), and the loss skips decisions with none."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay as t
+        t.torch = torch
+        from rl.env import Vocab
+        from rl.model import ClashNet, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs = to_torch([enc.observe(b, 0)] * 3)
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None].repeat(3, 1)
+        torch.manual_seed(2)
+        plain = ClashNet(len(vocab.units), len(vocab.cards))
+        self.assertIsNone(plain.dmg)
+        try:
+            ClashNet.use_dmg = True
+            withd = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_dmg = False
+        before = withd.dmg.weight.detach().clone()
+        withd.load_state_dict(plain.state_dict())                     # (none saved: keeps its own)
+        self.assertTrue(torch.equal(withd.dmg.weight, before))
+        with torch.no_grad():
+            la, va = plain(obs, mask)
+            lb, vb = withd(obs, mask)
+        self.assertTrue(torch.allclose(la, lb, atol=1e-6) and torch.allclose(va, vb, atol=1e-6))
+        self.assertIsNone(withd.last_dmg)                              # (not read when playing)
+        withd(obs, mask)
+        self.assertEqual(tuple(withd.last_dmg.shape), (3,))
+        withd.last_dmg.sum().backward()
+        self.assertGreater(float(withd.dmg.weight.grad.abs().sum()), 0)
+        plain.load_state_dict(withd.state_dict())                      # (a network without it ignores it)
+        self.assertFalse(any(k.startswith("dmg.") for k in plain.state_dict()))
+        # targets: 30 s on, or the battle's end; the rest wait
+        out = [float("nan")] * 3
+        wait = [(0, 1000, 1.0), (1, 20000, 0.9), (2, 40000, 0.9)]
+        t.settle_dmg(wait, out, 31000, 0.8)
+        self.assertAlmostEqual(out[0], 0.2, places=6)
+        self.assertEqual([w[0] for w in wait], [1, 2])
+        t.settle_dmg(wait, out, 45000, 0.7, final=True)
+        self.assertAlmostEqual(out[1], 0.2, places=6)
+        self.assertAlmostEqual(out[2], 0.2, places=6)
+        self.assertEqual(wait, [])
+        # the loss: decisions without a target left out
+        loss, ok = t.aux_damage_loss(torch.tensor([0.1, 0.5, 0.0]), torch.tensor([0.3, float("nan"), 0.0]))
+        self.assertEqual(ok.tolist(), [True, False, True])
+        self.assertAlmostEqual(float(loss), 0.02, places=6)
+        loss, ok = t.aux_damage_loss(torch.tensor([0.1]), torch.tensor([float("nan")]))
+        self.assertEqual(float(loss), 0.0)
+
     def test_attention_core(self):
         """The attention core (rl.model.Core) is built only when asked for (ClashNet.use_core) or
         when a saved network has one; added to a trained network it changes no move and no value
@@ -2474,6 +2527,17 @@ class Encoding(unittest.TestCase):
         self.assertEqual(by_deck["Golem"]["cards_low"], 0)                  # (4 decisions: too few to judge)
         self.assertGreater(by_deck["Hog"]["cards_low"], 0)
         self.assertTrue(set(by_deck["Hog"]["cards_low_names"]) <= set(hand))
+        # the win prediction is logged as the damage prediction is: its typical miss and the share of
+        # the returns' spread it explains (none when every return is the same)
+        self.assertIsNone(a._times.get("win_r2"))                         # (no rewards: every return 0)
+        rs = np.random.default_rng(3)
+        segs = [seg(["Hog"] * 10), seg(["Golem"] * 6)]
+        for s in segs:
+            s["rew"] = rs.normal(size=len(s["rew"])).astype(np.float32)
+        train_selfplay.ppo_update(net, opt, segs, a, N_ACTIONS)
+        self.assertGreater(a._times["win_err"], 0.0)
+        self.assertLessEqual(a._times["win_r2"], 1.0)
+        self.assertTrue(np.isfinite(a._times["win_r2"]))
 
     def test_update_probes(self):
         """An update's measured-only numbers: the passes it made, the waits it took with and without
@@ -3446,6 +3510,35 @@ class Encoding(unittest.TestCase):
             row = json.loads((Path(d) / "snapshots" / "index.jsonl").read_text())
             self.assertEqual((row["passed"], row["score"], row["at_update"]), ("0.5", 0.97, 352))
 
+    def test_log_reading(self):
+        """The trainer reads its log a line at a time (log_lines) or from its end (log_tail), the same
+        lines as reading it whole; the viewer carries the newest pairing tables (logged every 10th
+        update) on to the updates between, until one logs them gone (null)."""
+        import json
+        import tempfile
+        sys.path.insert(0, str(ROOT / "examples"))
+        sys.path.insert(0, str(ROOT / "tools"))
+        import train_selfplay
+        import viewer
+        rows = [{"it": 0, "episodes": 1, "steps": 10, "sps": 10, "pair_marks": {"A vs B": 0.6}, "pair_weights": {"A vs B": 1.0}},
+                {"it": 1, "episodes": 1, "steps": 10, "sps": 10},
+                {"it": 2, "episodes": 1, "steps": 10, "sps": 10, "pair_weights": None}]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log.jsonl"
+            log.write_bytes(b"".join(json.dumps(r).encode() + b"\r\n" for r in rows) + b"not json\n")
+            whole = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(list(train_selfplay.log_lines(log)), whole)
+            self.assertEqual(train_selfplay.log_tail(log, 2), whole[-2:])
+            self.assertEqual(train_selfplay.log_tail(log, 400), whole)
+            self.assertEqual(list(train_selfplay.log_lines(Path(tmp) / "none.jsonl")), [])
+            rs = viewer.RunStats(Path(tmp))
+            rs._read_log()
+        last = rs.rows[-1]
+        self.assertEqual(last["pair_marks"], {"A vs B": 0.6})
+        self.assertIsNone(last["pair_weights"])
+        self.assertTrue(all("pair_marks" not in r for r in rs.rows[:-1]))
+        self.assertEqual(rs._pair_marks(), {"A vs B": 0.6})
+
     def test_decode_round_trip(self):
         enc = Encoder(CARDS)
         a = play_action(1, 4, 7)
@@ -4169,6 +4262,44 @@ class WithBackend(unittest.TestCase):
         self.assertAlmostEqual(marks[("Bush Bait", "Golem Beatdown")], 0.7)       # (no odds listed: an even pairing)
         self.assertAlmostEqual(per_deck["Golem Beatdown"], sum(marks[("Golem Beatdown", y)] for y in ARCHETYPES) / 20)
         self.assertAlmostEqual(overall, sum(marks.values()) / len(marks))
+
+    def test_list_shares(self):
+        """--list-focus: inside a family, a list that loses more is drawn more as the AI's deck; each
+        keeps at least --list-min of its even share; the family's shares add to 1; a family with a
+        list under its battles, or with one list, is left out; even results stay even. The training
+        draw follows the weights, the exam's draw does not."""
+        import random
+        from examples.train_selfplay import list_shares
+        from rl.decks import FAMILIES, DeckStage
+        from rl.exam import draw_decks
+        fams = {"F": ["a", "b", "c"], "G": ["x", "y"], "H": ["solo"]}
+        stats = {"a": (10, 100), "b": (60, 100), "c": (75, 100), "x": (5, 10), "y": (5, 40), "solo": (1, 50)}
+        s = list_shares(stats, fams, 2.0, 30.0, 0.5, 15)
+        self.assertEqual(set(s), {"a", "b", "c"})                     # (G: x has 10 battles; H: one list)
+        self.assertAlmostEqual(sum(s.values()), 1.0, places=3)
+        self.assertGreater(s["a"], s["b"])
+        self.assertGreater(s["b"], s["c"])
+        self.assertGreaterEqual(min(s.values()), 0.5 / 3 - 1e-4)
+        even = list_shares({"a": (50, 100), "b": (50, 100), "c": (50, 100)}, fams, 2.0, 30.0, 0.5, 15)
+        self.assertTrue(all(abs(v - 1 / 3) < 1e-3 for v in even.values()))
+        self.assertIsNone(list_shares({}, fams, 2.0, 30.0, 0.5, 15))
+        # the training draw: the AI's own list by the weights, the opponent's still even
+        f = "Royal Hogs Recruits"
+        names = list(FAMILIES[f])
+        spec = "families:" + "|".join(FAMILIES)
+        stage = DeckStage.parse(spec, CardTable())
+        stage.weights = [1.0 if d.label == f else 0.0 for d in stage.decks]
+        stage.list_weights = {names[0]: 0.8, **{n: 0.2 / (len(names) - 1) for n in names[1:]}}
+        rng, mine = random.Random(5), {}
+        for _ in range(2000):
+            d = stage.sample(rng)[0]
+            mine[d.name] = mine.get(d.name, 0) + 1
+        self.assertGreater(mine[names[0]] / 2000, 0.7)
+        # (the exam's draw does not use them)
+        plain = DeckStage.parse(spec, CardTable())
+        for g in range(60):
+            self.assertEqual([d.name for d in draw_decks(stage, g, g % 2, balanced=True, frozen=True)],
+                             [d.name for d in draw_decks(plain, g, g % 2, balanced=True, frozen=True)])
 
     def test_self_odds(self):
         """Matchup odds from the AI against itself: both directions of a pairing count, a mirror is

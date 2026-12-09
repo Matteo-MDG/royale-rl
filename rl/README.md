@@ -228,7 +228,8 @@ workers and iterations (`--help`). Each environment keeps one backend process.
   copied to `runs/snapshots/<run>_stage<N>_passed_<snap>.pt` with a line in
   `runs/snapshots/index.jsonl` (score, update), kept for good: the league and the exam only look
   at a run's own folder. Passes the run didn't get to copy (it stopped first) are copied at the
-  next start. (`run2_failed_final_update1269.pt` there is run2 as it stopped.)
+  next start. Only passes go there: a stage's best kept without a pass, or a copy to roll back to,
+  stays in the run's own folder (`runs/run3/rollback_snap_021900.pt`, with a line in its `kept.jsonl`).
 * **Exploration bonus, as a floor** (`--ent 0.01 --ent-floor 0.4`): it counts only the choice
   (wait / ability / which card), not the tile, and only pushes while the choice entropy is below
   the floor (logged as `floor_on`, the share of minibatches it pushed in). It keeps the AI from

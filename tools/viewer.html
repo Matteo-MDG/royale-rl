@@ -276,7 +276,10 @@ function troopBursts(f) {
     const vx = e[6] || 0, vy = e[7] || 0, v = Math.hypot(vx, vy), dt = f.tick - tick;
     const ex = e[4] + vx * dt, ey = e[5] + vy * dt;
     let hit = null, bd = 1500;
-    for (const u of units) {
+    // (the last frame's units too: one the shot killed is gone from this frame - user 2026-12-07,
+    // a one-shot kill showed no ring)
+    const seen = new Map([...(P.prevUnits || new Map()).entries(), ...units.map(u => [u[0], u])]);
+    for (const u of seen.values()) {
       if (u[1] === e[2] || u[5] === -1) continue;
       const d = segDist(u[3], u[4], e[4], e[5], ex, ey);
       if (d < bd) { bd = d; hit = u; }
@@ -289,11 +292,14 @@ function troopBursts(f) {
   if (prev) {
     for (const u of units) {
       const m = MELEE_SPLASH[u[2]], u0 = prev.get(u[0]);
-      if (m && u[10] === 2) {
-        const t = now.get(u[11]), t0 = prev.get(u[11]);
-        if (t && t0 && t[5] < t0[5] && f.tick - (P.lastHit.get(u[0]) ?? -99) >= 20) {
+      // (its target hurt since the last frame, or gone from it: killed by the hit - then it may
+      // have no target this frame, so the one it was attacking in the last frame counts)
+      const tid = m && u[10] === 2 ? u[11] : m && u0 && u0[10] === 2 ? u0[11] : undefined;
+      if (tid !== undefined) {
+        const t = now.get(tid), t0 = prev.get(tid), at = t || t0;
+        if (t0 && (!t || t[5] < t0[5]) && f.tick - (P.lastHit.get(u[0]) ?? -99) >= 20) {
           P.lastHit.set(u[0], f.tick);
-          P.bursts.push({tick: f.tick, x: m[1] ? u[3] : t[3], y: m[1] ? u[4] : t[4], team: u[1], name: u[2], r: m[0], splash: true});
+          P.bursts.push({tick: f.tick, x: m[1] ? u[3] : at[3], y: m[1] ? u[4] : at[4], team: u[1], name: u[2], r: m[0], splash: true});
         }
       }
       if (u[2] === "MegaKnight" && u0 && u0[10] === 3 && u[10] !== 3)
@@ -1246,6 +1252,15 @@ const METRICS = [
     {key: "vf", label: "Value loss", avg: 10, fmt: v => v.toFixed(4), desc:
       "How wrong its guesses of who will win were. It learns from these guesses, so lower " +
       "(better predictions) helps the rest of the learning."},
+    // (--aux-damage, 2026-12-07: off until asked for - the graph shows once the run logs it)
+    // (the win prediction measured the damage prediction's way - user 2026-12-09: both alike)
+    {key: "win_r2", optional: true, label: "Win prediction", avg: 10, fmt: v => pct(v), desc:
+      "How well it guesses who will win from here: the share of the ups and downs of the result it learns " +
+      "toward that its guess explains (0%: no better than always guessing the average). The same measure as " +
+      "the damage-taken prediction's."},
+    {key: "aux_dmg_r2", optional: true, label: "Damage-taken prediction", avg: 10, fmt: v => pct(v), desc:
+      "Beside who will win, it guesses how much of its towers' health it loses in the next 30 s. The share of " +
+      "that it explains (0%: no better than always guessing the average). Higher: it sees counter-pushes coming."},
     // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions
     // whose top move it changes, tracks it within a point and is logged only)
     {key: "kl0", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
@@ -1729,7 +1744,7 @@ function sparkLeave(cnv) {
 let trainBuilt = false;
 function buildTrain() {
   let html = `<div class="deckpick" id="deckPick" role="group" aria-label="Which deck the graphs show" hidden></div>`;
-  // the sections drawn from per-deck logs: Matchups and Cards played right below Layers (user
+  // the sections drawn from per-deck logs: Cards played right below Layers (user
   // 2026-12-06), the rest before Speed. Battles is drawn right after Progress (METRICS keeps its own order)
   const dyn = (name, id, extra) => `<h3>${name}<span class="info" id="${id}Info" tabindex="0" aria-label="What this ` +
     `section shows" hidden>?</span>${extra || ""}</h3><div class="next" id="${id}Note"></div><div class="grid2" id="${id}Rows"></div>`;
@@ -1754,7 +1769,7 @@ function buildTrain() {
       html += ms.map(cell).join("");
     html += `</div>`;
     if (group === "Progress") html += `<div id="listSec" hidden>${dyn("Lists", "list")}</div>`;
-    if (group === "Layers") html += dyn("Matchups", "pair") + dyn("Cards played", "card");
+    if (group === "Layers") html += dyn("Cards played", "card");
   }
   $("train").innerHTML = html;
   for (const c of document.querySelectorAll(".metric canvas")) {
@@ -1896,23 +1911,6 @@ function pooled(rows, get, n, min = 0, max = n) {
   }
   return {ys, xs, count, n: used};
 }
-// a pairing's results as training weighs them (blend_pairs in train_selfplay.py): over the last `n`
-// updates, its own wins blended with `prior` battles' worth of its deck's average gap below the marks
-// (get -> [wins, battles] of the pairing, deck -> [gap in battles, battles] of its deck's pairings)
-function pooledBlend(rows, get, deck, n, prior, mark) {
-  const ys = [], xs = [], buf = [];
-  let count = 0;
-  for (const r of rows) {
-    const g = get(r);
-    if (!g) continue;
-    buf.push([...g, ...deck(r)]); if (buf.length > n) buf.shift();
-    let W = 0, N = 0, G = 0, M = 0;
-    for (const b of buf) { W += b[0]; N += b[1]; G += b[2]; M += b[3]; }
-    count = N;
-    if (M) { ys.push(Math.min(1, Math.max(0, (W + prior * (mark - G / M)) / (N + prior)))); xs.push(r); }
-  }
-  return {ys, xs, count, n: buf.length};
-}
 // a deck's graphs: each point at least MIN_BATTLES of its battles (or plays), up to MAX_WINDOW updates back
 const MIN_BATTLES = 60, MAX_WINDOW = 250;
 const widened = (n, base) => n > base ? ` (Not ${base}: back until it has ${MIN_BATTLES}.)` : "";
@@ -1989,7 +1987,7 @@ const deckB = (r, deck) => r.deck_battles && r.deck_battles[deck];
 // logs list_all {list: [score, battles]} over all its whole battles from 2026-12-07 ~21960; before
 // that list_frozen, against the stage's frozen AI only: ~13 battles a list in 250 updates, too few
 // - user 2026-12-07); hidden for a run that logs neither
-function renderLists(rows, deck, stageStarts, events, familyLists) {
+function renderLists(rows, deck, stageStarts, events, familyLists, pairWindow) {
   rows_now = rows;
   // (updates from before list_all count their battles against the frozen copy: the line keeps its past)
   const since = (rows.find(r => r.list_all) || {}).it, all = since !== undefined;
@@ -2002,12 +2000,29 @@ function renderLists(rows, deck, stageStarts, events, familyLists) {
                      `each over the last 20 updates' battles, ` +
                      `or further back until it has ${MIN_BATTLES} battles.`
     : "No lists known for this deck.", !deck || !lists.length);
+  // (each list's share of the family's battles, by the name: as drawn now once training weights the
+  // lists inside a family - --list-focus, logged as list_weights - else the share of its battles it
+  // got over the last --pair-window updates, the window those weights are judged on)
+  const WIN = pairWindow || 250, last = rows.length ? rows[rows.length - 1] : null;
+  const lw = last && last.list_weights && lists.every(n => n in last.list_weights) ? last.list_weights : null;
+  const got = {};
+  if (!lw) {
+    const lo = last ? last.it - WIN : 0;
+    for (const r of rows) {
+      if (r.it <= lo || !r.list_all) continue;
+      for (const n of lists) got[n] = (got[n] || 0) + ((r.list_all[n] || [0, 0])[1]);
+    }
+  }
+  const tot = lists.reduce((s, n) => s + (got[n] || 0), 0);
+  const share = n => lw ? `drawn ${Math.round(100 * lw[n])}%` : tot ? `${Math.round(100 * (got[n] || 0) / tot)}% of battles` : "";
+  const shareText = n => lw ? ` It is drawn for ${Math.round(100 * lw[n])}% of the family's battles now: the lists it loses with more are drawn more.`
+    : tot ? ` It got ${Math.round(100 * (got[n] || 0) / tot)}% of the family's battles in the last ${WIN} updates (${got[n] || 0} of ${tot}).` : "";
   dynRows("listRows", "l", "lists|" + deck + "|" + lists.map(ln).join("|"), lists.map((n, i) => ({
-    label: ln(n), fmt: x => pct(x), sub: i ? "" : "main list",
+    label: ln(n), fmt: x => pct(x), sub: [share(n), i ? "" : "main list"].filter(Boolean).join(" · "),
     get: r => { const x = r.list_all || (!all || r.it < since ? r.list_frozen : null); return !x ? null : x[n] || [0, 0]; },
     desc: (k, u) => `Its wins with ${ln(n)} (a list of the ${dn(deck)} family) ` +
                     (all ? `in all its whole battles (before update ${since}: against its frozen self)` : "against its frozen self") + `: its training battles ` +
-                    `in the last ${u || 20} updates added up` + (k ? ` (${k} battles now).` : ".")})), stageStarts, events);
+                    `in the last ${u || 20} updates added up` + (k ? ` (${k} battles now).` : ".") + shareText(n)})), stageStarts, events);
 }
 
 // how often it plays each card of the picked deck: per battle, its battles in the last 20 updates
@@ -2101,83 +2116,6 @@ function renderSpells(rows, deck, stageStarts, events, deckCards) {
   }
   // (the opponent's X-Bows - how long they stand, how many fall early - are still logged, no longer drawn)
   dynRows("spellRows", "p", "spells|" + deck + "|" + spells.join("|") + (hasX ? "|x" : ""), items, stageStarts, events);
-}
-
-// every pairing of the stage (the AI's deck vs the bot's), as graph rows like the other sections:
-// its wins in training battles against the bot (pair_stats), each point the run's --pair-window
-// updates added up (250 in run3: the window training scores the pairing over; 50 until
-// 2026-12-02 was ~3 battles a point with 20 decks), with its pass mark (pair_marks) dashed; under the name, the newest exam's score, its wins
-// against itself (pair_self) and its share of the training battles now (pair_weights). The picked
-// deck's 4 pairings, or all 16
-function renderMatchups(d, rows, deck, stageStarts, events) {
-  rows_now = rows;
-  const marks = d.pair_marks || {}, last = rows[rows.length - 1], PW = d.pair_window || 100, PRIOR = d.pair_prior || 0;
-  // (the picked deck's gap below its marks over all its pairings, in battles, and its battles: one update)
-  const gapOf = r => {
-    let g = 0, m = 0;
-    for (const [k, [w, n]] of Object.entries(r.pair_stats || {}))
-      if (k.startsWith(deck + " vs ") && marks[k] !== undefined) { g += n * marks[k] - w; m += n; }
-    return [g, m];
-  };
-  // the shares of training battles by pairing: pair_weights once pairing shares run, until then from
-  // the AI's deck shares (deck_weights as shares: normShares; the opponent's deck drawn evenly)
-  let shares = (last && last.pair_weights) || null;
-  if (!shares && last && last.deck_weights) {
-    const ds = Object.keys(last.deck_weights), dw = normShares(last.deck_weights);
-    shares = {};
-    for (const x of ds) for (const y of ds) shares[`${x} vs ${y}`] = dw[x] / ds.length;
-  }
-  const byPair = !!(last && last.pair_weights);
-  // only the picked deck's pairings (with 8 decks all of them would be 64 graphs): with all decks, a
-  // note to pick one (each deck's share of the training battles is on its button)
-  const all = Object.keys(marks);
-  // (in the deck tabs' order: alphabetical by the opponent's deck as shown - its family name, dn)
-  const keys = deck ? all.filter(k => k.startsWith(deck + " vs "))
-                         .sort((p, q) => dn(p.split(" vs ")[1]).localeCompare(dn(q.split(" vs ")[1]))) : [];
-  // the stage's opponent: the bot, or in a self-play stage its frozen earlier self (pair_stats are against it)
-  const frozen = !!last && String(last.stage) in FROZEN_FOE, foe = frozen ? FROZEN_FOE[String(last.stage)] : "the bot";
-  const stageExam = last && metricByKey(STAGE_EXAM[last.stage]);
-  sectionNote("pair", !all.length ? "Only in a stage where each side draws its own deck (stage 2)."
-    : !keys.length ? `Pick a deck above to see its ${new Set(all.map(k => k.split(" vs ")[1])).size} pairings.`
-    : `Each pairing: the AI's deck vs ${frozen ? foe + "'s" : "the bot's"}. The line: its training wins against ${foe} over the last ${PW} ` +
-      `updates` + (PRIOR ? `, blended with ${PRIOR} battles' worth of its deck's average (as training weighs them: a pairing gets only a few)` : "") +
-      `; dashed: its mark. Under the name: its share of training battles; each (?) has its exam score.` +
-      (byPair ? "" : " Shares by pairing start once every deck has 30 battles in the window; until then by deck."),
-    !keys.length);
-  const snapOf = e => +((String(e.player).match(/snap_0*(\d+)/) || [])[1] || 0);
-  const ex = d.exam.filter(e => e.by_matchup && Object.keys(e.by_matchup).some(k => k in marks) &&
-                               (!stageExam || examOf(stageExam, e.opponent, e.decks)))
-                   .sort((a, b) => snapOf(a) - snapOf(b));
-  const e = ex[ex.length - 1];
-  // wins against itself, the last 500 updates added up (with 20 decks a pairing plays itself only
-  // ~1 in 60 updates)
-  const own = {};
-  for (const r of rows.slice(-500)) for (const [k, [w, n]] of Object.entries(r.pair_self || {})) {
-    const t = own[k] || (own[k] = [0, 0]); t[0] += w; t[1] += n;
-  }
-  const items = keys.map(k => {
-    const [x, y] = k.split(" vs "), o = own[k];
-    // under the name only its share of the training battles; the newest exam and its wins against
-    // itself are in its (?) (an exam has only ~6 battles a pairing with 8 decks: too rough to show)
-    const tag = shares && shares[k] !== undefined ? `share ${(shares[k] * 100).toFixed(1)}%` : "";
-    const exam = e && e.by_matchup[k] !== undefined ? pct(e.by_matchup[k]) : "none yet";
-    const self = o && o[1] ? `${pct(o[0] / o[1])} of ${o[1]}` : "none yet";
-    const get = r => !("pair_stats" in r) ? null : (r.pair_stats[k] || [0, 0]);
-    // (its own battles alone, for the (?): a pairing gets only a few)
-    const raw = PRIOR ? pooled(rows, get, PW) : null, rawW = raw && raw.ys.length ? raw.ys[raw.ys.length - 1] : null;
-        return {label: `vs ${dn(y)}`, fmt: v => pct(v), goal: marks[k], window: PW, tag, get,
-            series: PRIOR ? () => pooledBlend(rows, get, gapOf, PW, PRIOR, marks[k]) : undefined,
-            what: `Training wins vs ${frozen ? foe.replace("its frozen ", "its ") : "the bot"} (last ${PW} updates${PRIOR ? ", blended" : ""}) · `,
-            desc: n => `AI with ${dn(x)} vs ${foe} with ${dn(y)}: training wins, last ${PW} updates` +
-                       (PRIOR ? ` blended with ${PRIOR} battles of its deck's average` +
-                                (rawW !== null ? ` (its own ${n}: ${pct(rawW)})` : "") : n ? ` (${n} battles)` : "") +
-                       `. Needs ${pct(marks[k])} (the matchup odds plus its edge)` +
-                       // (lowered where the bot plays this deck well: the AI's mirror results against it, logged)
-                       (last && last.bot_mirror && last.bot_mirror[y] !== undefined && last.bot_mirror[y] < 0.85
-                         ? ` (lowered: its ${dn(y)} mirror is ${pct(last.bot_mirror[y])})` : "") +
-                       `. Newest exam` + (e ? ` (${snapOf(e)}, rough)` : "") + `: ${exam}. Vs itself (last 500 updates): ${self}.`};
-  });
-  dynRows("pairRows", "q", "pairs|" + keys.join("|"), items, stageStarts, events);
 }
 
 // how its battles end (all whole battles; against the bot only until 2026-12-07), for the picked deck or all of them together (training
@@ -2293,7 +2231,7 @@ async function pollStats(cached) {
         } else {
           if (r.append && lastStats && lastStats.rows) {
             const had = lastStats.rows, prev = had[had.length - 1];
-            if (prev && r.rows.length) { delete prev.pair_weights; delete prev.pair_marks; }
+            if (prev && r.rows.length) { delete prev.pair_weights; delete prev.pair_marks; delete prev.list_weights; }
             r.rows = had.concat(r.rows).slice(-(r.keep || 600));
           }
           d = lastStats = r; statsVer = r.version || null;
@@ -2398,14 +2336,13 @@ async function pollStats(cached) {
       if (drawn.has(name) || !await breather()) return drawn.has(name) || gen === renderGen;
       drawn.add(name); fn(); return true;
     };
-    const matchups = () => renderMatchups(d, rows, pick, d.stage_starts, d.events);
-    const cardsSec = () => { renderLists(rows, pick, d.stage_starts, d.events, d.family_lists);
+    const cardsSec = () => { renderLists(rows, pick, d.stage_starts, d.events, d.family_lists, d.pair_window);
                              renderCards(rows, pick, d.stage_starts, d.events, d.deck_cards); };
     const spellsSec = () => renderSpells(rows, pick, d.stage_starts, d.events, d.deck_cards);
     const endsSec = () => renderEnds(rows, pick, d.stage_starts, d.events);
     let prevGroup = null;
     for (const [group, ms] of pageOrder) {
-      if (prevGroup === "Layers" && !(await section("matchups", matchups) && await section("cards", cardsSec))) return;
+      if (prevGroup === "Layers" && !await section("cards", cardsSec)) return;
       if (group === "Speed" && !(await section("spells", spellsSec) && await section("ends", endsSec))) return;
       prevGroup = group;
      for (const m of ms) {
@@ -2764,6 +2701,8 @@ async function pollStats(cached) {
       // stage 1's Hog mirror exam once the run is past them)
       el.closest(".metric").hidden = other ||       // (another deck's card while a deck is picked)
         staleKey(rows, m) ||                        // (a number training stopped logging: its feature was removed)
+        // (the full-strength RoyaleFish match once the run has it off - --rf-exam-every 0 - and none is playing)
+        !!(m.yard && !(d.rf_exam_every > 0) && !(d.exam_now && d.exam_now.yardstick && d.exam_now.yardstick.games)) ||
         shared ||                                   // (one number for all decks: on All decks only)
         !!(m.until && stage && +stage > +m.until) ||
         !!(m.only && stage && !m.only.includes(String(stage))) ||      // (graphs of some stages only: the self-play ones)
@@ -2808,7 +2747,7 @@ async function pollStats(cached) {
         : pick ? `Nothing measured for ${dn(pick)} here yet.` : "Nothing measured yet.";
     });
     // (any section whose neighbouring group is missing: drawn now)
-    if (!(await section("matchups", matchups) && await section("cards", cardsSec) &&
+    if (!(await section("cards", cardsSec) &&
           await section("spells", spellsSec) && await section("ends", endsSec))) return;
     // the stage it is in, and the last stage change
     $("trainStage").hidden = !stage;

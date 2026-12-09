@@ -686,6 +686,11 @@ class ClashNet(nn.Module):
         # the attention core (after play_long: the newest addition last): only when asked for
         # (train_selfplay --core sets use_core) or when a saved network has one (load_state_dict)
         self.core = Core(width) if self.use_core else None
+        # the damage-taken prediction (train_selfplay --aux-damage: how much of its own towers' health
+        # it loses in the next DMG_AHEAD_MS of battle, read beside the win prediction from the same
+        # numbers; learned only, never used to pick a move): only when asked for (use_dmg)
+        self.dmg = nn.Linear(width + len(OPP_KINDS), 1) if self.use_dmg else None
+        self.last_dmg = None
         # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
         self.register_buffer("card_kind", card_kinds(n_cards))
 
@@ -700,6 +705,12 @@ class ClashNet(nn.Module):
         (UnitState) and the cards' and units' numbers (CardStat, UnitStat: saved with fewer columns
         than the data has now, the new columns' weights start at zero)."""
         sd = upgrade_state_dict(state_dict)
+        # (the damage-taken prediction: a network without it ignores a saved one's; one with it keeps
+        # its own starting one when the saved network has none - it picks no moves either way)
+        if any(k.startswith("dmg.") for k in sd) != (self.dmg is not None):
+            sd = {k: v for k, v in sd.items() if not k.startswith("dmg.")}
+            if self.dmg is not None:
+                sd.update({"dmg." + k: v.detach().clone() for k, v in self.dmg.state_dict().items()})
         if self.core is None and any(k.startswith("core.") for k in sd):      # (a network saved with its core: built for it)
             self.core = Core(self.trunk[2].out_features).to(next(self.parameters()).device)
         # (and the units' timers: inputs added after the layer went in - idle_prog, idle_left, charge)
@@ -740,6 +751,8 @@ class ClashNet(nn.Module):
 
     # build the attention core (rl.model.Core) into new networks: train_selfplay --core
     use_core = False
+    # build the damage-taken prediction into new networks: train_selfplay --aux-damage
+    use_dmg = False
     # the attention core left out of the pass (train_selfplay input_use measures what it changes)
     core_off = False
     # while learning, the core's in-between results worked out again on the way back instead of kept
@@ -968,7 +981,10 @@ class ClashNet(nn.Module):
             kind = obs.get("opp_kind")
             if kind is None:
                 kind = x.new_zeros(B, len(OPP_KINDS))
-            return logits, self.v(torch.cat([x, kind.float()], -1)).squeeze(-1)
+            vin = torch.cat([x, kind.float()], -1)
+            if self.dmg is not None and torch.is_grad_enabled():
+                self.last_dmg = self.dmg(vin).squeeze(-1)       # (read by the learning step: --aux-damage)
+            return logits, self.v(vin).squeeze(-1)
 
 
 # the observation parts ClashNet._body reads (the optional ones only when there)
