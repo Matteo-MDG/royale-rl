@@ -96,6 +96,7 @@ def opp_text(spec: str) -> str:
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
     "slots-shared": "Hand slots share one scorer: slot order no longer changes its choices (warm-started from its old choices)",
+    "choice-fast": "Wait-or-play searches step their battle copies at once: about twice the lessons",
     "choice-teacher-back": "Wait-or-play lessons back at weight 30, on their own teacher, from bigger searches (16 copies, 30 s)",
     "choice-graded": "Wait-or-play lessons graded like tile lessons (every kind of move it tried teaches), 8 copies",
     "mirror-mark": "Plays in the play history marked when played through a Mirror (both sides)",

@@ -4257,6 +4257,81 @@ class BattleCopies(unittest.TestCase):
             env.close()
 
 
+    def test_search_steps_without_observations_and_at_once(self):
+        """A search's copies step without observations (step observe=False: the same battle and
+        rewards, the observations made after the same as step's) and, with threads, all at once:
+        the same scores as one at a time, the network's values depending on what it is shown."""
+        import numpy as np
+        from rl.env import TwoPlayerEnv
+        from rl.search import SearchConfig, TileSearch
+
+        envs = [TwoPlayerEnv(CARDS) for _ in range(2)]
+        try:
+            for e in envs:
+                e.reset(seed=11, decks=(HOG, PUMP))
+            for i in range(30):
+                acts = [[3, 6][i % 2] if e._acting(t) else 0 for t in (0, 1)]
+                a = envs[0].step(acts)
+                b = envs[1].step(acts, observe=False)
+                self.assertEqual(a[1], b[1])
+                self.assertIsNone(b[0])
+                self.assertEqual(_copy_state(envs[0].battle), _copy_state(envs[1].battle))
+                for t in (0, 1):
+                    later = envs[1]._obs(t)
+                    for k in a[0][t]:
+                        np.testing.assert_array_equal(a[0][t][k], later[k])
+                if a[2]:
+                    break
+        finally:
+            for e in envs:
+                e.close()
+
+        class Client:                               # moves: the first legal one of a kind; values from the view
+            slots = 2
+
+            def __init__(self):
+                self.asks = []
+
+            def send(self, parts, slot=0, greedy=False):
+                self.asks.append(parts)
+
+            def recv(self):
+                out = []
+                for _, obs, masks, how in self.asks.pop(0):
+                    acts = []
+                    for m in masks:
+                        legal = np.flatnonzero(m)
+                        if isinstance(how, tuple) and how[0] == "rank":
+                            legal = [a for a in legal if a >= PLAY_BASE] or legal
+                            acts.append(int(legal[min(int(how[2]) * 5, len(legal) - 1)]))
+                        else:
+                            acts.append(int(legal[-1]))
+                    vals = [float(sum(float(np.asarray(o[k], np.float64).sum()) for k in sorted(o)) % 1.0) for o in obs]
+                    out.append((acts, [0.0] * len(acts), vals))
+                return out
+
+        got = []
+        for threads in (1, 4):
+            env = TwoPlayerEnv(CARDS)
+            try:
+                env.reset(seed=5, decks=(HOG, HOG))
+                for _ in range(100):
+                    if env._acting(0) and env._mask(0)[PLAY_BASE:].any():
+                        break
+                    env.step([6, 6])
+                mask = env._mask(0)
+                act = int(np.flatnonzero(mask[PLAY_BASE:])[0]) + PLAY_BASE
+                ts = TileSearch(Client(), "net", SearchConfig(k=3, copies=2, horizon=60, share=1.0, seed=3,
+                                                              keep_rows=True, threads=threads),
+                                decks=[HOG.cards, PUMP.cards])
+                ts.choose(env, 0, env._obs(0), mask, act)
+                got.append((ts.rows[-1]["cands"], ts.rows[-1]["scores"], ts.rows[-1]["best"]))
+            finally:
+                env.close()
+        self.assertGreater(len(set(got[0][1])), 1)          # (the copies' scores differ: a real check)
+        self.assertEqual(got[0], got[1])
+
+
 @unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
 class WithBackend(unittest.TestCase):
     def test_exam_resumes(self):

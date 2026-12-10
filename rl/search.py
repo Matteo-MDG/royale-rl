@@ -78,6 +78,9 @@ class SearchConfig:
     # reorders tiles it already likes). Random, not chosen by a rule (no "spell the biggest group":
     # the user wants the AI to find out itself what works); scored like the rest.
     rand: int = 0
+    # battle copies stepped at once (threads): each copy's engine answers while the others' are
+    # worked out, instead of one round trip after another. 1: one at a time
+    threads: int = 1
 
     @classmethod
     def parse(cls, text: str) -> "SearchConfig":
@@ -99,9 +102,11 @@ class SearchConfig:
                 cfg.guess = val
             elif key == "r":
                 cfg.rand = int(val)
+            elif key == "t":
+                cfg.threads = max(1, int(val))
             else:
                 raise ValueError(f"unknown search setting {item!r}: k<tiles>, c<copies>, h<ticks>, p<share>, s<seed>, "
-                                 "gdecks / gall, r<random tiles>")
+                                 "gdecks / gall, r<random tiles>, t<threads>")
         return cfg
 
 
@@ -275,9 +280,7 @@ class TileSearch:
                     acts, _ = self._ask([r[1]._obs(t) for r, t in ask], [r[1]._mask(t) for r, t in ask], [False] * len(ask))
                     for (r, t), a in zip(ask, acts):
                         r[2][t] = int(a)
-                for r in live:
-                    r[1].step([r[2].get(0, 0), r[2].get(1, 0)])
-                    r[2] = {}
+                self._step_all(live)
                 live = [r for r in live if not r[1].battle.over and r[1].battle.tick < end]
             # a copy's score: its result if the battle ended, else the network's value where it stopped
             # (a copy whose engine died counts for nothing)
@@ -307,6 +310,24 @@ class TileSearch:
         self.last_se = [(sum((x - sum(v) / len(v)) ** 2 for x in v) / (len(v) - 1) / len(v)) ** 0.5
                         if len(v) > 1 else float("inf") for v in each]
         return [t / k if k else float("-inf") for t, k in zip(total, n)]
+
+    def _step_all(self, live):
+        """Every live copy one step on, with its players' moves (r[2]); no observations made (the
+        next round asks for the deciding players' own). With cfg.threads > 1 the copies step at once:
+        their engines' round trips overlap (the engine waits let go of Python's lock). Each copy is
+        its own env, battle and engine connection, so the result is the same as one at a time."""
+        def one(r):
+            r[1].step([r[2].get(0, 0), r[2].get(1, 0)], observe=False)
+            r[2] = {}
+        if self.cfg.threads <= 1 or len(live) < 2:
+            for r in live:
+                one(r)
+            return
+        if getattr(self, "_pool", None) is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._pool = ThreadPoolExecutor(self.cfg.threads, thread_name_prefix="search")
+        for f in [self._pool.submit(one, r) for r in live]:
+            f.result()
 
     def summary(self) -> dict:
         s = dict(self.stats)

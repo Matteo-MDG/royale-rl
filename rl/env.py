@@ -2073,13 +2073,17 @@ class TwoPlayerEnv(_Base):
     def action_masks(self):
         return [self._mask(t) for t in (0, 1)]
 
-    def step(self, actions):
+    def step(self, actions, observe: bool = True):
         """The actions of the players deciding now (the others' are ignored), then the battle
-        runs to the earliest next decision."""
+        runs to the earliest next decision. observe False: no observations or infos are made
+        (-> None, rewards, over, None): for a caller that makes only the ones it needs (rl/search.py:
+        the players deciding next), as two in three were made for nothing."""
         for t in (0, 1):
             if self._acting(t):
                 self._apply(t, actions[t])
         rew = self._advance_and_reward()
+        if not observe:
+            return None, rew, self.battle.over, None
         obs = [self._obs(t) for t in (0, 1)]
         return obs, rew, self.battle.over, [self._info(t) for t in (0, 1)]
 
