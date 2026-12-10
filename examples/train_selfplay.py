@@ -96,6 +96,7 @@ def opp_text(spec: str) -> str:
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
     "choice-teacher-back": "Wait-or-play lessons back at weight 30, on their own teacher, from bigger searches (16 copies, 30 s)",
+    "choice-graded": "Wait-or-play lessons graded like tile lessons (every kind of move it tried teaches), 8 copies",
     "mirror-mark": "Plays in the play history marked when played through a Mirror (both sides)",
     "mirror-level": "A Mirror reads the level it plays at: the copied card's + 1",
     "royalefish-off": "No RoyaleFish games or replays: its 15% of battles goes to self-play",
@@ -1888,6 +1889,65 @@ def graded_progress(logits, mask, best, cells, z, ok, beta: float, anchor, has):
     return (w * m * d).sum(1), (w * d * d).sum(1)
 
 
+def _z_gap(sc, se, ref: int, shrink: float, zmax: float) -> list:
+    """Each candidate's score gap to candidate ref in standard errors of the difference, minus
+    `shrink` toward 0, capped at zmax (graded_target's rule); ref's own is 0."""
+    z = []
+    for s, e in zip(sc, se):
+        den = math.sqrt(e * e + se[ref] * se[ref])
+        g = (s - sc[ref]) / den if math.isfinite(den) and den > 0 else 0.0
+        z.append(math.copysign(min(max(abs(g) - shrink, 0.0), zmax - shrink), g))
+    z[ref] = 0.0
+    return z
+
+
+def choice_graded_target(label: dict, shrink: float, zmax: float):
+    """A graded move-choice lesson (--teach-choice-mode graded) from one move-choice search: as
+    graded_target for tiles, over kinds of move, each searched kind's gap to the kind the network
+    picked (its own choice; the first candidate when it isn't among them). -> (the candidates' kinds
+    [K] - indices in rl.search.MOVE_GROUPS -, z [K]) or None when no gap is past the noise."""
+    sc, cands = label["scores"], label["cands"]
+    se = label.get("se") or [float("inf")] * len(cands)
+    ref = cands.index(label["picked"]) if label.get("picked") in cands else 0
+    z = _z_gap(sc, se, ref, shrink, zmax)
+    if not any(z):
+        return None
+    return np.array(label["groups"], np.int64), np.array(z, np.float32)
+
+
+def choice_graded_lesson(logits, mask, groups, z, ok, beta: float, anchor=None, has=None):
+    """The graded move-choice lesson's loss [B]: graded_lesson over kinds of move instead of tiles
+    (groups [B, K] indices in MOVE_GROUPS, ok [B, K] the real ones): each kind's log-odds is all its
+    legal moves together (group_logodds), renormalized over the searched kinds; the KL from its own
+    odds (or the fixed anchor [B, K] where has [B]) tilted by exp(beta * z). Within a kind, its moves
+    keep their odds relative to each other (which tile, which wait: not taught here)."""
+    g, ok_g = group_logodds(logits, mask)
+    ok = ok & ok_g.gather(1, groups)
+    lp = torch.log_softmax(g.gather(1, groups).masked_fill(~ok, -1e4), 1)
+    base = lp.detach()
+    if anchor is not None:
+        base = torch.where(has[:, None], anchor.float(), base)
+    lt = torch.log_softmax((base + beta * z).masked_fill(~ok, -1e4), 1)
+    return torch.where(ok, lt.exp() * (lt - lp), torch.zeros_like(lp)).sum(1)
+
+
+def choice_graded_progress(logits, mask, groups, z, ok, beta: float, anchor, has):
+    """graded_progress over kinds of move: how far fixed-target graded move-choice labels have moved
+    the network's odds along their own nudge -> (moved [B], nudge [B])."""
+    g, ok_g = group_logodds(logits, mask)
+    ok = ok & ok_g.gather(1, groups) & has[:, None]
+    lp = torch.log_softmax(g.gather(1, groups).masked_fill(~ok, -1e4), 1)
+    a0 = torch.log_softmax(anchor.float().masked_fill(~ok, -1e4), 1)
+    lt = torch.log_softmax((a0 + beta * z).masked_fill(~ok, -1e4), 1)
+    w = torch.where(ok, lt.exp(), torch.zeros_like(lt))
+    d = torch.where(ok, lt - a0, torch.zeros_like(lt))
+    m = torch.where(ok, lp - a0, torch.zeros_like(lt))
+    tot = w.sum(1, keepdim=True).clamp_min(1e-9)
+    d = d - (w * d).sum(1, keepdim=True) / tot
+    m = m - (w * m).sum(1, keepdim=True) / tot
+    return (w * m * d).sum(1), (w * d * d).sum(1)
+
+
 def fuse_opt(opt):
     """After loading a saved state into a fused Adam (made with fused=True): load_state_dict puts the
     saved groups' settings back, so a state saved by the plain optimizer turned it plain again while
@@ -2102,7 +2162,12 @@ def ppo_update(net, opt, segs, a, n_actions):
         c_mask = torch.as_tensor(np.unpackbits(np.stack([r["mask"] for r in chosen]), axis=1)[:, :n_actions].astype(bool),
                                  device=dev)
         c_float = lambda ix: {k: (v[ix].float() if v.dtype == torch.float16 else v[ix]) for k, v in c_ob.items()}  # noqa: E731
-        cp = [choice_pairs(r, getattr(a, "teach_pair_z", 3.0)) for r in chosen]
+        c_graded = getattr(a, "teach_choice_mode", "rank") == "graded"
+        if c_graded:
+            # (--teach-choice-mode graded: as tiles' graded lessons, over kinds of move - same shrink, cap, beta)
+            cp = [choice_graded_target(r, getattr(a, "teach_shrink", 1.0), getattr(a, "teach_zmax", 3.0)) for r in chosen]
+        else:
+            cp = [choice_pairs(r, getattr(a, "teach_pair_z", 3.0)) for r in chosen]
         c_learn = [i for i, p in enumerate(cp) if p is not None]
         c_fresh = [i for i, r in enumerate(chosen) if r.get("fresh")]
         if c_fresh:
@@ -2117,10 +2182,12 @@ def ppo_update(net, opt, segs, a, n_actions):
             for j, i in enumerate(c_fresh):
                 r = chosen[i]
                 lp = [float(g[j, x]) for x in r["groups"]]
+                if c_graded and getattr(a, "teach_anchor", 0) and "anchor" not in r:
+                    r["anchor"] = lp          # (its kinds' log-odds before learning: the fixed starting point)
                 same, n_p = pair_order(lp, r["scores"], r.get("se"), getattr(a, "teach_z", 2.0))
                 pairs[0] += same
                 pairs[1] += n_p
-                if cp[i] is not None:
+                if cp[i] is not None and not c_graded:
                     for h, l_ in zip(cp[i][0], cp[i][1]):
                         c_n += 1
                         c_quiet += float(g[j, h] - g[j, l_]) >= getattr(a, "teach_margin", 0.5)
@@ -2133,6 +2200,12 @@ def ppo_update(net, opt, segs, a, n_actions):
                                              "seconds": r["seconds"], "lp": [round(x, 3) for x in lp]}) + "\n")
             from rl.env import PLAY_BASE
             teach_out["teach_c_graded"] = round(float(np.mean([cp[i] is not None for i in c_fresh])), 4)
+            # (logged only: how unlikely it found the search's best kind of move - its share of all its
+            # odds - before learning from it, as teach_ce for tiles; falling = it picks up what the search finds)
+            c_ce = [-float(g[j, r["groups"][r["cands"].index(r["best"])]])
+                    for j, r in ((j, chosen[i]) for j, i in enumerate(c_fresh)) if r["best"] in r["cands"]]
+            if c_ce:
+                teach_out["teach_c_ce"] = round(float(np.mean(c_ce)), 4)
             if pairs[1]:
                 teach_out["teach_c_pairs"], teach_out["teach_c_pairs_n"] = round(pairs[0] / pairs[1], 4), pairs[1]
             if c_n:
@@ -2151,7 +2224,36 @@ def ppo_update(net, opt, segs, a, n_actions):
             teach_out["teach_c_new"] = len(c_fresh)
         teach_out["teach_c_kept"], teach_out["teach_c_learn"] = len(chosen), len(c_learn)
         c_on = bool(c_learn)
-        if c_on:
+        c_anc = None
+        if c_on and c_graded:
+            kk = max(len(cp[i][0]) for i in c_learn)
+            cg = np.zeros((len(c_learn), kk), np.int64)
+            cz = np.zeros((len(c_learn), kk), np.float32)
+            cok = np.zeros((len(c_learn), kk), bool)
+            anc = np.zeros((len(c_learn), kk), np.float32)
+            has = np.zeros(len(c_learn), bool)
+            for j, i in enumerate(c_learn):
+                gs_, z_ = cp[i]
+                cg[j, :len(gs_)], cz[j, :len(gs_)], cok[j, :len(gs_)] = gs_, z_, True
+                v = chosen[i].get("anchor")
+                if getattr(a, "teach_anchor", 0) and v is not None:
+                    anc[j, :len(v)], has[j] = v, True
+            c_tw = (torch.as_tensor(cg, device=dev), torch.as_tensor(cz, device=dev), torch.as_tensor(cok, device=dev))
+            c_learn_t = torch.as_tensor(c_learn, device=dev, dtype=torch.long)
+            if has.any():
+                c_anc = (torch.as_tensor(anc, device=dev), torch.as_tensor(has, device=dev))
+                # (logged: how much of their nudges the labels learned from in earlier updates have made)
+                old = [j for j, i in enumerate(c_learn) if has[j] and not chosen[i].get("fresh")]
+                if old:
+                    ox = torch.as_tensor(old, device=dev)
+                    with torch.no_grad():
+                        oi = c_learn_t[ox]
+                        moved, nudge = choice_graded_progress(net(c_float(oi), c_mask[oi])[0], c_mask[oi], c_tw[0][ox],
+                                                              c_tw[1][ox], c_tw[2][ox], getattr(a, "teach_beta", 1.0),
+                                                              c_anc[0][ox], c_anc[1][ox])
+                    if float(nudge.sum()) > 1e-9:
+                        teach_out["teach_c_done"] = round(float(moved.sum() / nudge.sum()), 4)
+        elif c_on:
             pp = max(len(cp[i][0]) for i in c_learn)
             ch_hi = np.zeros((len(c_learn), pp), np.int64)
             ch_lo = np.zeros((len(c_learn), pp), np.int64)
@@ -2419,8 +2521,13 @@ def ppo_update(net, opt, segs, a, n_actions):
                     d_sum[2] = d_sum[2] + tg.sum()
                     d_sum[3] = d_sum[3] + tg.pow(2).sum()
             if cpick is not None and len(cpick):
-                c_ce = choice_lesson(f_logits[m_rows + n_tile:], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
-                                     c_tw[2][cpick], getattr(a, "teach_margin", 0.5))
+                if c_graded:
+                    c_ce = choice_graded_lesson(f_logits[m_rows + n_tile:], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
+                                                c_tw[2][cpick], getattr(a, "teach_beta", 1.0),
+                                                *((c_anc[0][cpick], c_anc[1][cpick]) if c_anc is not None else ()))
+                else:
+                    c_ce = choice_lesson(f_logits[m_rows + n_tile:], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
+                                         c_tw[2][cpick], getattr(a, "teach_margin", 0.5))
                 loss = loss + a.teach_choice_weight * c_ce.sum() / a.minibatch
                 c_sum[0] = c_sum[0] + c_ce.detach().sum()
                 c_sum[1] += len(cix)
@@ -3739,7 +3846,11 @@ def main(argv=None):
                          "leaves it 3 elixir or less (rl/teach.py LOW_LEFT, where it overspends); the rest at "
                          "any decision where a card or the ability could be used")
     ap.add_argument("--teach-choice-weight", type=float, default=0.5,
-                    help="the weight of the move-choice ranking lesson (as --teach-weight for --teach-mode rank)")
+                    help="the weight of the move-choice lesson (as --teach-weight)")
+    ap.add_argument("--teach-choice-mode", choices=("rank", "graded"), default="rank",
+                    help="the move-choice lesson: rank (clear pairs, better kind above worse by a margin) or graded "
+                         "(as --teach-mode graded for tiles: every searched kind of move nudged by its gap to the "
+                         "network's own pick, with --teach-shrink, --teach-zmax, --teach-beta and --teach-anchor)")
     ap.add_argument("--teach-keep", type=int, default=4,
                     help="labels are learned from in the updates of this many batches after they came in "
                          "(each pass of an update uses each once)")

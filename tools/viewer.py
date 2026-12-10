@@ -383,9 +383,8 @@ class RunStats:
         self.battle_drops: list[tuple] = []
         self.at: dict = {}          # update -> (training seconds, battles) by its end
         self.at_dec: dict = {}      # update -> decisions by its end (for a roll back: _rolled_back)
-        # each number's own last KEEP updates that had it: a graph whose numbers stopped coming
-        # (wins vs the random bot after stage 0.5) keeps its line instead of emptying once those
-        # updates are older than the last KEEP. Kept as (update, value, at_s, at_battles), not the
+        # each number's own last KEEP updates that had it (now only read for the numbers that
+        # stopped before the kept rows: _stopped). Kept as (update, value, at_s, at_battles), not the
         # update's whole line (~64 KB of JSON each): whole lines held ~1.5 GB on a 15,000-update run
         self.by_key: dict = {}
         self.stage_starts: list[dict] = []      # [{"it", "stage"}]: the first update of each stage
@@ -685,18 +684,14 @@ class RunStats:
                 self.offset += len(raw)
                 yield raw.decode("utf-8", "replace")
 
-    def _older(self) -> dict:
-        """For each number, its updates from before the kept rows (only numbers that stopped
-        coming have any), with just that number and the update's place in the run."""
+    def _stopped(self) -> list:
+        """The numbers logged before the kept rows but in none of them: stopped so long ago that
+        the page can't tell from its rows (their graphs hide). Names only: their points are older
+        than any graph draws (the last 300 updates), so they are not sent (user 2026-12-09)."""
         if not self.rows:
-            return {}
+            return []
         first = self.rows[0]["it"]
-        out = {}
-        for k, rows in self.by_key.items():
-            old = [{"it": it, k: v, "at_s": s, "at_battles": n} for (it, s, n), v in rows if it < first]
-            if old:
-                out[k] = old
-        return out
+        return sorted(k for k, rows in self.by_key.items() if rows and rows[-1][0][0] < first)
 
     def version(self) -> str:
         """Which state of the run's logs (log.jsonl, exam.jsonl, drift.jsonl, rf_exam.jsonl) a snapshot shows:
@@ -781,7 +776,7 @@ class RunStats:
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
             return {"run": self.folder.name, **self._rows_for(since, token), "seq": self.count, "token": self.token,
-                    "keep": self.KEEP, "older": self._older(), "totals": self.totals, "exam": exam, "drift": drift, "rf_exam": yard,
+                    "keep": self.KEEP, "stopped": self._stopped(), "totals": self.totals, "exam": exam, "drift": drift, "rf_exam": yard,
                     "stage_starts": self.stage_starts, "frozen": self.frozen, "events": self._events(), "deck_cards": decks_now()["cards"],
                     "family_cards": decks_now()["family_cards"], "family_lists": decks_now()["family_lists"],
                     "family_list_cards": decks_now()["family_list_cards"],

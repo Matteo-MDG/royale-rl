@@ -857,6 +857,44 @@ class MoveChoice(unittest.TestCase):
         self.assertAlmostEqual(g[0].item(), 0.5, places=5)                          # (each wait down by its share)
         self.assertAlmostEqual(g[3].item(), 0.5, places=5)
 
+    def test_choice_graded_lesson(self):
+        """Graded move-choice lessons: each searched kind's gap to the network's own pick (not the
+        first candidate), past the noise; the lesson tilts the kinds' odds toward the better ones,
+        and its progress reads 0 at the starting point and 1 at the target."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay
+        from rl.env import CELLS, N_SLOTS, PLAY_BASE
+        train_selfplay.torch = torch
+        se = [0.1 / 2 ** 0.5] * 3
+        lab = {"groups": [0, 2, 3], "cands": [0, 5, PLAY_BASE + 7], "picked": 5, "scores": [0.25, 0.0, 0.1], "se": se}
+        gs, z = train_selfplay.choice_graded_target(lab, 2.0, 3.0)
+        self.assertEqual(list(gs), [0, 2, 3])
+        np.testing.assert_allclose(z, [0.5, 0.0, 0.0], atol=1e-5)       # (2.5 SEs above the pick; 1 SE: noise)
+        self.assertIsNone(train_selfplay.choice_graded_target(dict(lab, scores=[0.1, 0.0, 0.05]), 2.0, 3.0))
+        n = PLAY_BASE + N_SLOTS * CELLS
+        logits = torch.zeros(1, n, requires_grad=True)
+        mask = torch.zeros(1, n, dtype=torch.bool)
+        mask[0, [0, 3, PLAY_BASE + 7]] = True                                       # (waits 0 and 3; one card tile)
+        g = torch.tensor([[0, 3]])                                                  # (wait, card0)
+        zz, ok = torch.tensor([[1.0, -1.0]]), torch.tensor([[True, True]])
+        loss = train_selfplay.choice_graded_lesson(logits, mask, g, zz, ok, 1.0)
+        loss.sum().backward()
+        gr = logits.grad[0]
+        self.assertLess(gr[0].item(), 0)                                            # (each wait up)
+        self.assertAlmostEqual(gr[0].item(), gr[3].item(), places=6)
+        self.assertGreater(gr[PLAY_BASE + 7].item(), 0)                             # (the card down)
+        with torch.no_grad():
+            g0, _ = train_selfplay.group_logodds(logits, mask)
+            anc = g0.gather(1, g)
+            has = torch.tensor([True])
+            moved, nudge = train_selfplay.choice_graded_progress(logits, mask, g, zz, ok, 1.0, anc, has)
+            self.assertAlmostEqual(float(moved / nudge), 0.0, places=5)
+            there = logits.detach().clone()
+            there[0, PLAY_BASE + 7] -= 2.0                                          # (card0 log-odds - 2: the tilt)
+            moved, nudge = train_selfplay.choice_graded_progress(there, mask, g, zz, ok, 1.0, anc, has)
+            self.assertAlmostEqual(float(moved / nudge), 1.0, places=4)
+
     def test_choice_label_learned_beside_tile_labels(self):
         """A move-choice label and a tile label in the same update: each lesson moves its own odds
         (the kind of move for one, the tile for the other), measured first when new."""
@@ -886,9 +924,10 @@ class MoveChoice(unittest.TestCase):
         torch.manual_seed(0)
         net0 = ClashNet(len(vocab.units), len(vocab.cards))
 
-        def waits_after(rows, cw=0.5):
+        def waits_after(rows, cw=0.5, mode="rank"):
             net = copy.deepcopy(net0)
-            a = types.SimpleNamespace(epochs=2, minibatch=4, clip=0.2, vf=0.5, ent=0.0, ent_floor=None, card_coef=0.0,
+            a = types.SimpleNamespace(teach_choice_mode=mode, teach_shrink=2.0, teach_zmax=3.0, teach_beta=1.0,
+                                      teach_anchor=1, epochs=2, minibatch=4, clip=0.2, vf=0.5, ent=0.0, ent_floor=None, card_coef=0.0,
                                       card_floor=0.0, save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0,
                                       xbow_floor=0.0, xbow_id=None, card_cost=None, big_card_cost=5, gamma=0.996,
                                       lam=0.98, target_kl=None, teach_weight=20.0, teach_z=2.0, _teach_rows=rows,
@@ -909,6 +948,8 @@ class MoveChoice(unittest.TestCase):
         self.assertLess(without, -0.5)
         self.assertEqual((times["teach_c_learn"], times["teach_c_graded"], times["teach_c_pairs"]), (1, 1.0, 0.0))
         self.assertEqual((times["teach_c_quiet"], times["teach_c_new"]), (0.0, 1))
+        # (surprise at the search's best kind, before learning: it favored waiting by ~3.5 log-odds)
+        self.assertGreater(times["teach_c_ce"], 3.0)
         self.assertEqual((times["teach_c_best_play"], times["teach_c_picked_play"], times["teach_c_moved"]), (1.0, 0.0, 1.0))
         self.assertTrue(np.isfinite(times["teach_c_loss"]))
         self.assertNotIn("teach_learn", times)
@@ -923,6 +964,18 @@ class MoveChoice(unittest.TestCase):
         both, times = waits_after([choice, tile])
         self.assertEqual((times["teach_c_learn"], times["teach_learn"]), (1, 1))
         self.assertTrue(np.isfinite(times["teach_loss"]) and np.isfinite(times["teach_c_loss"]))
+        # graded (--teach-choice-mode graded): the same label lifts playing too, from a fixed starting point
+        g_label = {k: v for k, v in choice.items() if k != "anchor"}
+        graded, times = waits_after([g_label], mode="graded")
+        self.assertGreater(graded, without + 0.01)
+        self.assertEqual((times["teach_c_learn"], times["teach_c_graded"]), (1, 1.0))
+        self.assertNotIn("teach_c_quiet", times)
+        self.assertEqual(len(g_label["anchor"]), 2)
+        self.assertTrue(np.isfinite(times["teach_c_loss"]))
+        # (the next update: an older label with its anchor - how much of its nudge it has made)
+        g_label["fresh"] = False
+        _, times = waits_after([g_label], mode="graded")
+        self.assertAlmostEqual(times["teach_c_done"], 0.0, places=4)    # (a fresh copy of the untrained network)
 
 
 class StagePass(unittest.TestCase):

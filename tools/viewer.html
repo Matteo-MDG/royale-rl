@@ -1327,6 +1327,15 @@ const METRICS = [
     {key: "teach_c_best_play", col: 2, optional: true, sub: true, label: "Move choice: search's best was a card", avg: 20, fmt: v => pct(v), desc:
       "Of the move-choice searches, how often playing a card did best (not waiting or saving up). Its own share " +
       "at those decisions is in the note. Far above it for long: the lessons may make it spend too freely."},
+    {key: "teach_c_graded", col: 2, optional: true, label: "Move choice: searches that teach", avg: 20, fmt: v => pct(v), desc:
+      "Of the new move-choice searches, the share that teach. Graded (since its purple line): a kind of move 2+ " +
+      "standard errors from its own pick; then every kind tried teaches, by how far. Before: two kinds 3+ apart."},
+    {key: "teach_c_done", col: 2, optional: true, label: "Move choice: share of the nudge made", avg: 20, fmt: v => pct(v), desc:
+      "Graded move-choice lessons: of the labels it learned from in earlier updates, how much of the shift each " +
+      "asks for its odds have made so far (0% none, 100% all, below 0 the other way). Rising: the lessons take."},
+    {key: "teach_c_ce", col: 2, optional: true, label: "Move choice: surprise at the search's best", avg: 20, fmt: v => v.toFixed(2), desc:
+      "On new move-choice searches, before it learns from them: how unlikely it found the search's best kind " +
+      "of move (cross-entropy of its share of its odds). Falling: it picks up what the search finds."},
     {key: "drift_tile", drift: "tile_kl", label: "Tile change between snapshots", fmt: v => v.toFixed(2), desc:
       "How far its tile odds for a card moved since the snapshot before (KL). Without the search teacher: " +
       "about 0.15-0.30; much higher means something is pulling its tiles around."},
@@ -1898,8 +1907,11 @@ const SPAN = 300;
 // logged (the graphs marked optional handle those)
 const STALE_UPDATES = 50, STALE_GAPS = 3;
 const yardSeen = new Map();     // RoyaleFish match: snapshot -> {done, at} when the page first saw it (its pace)
-function staleKey(rows, m) {
+function staleKey(rows, m, stopped) {
   if (!m.key || m.exam || m.drift || m.yard || !rows.length) return false;
+  // (stopped so long ago that none of the kept rows has it: the server names those - RoyaleFish
+  // wins came back at ~22930, 600 updates after they stopped, user 2026-12-09)
+  if (stopped && stopped.includes(m.key)) return true;
   const c = staleKey.cache && staleKey.cache.rows === rows && staleKey.cache.n === rows.length ? staleKey.cache
           : (staleKey.cache = {rows, n: rows.length, seen: new Map()});
   if (!c.seen.has(m.key)) {
@@ -2669,8 +2681,7 @@ async function pollStats(cached) {
         ser = {ys: s.ys.map(y => (acc += y)), xs: s.xs};
         note = " A running total for the whole run, not an average.";
       } else {
-        // its own older updates first (a number that stopped coming keeps its line), then the recent ones
-        const rs = ((d.older || {})[m.key] || []).concat(rows);
+        const rs = rows;
         v = avgOf(rs, m.key, m.avg || 1); ser = seriesOf(rs, m.key, m.avg || 1);
         if (ser.ys.length === 1 && perUpdate) wait = `next ~${clock(d.now + perUpdate)}`;   // the next update
         if ((v === null || v === undefined) && m.starts && stage && +stage < +m.starts) wait = `from stage ${m.starts}`;
@@ -2761,7 +2772,7 @@ async function pollStats(cached) {
       // a graph that belongs to stages the run has finished isn't shown (stage 0.5's random bot,
       // stage 1's Hog mirror exam once the run is past them)
       el.closest(".metric").hidden = other ||       // (another deck's card while a deck is picked)
-        staleKey(rows, m) ||                        // (a number training stopped logging: its feature was removed)
+        staleKey(rows, m, d.stopped) ||                        // (a number training stopped logging: its feature was removed)
         // (the full-strength RoyaleFish match once the run has it off - --rf-exam-every 0 - and none is playing)
         !!(m.yard && !(d.rf_exam_every > 0) && !(d.exam_now && d.exam_now.yardstick && d.exam_now.yardstick.games)) ||
         shared ||                                   // (one number for all decks: on All decks only)
