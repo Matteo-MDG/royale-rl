@@ -3466,6 +3466,56 @@ class Encoding(unittest.TestCase):
         self.assertEqual(env.xbow_summary(0), [1, 10.0, 1])  # one X-Bow, 10 s, fell early
         self.assertEqual(env.xbow_summary(1), [0, 0, 0])
 
+    def test_own_siege_stacked(self):
+        """Measured only: each X-Bow / Mortar it plays, whether one of its own of that kind was
+        standing then and whether one stood within 3 tiles of the new spot (a mirrored one counts;
+        a refused play, another card, the other kind or the opponent's don't), and the share of the
+        enemy's tower HP their units took (split with the other units on the tower)."""
+        import types
+        from rl.engine import MIRROR, Unit
+        from rl.env import TwoPlayerEnv
+        env = object.__new__(TwoPlayerEnv)
+        env.cards = CARDS
+        env.siege = [{n: [0, 0, 0, 0.0] for n in TwoPlayerEnv.SIEGE} for _ in (0, 1)]
+        units = []
+        accept = [True]
+
+        def play(team, slot, x, y):
+            if accept[0]:
+                units.append(Unit(id=len(units) + 1, team=team, name=hand[slot] if hand[slot] != MIRROR else "Xbow",
+                                  x=x, y=y, hp=1000, max_hp=1000))
+            return accept[0]
+        hand = ["Xbow", "Knight", MIRROR, "Mortar"]
+        env.battle = types.SimpleNamespace(units=units, players=[types.SimpleNamespace(hand=hand)] * 2,
+                                           play=play, mirrored=lambda team: "Xbow")
+        env._play_now(0, 0, 9000, 12000)                    # the first: none standing
+        env._play_now(0, 0, 9000, 14000)                    # 2 tiles in front of it: standing and near
+        env._play_now(0, 2, 3000, 12000)                    # a mirrored one 6 tiles away: standing, not near
+        env._play_now(0, 1, 9000, 13000)                    # a Knight: not counted
+        env._play_now(0, 3, 9000, 13000)                    # a Mortar by the X-Bows: none of its own kind
+        env._play_now(0, 3, 10000, 13000)                   # a Mortar beside it: standing and near
+        env._play_now(1, 0, 9000, 12000)                    # the opponent's first, on ours: none of its own
+        accept[0] = False
+        env._play_now(0, 0, 9000, 12500)                    # refused: not counted
+        self.assertEqual(env.siege_summary(0), {"Xbow": [3, 2, 1, 0.0], "Mortar": [2, 1, 1, 0.0]})
+        self.assertEqual(env.siege_summary(1), {"Xbow": [1, 0, 0, 0.0]})
+        for u in units:
+            u.hp = 0                                        # (destroyed ones don't count as standing)
+        accept[0] = True
+        env._play_now(0, 0, 9000, 12000)
+        self.assertEqual(env.siege_summary(0)["Xbow"], [4, 2, 1, 0.0])
+        # tower damage: an X-Bow and a Knight on a 3000-HP tower take 300 (a tenth of its side's
+        # towers): half of that is the X-Bow's
+        tower = Unit(id=100, team=1, name="PrincessTower", x=3500, y=25500, hp=2700, max_hp=3000, tower=True)
+        xb = Unit(id=101, team=0, name="Xbow", x=3500, y=17000, hp=1000, max_hp=1000, target=100)
+        kn = Unit(id=102, team=0, name="Knight", x=3500, y=24000, hp=600, max_hp=600, target=100)
+        env.battle = types.SimpleNamespace(units=[tower, xb, kn], towers=[tower], tower_max=[3000])
+        env._tower_ids, env.big_units = {100}, [set(), set()]
+        before = {100: (1, "PrincessTower", -1, 3000), 101: (0, "Xbow", 100, 1000), 102: (0, "Knight", 100, 600)}
+        env._big_damage(before)
+        self.assertAlmostEqual(env.siege_summary(0)["Xbow"][3], 0.05)
+        self.assertEqual(env.siege_summary(0)["Mortar"][3], 0.0)
+
     def test_spell_measured_at_landing(self):
         """A spell is measured when it lands: a flying one waits until its projectile is gone,
         and an enemy it killed on the way in still counts as reached."""

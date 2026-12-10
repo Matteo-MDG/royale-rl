@@ -95,6 +95,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "choice-teacher-back": "Wait-or-play lessons back at weight 30, on their own teacher, from bigger searches (16 copies, 30 s)",
     "mirror-mark": "Plays in the play history marked when played through a Mirror (both sides)",
     "mirror-level": "A Mirror reads the level it plays at: the copied card's + 1",
     "royalefish-off": "No RoyaleFish games or replays: its 15% of battles goes to self-play",
@@ -950,6 +951,9 @@ def _rollout(args):
                                      "big_saves": s["env"].save_summary(me),
                                      # its spells (what they reached) and the opponent's X-Bows (how long they stood)
                                      "spells": s["env"].spell_summary(me), "enemy_xbows": s["env"].xbow_summary(me),
+                                     # its X-Bows / Mortars: {name: [played, one of its own standing then,
+                                     # one within 3 tiles, enemy tower HP its units took (share)]}
+                                     "siege": s["env"].siege_summary(me),
                                      # enemy towers low enough for a spell it held to end: [chances, sent it, fell otherwise]
                                      "finish": s["env"].finish_summary(me),
                                      # how it ended (King Tower / crown lead at 3:00 / overtime / tiebreak),
@@ -3719,6 +3723,10 @@ def main(argv=None):
                          "ChoiceSearch: at any decision, wait vs ability vs save up vs each card in hand, each "
                          "as the network's own top move of that kind), taught as a ranking of those kinds "
                          "(--teach-choice-weight, --teach-pair-z, --teach-margin). 0: off")
+    ap.add_argument("--teach-choice-own", type=int, default=0,
+                    help="the last this many teachers (of --teach) run only move-choice searches and the rest "
+                         "only tile searches, so the move-choice searches take no time from the tile ones "
+                         "(--teach-choice is then not used). 0: every teacher mixes them by --teach-choice")
     ap.add_argument("--teach-choice-search", default="c4,h300",
                     help="the move-choice searches' settings (c copies each, h ticks: longer than the tile "
                          "search's, as spending elixir now shows its cost later)")
@@ -4299,7 +4307,8 @@ def main(argv=None):
     # (--teach: teachers with nothing to do, counted; the situations handed to them)
     teach_want, teach_q = (teach_ctx.Value("i", 0), teach_ctx.Queue()) if a.teach > 0 else (None, None)
     # (--teach-choice: teachers free for a move-choice search, counted apart)
-    teach_want_choice = teach_ctx.Value("i", 0) if a.teach > 0 and a.teach_choice > 0 else None
+    own_choice = min(int(getattr(a, "teach_choice_own", 0) or 0), a.teach)
+    teach_want_choice = teach_ctx.Value("i", 0) if a.teach > 0 and (a.teach_choice > 0 or own_choice) else None
     # (--teach-choice-low: of those, the ones aimed at plays leaving little elixir, counted apart)
     teach_want_low = teach_ctx.Value("i", 0) if teach_want_choice is not None and a.teach_choice_low > 0 else None
     # (--teach-tile-fall: teachers free for a tile search before one of its towers fell)
@@ -4366,10 +4375,12 @@ def main(argv=None):
 
     def start_teacher(tid):
         from rl.teach import teacher_main
+        # (--teach-choice-own N: the last N teachers search only move choices, the rest only tiles)
+        c_share = (1.0 if tid >= a.teach - own_choice else 0.0) if own_choice else a.teach_choice
         out_r, out_w = teach_ctx.Pipe(duplex=False)
         iparent, ichild = teach_ctx.Pipe()
         pr = teach_ctx.Process(target=teacher_main, args=(tid, teach_want, teach_q, out_w, ichild, a.teach_search,
-                                                          a.seed, a.teach_choice, a.teach_choice_search,
+                                                          a.seed, c_share, a.teach_choice_search,
                                                           teach_want_choice, a.teach_choice_low, teach_want_low,
                                                           a.teach_tile_fall, teach_want_fall), daemon=True)
         pr.start()
@@ -5130,6 +5141,9 @@ def main(argv=None):
                         ex = e.get("enemy_xbows")
                         if ex and ex[0]:
                             b["enemy_xbows"] = [x + y for x, y in zip(b.get("enemy_xbows", [0, 0.0, 0]), ex)]
+                        for nm, xs in (e.get("siege") or {}).items():
+                            sg = b.setdefault("siege", {})
+                            sg[nm] = [round(x + y, 5) for x, y in zip(sg.get(nm, [0, 0, 0, 0.0]), xs)]
                         add_end(b, e)
                         fi = e.get("finish")
                         if fi and fi[0]:

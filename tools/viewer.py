@@ -792,6 +792,7 @@ class RunStats:
                                     "kl": p["kl"] / p["n"] if p["n"] else None,
                                     "clip": p["clip"] / p["n"] if p["n"] else None} for p in self.lr_periods],
                     "exam_now": self._exam_now(), "problems": self.problems, "notes": self.notes,
+                    "queue": self._queue(),
                     "pair_marks": self._pair_marks(),
                     # the updates training scores each pairing over (its --pair-window, from its last start)
                     "pair_window": ((self._start_prev or {}).get("settings") or {}).get("pair_window"),
@@ -856,6 +857,14 @@ class RunStats:
             self._exam_s_cache = (size, took[len(took) // 2] if took else self.EXAM_S)
         return self._exam_s_cache[1]
 
+    def _queue(self):
+        """What is planned for training (runs/queue.json, kept current by hand: user 2026-12-09), or
+        None when there is no such file."""
+        try:
+            return json.loads((self.folder.parent / "queue.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
     def _exam_now(self):
         """The exam in progress (rl/exam.py writes exam_now.json), with "eta": when its result
         should come, from its pace so far (the usual length until it has a few battles). None when
@@ -912,7 +921,8 @@ def make_handler(rec: Recorder, a):
                 # every update
                 ver = stats.version() if stats else None
                 if stats and q.get("v") == ver:
-                    body = json.dumps({"same": True, "exam_now": stats._exam_now(), "now": time.time()})
+                    body = json.dumps({"same": True, "exam_now": stats._exam_now(), "now": time.time(),
+                                       "queue": stats._queue()})       # (the queue file changes on its own)
                 else:
                     since = int(q["since"]) if q.get("since", "").isdigit() else None
                     body = json.dumps((stats.snapshot(since, q.get("run")) | {"version": ver}) if stats else {"run": None})

@@ -121,15 +121,28 @@
   .metric .val.bad { color: var(--red); }
   .metric .val.eta { font-weight: 600; font-size: 12px; color: var(--muted); }   /* not a result yet: when it should come */
   .metric .next { grid-column: 1 / -1; font-size: 11.5px; color: var(--muted); }  /* an exam row: when the next result comes */
+  /* (as wide as the battle above it: its text wraps instead of widening the column) */
+  .queuepanel { width: 0; min-width: 100%; box-sizing: border-box; }
+  .queuepanel .qwhen { font-weight: 400; font-size: 12px; margin-left: 8px; }
+  /* (one column; the page's own sizes: items and group names at the page's text size, as the
+     battle controls, "Updated" as the notes - user 2026-12-09: 12 px was too small) */
+  .queue { font-size: 14px; }
+  .leftside { display: flex; flex-direction: column; gap: 16px; max-width: 100%; }
+  .leftrow { display: flex; gap: 16px; justify-content: center; align-items: flex-start; flex-wrap: wrap; }
+  .queue b { display: block; font-size: 14px; font-weight: 600; color: var(--muted); margin: 8px 0 2px; }
+  .queue ul { margin: 0; padding-left: 16px; }
+  .queue li { margin: 2px 0; }
+  .queue .since { color: var(--muted); }
   .metric canvas { width: 96px; height: 24px; }
   /* what a graph means: a (?) to hover (or tab to) instead of a paragraph under each graph */
-  .metric .info, .train h3 .info { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px;
+  .metric .info, .train h3 .info, .queuepanel .info { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px;
                   margin-left: 5px; border: 1px solid var(--muted); border-radius: 50%; color: var(--muted);
                   font-size: 10px; font-weight: 700; cursor: help; vertical-align: 1px; outline: none; }
   .train h3 .info { text-transform: none; font-weight: 700; color: var(--ink); border-color: var(--ink); }
   .metric .msub { font-weight: 600; color: var(--muted); margin-left: 4px; font-size: 11.5px; }
   .train h3 .h3sub { text-transform: none; font-weight: 600; color: var(--ink); margin-left: 6px; }
-  .metric .info:hover, .metric .info:focus, .train h3 .info:hover, .train h3 .info:focus { color: var(--ink); border-color: var(--ink); }
+  .metric .info:hover, .metric .info:focus, .train h3 .info:hover, .train h3 .info:focus,
+  .queuepanel .info:hover, .queuepanel .info:focus { color: var(--ink); border-color: var(--ink); }
   #tip.text { white-space: normal; width: max-content; max-width: 320px; line-height: 1.4; padding: 6px 9px; overflow-wrap: anywhere; }
   .train .head { font-size: 12px; color: var(--muted); }
   .metric canvas { cursor: crosshair; }
@@ -144,6 +157,9 @@
 </head>
 <body>
 <div class="wrap">
+  <!-- the battle and its controls, with the Queue under both (user 2026-12-09) -->
+  <div class="leftside">
+  <div class="leftrow">
   <div class="col" id="main">
     <div class="panel player" id="p1"></div>
     <div class="panel hud">
@@ -183,6 +199,14 @@
       <div class="who" style="margin-bottom:4px">Cards played</div>
       <div class="log" id="log"></div>
     </div>
+  </div>
+  </div>
+  <!-- what is planned for training, across the battle and its controls (user 2026-12-09) -->
+  <div class="panel queuepanel" id="queueSec" hidden>
+    <div class="who">Queue<span class="info" id="queueInfo" tabindex="0" aria-label="What this section shows">?</span>
+      <span class="muted qwhen" id="queueNote"></span></div>
+    <div class="queue" id="queueRows"></div>
+  </div>
   </div>
   <div id="tip" hidden></div>
   <div class="col train" id="trainCol" hidden>
@@ -324,7 +348,8 @@ const pxScale = cap => Math.min(cap, (window.devicePixelRatio || 1) * (window.vi
 function size() {
   // the board fills the window's height: what is left after the battle column's other parts (the
   // two player panels, the score bar, the timeline), its gaps and the page's padding
-  const main = $("main"), others = [...main.children].filter(e => e !== cv);
+  // (the Queue panel under it is left out: it sits below the window's first screen)
+  const main = $("main"), others = [...main.children].filter(e => e !== cv && e.id !== "queueSec");
   const rest = others.reduce((h, e) => h + e.getBoundingClientRect().height, 0) + 10 * others.length + 32;
   const avail = Math.max(300, window.innerHeight - rest);
   const was = S;
@@ -345,8 +370,9 @@ function size() {
 // the Cards played list runs down to the bottom of the battle column beside it (when the two
 // columns sit side by side; stacked on a narrow screen it keeps a fixed height)
 function fitLog() {
-  const log = $("log"), main = $("main").getBoundingClientRect(), side = document.querySelector(".side").getBoundingClientRect();
-  const beside = side.top < main.bottom && side.left >= main.right - 1;
+  // (down to the bottom player panel: the Queue panel under it doesn't count)
+  const log = $("log"), main = $("p0").getBoundingClientRect(), side = document.querySelector(".side").getBoundingClientRect();
+  const beside = side.top < main.bottom && side.left >= $("main").getBoundingClientRect().right - 1;
   const pad = parseFloat(getComputedStyle(log.parentElement).paddingBottom) || 0;
   log.style.height = beside ? Math.max(160, main.bottom - log.getBoundingClientRect().top - pad - 1) + "px" : "";
 }
@@ -1380,9 +1406,10 @@ const METRICS = [
       "How often a battle it chose to save up: for a card it can't pay for yet, or to 9 elixir for a push. While saving only threats wake it, so saving for a Golem is one decision."},
     {key: "refused", onlyIfAny: true, label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
       "Plays the game rejected, all run. Must stay 0: anything else means the AI was offered a " +
-      "move the game doesn't allow."},
+      "move the game doesn't allow. Hidden again 50 updates after the last one."},
     {key: "crashed", onlyIfAny: true, label: "Crashed battles", sum: true, fmt: v => v.toFixed(0), bad: v => v > 5, desc:
-      "Battles whose battle program died, all run. They are dropped (not counted as a win or loss)."},
+      "Battles whose engine died or lost its connection (a network drop resets the link to WSL), all run. " +
+      "They are dropped (not counted as a win or loss). Hidden again 50 updates after the last one."},
   ], "What its training battles look like: how long they last and how many cards, waits and save-ups it " +
      "makes in one, plus two health checks that must stay at 0."],
   ["Win conditions", [
@@ -1999,7 +2026,9 @@ function renderLists(rows, deck, stageStarts, events, familyLists, pairWindow) {
   // lists inside a family - --list-focus, logged as list_weights - else the share of its battles it
   // got over the last --pair-window updates, the window those weights are judged on)
   const WIN = pairWindow || 250, last = rows.length ? rows[rows.length - 1] : null;
-  const lw = last && last.list_weights && lists.every(n => n in last.list_weights) ? last.list_weights : null;
+  // (logged every few updates, not on every row: the newest row that has them)
+  const lwRow = rows.findLast(r => r.list_weights);
+  const lw = lwRow && lists.every(n => n in lwRow.list_weights) ? lwRow.list_weights : null;
   const got = {};
   if (!lw) {
     const lo = last ? last.it - WIN : 0;
@@ -2009,7 +2038,7 @@ function renderLists(rows, deck, stageStarts, events, familyLists, pairWindow) {
     }
   }
   const tot = lists.reduce((s, n) => s + (got[n] || 0), 0);
-  const share = n => lw ? `drawn ${Math.round(100 * lw[n])}%` : tot ? `${Math.round(100 * (got[n] || 0) / tot)}% of battles` : "";
+  const share = n => lw ? `${Math.round(100 * lw[n])}% of battles` : tot ? `${Math.round(100 * (got[n] || 0) / tot)}% of battles` : "";
   const shareText = n => lw ? ` It is drawn for ${Math.round(100 * lw[n])}% of the family's battles now: the lists it loses with more are drawn more.`
     : tot ? ` It got ${Math.round(100 * (got[n] || 0) / tot)}% of the family's battles in the last ${WIN} updates (${got[n] || 0} of ${tot}).` : "";
   dynRows("listRows", "l", "lists|" + deck + "|" + lists.map(ln).join("|"), lists.map((n, i) => ({
@@ -2223,6 +2252,28 @@ const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600
 // read for are dropped from the one before. (The whole ~40 MB answer every update froze the battle
 // for ~0.75 s.) renderGen: a redraw started later stops an earlier one still drawing in slices
 let lastStats = null, fetching = false, statsVer = null, lastRender = 0, renderGen = 0;
+// what is planned for training (runs/queue.json, kept current by Claude: user 2026-12-09), redrawn
+// whenever the file changes - every poll brings it, changed logs or not
+let queueSeen = null;
+function renderQueue(q) {
+  const sec = $("queueSec");
+  if (!sec) return;
+  const key = JSON.stringify(q || null);
+  if (key === queueSeen) return;
+  queueSeen = key;
+  sec.hidden = !(q && q.groups && q.groups.length);
+  if (sec.hidden) return;
+  const info = $("queueInfo");
+  info.dataset.tip = "What is planned for training, kept current as changes are agreed: what went live (and from which " +
+    "update), what waits on your answer, what comes next, what stays, and what is for later.";
+  $("queueNote").textContent = q.updated ? `Updated ${ampm(String(q.updated).slice(11, 16))}` : "";
+  $("queueRows").innerHTML = q.groups.map(g => `<div><b>${esc(g.name)}</b><ul>` + (g.items || []).map(i =>
+    `<li>${esc(i.what)}` + (i.since !== undefined ? ` <span class="since">· since ${Number(i.since).toLocaleString()}</span>` : "") +
+    `</li>`).join("") + `</ul></div>`).join("");
+}
+
+const ANY_SHOWN = 50;           // updates a health check stays shown after its last non-zero one
+
 async function pollStats(cached) {
   try {
     let d = cached;
@@ -2233,7 +2284,8 @@ async function pollStats(cached) {
         const q = statsVer && lastStats ? `?v=${encodeURIComponent(statsVer)}&since=${lastStats.seq ?? ""}&run=${encodeURIComponent(lastStats.token || "")}` : "";
         const r = await fetch("/stats" + q).then(r => r.json());
         if (r.same) {
-          Object.assign(lastStats, {exam_now: r.exam_now, now: r.now});
+          Object.assign(lastStats, {exam_now: r.exam_now, now: r.now, queue: r.queue});
+          renderQueue(r.queue);
           if (performance.now() - lastRender < 30000) return;
           d = lastStats;
         } else {
@@ -2243,6 +2295,7 @@ async function pollStats(cached) {
             r.rows = had.concat(r.rows).slice(-(r.keep || 600));
           }
           d = lastStats = r; statsVer = r.version || null;
+          renderQueue(r.queue);
           FAMNAME = r.family_names || FAMNAME; LISTNAME = r.list_names || LISTNAME;
         }
       } finally { fetching = false; }
@@ -2717,8 +2770,9 @@ async function pollStats(cached) {
         // nor another stage's exam: only the current stage's is in use (run3 spent a while in
         // stage 2 before moving back to 1.5, so stage 2's has old points)
         !!(m.exam && stage && STAGE_EXAM[stage] && STAGE_EXAM[stage] !== m.key) ||
-        // a health check that has stayed at 0 (refused plays, crashed battles): shown once one happens
-        !!(m.onlyIfAny && !(t[m.key] > 0) && !rows.some(r => r[m.key] > 0)) ||
+        // a health check that has stayed at 0 (refused plays, crashed battles): shown once one happens,
+        // gone again after ANY_SHOWN updates without one (user 2026-12-09)
+        !!(m.onlyIfAny && !rows.some(r => r[m.key] > 0 && rows[rows.length - 1].it - r.it < ANY_SHOWN)) ||
         !!(m.needs && !rows.some(r => r[m.needs] !== undefined)) ||
         !!(m.gone && rows.some(r => r[m.gone] != null)) ||              // (replaced by another graph, once that one is logged)     // (a sub-graph: only with its parent)
         !!(m.optional && !m.cardDecks && (deck ? !rows.some(r => r[m.key] !== undefined) && !(m.exam && STAGE_EXAM[stage] === m.key)

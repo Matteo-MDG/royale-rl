@@ -1197,6 +1197,10 @@ class _Base:
         self.spell_pending = [[], []]          # spells cast and not landed yet (see _check_spells)
         self.finish = [{}, {}]                 # per player: enemy tower index -> "open" / "spell" (see _track_finish)
         self.enemy_xbows = [{}, {}]            # per player: the opponent's X-Bow id -> [first tick seen, last]
+        # measured only (user 2026-12-09: it seemed to place X-Bows in front of its own): per player
+        # and siege building (SIEGE), [its plays, with one of its own of that kind standing then, with
+        # one within SIEGE_NEAR of the spot, the enemy's tower HP its units took (a share of the total)]
+        self.siege = [{n: [0, 0, 0, 0.0] for n in self.SIEGE} for _ in (0, 1)]
         # the battle takes each deck in cycle order (the first 4 are the starting hand); the
         # shuffle is part of setting the match up, as in the game
         perm = [self.rng.sample(range(len(d.cards)), len(d.cards)) for d in decks]
@@ -1613,6 +1617,12 @@ class _Base:
         return [len(xs), round(sum((b - a) * TICK_MS / 1000 for a, b in xs), 1),
                 sum(1 for a, b in xs if (b - a) * TICK_MS / 1000 < 25 and b < end - 2)]
 
+    def siege_summary(self, team) -> dict:
+        """{siege building: [its plays this battle, with one of its own of that kind standing, with
+        one within SIEGE_NEAR of the new one's spot, the share of the enemy's total tower HP its
+        units took]} for the ones it played (measured only)."""
+        return {n: v[:3] + [round(v[3], 5)] for n, v in self.siege[team].items() if v[0]}
+
     def save_summary(self, team) -> dict:
         """{card: counts} of this battle's big-card save-ups (SAVE_KEYS); one still under way
         when the battle ended counts as 'ended'."""
@@ -1622,6 +1632,9 @@ class _Base:
             self.save_track[team] = None
         return {c: dict(v) for c, v in self.save_log[team].items()}
 
+    SIEGE = ("Xbow", "Mortar")             # the siege buildings measured (siege_summary)
+    SIEGE_NEAR = 3000                      # (3 tiles: both are 3 wide)
+
     def _play_now(self, team, slot, x, y) -> bool:
         hand = self.battle.players[team].hand
         card = hand[slot] if slot < len(hand) else None
@@ -1630,7 +1643,16 @@ class _Base:
         if card is not None and self.cards.anchor(card) == "corner":
             # the tile's lower-left corner in the player's view: lands the same way for both sides
             x, y = x - TILE // 2, self.enc.view_y(team, self.enc.view_y(team, y) - TILE // 2)
-        return self.battle.play(team, slot, x, y)
+        # (its own of that kind standing before this play: the new one never counts itself)
+        siege = card in self.SIEGE
+        own = [u for u in self.battle.units if u.name == card and u.team == team and u.hp > 0] if siege else []
+        ok = self.battle.play(team, slot, x, y)
+        if ok and siege:
+            st = self.siege[team][card]
+            st[0] += 1
+            st[1] += bool(own)
+            st[2] += any((u.x - x) ** 2 + (u.y - y) ** 2 <= self.SIEGE_NEAR ** 2 for u in own)
+        return ok
 
     def _acting(self, team):
         return not self.battle.over and self.battle.tick >= self.busy[team]
@@ -1860,6 +1882,9 @@ class _Base:
                 continue
             names = [before[i][1] if i in before else now[i].name for i in hitters]
             big = sum(1 for n in names if n in self.big_units[side])
+            for n in names:                                          # (siege_summary: its share too)
+                if n in self.SIEGE:
+                    self.siege[side][n][3] += lost / total[team] / len(hitters)
             out[side] += big / len(hitters) * lost / total[team]
         return out
 
