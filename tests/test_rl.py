@@ -661,7 +661,14 @@ class TileLesson(unittest.TestCase):
         self.assertGreater(with_label, without + 0.01)
         graded, times = odds_after([dict(label, fresh=True)], "graded")   # (the graded lesson: same direction;
         self.assertEqual(times["teach_learn"], 1)                          # a new label is measured first too)
-        self.assertEqual((times["teach_pairs"], times["teach_pairs_n"], times["teach_graded"]), (0.0, 1, 1.0))
+        # (the pair measured before learning: in the search's order if the starting network already
+        # likes the label's tile better - a matter of its random start, so read off it here)
+        with torch.no_grad():
+            ob0 = {k: torch.as_tensor(np.stack([v])) for k, v in obs.items()}
+            lg0 = net0({k: v.float() if v.dtype == torch.float16 else v for k, v in ob0.items()},
+                       torch.as_tensor(mask)[None])[0][0]
+        ordered = float(lg0[best] > lg0[top])
+        self.assertEqual((times["teach_pairs"], times["teach_pairs_n"], times["teach_graded"]), (ordered, 1, 1.0))
         self.assertTrue(np.isfinite(times["teach_loss"]))
         self.assertGreater(graded, without + 0.01)
         fixed_label = dict(label, fresh=True)
@@ -1518,31 +1525,33 @@ class Encoding(unittest.TestCase):
         h = PlayHistory(CARDS)
         h.sent(b, 0, "Knight", "Knight", 9500, 8500)
         h.update(b)
-        self.assertEqual(h.seen_by(0, 100), [(True, "Knight", 9500, 8500, 0, True)])    # its own: at once, on its way
+        self.assertEqual(h.seen_by(0, 100), [(True, "Knight", 9500, 8500, 0, True, False)])    # its own: at once, on its way
         self.assertEqual(h.seen_by(1, 100), [])                                           # the opponent: not yet
         b.tick = 120
         b.played[0].append((120, "Knight", 3))
         h.update(b)
-        self.assertEqual(h.seen_by(0, 130), [(True, "Knight", 9500, 8500, 30, False)])
-        self.assertEqual(h.seen_by(1, 130), [(False, "Knight", 9500, 8500, 10, False)])  # (seen 10 ticks ago)
+        self.assertEqual(h.seen_by(0, 130), [(True, "Knight", 9500, 8500, 30, False, False)])
+        self.assertEqual(h.seen_by(1, 130), [(False, "Knight", 9500, 8500, 10, False, False)])  # (seen 10 ticks ago)
         # a Miner: the opponent sees the card when it is out, where only when it has come up
         h.sent(b, 1, "Miner", "Miner", 3500, 6500)
         b.tick = 140
         b.played[1].append((140, "Miner", 3))
         b.units = [Unit(7, 1, "Miner", 9000, 25000, 1000, 1000, state=6)]
         h.update(b)
-        self.assertEqual(h.seen_by(0, 140)[0], (False, "Miner", None, None, 0, False))
-        self.assertEqual(h.seen_by(1, 140)[0], (True, "Miner", 3500, 6500, 20, False))
+        self.assertEqual(h.seen_by(0, 140)[0], (False, "Miner", None, None, 0, False, False))
+        self.assertEqual(h.seen_by(1, 140)[0], (True, "Miner", 3500, 6500, 20, False, False))
         b.tick, b.units = 170, [Unit(7, 1, "Miner", 3500, 6500, 1000, 1000, state=1)]
         h.update(b)
-        self.assertEqual(h.seen_by(0, 170)[0], (False, "Miner", 3500, 6500, 30, False))
-        # a mirrored Miner shows where it is going (as on the board); the list has the card it plays as
+        self.assertEqual(h.seen_by(0, 170)[0], (False, "Miner", 3500, 6500, 30, False, False))
+        # a mirrored Miner shows where it is going (as on the board); the list has the card it plays as,
+        # marked as played through a Mirror for both players (the game shows it: user 2026-12-09)
         h.sent(b, 1, MIRROR, "Miner", 14500, 6500)
         b.tick = 190
         b.played[1].append((190, MIRROR, 4))
         b.units = [Unit(8, 1, "Miner", 9000, 25000, 1000, 1000, state=6)]
         h.update(b)
-        self.assertEqual(h.seen_by(0, 190)[0], (False, "Miner", 14500, 6500, 0, False))
+        self.assertEqual(h.seen_by(0, 190)[0], (False, "Miner", 14500, 6500, 0, False, True))
+        self.assertEqual(h.seen_by(1, 190)[0], (True, "Miner", 14500, 6500, 20, False, True))   # (its own: from when sent)
         # refused at once, and one that never lands: both forgotten
         h.sent(b, 0, "Cannon", "Cannon", 8500, 9500)
         b.refused.append((190, 0, "Cannon", 3))
@@ -1558,7 +1567,7 @@ class Encoding(unittest.TestCase):
         # a play sent to the battle directly (not through the env): listed without a place
         b.played[0].append((b.tick, "Archer", 3))
         h.update(b)
-        self.assertEqual(h.seen_by(1, b.tick)[0], (False, "Archer", None, None, 0, False))
+        self.assertEqual(h.seen_by(1, b.tick)[0], (False, "Archer", None, None, 0, False, False))
         # the observation: newest first, each player's own view (rows mirrored for team 1, columns not)
         enc, fb, vocab = Encoder(CARDS), FakeBattle(), Vocab(CARDS)
         fb.tick = b.tick
@@ -1575,7 +1584,10 @@ class Encoding(unittest.TestCase):
         self.assertAlmostEqual(float(knight1[3]), (ARENA_H - 8500) / ARENA_H, places=5)
         self.assertEqual(float(o1["plays"][0, 4]), 0.0)                                   # the Archer: no place
         self.assertTrue(0.0 < float(knight0[6]) < float(knight0[5]) <= 1.0)               # its age on the scales
-        self.assertTrue(0.0 < float(knight0[8]) < float(knight0[6]))                      # (the 5-minute one last)
+        self.assertTrue(0.0 < float(knight0[8]) < float(knight0[6]))                      # (the 5-minute one)
+        # the Mirror mark, last: the mirrored Miner (second newest) only, both players
+        self.assertEqual([float(o0["plays"][i, 9]) for i in range(n)], [0.0, 1.0, 0.0, 0.0])
+        self.assertEqual([float(o1["plays"][i, 9]) for i in range(n)], [0.0, 1.0, 0.0, 0.0])
         for k in range(MAX_PLAYS + 5):                         # more plays than the list holds: the newest kept
             h.sent(b, 0, "Knight", "Knight", 500 + 1000 * (k % 18), 8500)
         o = enc.observe(fb, 0, None, h)
@@ -1669,6 +1681,70 @@ class Encoding(unittest.TestCase):
             lb, vb = net2(o, mask)
         self.assertTrue(torch.equal(la, lb) and torch.equal(va, vb))
 
+    def test_mirror_mark_loads_into_older_networks(self):
+        """The play rows' Mirror mark (PLAY_F 9 -> 10, user 2026-12-09): a network saved with 9
+        numbers per play loads with a zero weight for the mark in every layer that reads a play row
+        (the newest plays', the older plays', the core's), so it plays exactly as before, mark or
+        not; once those weights move, a mirrored play reads differently from a plain one."""
+        import types
+        import torch
+        from rl.engine import MIRROR
+        from rl.env import PLAY_F, PlayHistory, Vocab
+        from rl.model import ClashNet, to_torch
+        self.assertEqual(PLAY_F, 10)
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        h = PlayHistory(CARDS)
+        fake = types.SimpleNamespace(tick=60, played=[[], []], refused=[], units=[])
+        for k, (team, hand, real) in enumerate([(0, "Knight", "Knight"), (1, "Fireball", "Fireball"),
+                                                (1, MIRROR, "Fireball"), (0, "Hog Rider", "Hog Rider")]):
+            fake.tick = 60 + 40 * k
+            h.sent(fake, team, hand, real, 4500 + 1000 * k, 20500)
+            fake.played[team].append((fake.tick, hand, 4))
+            h.update(fake)
+        b.tick = fake.tick + 10
+        obs = to_torch(enc.observe(b, 0, None, h))
+        self.assertEqual([float(x) for x in obs["plays"][0, :4, 9]], [0.0, 1.0, 0.0, 0.0])
+        plain = {**obs, "plays": obs["plays"].clone()}
+        plain["plays"][..., 9] = 0
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None]
+        torch.manual_seed(6)
+        try:
+            ClashNet.use_core = True
+            net = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_core = False
+        names = ("play_hist.inp.0.weight", "play_long.inp.0.weight", "core.p_in.weight")
+        with torch.no_grad():
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)
+            for lin in (net.play_hist.out, net.play_long.out, net.core.x_out, net.core.u_out):
+                lin.weight.normal_(0, 0.05)                     # (trained layers that matter)
+            sd = net.state_dict()
+            for k in names:
+                sd[k][:, -1] = 0                                # (a network from before the mark)
+        old = {k: (v[:, :-1].clone() if k in names else v) for k, v in net.state_dict().items()}
+        self.assertTrue(all(old[k].shape[1] == sd[k].shape[1] - 1 for k in names))
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)                               # (the core built for it, as saved)
+        self.assertEqual(net2.added_layers, [])
+        p2 = net2.state_dict()
+        for k in names:
+            self.assertEqual(p2[k].shape, sd[k].shape)
+            self.assertFalse(bool(p2[k][:, -1].any()), k)
+            self.assertTrue(torch.equal(p2[k][:, :-1], old[k]), k)
+        net.eval(), net2.eval()
+        with torch.no_grad():
+            la, va = net(obs, mask)
+            lb, vb = net2(obs, mask)
+            lc, vc = net2(plain, mask)
+            self.assertTrue(torch.allclose(la, lb, atol=1e-5) and torch.allclose(va, vb, atol=1e-5))
+            self.assertTrue(torch.allclose(lb, lc, atol=1e-5) and torch.allclose(vb, vc, atol=1e-5))
+            for k in names:                                     # (as if it had learned to read the mark)
+                net2.get_parameter(k)[:, -1].normal_(0, 0.5)
+            ld, vd = net2(obs, mask)
+            le, ve = net2(plain, mask)
+        self.assertFalse(torch.allclose(ld, le, atol=1e-4) and torch.allclose(vd, ve, atol=1e-4))
+
     def test_older_plays_start_as_nothing(self):
         """The whole battle's plays (96, was 32: stall plan step 1, 2026-12-03). A network saved
         with the 32-play history loads with PlayLong copied from its trained PlayHist (its output at
@@ -1700,9 +1776,9 @@ class Encoding(unittest.TestCase):
             for q in net.queries:
                 q.weight.normal_(0, 0.5)
             net.play_hist.out.weight.normal_(0, 0.05)              # (a trained history that matters)
-            net.play_hist.inp[0].weight[:, -1] = 0                 # (a 32-play network has no 5-minute age)
-        old = {k: v for k, v in net.state_dict().items() if not k.startswith("play_long.")}
-        old["play_hist.inp.0.weight"] = old["play_hist.inp.0.weight"][:, :-1]
+            net.play_hist.inp[0].weight[:, -2:] = 0                # (a 32-play network has no 5-minute age
+        old = {k: v for k, v in net.state_dict().items() if not k.startswith("play_long.")}      # nor Mirror mark)
+        old["play_hist.inp.0.weight"] = old["play_hist.inp.0.weight"][:, :-2]
         net2 = ClashNet(len(vocab.units), len(vocab.cards))
         net2.load_state_dict(old)
         self.assertEqual(net2.added_layers, ["play_long"])
@@ -2124,6 +2200,45 @@ class Encoding(unittest.TestCase):
             self.assertFalse(torch.allclose(la, ld, atol=1e-4) or torch.allclose(lc, ld, atol=1e-4))
         self.assertFalse(bool(torch.isnan(lc).any()))
 
+    def test_mirror_reads_the_level_it_plays_at(self):
+        """A Mirror plays its player's last card one level up, and the game shows that on the card:
+        wherever it is read (hand, cycle, the opponent's seen cards) its level is the copied card's
+        + 1 - with every card at one level the only card level that isn't 0."""
+        from rl.engine import MIRROR
+        from rl.env import Vocab
+        enc, vocab = Encoder(CARDS), Vocab(CARDS)
+        deck = list(HOG.cards[:7]) + [MIRROR]
+        b = FakeBattle(hand=(deck[0], MIRROR, deck[1], deck[2]), cost=(4, 5, 4, 1), elixir=10.0)
+        b.decks = (list(deck), list(HOG.cards))
+        self.assertFalse(enc.observe(b, 0)["card_level"].any())            # (a backend that gives no levels)
+        b.deck_lvls = [[enc.card_index(c, 11) for c in b.decks[t]] for t in (0, 1)]
+        for pl in b.players:
+            pl.levels = [enc.card_index(c, 11) for c in pl.hand]
+        o = enc.observe(b, 0)
+        name = {i: c for c, i in vocab.card_id.items()}
+        m = [name.get(int(i)) for i in o["hand"]].index(MIRROR)
+        self.assertEqual(o["card_level"][m].tolist(), [np.float32(1 / 3), 0.0])   # nothing to copy yet: its own + 1
+        self.assertFalse(np.delete(o["card_level"], m, 0).any())            # every other card: the one level
+        # it copies its last card: a level 12 one comes at 13 (the average is over the 8 it knows)
+        b.mirrored = lambda team: deck[0]
+        b.deck_lvls[0][0] = enc.card_index(deck[0], 12)
+        b.players[0].levels[0] = b.deck_lvls[0][0]
+        mean = (7 * 10 + 11) / 8
+        o = enc.observe(b, 0)
+        self.assertAlmostEqual(float(o["card_level"][m, 0]), (12 - mean) / 3, places=5)
+        self.assertAlmostEqual(float(o["card_level"][0, 0]), (11 - mean) / 3, places=5)
+        # the opponent's Mirror, among its seen cards: its last card (seen at level 11) one level up;
+        # a last card whose level this player doesn't know: the average + 1
+        own, opp_lv = {c: 10 for c in deck}, {HOG.cards[1]: 10}
+        ids = lambda cs: [vocab.card_id[c] for c in cs]                    # noqa: E731
+        b.mirrored = lambda team: HOG.cards[1] if team == 1 else None
+        lv = enc.card_levels(b, 0, ids(b.players[0].hand), ids(deck[3:6]), ids([HOG.cards[1], MIRROR]), own, opp_lv, 10.0)
+        self.assertEqual(lv[4 + 3 + 1].tolist(), [np.float32(1 / 3), 0.0])
+        self.assertEqual(lv[4 + 3].tolist(), [0.0, 0.0])
+        b.mirrored = lambda team: "Knight" if team == 1 else None
+        lv = enc.card_levels(b, 0, ids(b.players[0].hand), ids(deck[3:6]), ids([HOG.cards[1], MIRROR]), own, opp_lv, 10.0)
+        self.assertEqual(lv[4 + 3 + 1].tolist(), [np.float32(1 / 3), 0.0])
+
     def test_own_deck_and_levels(self):
         """Its whole deck is an input from the start, sorted (the same whatever the cycle order);
         each unit's level and how far above or below its side's standard; a network saved before
@@ -2538,6 +2653,17 @@ class Encoding(unittest.TestCase):
         self.assertGreater(a._times["win_err"], 0.0)
         self.assertLessEqual(a._times["win_r2"], 1.0)
         self.assertTrue(np.isfinite(a._times["win_r2"]))
+        # update size and policy steering as shares: how far each move's chance moved (first pass),
+        # and the part of the push that moved it the right way (later passes), overall and by deck
+        _, _, by_deck = train_selfplay.ppo_update(net, opt, segs, a, N_ACTIONS)
+        self.assertGreater(a._times["move_change"], 0.0)
+        self.assertTrue(0.0 <= a._times["pg_right"] <= 1.0)
+        for d in by_deck.values():
+            self.assertGreaterEqual(d["move_change"], 0.0)
+            self.assertTrue(0.0 <= d["pg_right"] <= 1.0)
+        a.epochs = 1                                                        # (one pass: nothing to judge)
+        train_selfplay.ppo_update(net, opt, segs, a, N_ACTIONS)
+        self.assertIsNone(a._times["pg_right"])
 
     def test_update_probes(self):
         """An update's measured-only numbers: the passes it made, the waits it took with and without
@@ -2603,6 +2729,12 @@ class Encoding(unittest.TestCase):
         self.assertEqual([a._times["gap_by"]["at_" + k][1] for k in train_selfplay.BESIDE], [2, 2, 2, 2, 2, 2])
         t3 = a._times
         self.assertEqual(t3["gap_versions"], 2)
+        # the earlier weights are copies of their own, kept off the GPU (they pinned its cache there)
+        for sd in a._past_nets:
+            self.assertTrue(all(v.device.type == "cpu" and not v.requires_grad for v in sd.values()))
+        now = net.state_dict()
+        self.assertTrue(any(not torch.equal(a._past_nets[-1][k], now[k]) for k in now))
+        self.assertTrue(all(a._past_nets[0][k].data_ptr() != now[k].data_ptr() for k in now if now[k].numel()))
         self.assertLess(t3["gap_fresh"], 1.0)
         self.assertEqual(t3["gap_unexpl"], 0.0)
         self.assertAlmostEqual(t3["gap_fresh"] + t3["gap_old"], 1.0, places=3)
@@ -2612,6 +2744,36 @@ class Encoding(unittest.TestCase):
         a._gap_n = 1
         train_selfplay.ppo_update(net, opt, [bad], a, N_ACTIONS)
         self.assertEqual(a._times["gap_unexpl"], 1.0, str({k: a._times[k] for k in ("gap_by", "gap_who", "gap_fresh", "gap_old", "gap_age", "gap_unexpl_by")}))
+        # with the damage-taken prediction on (--aux-damage) the probe keeps working past the first
+        # update: its last output, left held by the half-precision audit's pass (every update), stopped
+        # the network's copy being made (run3 22088-22350: the probe off from each start's second
+        # update, unseen)
+        try:
+            ClashNet.use_dmg = True
+            netd = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_dmg = False
+        ad = types.SimpleNamespace(**{k: v for k, v in vars(a).items() if not k.startswith("_")}, aux_damage=1.0)
+        optd = torch.optim.Adam(netd.parameters(), lr=3e-3)
+        segd = dict(seg, dmg=np.linspace(0.0, 0.3, n).astype(np.float32))
+        for want in (0, 1, 2):
+            netd(t, mk)                         # (a pass that can learn, as the half-precision audit's: leaves the output held)
+            self.assertIsNotNone(netd.last_dmg)
+            train_selfplay.ppo_update(netd, optd, [segd], ad, N_ACTIONS)
+            self.assertFalse(getattr(ad, "_gap_off", False), getattr(ad, "_gap_off", ""))
+            self.assertNotIn("gap_off", ad._times)
+            self.assertEqual(ad._times["gap_versions"], want)
+            self.assertIsNotNone(ad._times.get("aux_dmg_err"))
+        # a probe that fails says so in every row from then on
+        real = train_selfplay.gap_probe
+        try:
+            train_selfplay.gap_probe = lambda *x, **k: 1 / 0
+            train_selfplay.ppo_update(netd, optd, [segd], ad, N_ACTIONS)
+        finally:
+            train_selfplay.gap_probe = real
+        self.assertIn("ZeroDivisionError", ad._times["gap_off"])
+        train_selfplay.ppo_update(netd, optd, [segd], ad, N_ACTIONS)
+        self.assertIn("ZeroDivisionError", ad._times["gap_off"])
         by, who = a._times["gap_by"], a._times["gap_who"]
         self.assertEqual((by["wait"], by["play"], by["save"], by["idle"]), ([10, 10], [2, 2], [0, 0], [4, 4]))
         self.assertEqual(by["opp_none"], [n, n])                           # (no opponent kind set here)
@@ -2732,7 +2894,39 @@ class Encoding(unittest.TestCase):
         self.assertNotIn("kink", a._times["half_check"])
         self.assertEqual(a._times["half_audit"], 0.9)
         train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
-        self.assertEqual(a._times["half_on"], 0)                            # (and it stays there)
+        self.assertEqual(a._times["half_on"], 0)                            # (and it stays there...)
+        self.assertEqual(a._times["half_clean"], 1)
+        # ...until HALF_REARM comparisons in a row come out clean, each update still learned in
+        # full precision: one under HALF_COS (a kink too) starts the count again, and after the
+        # last clean one half precision is back from the next update
+        rearm, train_selfplay.HALF_REARM = train_selfplay.HALF_REARM, 3
+        try:
+            def step(cos=None, ref=None):
+                if cos is not None:
+                    train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": cos}
+                    train_selfplay.step_nudge_cos = lambda *args: ref
+                try:
+                    train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+                finally:
+                    train_selfplay.half_check, train_selfplay.step_nudge_cos = real, nudge
+                return a._times["half_on"], a._times.get("half_clean"), a._times.get("half_back")
+            self.assertEqual(step(), (0, 2, None))
+            self.assertEqual(step(0.9, [0.99, 0.85]), (0, 0, None))         # (a kink: not clean)
+            self.assertNotIn("half_check", a._times)                        # (no second failure logged)
+            self.assertEqual(step(0.5, [0.99, 0.95]), (0, 0, None))
+            self.assertEqual([step(), step()], [(0, 1, None), (0, 2, None)])
+            self.assertTrue(a._half_off)
+            self.assertEqual(step(), (0, 3, 1))                             # (the last clean one: still full)
+            self.assertFalse(a._half_off)
+            self.assertEqual(step(), (1, None, None))                       # (half precision again)
+            self.assertGreater(a._times["half_audit"], 0.98)
+            self.assertEqual(step(0.9, [0.99, 0.95]), (0, 0, None))         # (and it can go off again)
+            self.assertTrue(a._times["half_check"]["audit"])
+            a.half_audit = 0                                                # (--half-audit 0: nothing compared,
+            self.assertEqual(step(), (0, 0, None))                          # so it never comes back)
+            self.assertNotIn("half_audit", a._times)
+        finally:
+            train_selfplay.HALF_REARM = rearm
         a = opts()
         a.half_audit = 0                                                    # (--half-audit 0: the first check only)
         for _ in range(2):

@@ -140,7 +140,7 @@ N_UNIT_IDS = 1024
 # 2026-12-03 stall plan step 1, was 32)
 MAX_PLAYS = 96
 RECENT_PLAYS = 32
-PLAY_F = 9
+PLAY_F = 10                            # (10th: played through a Mirror, user 2026-12-09; was 9)
 PLAY_AGES = (100, 1200, 6000)          # a play's age on three scales (ticks: 5 s, 60 s, 5 min), each capped at 1
 PLAY_EXPIRES = 60                      # ticks after which a play that never landed is forgotten
 # the effects on a unit ("unit_fx", filled by Effects from rl/effects.json: the game's own buff
@@ -762,12 +762,13 @@ class Encoder:
         plays = np.zeros((MAX_PLAYS, PLAY_F), np.float32)
         play_ids = np.zeros(MAX_PLAYS, np.int64)
         if history is not None:
-            for i, (mine, card, x, y, age, on_way) in enumerate(history.seen_by(team, b.tick)[:MAX_PLAYS]):
+            for i, (mine, card, x, y, age, on_way, mirrored) in enumerate(history.seen_by(team, b.tick)[:MAX_PLAYS]):
                 where = x is not None
                 plays[i] = [1.0, float(mine), x / ARENA_W if where else 0.0,
                             self.view_y(team, y) / ARENA_H if where else 0.0, float(where),
                             min(1.0, age / PLAY_AGES[0]), min(1.0, age / PLAY_AGES[1]), float(on_way),
-                            min(1.0, age / PLAY_AGES[2])]       # (the 5-minute scale last: added later)
+                            min(1.0, age / PLAY_AGES[2]),       # (the 5-minute scale: added later)
+                            float(mirrored)]                    # (played through a Mirror: added last)
                 play_ids[i] = self.vocab.card_id.get(card, 0)
         return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "cycle": cycle, "opp": opp,
                 "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32),
@@ -803,18 +804,26 @@ class Encoder:
 
     def card_levels(self, b, team: int, hand, cycle, opp, own_lv, opp_lv, mean_lv) -> np.ndarray:
         """obs "card_level": each read card's level above / below the known cards' average (CLV_F
-        a row, rows as "card_live")."""
+        a row, rows as "card_live"); a Mirror's: the level it would play at."""
         out = np.zeros((CARD_SLOTS, CLV_F), np.float32)
         if mean_lv is None:
             return out
         name = {i: c for c, i in self.vocab.card_id.items()}
         pl = b.players[team]
-        rows = [(int(i), own_lv) for i in hand] + [(int(i), own_lv) for i in cycle] + [(int(i), opp_lv) for i in opp]
-        for k, (cid, known) in enumerate(rows[:CARD_SLOTS]):
+        rows = [(int(i), own_lv, team) for i in hand] + [(int(i), own_lv, team) for i in cycle]             + [(int(i), opp_lv, 1 - team) for i in opp]
+        for k, (cid, known, side) in enumerate(rows[:CARD_SLOTS]):
             card = name.get(cid)
             lv = known.get(card)
             if k < 4 and k < len(pl.levels) and pl.levels[k] >= 0 and card:      # (a hand card: its own)
                 lv = self.unified_level(card, pl.levels[k])
+            if card == MIRROR:
+                # a Mirror plays its player's last card one level up, and the game shows that level
+                # on the card (user 2026-12-09): the copied card's level + 1 (nothing to copy yet,
+                # or its level not known: the Mirror's own, else the average). The opponent's last
+                # card is one this player saw played. (Until run3 ~22500 a Mirror read as any card.)
+                src = b.mirrored(side)
+                base = known.get(src) if src else None
+                lv = (base if base is not None else lv if lv is not None else mean_lv) + 1
             if lv is None:
                 continue
             out[k] = [min(1.0, max(0.0, lv - mean_lv) / 3.0), min(1.0, max(0.0, mean_lv - lv) / 3.0)]
@@ -1126,13 +1135,15 @@ class PlayHistory:
     def seen_by(self, team: int, tick: int) -> list[tuple]:
         """The plays `team` has seen, newest first: (its own?, card, x, y in arena coordinates
         (None, None: place not known), ticks since it saw it, still on its way (its own, not
-        landed yet))."""
+        landed yet), played through a Mirror). A mirrored play is listed as the card it copied and
+        marked: the game shows a Mirror play as one, both players see it (user 2026-12-09)."""
         out = []
-        for t, card, x, y, sent, landed, hidden, _, _ in self.log[::-1]:
+        for t, card, x, y, sent, landed, hidden, _, hand in self.log[::-1]:
             if t == team:
-                out.append((sent, True, card, x, y, tick - sent, landed is None))
+                out.append((sent, True, card, x, y, tick - sent, landed is None, hand == MIRROR))
             elif landed is not None:
-                out.append((landed, False, card, None if hidden else x, None if hidden else y, tick - landed, False))
+                out.append((landed, False, card, None if hidden else x, None if hidden else y, tick - landed, False,
+                            hand == MIRROR))
         out.sort(key=lambda r: -r[0])                   # (stable: of two seen on one tick, the later sent first)
         return [r[1:] for r in out]
 

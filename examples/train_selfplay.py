@@ -95,6 +95,10 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "mirror-mark": "Plays in the play history marked when played through a Mirror (both sides)",
+    "mirror-level": "A Mirror reads the level it plays at: the copied card's + 1",
+    "royalefish-off": "No RoyaleFish games or replays: its 15% of battles goes to self-play",
+    "choice-teacher-off": "Move-choice lessons (wait or play) off; tile lessons stay",
     "roll-back-21850": "Rolled back again, to snapshot 21850: fully before the stronger move-choice lessons",
     "roll-back-21900": "Rolled back to snapshot 21900: move-choice lessons back to 0.5, no 3-elixir aim, no pre-tower-fall tile searches",
     "aux-damage": "Also learns to predict the tower damage it takes in the next 30 s (shapes what it sees, not a reward)",
@@ -1254,7 +1258,13 @@ def beside_update(wall, times, marks=None):
     return np.searchsorted(edges, wall, side="right")
 
 
-def gap_probe(net, past, obs, mask, act, old_logp, n: int = 1024, tol: float = 0.02, spare=None,
+# (decisions a probe compares: 256 since run3 22441. At 1024 - 5 full-precision passes of them, the
+# move server held up meanwhile - a probe took 2-11 s, the move rounds beside it twice as long, and
+# the GPU's cache sat 0.9 GB higher; 256 still shows the 4-7% a wrong move server gave as 10-18 moves)
+GAP_N = 256
+
+
+def gap_probe(net, past, obs, mask, act, old_logp, n: int = GAP_N, tol: float = 0.02, spare=None,
               when=None, t_ms=None) -> dict:
     """How far the policy about to learn is from the one that played the batch, before any step,
     on n of its decisions, and why: each decision's recorded log chance against the chance this
@@ -1553,6 +1563,10 @@ def regroup_opt_state(so: dict, layout: list, opt, net) -> dict:
 # the failures seen 0.87-0.99), and a later update's audit compares this many rows (a quarter of a
 # minibatch: ~0.1 s and no more GPU memory than the update's own pass)
 HALF_COS, HALF_AUDIT_ROWS = 0.98, 256
+# after a failed check the learning step runs in full precision and the check goes on; this many
+# clean ones in a row (plainly at or over HALF_COS) and half precision is back (user 2026-12-09:
+# the 22447 audit missed by 0.0002 and cost the rest of that start at half speed)
+HALF_REARM = 10
 
 
 def step_nudge_cos(net, ob, m, act, old_logp, adv, ret, a, lrs: dict, draws: int = 5) -> list:
@@ -1935,6 +1949,10 @@ def ppo_update(net, opt, segs, a, n_actions):
                                            else np.full(len(s["act"]), K) for s in segs]).astype(np.int64), device=dev)
     sums_all = torch.zeros(5, K + 1, device=dev)     # entropy, choice entropy, value loss, policy loss, count
     sums_first = torch.zeros(3, K + 1, device=dev)   # (first pass) KL, clipped, count
+    # the two learning numbers as shares (user 2026-12-09): how far the chance of each move it made
+    # moved (first pass, beside the KL), and, on the later passes, the push each move got counted by
+    # how much better or worse it went (|advantage|): the part that moved its chance the right way
+    sums_more = torch.zeros(3, K + 1, device=dev)    # |ratio - 1| (first pass), right-way |adv|, all |adv|
     sums_place = torch.zeros(len(getattr(a, "places", None) or {}), 2, K + 1, device=dev)   # place_sums
     from rl.env import CELLS
     sums_calm = torch.zeros(2 + CELLS, device=dev)                                             # calm_tile_sums
@@ -1956,6 +1974,10 @@ def ppo_update(net, opt, segs, a, n_actions):
     #   everywhere: about 1 start in 50 met one (2 of run3's 95), the cause not found yet
     # - at every --half-audit'th update after it on HALF_AUDIT_ROWS rows drawn at random, once each
     #   way (logged as half_audit: the two signals' cosine)
+    # After a failed check every update learns in full precision and is still compared the same
+    # way; HALF_REARM clean comparisons in a row (logged as half_clean; one under HALF_COS, a kink
+    # too, starts the count again) and half precision is back from the next update (half_back).
+    # A pass that is really off keeps failing and never comes back.
     # Only the rows compared are known to match: checking every minibatch would cost what full
     # precision costs. --half 0 is the setting with nothing to check.
     half = (bool(getattr(a, "half", 0)) and (dev.type == "cuda" or a.half == 2)      # (2: off the GPU too, for the tests)
@@ -2005,7 +2027,7 @@ def ppo_update(net, opt, segs, a, n_actions):
         if not ok:
             keep(chk, ob, idx, first_rows=True)
             chk["again"] = [compare(torch.randperm(n, device=dev)[:a.minibatch], 3)[1] for _ in range(2)]
-            a._half_off, half = True, False
+            a._half_off, half, a._half_clean = True, False, 0
         opt.zero_grad()
         a._half_check = chk
         print(f"half precision check: {chk}" + ("" if half else " -> staying in full precision"), flush=True)
@@ -2025,8 +2047,23 @@ def ppo_update(net, opt, segs, a, n_actions):
             if not ok:
                 keep(chk, ob, idx, audit=True)
                 chk["audit"] = True
-                a._half_off, half, a._half_check = True, False, chk
+                a._half_off, half, a._half_check, a._half_clean = True, False, chk, 0
                 print(f"half precision audit: {chk} -> full precision from here", flush=True)
+    elif (getattr(a, "_half_off", False) and scaler is not None and getattr(a, "half", 0)
+          and (dev.type == "cuda" or a.half == 2)):
+        # (full precision after a failed check: this update learns in full precision whatever the
+        # comparison says, and HALF_REARM clean ones in a row bring half precision back)
+        a._half_updates = getattr(a, "_half_updates", 0) + 1
+        every = int(getattr(a, "half_audit", 1) or 0)
+        if every > 0 and a._half_updates % every == 0:
+            ok, chk, _ = compare(torch.randperm(n, device=dev)[:min(a.minibatch, HALF_AUDIT_ROWS)], 1)
+            opt.zero_grad()
+            a._half_audit = chk.get("grad_cos")
+            a._half_clean = getattr(a, "_half_clean", 0) + 1 if ok and not chk.get("kink") else 0
+            if a._half_clean >= HALF_REARM:
+                a._half_off, a._half_back = False, True
+                print(f"half precision: {HALF_REARM} clean checks in a row in full precision -> "
+                      "half precision again from the next update", flush=True)
     # --graph-learn: the network's body recorded for a full minibatch (rl.model.graph_body), once, and
     # checked against the plain pass (graph_check); a learning signal that differs and it is taken out
     if (half and dev.type == "cuda" and getattr(a, "graph_learn", 0) and n >= a.minibatch
@@ -2268,6 +2305,11 @@ def ppo_update(net, opt, segs, a, n_actions):
         # second has one but is played with the same weights)
         if (a._gap_n < 6 or a._gap_n % 2 == 0) and not getattr(a, "_gap_off", False):
             if past and getattr(a, "_gap_net", None) is None:
+                # (the damage-taken prediction's last output is still attached to the last learning
+                # step: a copy of the network can't be made while it is held, and that turned this
+                # probe off from each start's second update, 22088-22350 - nothing reads it here)
+                if getattr(net, "last_dmg", None) is not None:
+                    net.last_dmg = None
                 a._gap_net = copy.deepcopy(net)         # (its own weights: see gap_probe)
             when = None
             if all("wall" in s for s in segs):
@@ -2277,11 +2319,15 @@ def ppo_update(net, opt, segs, a, n_actions):
             t_dec = torch.as_tensor(np.concatenate([s["t_ms"] for s in segs]), device=dev)
             probe.update(gap_probe(net, past, obs, mask, act, old_logp, spare=getattr(a, "_gap_net", None),
                                    when=when, t_ms=t_dec))
-        # (the weights this update starts from: the ones the battles are played with until it ends)
-        past.appendleft({k: v.detach().clone() for k, v in net.state_dict().items()})
+        # (the weights this update starts from: the ones the battles are played with until it ends.
+        # Kept in normal memory, copied into the probe's own network when compared: nothing of the
+        # probe's stays on the 4 GB GPU between updates but that network)
+        past.appendleft({k: v.detach().to("cpu", copy=True) for k, v in net.state_dict().items()})
     except Exception as e:                      # noqa: BLE001 (a measurement must never stop training)
-        a._gap_off = True
-        print(f"gap probe off ({type(e).__name__}: {e})"[:300], file=sys.stderr, flush=True)
+        a._gap_off = f"{type(e).__name__}: {e}"[:200]
+        print(f"gap probe off ({a._gap_off})", file=sys.stderr, flush=True)
+    if getattr(a, "_gap_off", False):
+        probe["gap_off"] = str(a._gap_off)      # (in the log every update, and a problem line: never silently off)
     t_probe = lap()
     m_prep = time.time() - t_probe              # (beside_update's marks: this update's batch was on the GPU then)
     per_pass = (n + a.minibatch - 1) // a.minibatch
@@ -2412,6 +2458,7 @@ def ppo_update(net, opt, segs, a, n_actions):
                 sums_all.index_add_(1, did[idx], torch.stack([ent_each, ch_each, vl_each, pg_each, one]))
                 if epoch == 0:
                     sums_first.index_add_(1, did[idx], torch.stack([kl_each, clip_each, one]))
+                    sums_more[0].index_add_(0, did[idx], (ratio - 1).abs())
                     if a.card_floor:
                         sums_card += card_sums(d.probs, ob["hand"], mask[idx], did[idx], n_ids, (K + 1) * n_ids)
                     # (where it places cards, logged only: the first pass, each decision once)
@@ -2421,6 +2468,9 @@ def ppo_update(net, opt, segs, a, n_actions):
                     places.update(aims)
                 else:
                     places = {}
+                    w = ad.abs()
+                    sums_more[1].index_add_(0, did[idx], w * ((ratio - 1) * ad > 0).float())
+                    sums_more[2].index_add_(0, did[idx], w)
             # (left on the device and read after the passes: reading each number back here made
             # the processor wait for the GPU ~10 times a minibatch, so neither ran while the other
             # did - 2026-12-06. Only the KL is read now, and only when it can stop the passes)
@@ -2472,6 +2522,12 @@ def ppo_update(net, opt, segs, a, n_actions):
         # (logged: half precision in use this update, and the scale its gradients are worked out at -
         # it falls each time a step is skipped for a number gone wrong)
         a._times["half_on"] = int(half)
+        if getattr(a, "_half_off", False) or getattr(a, "_half_back", False):
+            # (off after a failed check: the clean comparisons in a row so far, of HALF_REARM;
+            # half_back: the last of them was this update's, half precision from the next)
+            a._times["half_clean"] = getattr(a, "_half_clean", 0)
+            if getattr(a, "_half_back", False):
+                a._times["half_back"], a._half_back, a._half_clean = 1, False, 0
         if half:
             a._times["half_scale"] = scaler.get_scale()
         if getattr(a, "_half_check", None):
@@ -2501,11 +2557,16 @@ def ppo_update(net, opt, segs, a, n_actions):
     # (the X-Bow share: -1 where no X-Bow could be aimed in range; averaged over the rest)
     xb = [st[11] for st in stats if st[11] >= 0]
     # per deck: {deck: {ent_choice, entropy, vf, pg (all passes), kl0, clip0 (first pass), n decisions}}
-    sa, sf = sums_all.cpu().numpy(), sums_first.cpu().numpy()
+    sa, sf, sm = sums_all.cpu().numpy(), sums_first.cpu().numpy(), sums_more.cpu().numpy()
+    # (move_change: first pass, the KL's; pg_right: none with one pass)
+    a._times["move_change"] = round(float(sm[0].sum() / sf[2].sum()), 4) if sf[2].sum() else None
+    a._times["pg_right"] = round(float(sm[1].sum() / sm[2].sum()), 4) if sm[2].sum() else None
     by_deck = {dk: {"ent_choice": round(float(sa[1, i] / sa[4, i]), 3), "entropy": round(float(sa[0, i] / sa[4, i]), 3),
                     "vf": round(float(sa[2, i] / sa[4, i]), 4), "pg": round(float(sa[3, i] / sa[4, i]), 4),
                     "kl0": round(float(sf[0, i] / sf[2, i]), 5) if sf[2, i] else None,
-                    "clip0": round(float(sf[1, i] / sf[2, i]), 4) if sf[2, i] else None, "n": int(sf[2, i])}
+                    "clip0": round(float(sf[1, i] / sf[2, i]), 4) if sf[2, i] else None, "n": int(sf[2, i]),
+                    "move_change": round(float(sm[0, i] / sf[2, i]), 4) if sf[2, i] else None,
+                    "pg_right": round(float(sm[1, i] / sm[2, i]), 4) if sm[2, i] else None}
                for i, dk in enumerate(decks) if sa[4, i]}
     # where it places each PLACES card: over all decks (logged as before), and by deck (deck_places)
     sp = sums_place.cpu().numpy()
@@ -4348,7 +4409,7 @@ def main(argv=None):
     exam_results: list = []             # exam results not looked at yet by the stage check
     stop_now = [None]                   # (--stop-after-pass: the stage just passed, the loop then ends)
     gap_alarm = collections.deque(maxlen=3)     # (the last probes' unexplained share, see the loop's end)
-    gap_alarm_on = [False]
+    gap_alarm_on = [False, False]               # (the alarm is showing; the probe-is-off line was written)
     if a.exam_workers > 0:
         from rl.exam import watch_run
 
@@ -5116,6 +5177,10 @@ def main(argv=None):
             # moves the learning step can't explain by any recent weights (gap_probe): ~0 when the move
             # server answers right; 4-7% while it gave wrong odds (run3 15996-17675). 3 probes in a row
             # over 2%: a problem line (the viewer shows it), once until it is back under
+            if (getattr(a, "_times", None) or {}).get("gap_off") and not gap_alarm_on[1]:
+                gap_alarm_on[1] = True
+                problem(f"the check that the moves played match the weights (gap probe) is off since update {it}: "
+                        f"{a._times['gap_off']}")
             ux = (getattr(a, "_times", None) or {}).get("gap_unexpl")
             if ux is not None:
                 gap_alarm.append(ux)

@@ -714,10 +714,13 @@ class ClashNet(nn.Module):
         if self.core is None and any(k.startswith("core.") for k in sd):      # (a network saved with its core: built for it)
             self.core = Core(self.trunk[2].out_features).to(next(self.parameters()).device)
         # (and the units' timers: inputs added after the layer went in - idle_prog, idle_left, charge)
-        # (and the play history's 5-minute age, added with the longer history)
+        # (and the play history's 5-minute age, added with the longer history, and its Mirror mark:
+        # every layer that reads a play row - the newest plays', the older plays', the core's)
         for k in ("card_stat.own.weight", "card_stat.a.weight", "card_stat.b.weight", "unit_stat.inp.weight",
-                  "unit_state.net.0.weight", "play_hist.inp.0.weight"):
+                  "unit_state.net.0.weight", "play_hist.inp.0.weight", "play_long.inp.0.weight", "core.p_in.weight"):
             mod, _, par = k.rpartition(".")
+            if k not in sd:
+                continue
             want = self.get_submodule(mod).weight.shape[1]
             if k in sd and sd[k].shape[1] < want:
                 sd = dict(sd)

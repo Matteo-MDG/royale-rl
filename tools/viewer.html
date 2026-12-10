@@ -1249,9 +1249,6 @@ const METRICS = [
       "On an empty board (mostly a battle's first play), how much of a troop card's placement goes to its likeliest tile: 100% = always one tile. Measured only; the push is on the next graph. Snapshot checks: 82% beside the King Tower at 11550, 92% at 14350."},
     {key: "calm_shared_tile", optional: true, line: 0.5, lineName: "Pushed down above", label: "Empty-board troops on the busiest tile", avg: 20, fmt: v => pct(v), desc:
       "On an empty board, the share of all troop placement on the single busiest tile. Above the dashed line training pushes that tile down (the tile only, not whether or what to play); each card can keep its own spot."},
-    {key: "vf", label: "Value loss", avg: 10, fmt: v => v.toFixed(4), desc:
-      "How wrong its guesses of who will win were. It learns from these guesses, so lower " +
-      "(better predictions) helps the rest of the learning."},
     // (--aux-damage, 2026-12-07: off until asked for - the graph shows once the run logs it)
     // (the win prediction measured the damage prediction's way - user 2026-12-09: both alike)
     {key: "win_r2", optional: true, label: "Win prediction", avg: 10, fmt: v => pct(v), desc:
@@ -1263,25 +1260,23 @@ const METRICS = [
       "that it explains (0%: no better than always guessing the average). Higher: it sees counter-pushes coming."},
     // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions
     // whose top move it changes, tracks it within a point and is logged only)
-    {key: "kl0", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
+    // (the two as shares, user 2026-12-09; the KL and policy loss graphs go once these are logged)
+    {key: "move_change", optional: true, label: "Update size", avg: 10, fmt: v => pct(v), desc:
+      "How much one update changed its behavior: how far the chance of each move it made moved, on " +
+      "average (10%: a 40% move became 36% or 44%). Kept small on purpose so it can't throw away what " +
+      "it learned. Near 0 would mean it has stopped learning."},
+    {key: "kl0", gone: "move_change", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
       "How much one update changed its behavior. Kept small on purpose so it can't throw away what it learned. Near 0 would mean it has stopped learning."},
     {key: "clip0", label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
       "Share of decisions where the update hit PPO's step limit. Up to ~20% is normal; much more means the steps are too big."},
-    {key: "pg", label: "Policy loss", avg: 10, fmt: v => sgn(v, 4), desc:
+    {key: "pg_right", optional: true, label: "Moves pushed the right way", avg: 10, fmt: v => pct(v), desc:
+      "Of the push each update gives (moves that went better than expected made more likely, worse ones " +
+      "less), the share that moved the chances the right way, each move counted by how much better or " +
+      "worse it went. 50%: no better than chance."},
+    {key: "pg", gone: "pg_right", label: "Policy loss", avg: 10, fmt: v => sgn(v, 4), desc:
       "What each update steers by: moves that went better than expected become more likely, worse ones less. It hovers around 0 and isn't a score; only a huge value would mean trouble."},
   ], "How each learning step goes: how varied its choices are, how far an update moves them, how well it " +
      "predicts who wins, and the pushes that keep it from locking into one habit."],
-  ["Replayed battles", [
-    {key: "loss_start_won", optional: true, counts: true, sub: true, share: "loss_starts", shareLess: "loss_starts_rf", back: "loss_back",
-     label: "Replayed losses to the frozen copy: now won", fmt: v => pct(v), desc:
-      "Its losses to the frozen copy, restarted before its first tower fell: how often it wins this " +
-      "time (a draw counts half). Higher: more comebacks."},
-    {key: "loss_start_rf_won", optional: true, counts: true, sub: true, share: "loss_starts_rf", back: "loss_back_rf", handicap: "rf_handicap",
-     label: "Replayed losses to RoyaleFish: now won", fmt: v => pct(v), desc:
-      "Its whole battles lost to RoyaleFish, restarted before its first tower fell, RoyaleFish playing on " +
-      "(held back as now): how often it wins this time (a draw counts half)."},
-  ], "Battles that begin part way, from a saved moment shortly before its first tower fell, so it practices the " +
-     "moments that decided a battle it lost. Not counted in its other wins, the exams or the pass marks."],
   ["Search teacher", [
     {key: "teach_pairs", optional: true, sub: true, label: "Clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
       "Of the tile pairs a search clearly told apart (one 2+ standard errors above the other), how often its own " +
@@ -1702,7 +1697,7 @@ function sparkHover(cnv, e) {
   const shown = cnv._all ? near : near.slice(0, 2), more = near.length - shown.length;
   tip.innerHTML = `<div class="where">${esc(d.what + (where || "earlier"))}</div><div class="v">${esc(d.fmt(d.ys[k]))}</div>` +
                   shown.map(m => `<div class="where mark" style="color:${m.color};opacity:1">${esc(m.label)}</div>`).join("") +
-                  (more > 0 ? `<div class="where">+${more} more line${more > 1 ? "s" : ""} here: click to see ${more > 1 ? "them all" : "it"}</div>` : "") +
+                  (more > 0 ? `<div class="where mark" style="color:${near[shown.length].color};opacity:1">+${more} more line${more > 1 ? "s" : ""} here: click to see ${more > 1 ? "them all" : "it"}</div>` : "") +
                   (d.line ? `<div class="where">${esc(d.line)}</div>` : "");
   tip.classList.remove("text");
   tip.hidden = false;
@@ -1930,7 +1925,7 @@ const DECK_BATTLES = {ep_s: "battle", plays: "battle", saves: "battle", waits: "
                       draws: "update", refused: "total"};
 // the learning graphs by deck (training logs deck_learn: each averaged over that deck's moves)
 // (cards_low: the deck's own cards under the card floor, from ~12250)
-const DECK_LEARN = new Set(["ent_choice", "entropy", "vf", "kl0", "clip0", "pg", "cards_low"]);
+const DECK_LEARN = new Set(["ent_choice", "entropy", "vf", "kl0", "clip0", "pg", "cards_low", "move_change", "pg_right"]);
 
 // rows of graphs made per deck (Cards played, Saving up for big cards): items [{label, desc(count),
 // get(row) -> [amount, count] | null, fmt}], each added up over the last 20 updates or more (pooled)
@@ -2018,7 +2013,7 @@ function renderLists(rows, deck, stageStarts, events, familyLists, pairWindow) {
   const shareText = n => lw ? ` It is drawn for ${Math.round(100 * lw[n])}% of the family's battles now: the lists it loses with more are drawn more.`
     : tot ? ` It got ${Math.round(100 * (got[n] || 0) / tot)}% of the family's battles in the last ${WIN} updates (${got[n] || 0} of ${tot}).` : "";
   dynRows("listRows", "l", "lists|" + deck + "|" + lists.map(ln).join("|"), lists.map((n, i) => ({
-    label: ln(n), fmt: x => pct(x), sub: [share(n), i ? "" : "main list"].filter(Boolean).join(" · "),
+    label: ln(n), fmt: x => pct(x), tag: share(n), sub: i ? "" : "main list",   // (the share under the name, as other graphs' lines; "main list" by it)
     get: r => { const x = r.list_all || (!all || r.it < since ? r.list_frozen : null); return !x ? null : x[n] || [0, 0]; },
     desc: (k, u) => `Its wins with ${ln(n)} (a list of the ${dn(deck)} family) ` +
                     (all ? `in all its whole battles (before update ${since}: against its frozen self)` : "against its frozen self") + `: its training battles ` +
@@ -2026,8 +2021,11 @@ function renderLists(rows, deck, stageStarts, events, familyLists, pairWindow) {
 }
 
 // how often it plays each card of the picked deck: per battle, its battles in the last 20 updates
-// added up (training logs deck_battles[deck].cards); with all decks, a note to pick one
-function renderCards(rows, deck, stageStarts, events, deckCards) {
+// added up (training logs deck_battles[deck].cards); with all decks, a note to pick one.
+// A deck family (stage 7): per battle with the lists that hold the card (listCards: {list: cards};
+// their battles from list_all), not per battle of the whole family - Clone, in 1 of LavaLoon's 6
+// lists, read 0.44 a battle while it is played 3.5 times in its own list's
+function renderCards(rows, deck, stageStarts, events, deckCards, listCards) {
   rows_now = rows;
   // the deck's 8 cards now (the server reads rl/decks.py), so a card swapped out of its list gets no
   // graph; for a deck it doesn't know, every card logged for it
@@ -2035,16 +2033,26 @@ function renderCards(rows, deck, stageStarts, events, deckCards) {
   const cards = deckCards && deckCards[deck]
     ? deckCards[deck].concat(((deckCards._more || {})[deck] || []).filter(c => rows.some(r => ((deckB(r, deck) || {}).cards || {})[c])))
     : [...new Set(rows.filter(r => (deckB(r, deck) || {}).cards).flatMap(r => Object.keys(deckB(r, deck).cards)))];
+  const fam = (listCards && deck && listCards[deck]) || null, famN = fam ? Object.keys(fam).length : 0;
+  // the lists of the family that hold a card (null: all of them, or no family)
+  const holders = c => { const h = fam ? Object.keys(fam).filter(n => fam[n].includes(c)) : []; return h.length && h.length < famN ? h : null; };
   sectionNote("card", !deck ? "Pick a deck above to see how often it plays each of its cards."
-                       : cards.length ? "How many times per battle it plays each card of the picked deck, each over the " +
+                       : cards.length ? "How many times per battle it plays each card of the picked deck" +
+                                        (famN > 1 ? " (per battle with the lists that hold the card)" : "") + ", each over the " +
                                         `last 20 updates' battles, or further back until it has ${MIN_BATTLES} battles.`
                        : "Counted from the next update on.", !deck || !cards.length);
-  dynRows("cardRows", "c", "cards|" + deck + "|" + cards.join("|"), cards.map(c => ({
-    label: nameOf(c), fmt: x => x.toFixed(2),
-    get: r => !r.deck_battles ? null : (deckB(r, deck) || {}).cards ? [deckB(r, deck).cards[c] || 0, deckB(r, deck).n]
-                                     : deckB(r, deck) ? null : [0, 0],
-    desc: (n, u) => `How many times per battle it played ${nameOf(c)} with ${dn(deck)}: its battles in the last ${u || 20} updates ` +
-               `added up` + (n ? ` (${n} battles now)` : "") + `, and so is each point of the line.`})), stageStarts, events);
+  dynRows("cardRows", "c", "cards|" + deck + "|" + cards.join("|"), cards.map(c => {
+    const h = holders(c);
+    // (a row from before list_all: the family's battles, as it was drawn then)
+    const battles = r => h && r.list_all ? h.reduce((s, n) => s + ((r.list_all[n] || [0, 0])[1]), 0) : deckB(r, deck).n;
+    return {
+      label: nameOf(c), fmt: x => x.toFixed(2), tag: h ? `in ${h.length} of ${famN} lists` : "",
+      get: r => !r.deck_battles ? null : (deckB(r, deck) || {}).cards ? [deckB(r, deck).cards[c] || 0, battles(r)]
+                                       : deckB(r, deck) ? null : [0, 0],
+      desc: (n, u) => `How many times per battle it played ${nameOf(c)} with ${dn(deck)}` +
+                 (h ? `, in battles with the ${h.length > 1 ? h.length + " lists" : "list"} that hold${h.length > 1 ? "" : "s"} it (${h.map(ln).join(", ")})` : "") +
+                 `: its battles in the last ${u || 20} updates added up` + (n ? ` (${n} battles now)` : "") + `.`};
+  }), stageStarts, events);
 }
 
 // its save-ups for the picked deck's big cards (5+ elixir; training logs deck_battles[deck].big_saves):
@@ -2337,7 +2345,7 @@ async function pollStats(cached) {
       drawn.add(name); fn(); return true;
     };
     const cardsSec = () => { renderLists(rows, pick, d.stage_starts, d.events, d.family_lists, d.pair_window);
-                             renderCards(rows, pick, d.stage_starts, d.events, d.deck_cards); };
+                             renderCards(rows, pick, d.stage_starts, d.events, d.deck_cards, d.family_list_cards); };
     const spellsSec = () => renderSpells(rows, pick, d.stage_starts, d.events, d.deck_cards);
     const endsSec = () => renderEnds(rows, pick, d.stage_starts, d.events);
     let prevGroup = null;
@@ -2711,7 +2719,8 @@ async function pollStats(cached) {
         !!(m.exam && stage && STAGE_EXAM[stage] && STAGE_EXAM[stage] !== m.key) ||
         // a health check that has stayed at 0 (refused plays, crashed battles): shown once one happens
         !!(m.onlyIfAny && !(t[m.key] > 0) && !rows.some(r => r[m.key] > 0)) ||
-        !!(m.needs && !rows.some(r => r[m.needs] !== undefined)) ||     // (a sub-graph: only with its parent)
+        !!(m.needs && !rows.some(r => r[m.needs] !== undefined)) ||
+        !!(m.gone && rows.some(r => r[m.gone] != null)) ||              // (replaced by another graph, once that one is logged)     // (a sub-graph: only with its parent)
         !!(m.optional && !m.cardDecks && (deck ? !rows.some(r => r[m.key] !== undefined) && !(m.exam && STAGE_EXAM[stage] === m.key)
                                : (v === null || v === undefined) && STAGE_EXAM[stage] !== m.key));   // (a setting the run has off: nothing logged)
       el.textContent = v === null || v === undefined ? "–" : typeof v === "string" ? v : m.fmt(v);

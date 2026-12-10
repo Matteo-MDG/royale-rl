@@ -72,6 +72,12 @@ class Drift:
         d = np.load(states)
         self.obs = {k: torch.as_tensor(d["o_" + k]).float() if d["o_" + k].dtype in (np.float16, np.float32)
                     else torch.as_tensor(d["o_" + k]) for k in OBS_KEYS if "o_" + k in d}
+        from rl.env import PLAY_F
+        if "plays" in self.obs and self.obs["plays"].shape[-1] < PLAY_F:
+            # (saved with fewer numbers per play than the network reads now - the Mirror mark,
+            # 2026-12-09: those situations had none, 0)
+            p = self.obs["plays"]
+            self.obs["plays"] = torch.cat([p, p.new_zeros(p.shape[:-1] + (PLAY_F - p.shape[-1],))], -1)
         self.mask = torch.as_tensor(d["mask"]).bool()
         self.make = lambda: ts._make_net(Vocab(CardTable()))
         self.cells, self.base = CELLS, PLAY_BASE
