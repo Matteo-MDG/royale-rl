@@ -95,6 +95,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
+    "slots-shared": "Hand slots share one scorer: slot order no longer changes its choices (warm-started from its old choices)",
     "choice-teacher-back": "Wait-or-play lessons back at weight 30, on their own teacher, from bigger searches (16 copies, 30 s)",
     "choice-graded": "Wait-or-play lessons graded like tile lessons (every kind of move it tried teaches), 8 copies",
     "mirror-mark": "Plays in the play history marked when played through a Mirror (both sides)",
@@ -1948,6 +1949,29 @@ def choice_graded_progress(logits, mask, groups, z, ok, beta: float, anchor, has
     return (w * m * d).sum(1), (w * d * d).sum(1)
 
 
+def grad_by_part(net, parts: dict, scale: float = 1.0) -> dict:
+    """Measured only: each part of the loss's gradient on its own (a backward pass each, the graph
+    kept for the real one after). -> {part: [size, share]}: size = its gradient's length over all
+    weights, share = how much of the whole gradient's push (along the whole's direction) it makes -
+    the shares add up to 1, and one above 1 means the others pull against it. scale: the --half
+    loss scale, so small gradients don't round to 0 on the way back (divided out again)."""
+    ps = [p for p in net.parameters() if p.requires_grad]
+    gs = {}
+    for k, v in parts.items():
+        if not torch.is_tensor(v) or not v.requires_grad:
+            continue
+        g = torch.autograd.grad(v * scale, ps, retain_graph=True, allow_unused=True)
+        gs[k] = torch.cat([(x if x is not None else torch.zeros_like(p)).reshape(-1).float()
+                           for x, p in zip(g, ps)]) / scale
+    if not gs:
+        return {}
+    tot = sum(gs.values())
+    t2 = float(tot.pow(2).sum())
+    if not math.isfinite(t2) or t2 <= 0:
+        return {"off": "overflow"}
+    return {k: [round(float(g.norm()), 5), round(float((g * tot).sum()) / t2, 4)] for k, g in gs.items()}
+
+
 def fuse_opt(opt):
     """After loading a saved state into a fused Adam (made with fused=True): load_state_dict puts the
     saved groups' settings back, so a state saved by the plain optimizer turned it plain again while
@@ -2253,6 +2277,7 @@ def ppo_update(net, opt, segs, a, n_actions):
                                                               c_anc[0][ox], c_anc[1][ox])
                     if float(nudge.sum()) > 1e-9:
                         teach_out["teach_c_done"] = round(float(moved.sum() / nudge.sum()), 4)
+                        teach_out["teach_c_done_parts"] = [round(float(moved.sum()), 6), round(float(nudge.sum()), 6)]
         elif c_on:
             pp = max(len(cp[i][0]) for i in c_learn)
             ch_hi = np.zeros((len(c_learn), pp), np.int64)
@@ -2396,6 +2421,10 @@ def ppo_update(net, opt, segs, a, n_actions):
                                                    getattr(a, "teach_beta", 1.0), t_anc[0][ox], t_anc[1][ox])
                 if float(nudge.sum()) > 1e-9:
                     teach_out["teach_done"] = round(float(moved.sum() / nudge.sum()), 4)
+                    # (and its two sums: the viewer adds them over its window before dividing - an
+                    # update with one or two old labels has a tiny nudge, and its share alone swung
+                    # to -500% and pulled a 20-update average of shares under 0, 2026-12-10)
+                    teach_out["teach_done_parts"] = [round(float(moved.sum()), 6), round(float(nudge.sum()), 6)]
         teach_on = bool(learn)
         teach_sum = [0.0, 0]
     t_prep = lap()                              # (the batch put together and copied to the device)
@@ -2437,6 +2466,14 @@ def ppo_update(net, opt, segs, a, n_actions):
     t_probe = lap()
     m_prep = time.time() - t_probe              # (beside_update's marks: this update's batch was on the GPU then)
     per_pass = (n + a.minibatch - 1) // a.minibatch
+    # (measured only: each minibatch's gradient size before the clip - [sum, largest, clipped, count,
+    # overflowed], first pass and later ones apart, left on the device - and on the first minibatch of
+    # every a.measure_every-th update, the size of each part of the loss's gradient and its share of
+    # the push. Added 2026-12-10 to find what makes runs of updates move the policy 3-5x further)
+    g_sums = torch.zeros(2, 5, device=dev)
+    every_g = max(1, getattr(a, "measure_every", 1))
+    grad_parts_now = (getattr(a, "_measure_n", -1) + 1) % every_g == 0
+    grad_parts = None
     for epoch in range(a.epochs):
         if too_far:
             break
@@ -2510,10 +2547,16 @@ def ppo_update(net, opt, segs, a, n_actions):
                     + a.big_floor_coef * bigf_loss + a.xbow_coef * xb_loss + getattr(a, "spell_aim_coef", 0.0) * aim_loss
                     + getattr(a, "card_save_coef", 0.0) * csave_loss + getattr(a, "place_coef_now", 0.0) * place_loss
                     + getattr(a, "calm_tile_coef", 0.0) * calm_loss)
+            parts = None
+            if grad_parts_now and grad_parts is None and epoch == 0:
+                parts = {"win": pg, "value": a.vf * vl}
+                parts["floors"] = loss - parts["win"] - parts["value"]
             if dmg_on and net.last_dmg is not None:
                 pred, net.last_dmg = net.last_dmg[:m_rows], None    # (not left on the network: it can't be copied with it)
                 d_loss, d_ok = aux_damage_loss(pred, dmg[idx])
                 loss = loss + a.aux_damage * d_loss
+                if parts is not None:
+                    parts["damage"] = a.aux_damage * d_loss
                 if epoch == 0 and bool(d_ok.any()):
                     tg = dmg[idx][d_ok]
                     d_sum[0] = d_sum[0] + (pred[d_ok].detach().float() - tg).pow(2).sum()
@@ -2529,6 +2572,8 @@ def ppo_update(net, opt, segs, a, n_actions):
                     c_ce = choice_lesson(f_logits[m_rows + n_tile:], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
                                          c_tw[2][cpick], getattr(a, "teach_margin", 0.5))
                 loss = loss + a.teach_choice_weight * c_ce.sum() / a.minibatch
+                if parts is not None:
+                    parts["wait_play"] = a.teach_choice_weight * c_ce.sum() / a.minibatch
                 c_sum[0] = c_sum[0] + c_ce.detach().sum()
                 c_sum[1] += len(cix)
             if pick is not None and len(pick):
@@ -2543,8 +2588,15 @@ def ppo_update(net, opt, segs, a, n_actions):
                 else:
                     t_ce, _ = tile_lesson(t_rows, t_mask[tix], t_best[tix], t_tw[pick])
                 loss = loss + a.teach_weight * t_ce.sum() / a.minibatch
+                if parts is not None:
+                    parts["tiles"] = a.teach_weight * t_ce.sum() / a.minibatch
                 teach_sum[0] = teach_sum[0] + t_ce.detach().sum()      # (read once, at the end)
                 teach_sum[1] += len(tix)
+            if parts is not None:
+                try:
+                    grad_parts = grad_by_part(net, parts, scaler.get_scale() if half else 1.0)
+                except Exception as e:      # noqa: BLE001 (a measurement must never stop training)
+                    grad_parts = {"off": f"{type(e).__name__}: {e}"[:120]}
             opt.zero_grad()
             if half:
                 # (the loss scaled up on the way back, so small gradients don't round to 0 in 16
@@ -2552,13 +2604,22 @@ def ppo_update(net, opt, segs, a, n_actions):
                 # it is skipped and the scale lowered)
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                gnorm = torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
                 scaler.step(opt)
                 scaler.update()
             else:
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                gnorm = torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
                 opt.step()
+            with torch.no_grad():
+                fin = torch.isfinite(gnorm)
+                gz = torch.where(fin, gnorm.float(), torch.zeros_like(gnorm, dtype=torch.float32))
+                gs = g_sums[min(epoch, 1)]
+                gs[0] += gz
+                gs[1] = torch.maximum(gs[1], gz)
+                gs[2] += (gz > 0.5).float()
+                gs[3] += fin.float()
+                gs[4] += (~fin).float()
             with torch.no_grad():
                 # how far the playing policy is from the one being trained, and how much the clip bites
                 kl_each = old_logp[idx] - logp
@@ -2607,6 +2668,16 @@ def ppo_update(net, opt, segs, a, n_actions):
     a._times = {"prep_s": round(t_prep, 2), "learn_s": round(t_learn, 2), "measure_s": round(lap(), 2),
                 "measure_every": every, "probe_s": round(t_probe, 2),
                 "passes": round(len(stats) / max(1, per_pass), 2), "stopped_early": int(too_far), **probe}
+    gl = g_sums.tolist()
+    for j, nm in ((0, "grad0"), (1, "grad1")):
+        if gl[j][3]:
+            a._times[nm] = round(gl[j][0] / gl[j][3], 4)             # (average size before the clip)
+            a._times[nm + "_max"] = round(gl[j][1], 4)
+            a._times[nm + "_clipped"] = round(gl[j][2] / gl[j][3], 4)  # (share of minibatches over the 0.5 clip)
+        if gl[j][4]:
+            a._times[nm + "_overflow"] = int(gl[j][4])
+    if grad_parts:
+        a._times["grad_parts"] = grad_parts
     if teach_on:
         teach_out["teach_loss"] = round(float(teach_sum[0]) / max(1, teach_sum[1]), 4)       # (all passes, mean per label)
     if c_on and c_sum[1]:
@@ -4041,10 +4112,16 @@ def main(argv=None):
     a.place_coef_now = 0.0
     # the attention core (--core): built in before the optimizer's groups are made, so it learns; a
     # run whose saved network has one keeps it (its own move server and exams build it the same way)
-    if a.core or ((run / "trainer.pt").exists() and not a.smoke and
-                  any(k.startswith("core.") for k in torch.load(run / "trainer.pt", map_location="cpu", weights_only=False)["net"])):
+    saved_keys = (set(torch.load(run / "trainer.pt", map_location="cpu", weights_only=False)["net"])
+                  if (run / "trainer.pt").exists() and not a.smoke else set())
+    if a.core or any(k.startswith("core.") for k in saved_keys):
         from rl.model import ClashNet
         ClashNet.use_core = True
+    # the shared slot scorer (rl.model.SlotScore): a run whose saved network has one (tools/slot_distill.py
+    # put it in) keeps it, and every network of its move server gets one (older ones: off, same moves)
+    if any(k.startswith("slots.") for k in saved_keys):
+        from rl.model import ClashNet
+        ClashNet.use_slots = True
     if a.aux_damage > 0:                # (--aux-damage: the damage-taken prediction built in before the optimizer's groups)
         from rl.model import ClashNet
         ClashNet.use_dmg = True

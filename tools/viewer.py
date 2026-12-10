@@ -853,10 +853,11 @@ class RunStats:
         return self._exam_s_cache[1]
 
     def _queue(self):
-        """What is planned for training (runs/queue.json, kept current by hand: user 2026-12-09), or
-        None when there is no such file."""
+        """What is planned for training (plan/queue.json in the project folder, kept current by hand:
+        user 2026-12-09; out of runs/, which is training output, 2026-12-10), or None when there is
+        no such file."""
         try:
-            return json.loads((self.folder.parent / "queue.json").read_text(encoding="utf-8"))
+            return json.loads((Path(__file__).resolve().parent.parent / "plan" / "queue.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
 

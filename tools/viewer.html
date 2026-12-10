@@ -1295,6 +1295,9 @@ const METRICS = [
       "How much one update changed its behavior. Kept small on purpose so it can't throw away what it learned. Near 0 would mean it has stopped learning."},
     {key: "clip0", label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
       "Share of decisions where the update hit PPO's step limit. Up to ~20% is normal; much more means the steps are too big."},
+    {key: "grad0", optional: true, sub: true, label: "Gradient size", avg: 10, fmt: v => v.toFixed(3), desc:
+      "How hard each learning step pushes the weights, before the cap at 0.5. High for updates in a row: " +
+      "something pushes hard one way. Under it: the parts that push most."},
     {key: "pg_right", optional: true, label: "Moves pushed the right way", avg: 10, fmt: v => pct(v), desc:
       "Of the push each update gives (moves that went better than expected made more likely, worse ones " +
       "less), the share that moved the chances the right way, each move counted by how much better or " +
@@ -1304,44 +1307,51 @@ const METRICS = [
   ], "How each learning step goes: how varied its choices are, how far an update moves them, how well it " +
      "predicts who wins, and the pushes that keep it from locking into one habit."],
   ["Search teacher", [
-    {key: "teach_pairs", optional: true, sub: true, label: "Clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
-      "Of the tile pairs a search clearly told apart (one 2+ standard errors above the other), how often its own " +
-      "odds already rank them the same way, before learning from them. 50% = random. Should rise if the lessons take."},
-    {key: "teach_outside", col: 2, optional: true, label: "Search's best was a random tile", avg: 20, fmt: v => pct(v), desc:
-      "Of the searches that also tried random tiles outside its own top 8, how often one of those did best. " +
-      "Near their share of the tiles tried (2 of ~10 = 20%): as good as its own picks; above it, better - " +
-      "places it hasn't found yet."},
-    {key: "teach_graded", optional: true, label: "Searches that teach", avg: 20, fmt: v => pct(v), desc:
-      "Graded lessons: searches with a tile past the noise cut above or below its top tile; every tile tried " +
-      "teaches, by how far. Ranking lessons: searches with two tiles clearly apart; better goes above worse."},
-    {key: "teach_done", col: 2, optional: true, label: "Graded lessons: share of the nudge made", avg: 20, fmt: v => pct(v), desc:
-      "Graded lessons: of the labels it learned from in earlier updates, how much of the shift each asks for its " +
+    // (left: the tile teacher, right: the wait-or-play teacher, the same kinds of graph side by side;
+    // user 2026-12-10: "make sense categorically", each graph naming its teacher)
+    {key: "teach_pairs", optional: true, sub: true, label: "Tiles: clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
+      "Tile searches: of the tile pairs one clearly told apart (2+ standard errors), how often its own odds " +
+      "already rank them the same way, before learning from them. 50% = random. Should rise if the lessons take."},
+    {key: "teach_c_pairs", col: 2, optional: true, label: "Wait or play: clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
+      "Wait-or-play searches (wait, ability, save up, each card in hand): of the kinds of move one clearly told " +
+      "apart, how often its own odds already rank them the same way, before learning. 50% = random. Should rise."},
+    {key: "teach_graded", optional: true, label: "Tiles: searches that teach", avg: 20, fmt: v => pct(v), desc:
+      "Tile searches: the share with a tile past the noise (2+ standard errors from its own top tile); then every " +
+      "tile tried teaches, by how far. The rest were too close to call."},
+    {key: "teach_c_graded", col: 2, optional: true, label: "Wait or play: searches that teach", avg: 20, fmt: v => pct(v), desc:
+      "Wait-or-play searches: the share that teach. Graded (since its purple line): a kind of move 2+ standard " +
+      "errors from its own pick; then every kind tried teaches, by how far. Before: two kinds 3+ apart."},
+    {key: "teach_done", parts: "teach_done_parts", optional: true, label: "Tiles: share of the nudge made", avg: 20, fmt: v => pct(v), desc:
+      "Tile lessons: of the labels it learned from in earlier updates, how much of the shift each asks for its " +
       "odds have made so far (0% none, 100% all, below 0 the other way). Rising: the lessons take."},
-    {key: "teach_ce", optional: true, label: "Surprise at the search's best tile", avg: 20, fmt: v => v.toFixed(2), desc:
-      "On new searches, before it learns from them: how unlikely it found the search's best tile among the " +
-      "card's legal tiles (cross-entropy). Falling means it is picking up what the search finds, even before " +
-      "that tile becomes its top one."},
-    {key: "teach_c_pairs", col: 2, optional: true, label: "Move choice: clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
-      "Move-choice searches (wait, save up, each card in hand): of the kinds of move one clearly told apart, how " +
-      "often its own odds already rank them the same way, before learning. 50% = random. Should rise if the lessons take."},
-    {key: "teach_c_best_play", col: 2, optional: true, sub: true, label: "Move choice: search's best was a card", avg: 20, fmt: v => pct(v), desc:
-      "Of the move-choice searches, how often playing a card did best (not waiting or saving up). Its own share " +
-      "at those decisions is in the note. Far above it for long: the lessons may make it spend too freely."},
-    {key: "teach_c_graded", col: 2, optional: true, label: "Move choice: searches that teach", avg: 20, fmt: v => pct(v), desc:
-      "Of the new move-choice searches, the share that teach. Graded (since its purple line): a kind of move 2+ " +
-      "standard errors from its own pick; then every kind tried teaches, by how far. Before: two kinds 3+ apart."},
-    {key: "teach_c_done", col: 2, optional: true, label: "Move choice: share of the nudge made", avg: 20, fmt: v => pct(v), desc:
-      "Graded move-choice lessons: of the labels it learned from in earlier updates, how much of the shift each " +
-      "asks for its odds have made so far (0% none, 100% all, below 0 the other way). Rising: the lessons take."},
-    {key: "teach_c_ce", col: 2, optional: true, label: "Move choice: surprise at the search's best", avg: 20, fmt: v => v.toFixed(2), desc:
-      "On new move-choice searches, before it learns from them: how unlikely it found the search's best kind " +
-      "of move (cross-entropy of its share of its odds). Falling: it picks up what the search finds."},
-    {key: "drift_tile", drift: "tile_kl", label: "Tile change between snapshots", fmt: v => v.toFixed(2), desc:
+    {key: "teach_c_done", parts: "teach_c_done_parts", col: 2, optional: true, label: "Wait or play: share of the nudge made", avg: 20, fmt: v => pct(v), desc:
+      "Wait-or-play lessons: of the labels it learned from in earlier updates, how much of the shift each asks " +
+      "for its odds have made so far (0% none, 100% all, below 0 the other way). Rising: the lessons take."},
+    {key: "teach_ce", optional: true, label: "Tiles: surprise at the search's best", avg: 20, fmt: v => v.toFixed(2), desc:
+      "Tile searches, before it learns from them: how unlikely it found the search's best tile among the card's " +
+      "legal tiles (cross-entropy). Falling: it picks up what the search finds, even before that tile is its top one."},
+    {key: "teach_c_ce", col: 2, optional: true, label: "Wait or play: surprise at the search's best", avg: 20, fmt: v => v.toFixed(2), desc:
+      "Wait-or-play searches, before it learns from them: how unlikely it found the search's best kind of move " +
+      "(cross-entropy of its share of its odds). Falling: it picks up what the search finds."},
+    {key: "teach_outside", optional: true, label: "Tiles: search's best was a random tile", avg: 20, fmt: v => pct(v), desc:
+      "Tile searches that also tried random tiles outside its own top 8: how often one of those did best. Near " +
+      "their share of the tiles tried (2 of ~10 = 20%): as good as its own picks; above it, places it hasn't found yet."},
+    {key: "teach_c_best_play", col: 2, optional: true, sub: true, label: "Wait or play: search's best was a card", avg: 20, fmt: v => pct(v), desc:
+      "Wait-or-play searches: how often playing a card did best (not waiting or saving up). Its own share at " +
+      "those decisions is in the note. Far above it for long: the lessons may make it spend too freely."},
+    {key: "drift_tile", drift: "tile_kl", label: "Tiles: change between snapshots", fmt: v => v.toFixed(2), desc:
       "How far its tile odds for a card moved since the snapshot before (KL). Without the search teacher: " +
       "about 0.15-0.30; much higher means something is pulling its tiles around."},
     {key: "drift_same", drift: "same_top", label: "— same top tile", fmt: v => pct(v), desc:
       "Part of the graph above: how often both snapshots' likeliest tile for the card is the same tile."},
-  ], "Tile searches run beside training on situations from its battles; it learns the best tile each found (and with the move-choice option, which kind of move). From the search-teacher line."],
+    {key: "drift_kind", drift: "choice_kl", driftStates: "choice_states", col: 2, label: "Wait or play: change between snapshots",
+      fmt: v => v.toFixed(3), desc:
+      "How far its odds for each kind of move (wait, ability, save up, each card) moved since the snapshot " +
+      "before (KL), where it has two or more to choose from. Before the wait-or-play lessons: about 0.02-0.06."},
+    {key: "drift_same_kind", drift: "same_kind", driftStates: "choice_states", col: 2, label: "— same top kind of move",
+      fmt: v => pct(v), desc:
+      "Part of the graph above: how often both snapshots' likeliest kind of move is the same one."},
+  ], "Two teachers run beside training on situations from its battles. Left: tile searches (where to place the card it chose). Right: wait-or-play searches (wait, use the ability, save up, or which card). From the search-teacher line."],
   ["Layers", [
     {key: "use_board", optional: true, label: "Board picture", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the board picture: where every unit, building and tower is, as a grid of tiles. Measured by hiding it and seeing how far its move odds shift."},
@@ -2264,7 +2274,7 @@ const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600
 // read for are dropped from the one before. (The whole ~40 MB answer every update froze the battle
 // for ~0.75 s.) renderGen: a redraw started later stops an earlier one still drawing in slices
 let lastStats = null, fetching = false, statsVer = null, lastRender = 0, renderGen = 0;
-// what is planned for training (runs/queue.json, kept current by Claude: user 2026-12-09), redrawn
+// what is planned for training (plan/queue.json, kept current by Claude: user 2026-12-09), redrawn
 // whenever the file changes - every poll brings it, changed logs or not
 let queueSeen = null;
 function renderQueue(q) {
@@ -2456,11 +2466,12 @@ async function pollStats(cached) {
         } else ser = {ys: [], xs: []};
       } else if (m.drift) {
         // measured beside training by tools/drift_watch.py: one point per snapshot (drift.jsonl)
-        const dx = d.drift || [], e = dx[dx.length - 1];
+        // (only the rows that have it: the kind-of-move numbers were filled in back to 22150 only)
+        const dx = (d.drift || []).filter(x => typeof x[m.drift] === "number"), e = dx[dx.length - 1];
         const no = p => +((String(p).match(/snap_0*(\d+)/) || [])[1] || 0);
         v = e ? e[m.drift] : null;
         ser = {ys: dx.map(x => x[m.drift]), xs: dx};
-        note = e ? ` Each point: a snapshot vs the one ${no(e.player) - no(e.prev)} updates before, on ${e.states} saved ` +
+        note = e ? ` Each point: a snapshot vs the one ${no(e.player) - no(e.prev)} updates before, on ${e[m.driftStates || "states"]} saved ` +
                    `situations; none right after a roll back.`
                  : " (None yet: tools/drift_watch.py measures it beside training.)";
       } else if (m.yard) {
@@ -2674,6 +2685,18 @@ async function pollStats(cached) {
         if (m.handicap) { const h = avgOf(rows, m.handicap, 1);
           if (typeof h === "number") subText.push(`${pct(h)} held back`); }
         if (!s.ys.length) wait = "no battles yet";
+      } else if (m.parts && rows.some(r => Array.isArray(r[m.parts]))) {
+        // [made, asked] each update: added up over the window, then divided - one update with a
+        // tiny nudge swung its own share to -500% and pulled an average of shares under 0 (2026-12-10)
+        const n = m.avg || 20, ys = [], xs = [], buf = [];
+        for (const r of rows) {
+          const q = r[m.parts]; if (!Array.isArray(q)) continue;
+          buf.push(q); if (buf.length > n) buf.shift();
+          const den = buf.reduce((a, b) => a + b[1], 0);
+          if (den > 0) { ys.push(buf.reduce((a, b) => a + b[0], 0) / den); xs.push(r); }
+        }
+        ser = {ys, xs}; v = ys.length ? ys[ys.length - 1] : null;
+        note = ` Each point adds up the last ${n} updates' nudges and what was made of them, then divides.`;
       } else if (m.sum) {
         v = t[m.key] || 0;
         const s = seriesOf(rows, m.key, 1);
@@ -2728,6 +2751,19 @@ async function pollStats(cached) {
                   `lost (that moment rebuilt by replay): ${fn.toFixed(1)} an update` +
                   (typeof fm === "number" ? `, and at ${pct(fm)} of them the search's best tile wasn't the one it played.` : ".");
         }
+      }
+      if (m.key === "grad0") {
+        // (grad_parts, every measured update: [size, share of the push] per part of the loss)
+        const PART = {win: "win signal", value: "win guess", floors: "floors", damage: "damage guess",
+                      tiles: "tile lessons", wait_play: "wait-or-play lessons"};
+        const gp = rows.map(r => r.grad_parts).filter(g => g && !g.off).slice(-20), sh = {};
+        for (const g of gp) for (const [k, x] of Object.entries(g)) sh[k] = (sh[k] || 0) + x[1] / gp.length;
+        const top = Object.entries(sh).sort((a, b) => b[1] - a[1]).slice(0, 3);
+        if (top.length) subText.push(top.map(([k, x]) => `${PART[k] || k} ${pct(x)}`).join(", "));
+        const cl = avgOf(rows, "grad0_clipped", 10);
+        if (typeof cl === "number") note += ` ${pct(cl)} of steps capped.`;
+        const rest = Object.entries(sh).sort((a, b) => b[1] - a[1]).slice(3).filter(([, x]) => Math.abs(x) >= 0.005);
+        if (rest.length) note += " Also: " + rest.map(([k, x]) => `${PART[k] || k} ${pct(x)}`).join(", ") + ".";
       }
       if (m.key === "teach_c_best_play") {
         const own = rows.slice(-20).map(r => r.teach_c_picked_play).filter(v => v != null);

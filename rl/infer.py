@@ -473,7 +473,7 @@ class PolicyServer(threading.Thread):
                     # put weights in the wrong places. Never in training, where --core gives every
                     # network of the server one)
                     raise RuntimeError(f"saved policy {key} has other layers than the server's networks "
-                                       "(the attention core?): set rl.model.ClashNet.use_core to match")
+                                       "(the attention core or the slot scorer?): set rl.model.ClashNet.use_core / use_slots to match")
                 self.torch._foreach_copy_(ws, wn)
         self.spare_key, self.spare_holds = key, net
         self.spare_copies += 1

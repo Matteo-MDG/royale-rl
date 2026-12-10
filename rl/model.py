@@ -304,10 +304,12 @@ class Core(nn.Module):
 
     GROUPS = 3                              # trimmed: the decisions go through in this many groups, by how many items they hold
 
-    def forward(self, x, u, is_unit, h, card_ids, pc, plays, trim: bool = False):
+    def forward(self, x, u, is_unit, h, card_ids, pc, plays, trim: bool = False, slot_on=None):
         """x [B, width] the decision's vector, u [B, N, 64] the units (is_unit [B, N]), h [B, 16, 16]
         the cards (card_ids [B, 16]: 0 = an empty place), pc [B, P, 16] / plays [B, P, PLAY_F] the
         newest plays (None: no history in the observation) -> (what to add to x, what to add to u).
+        slot_on (SlotScore.on, when the network has one): set, the 4 hand slots share one place
+        (their places' average), so which slot a card is in tells the core nothing.
 
         trim (the learning step): the empty rows are left out. The list has 1 + 64 + 16 + 32 = 113
         places but a decision fills ~46 of them (2026-12-07: 12 units, 13 cards, 20 plays on
@@ -317,7 +319,11 @@ class Core(nn.Module):
         half the work; the sizes follow the data, so playing (the move server's recorded
         fixed-size passes) keeps every row."""
         k = self.kind.to(x.dtype)
-        toks = [self.x_in(x)[:, None] + k[0], self.u_in(u) + k[1], self.c_in(h) + self.place.to(x.dtype) + k[2]]
+        place = self.place.to(x.dtype)
+        if slot_on is not None:
+            slots = torch.where(slot_on > 0.5, place[:N_SLOTS].mean(0, keepdim=True).expand(N_SLOTS, -1), place[:N_SLOTS])
+            place = torch.cat([slots, place[N_SLOTS:]], 0)
+        toks = [self.x_in(x)[:, None] + k[0], self.u_in(u) + k[1], self.c_in(h) + place + k[2]]
         there = [is_unit.new_ones(x.shape[0], 1), is_unit, card_ids > 0]
         if plays is not None:
             toks.append(self.p_in(torch.cat([pc, plays.to(pc.dtype)], -1)) + k[3])
@@ -618,6 +624,74 @@ def stat_tables(n_unit_types: int, n_cards: int) -> dict:
     return out
 
 
+SLOT_COST, SLOT_READY = 13, 17                # where each hand slot's cost and ready flag are in the scalars (rl.env)
+
+
+class SlotScore(nn.Module):
+    """One shared scorer for the 4 hand slots (2026-12-10). In the game a slot's place means nothing
+    (a played card's slot gets the next card), but the network read the hand in slot order: the
+    trunk had its own weights for each slot's card, cost and ready flag, and the move-kind head its
+    own output for "play slot s" and "save up for slot s". So what it learned about a card in slot 1
+    did not carry over to the same card in slot 3, and the same hand in another order changed the
+    top choice in 59% of reorderings (snap 23000).
+
+    With `on` set: the trunk takes the sum of one shared layer over the 4 slots (each slot's card,
+    cost and ready flag) in place of the slot-by-slot weights, the core puts every hand slot at one
+    shared place, and each slot's play and save-up scores come from one shared scorer of (the
+    decision's vector, that slot's card, cost and ready flag). The same hand in any order then gives
+    the same chances for each card (to rounding).
+
+    `on` is a saved number, not a setting: a network saved before this loads with it off and plays
+    exactly as before (the old weights in use, this layer's outputs not), so the move server can
+    hold old and new networks alike (the frozen opponent, older snapshots). Switched on by
+    tools/slot_distill.py, which starts it from the old weights and teaches it the old network's
+    choices averaged over every slot order."""
+
+    IN = 16 + 2                                 # a slot's card vector, its cost and its ready flag
+
+    def __init__(self, width: int, trunk_width: int = 512, hid: int = 128):
+        super().__init__()
+        self.hand = nn.Linear(self.IN, trunk_width, bias=False)     # into the trunk's first layer, summed over slots
+        self.base = nn.Linear(width, 2)                             # [play, save up], from the decision alone
+        self.score = nn.Sequential(nn.Linear(width + self.IN, hid), nn.ReLU(), nn.Linear(hid, 2))
+        nn.init.zeros_(self.score[2].weight)
+        nn.init.zeros_(self.score[2].bias)
+        nn.init.zeros_(self.base.weight)
+        with torch.no_grad():
+            self.base.bias.copy_(torch.tensor([0.0, -3.0]))        # (as a fresh type head: saving tried now and then)
+        self.register_buffer("on", torch.ones(()))
+
+    @staticmethod
+    def slot_in(h: torch.Tensor, sc: torch.Tensor) -> torch.Tensor:
+        """Each hand slot's numbers [B, 4, IN] from the cards' vectors h [B, 16, 16] and the scalars."""
+        return torch.cat([h[:, :N_SLOTS], sc[:, SLOT_COST:SLOT_COST + N_SLOTS, None].to(h.dtype),
+                          sc[:, SLOT_READY:SLOT_READY + N_SLOTS, None].to(h.dtype)], -1)
+
+    def scores(self, x: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
+        """-> [B, 4, 2]: each slot's (play, save up) score from x [B, width] and slot_in f."""
+        return self.base(x)[:, None] + self.score(torch.cat([x[:, None].expand(-1, N_SLOTS, -1), f.to(x.dtype)], -1))
+
+    @torch.no_grad()
+    def start_from(self, net: "ClashNet"):
+        """Switched on, started from `net`'s old slot-by-slot weights: the trunk's layer as their
+        average over the 4 slots, the play and save-up scores as the type head's average over its 4
+        slot outputs (so at first every slot gets the same score from the decision: which card to
+        play is what tools/slot_distill.py teaches it)."""
+        w = net.trunk[0].weight
+        width = net.trunk[2].out_features
+        c0 = width + 128                        # (after the board and the units' mean and max)
+        s0 = c0 + 16 * 16                       # (the scalars, after the 16 cards)
+        per = [torch.cat([w[:, c0 + 16 * s:c0 + 16 * (s + 1)], w[:, s0 + SLOT_COST + s, None],
+                          w[:, s0 + SLOT_READY + s, None]], 1) for s in range(N_SLOTS)]
+        self.hand.weight.copy_(sum(per) / N_SLOTS)
+        pw, pb = net.pi_type.weight, net.pi_type.bias
+        self.base.weight.copy_(torch.stack([pw[N_OTHER:].mean(0), pw[SAVE_BASE:SAVE_BASE + N_SLOTS].mean(0)]))
+        self.base.bias.copy_(torch.stack([pb[N_OTHER:].mean(), pb[SAVE_BASE:SAVE_BASE + N_SLOTS].mean()]))
+        nn.init.zeros_(self.score[2].weight)
+        nn.init.zeros_(self.score[2].bias)
+        self.on.fill_(1.0)
+
+
 class ClashNet(nn.Module):
     def __init__(self, n_unit_types: int, n_cards: int, width: int = 256):
         super().__init__()
@@ -693,6 +767,9 @@ class ClashNet(nn.Module):
         self.last_dmg = None
         # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
         self.register_buffer("card_kind", card_kinds(n_cards))
+        # the shared scorer for the hand's slots (SlotScore): only when asked for (use_slots) or when a
+        # saved network has one (load_state_dict); built on, a network loaded from before it has it off
+        self.slots = SlotScore(width, self.trunk[0].out_features) if self.use_slots else None
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         """Also loads a network saved with an older set of save-up actions (run3 before update
@@ -713,6 +790,15 @@ class ClashNet(nn.Module):
                 sd.update({"dmg." + k: v.detach().clone() for k, v in self.dmg.state_dict().items()})
         if self.core is None and any(k.startswith("core.") for k in sd):      # (a network saved with its core: built for it)
             self.core = Core(self.trunk[2].out_features).to(next(self.parameters()).device)
+        # the shared slot scorer (SlotScore): built for a network saved with one; a network saved
+        # before it gets this one's own with `on` off, so it plays exactly as it did
+        if any(k.startswith("slots.") for k in sd):
+            if self.slots is None:
+                self.slots = SlotScore(self.trunk[2].out_features, self.trunk[0].out_features).to(next(self.parameters()).device)
+        elif self.slots is not None:
+            sd = dict(sd)
+            sd.update({"slots." + k: v.detach().clone() for k, v in self.slots.state_dict().items()})
+            sd["slots.on"] = torch.zeros_like(self.slots.on)
         # (and the units' timers: inputs added after the layer went in - idle_prog, idle_left, charge)
         # (and the play history's 5-minute age, added with the longer history, and its Mirror mark:
         # every layer that reads a play row - the newest plays', the older plays', the core's)
@@ -756,6 +842,9 @@ class ClashNet(nn.Module):
     use_core = False
     # build the damage-taken prediction into new networks: train_selfplay --aux-damage
     use_dmg = False
+    # build the shared slot scorer (SlotScore) into new networks: a run whose saved network has one,
+    # and every network of its move server (an older one then loads with it off: the same moves)
+    use_slots = False
     # the attention core left out of the pass (train_selfplay input_use measures what it changes)
     core_off = False
     # while learning, the core's in-between results worked out again on the way back instead of kept
@@ -862,7 +951,20 @@ class ClashNet(nn.Module):
         clv = obs.get("card_level")             # (an observation built without the card levels: all one level)
         if clv is not None:
             h = h + self.card_level(clv.to(h.dtype))
-        x = self.trunk(torch.cat([g, u_mean, u_max, h.flatten(1), obs["scalars"]], -1))
+        sl = self.slots
+        if sl is None:
+            x = self.trunk(torch.cat([g, u_mean, u_max, h.flatten(1), obs["scalars"]], -1))
+        else:
+            # (SlotScore: on, the hand slots' own columns get zeros and one shared layer's sum over the
+            # slots goes in beside them; off, as without it - the shared part times 0)
+            on, sc = sl.on, obs["scalars"]
+            keep = (1 - on).to(h.dtype)
+            h_in = torch.cat([h[:, :N_SLOTS] * keep, h[:, N_SLOTS:]], 1)
+            sc_in = torch.cat([sc[:, :SLOT_COST], sc[:, SLOT_COST:SLOT_READY + N_SLOTS] * keep.to(sc.dtype),
+                               sc[:, SLOT_READY + N_SLOTS:]], -1)
+            pre = self.trunk[0](torch.cat([g, u_mean, u_max, h_in.flatten(1), sc_in], -1))
+            pre = pre + on.to(pre.dtype) * sl.hand(sl.slot_in(h, sc)).sum(1).to(pre.dtype)
+            x = self.trunk[3](self.trunk[2](self.trunk[1](pre)))
         pc = None
         if past is not None and trim:
             # (the plays there are, as the units above: the newest for play_hist, the older for play_long)
@@ -902,10 +1004,11 @@ class ClashNet(nn.Module):
             # pass is being recorded, whose sizes are fixed)
             trim = (self.core_trim and torch.is_grad_enabled()
                     and not (x.is_cuda and torch.cuda.is_current_stream_capturing()))
+            slot_on = None if self.slots is None else self.slots.on
             if torch.is_grad_enabled() and self.core_checkpoint:
-                dx, du = torch.utils.checkpoint.checkpoint(self.core, *args, trim, use_reentrant=False, preserve_rng_state=False)
+                dx, du = torch.utils.checkpoint.checkpoint(self.core, *args, trim, slot_on, use_reentrant=False, preserve_rng_state=False)
             else:
-                dx, du = self.core(*args, trim)
+                dx, du = self.core(*args, trim, slot_on)
             x, u = x + dx, u + du
         return x, f1, u, h
 
@@ -940,6 +1043,15 @@ class ClashNet(nn.Module):
         with torch.autocast(x.device.type, enabled=False):
             x, f1, units_on, h = x.float(), f1.float(), units_on.float(), h.float()
             t = self.pi_type(x)                                                   # [B, N_TYPES]
+            sl = self.slots
+            if sl is not None:
+                # (SlotScore on: each slot's play and save-up scores from the one shared scorer in place
+                # of the type head's own outputs for each slot; off: the type head's, as without it)
+                s = sl.scores(x, sl.slot_in(h, obs["scalars"].float()))           # [B, 4, 2]
+                use = sl.on > 0.5
+                save = torch.where(use, s[..., 1], t[:, SAVE_BASE:SAVE_BASE + N_SLOTS])
+                play = torch.where(use, s[..., 0], t[:, N_OTHER:])
+                t = torch.cat([t[:, :SAVE_BASE], save, t[:, SAVE_BASE + N_SLOTS:N_OTHER], play], 1)
             ctx = self.cell_ctx(x)                                                # [B, 32]
             pos = self.tile_pos.pos[None].to(f1.dtype)                            # [1, POS_F, H, W]
             slot_in = torch.cat([x[:, None].expand(-1, N_SLOTS, -1), h[:, :N_SLOTS]], -1)        # [B, 4, width + 16]

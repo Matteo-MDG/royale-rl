@@ -25,6 +25,9 @@ vid_clips/
 # --- Training output ---
 runs/
 
+# --- The local training queue (what is planned next; the viewer's Queue section) ---
+plan/
+
 # --- Build output ---
 *.dll
 *.exe
@@ -50,3 +53,6 @@ desktop.ini
 
 # --- Local archive (the old simulator and anything retired; never published) ---
 archive/
+
+# --- The test runner's local test timings (tools/run_tests.py) ---
+tests/.durations.json

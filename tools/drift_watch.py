@@ -3,8 +3,10 @@
 Both snapshots look at the same saved battle situations (runs/<run>/drift_states.npz, kept fixed so
 the numbers stay comparable). For each situation where the older snapshot would play a card, it
 compares the two snapshots' tile odds for that card: the KL between them, and whether the top tile
-is the same. Also the KL of the whole move choice. Written to runs/<run>/drift.jsonl, one row per
-snapshot (player = the newer one).
+is the same. Also the KL of the whole move choice, and the same two for the kind of move (wait, ability,
+save up, each card in hand: rl.search.MOVE_GROUPS, the wait-or-play teacher's choice) at situations with
+two or more kinds to choose from. Written to runs/<run>/drift.jsonl, one row per snapshot (player =
+the newer one). --backfill adds the kind-of-move numbers to older rows whose snapshots are still kept.
 
 Only pairs one snapshot apart with no roll back between them: after a roll back the newer snapshot's
 weights come from another snapshot, fewer updates back.
@@ -115,8 +117,23 @@ class Drift:
         tq = torch.log_softmax(q.gather(1, idx).masked_fill(~m, -1e9), 1)
         tkl = (tp.exp() * (tp - tq)).sum(1)[rows]
         same = (tp.argmax(1) == tq.argmax(1))[rows].float().mean()
-        return {"tile_kl": round(float(tkl.mean()), 4), "same_top": round(float(same), 4),
-                "move_kl": round(float(kl.mean()), 4), "states": int(rows.sum())}
+        out = {"tile_kl": round(float(tkl.mean()), 4), "same_top": round(float(same), 4),
+               "move_kl": round(float(kl.mean()), 4), "states": int(rows.sum())}
+        return {**out, **self.kinds(p, q)}
+
+    def kinds(self, p, q) -> dict:
+        """The kind of move (wait-or-play): each kind's share of the odds - all its legal moves together -
+        at the situations with two or more kinds to choose from; the KL between the two snapshots and
+        whether the likeliest kind is the same."""
+        from rl.search import MOVE_GROUPS
+        ok = torch.stack([self.mask[:, lo:hi].any(1) for _, lo, hi in MOVE_GROUPS], 1)
+        gp, gq = (torch.log_softmax(torch.stack([torch.logsumexp(x[:, lo:hi], 1) for _, lo, hi in MOVE_GROUPS], 1)
+                                    .masked_fill(~ok, -1e9), 1) for x in (p, q))
+        rows = ok.sum(1) >= 2
+        kl = torch.where(ok, gp.exp() * (gp - gq), torch.zeros_like(gp)).sum(1)[rows]
+        same = (gp.argmax(1) == gq.argmax(1))[rows].float().mean()
+        return {"choice_kl": round(float(kl.mean()), 4), "same_kind": round(float(same), 4),
+                "choice_states": int(rows.sum())}
 
 
 def main():
@@ -125,6 +142,8 @@ def main():
     ap.add_argument("--every", type=int, default=50, help="updates between snapshots")
     ap.add_argument("--poll", type=float, default=60.0, help="seconds between looks for a new snapshot")
     ap.add_argument("--once", action="store_true", help="fill in what's missing, then stop")
+    ap.add_argument("--backfill", action="store_true",
+                    help="add the kind-of-move numbers to older rows whose two snapshots are still kept, then stop")
     a = ap.parse_args()
     run = Path(a.run)
     if not run.is_absolute():
@@ -133,6 +152,24 @@ def main():
     torch.set_num_threads(1)
     low_priority()
     drift = Drift(run / "drift_states.npz")
+    if a.backfill:
+        rows = [json.loads(ln) for ln in out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        n = 0
+        for row in rows:
+            old, new = run / row.get("prev", ""), run / row["player"]
+            if "choice_kl" in row or not (old.is_file() and new.is_file()):
+                continue
+            try:
+                row.update(drift.kinds(drift.logp(old), drift.logp(new)))
+                n += 1
+                print(f"{old.name} -> {new.name}: kind KL {row['choice_kl']:.3f}, same kind {row['same_kind']:.1%}", flush=True)
+            except Exception as e:                     # (e.g. a snapshot from another network layout)
+                print(f"{new.name}: {type(e).__name__}: {e}", flush=True)
+        tmp = out.with_suffix(".tmp")
+        tmp.write_text("".join(json.dumps(r) + chr(10) for r in rows), encoding="utf-8")
+        tmp.replace(out)
+        print(f"filled in {n} of {len(rows)} rows", flush=True)
+        return
     failed = set()
     while True:
         done = set()
@@ -163,7 +200,8 @@ def main():
                 continue
             with open(out, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row) + "\n")
-            print(f"{old.name} -> {new.name}: tile KL {row['tile_kl']:.3f}, same top tile {row['same_top']:.1%}", flush=True)
+            print(f"{old.name} -> {new.name}: tile KL {row['tile_kl']:.3f}, same top tile {row['same_top']:.1%}, "
+                  f"kind KL {row['choice_kl']:.3f}, same kind {row['same_kind']:.1%}", flush=True)
         if a.once:
             return
         time.sleep(a.poll)

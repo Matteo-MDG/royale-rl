@@ -678,6 +678,7 @@ class TileLesson(unittest.TestCase):
         self.assertNotIn("teach_done", times)                              # (none learned from before)
         _, times = odds_after([dict(fixed_label, fresh=False)], "graded", anchor=1)
         self.assertAlmostEqual(times["teach_done"], 0.0, places=3)         # (the same start: not moved yet)
+        self.assertEqual(len(times["teach_done_parts"]), 2)                # (its two sums, for the viewer)
         ranked, times = odds_after([dict(label, fresh=True, kinds=["top", "random"])], "rank")   # (the ranking
         self.assertEqual((times["teach_learn"], times["teach_graded"]), (1, 1.0))      # lesson: same direction)
         self.assertEqual(times["teach_outside"], 1.0)                  # (its best tile: one tried outside its top K)
@@ -976,6 +977,7 @@ class MoveChoice(unittest.TestCase):
         g_label["fresh"] = False
         _, times = waits_after([g_label], mode="graded")
         self.assertAlmostEqual(times["teach_c_done"], 0.0, places=4)    # (a fresh copy of the untrained network)
+        self.assertEqual(len(times["teach_c_done_parts"]), 2)                # (its two sums, for the viewer)
 
 
 class StagePass(unittest.TestCase):
@@ -1139,6 +1141,83 @@ class Encoding(unittest.TestCase):
         self.assertAlmostEqual(float(loss), 0.02, places=6)
         loss, ok = t.aux_damage_loss(torch.tensor([0.1]), torch.tensor([float("nan")]))
         self.assertEqual(float(loss), 0.0)
+
+    def test_slot_scorer(self):
+        """The shared slot scorer (rl.model.SlotScore): a network saved before it loads with it off and
+        gives exactly the same moves and value (so the move server can hold old networks beside new);
+        switched on (start_from), the same hand in any of the 24 slot orders gives the same chance to
+        each card (playing and in the learning pass, rows trimmed), the old network does not; saved
+        and loaded it stays on; and tools/slot_distill.py puts its targets back in the right order."""
+        import torch
+        sys.path.insert(0, str(ROOT / "tools"))
+        import slot_distill as sd_tool
+        from rl.env import Vocab
+        from rl.model import ClashNet, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        ob1 = enc.observe(b, 0)
+        self.assertEqual(len(set(ob1["hand"][:4].tolist()) - {0}), 4)
+        obs = to_torch([ob1] * 2)
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None].repeat(2, 1)
+        obs["scalars"][1, 13:21] = torch.tensor([0.3, 0.5, 0.2, 0.4, 1, 0, 1, 1])     # (costs and ready flags apart)
+        mask[1, sd_tool.SAVE_BASE + 1] = False
+        torch.manual_seed(2)
+        try:
+            ClashNet.use_core = True
+            plain = ClashNet(len(vocab.units), len(vocab.cards))
+            ClashNet.use_slots = True
+            withs = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_core = ClashNet.use_slots = False
+        with torch.no_grad():                                   # (as if trained: the heads and the core shaped)
+            for lin in (plain.pi_type, plain.core.x_out, plain.core.u_out):
+                lin.weight.normal_(0, 0.5)
+            for q in plain.queries:
+                q.weight.normal_(0, 0.5)
+        self.assertIsNone(plain.slots)
+        withs.load_state_dict(plain.state_dict())               # a network from before it: off
+        self.assertEqual(float(withs.slots.on), 0.0)
+        self.assertNotIn("slots", withs.added_layers)           # (not boosted: it is started by slot_distill)
+        plain.eval(), withs.eval()
+
+        def by_card(net, grad=False):
+            """[24, 2, 11] the chances by slot, put back in the first order's slots; and [24, 2] values."""
+            outs, vals = [], []
+            for p in sd_tool.PERMS:
+                with torch.set_grad_enabled(grad):
+                    pr, v = sd_tool.chances(net, sd_tool.permute_obs(obs, p), sd_tool.permute_mask(mask, p))
+                pr = pr.detach()
+                back = torch.zeros_like(pr).scatter_add_(1, torch.as_tensor(sd_tool.perm_index(p))[None].expand(2, -1), pr)
+                outs.append(sd_tool.by_slot(back))
+                vals.append(v.detach())
+            return torch.stack(outs), torch.stack(vals)
+
+        with torch.no_grad():
+            la, va = plain(obs, mask)
+            lb, vb = withs(obs, mask)
+        self.assertTrue(torch.equal(la, lb) and torch.equal(va, vb))
+        old_cards, _ = by_card(plain)
+        self.assertGreater(float((old_cards - old_cards[0]).abs().max()), 1e-3)      # (the old one minds the order)
+        withs.slots.start_from(withs)
+        with torch.no_grad():
+            withs.slots.score[2].weight.normal_(0, 0.5)         # (as if it had learned which card to play)
+        for grad in (False, True):
+            cards, vals = by_card(withs, grad)
+            self.assertLess(float((cards - cards[0]).abs().max()), 1e-5, grad)
+            self.assertLess(float((vals - vals[0]).abs().max()), 1e-5, grad)
+        with torch.no_grad():                                   # (and the cards' scores do differ)
+            x = withs._body(obs)[0]
+            s = withs.slots.scores(x, withs.slots.slot_in(withs._body(obs)[3], obs["scalars"]))
+        self.assertGreater(float((s - s.mean(1, keepdim=True)).abs().max()), 1e-3)
+        again = ClashNet(len(vocab.units), len(vocab.cards))    # saved with it on: built for it, on
+        again.load_state_dict(withs.state_dict())
+        self.assertEqual(float(again.slots.on), 1.0)
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(again.eval()(obs, mask)[0], withs(obs, mask)[0], atol=1e-5))
+        # the targets: every order's chances averaged back in the first order's slots
+        tgt, val, kl_own = sd_tool.targets(plain, [(ob1, mask[0].numpy())] * 3, "cpu", chunk=2)
+        self.assertTrue(torch.allclose(tgt.float().sum(1), torch.ones(3), atol=1e-2))
+        self.assertTrue(torch.allclose(sd_tool.by_slot(tgt[:1].float())[0], old_cards[:, 0].mean(0), atol=2e-3))
+        self.assertTrue((kl_own >= 0).all() and torch.isfinite(val).all())
 
     def test_attention_core(self):
         """The attention core (rl.model.Core) is built only when asked for (ClashNet.use_core) or
@@ -1355,7 +1434,11 @@ class Encoding(unittest.TestCase):
                 ok = mask.bool()
                 self.assertTrue(torch.allclose(got[True][0][ok], got[False][0][ok], atol=1e-4), case)
                 self.assertTrue(torch.allclose(got[True][1], got[False][1], atol=1e-4), case)
-                self.assertTrue(torch.allclose(got[True][2], got[False][2], atol=1e-4), case)
+                # (the gradients reach ~120, and float rounding moves with how the CPU splits the sums:
+                # 4 threads gave gaps to 0.00019 - a millionth or two of the largest - so the allowance
+                # is a share of the largest; the exact check is the double-precision one above)
+                tol = max(1e-4, 1e-5 * float(got[False][2].abs().max()))
+                self.assertTrue(torch.allclose(got[True][2], got[False][2], atol=tol), case)
                 self.assertGreater(float(got[True][2].abs().sum()), 0)
                 # playing: every row, whatever the switch
                 with torch.no_grad():
@@ -2714,6 +2797,17 @@ class Encoding(unittest.TestCase):
         for d in by_deck.values():
             self.assertGreaterEqual(d["move_change"], 0.0)
             self.assertTrue(0.0 <= d["pg_right"] <= 1.0)
+        # gradient size (measured only): each minibatch's before the clip, and on measured updates
+        # each part of the loss's own, whose shares of the push add up to 1
+        self.assertGreater(a._times["grad0"], 0.0)
+        self.assertGreaterEqual(a._times["grad0_max"], a._times["grad0"])
+        self.assertTrue(0.0 <= a._times["grad0_clipped"] <= 1.0)
+        a.measure_every, a._measure_n = 1, -1
+        train_selfplay.ppo_update(net, opt, segs, a, N_ACTIONS)
+        gp = a._times["grad_parts"]
+        self.assertTrue({"win", "value", "floors"} <= set(gp), gp)
+        self.assertAlmostEqual(sum(v[1] for v in gp.values()), 1.0, places=3)
+        self.assertTrue(all(v[0] >= 0.0 for v in gp.values()))
         a.epochs = 1                                                        # (one pass: nothing to judge)
         train_selfplay.ppo_update(net, opt, segs, a, N_ACTIONS)
         self.assertIsNone(a._times["pg_right"])
@@ -2881,7 +2975,8 @@ class Encoding(unittest.TestCase):
             return types.SimpleNamespace(
                 epochs=2, minibatch=8, clip=0.2, vf=0.5, ent=0.0, ent_floor=None, card_coef=0.0, card_floor=0.0,
                 save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0, xbow_floor=0.0, xbow_id=None,
-                card_cost=None, big_card_cost=5, gamma=0.996, lam=0.98, target_kl=None, half=2)
+                card_cost=None, big_card_cost=5, gamma=0.996, lam=0.98, target_kl=None, half=2,
+                measure_every=10 ** 9, _measure_n=0)    # (the Layers numbers: not what this checks, ~9 s on the CPU)
         net = ClashNet(len(vocab.units), len(vocab.cards))
         with torch.no_grad():
             for p in net.parameters():
@@ -5239,7 +5334,13 @@ class WithBackend(unittest.TestCase):
             o = enc.observe(b, 0)
             self.assertAlmostEqual(float(o["unit_state"][:, us["level_up"]].max()), 1 / 3, places=6)
             self.assertFalse(o["unit_state"][:, us["level_gain"]].any())    # (it came out at 11)
-            self.assertFalse(o["card_level"].any())
+            # (the cards: all at one level, but a Mirror shows the level it would play at, one up -
+            # user 2026-12-09)
+            mirror = enc.vocab.card_id["Mirror"]
+            ids = np.concatenate([o["hand"], o["cycle"], o["opp"]])
+            self.assertTrue((ids == mirror).any())
+            for k, cid in enumerate(ids):
+                self.assertTrue(np.allclose(o["card_level"][k], [1 / 3, 0.0] if cid == mirror else [0.0, 0.0]), k)
         finally:
             b.close()
         # levels per card: the deck line, the hand, a play the opponent sees, and the units
