@@ -1284,6 +1284,11 @@ const METRICS = [
     {key: "aux_dmg_r2", optional: true, label: "Damage-taken prediction", avg: 10, fmt: v => pct(v), desc:
       "Beside who will win, it guesses how much of its towers' health it loses in the next 30 s. The share of " +
       "that it explains (0%: no better than always guessing the average). Higher: it sees counter-pushes coming."},
+    // (--aux-next, built 2026-12-11: off until turned on - the graphs show once the run logs them)
+    {key: "aux_next_acc", optional: true, sub: true, label: "Opponent's next card guessed", avg: 10, fmt: v => pct(v), desc:
+      "From what the move picker sees, it guesses which card the opponent plays in the next 5 s, or none. " +
+      "How often its likeliest guess is right. A lesson only: it never picks a move. Under it: always " +
+      "guessing the commonest answer (mostly 'none in 5 s'); above that, it reads the opponent's cycle and timing."},
     // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions
     // whose top move it changes, tracks it within a point and is logged only)
     // (the two as shares, user 2026-12-09; the KL and policy loss graphs go once these are logged)
@@ -2780,6 +2785,14 @@ async function pollStats(cached) {
           note += ` Of the tile searches, some are at its card plays in the 15 s before one of its towers fell or it ` +
                   `lost (that moment rebuilt by replay): ${fn.toFixed(1)} an update` +
                   (typeof fm === "number" ? `, and at ${pct(fm)} of them the search's best tile wasn't the one it played.` : ".");
+        }
+      }
+      if (m.key === "aux_next_acc") {
+        // (--aux-next: what always guessing the commonest answer gets - the number it has to beat)
+        const base = avgOf(rows, "aux_next_base", 10);
+        if (typeof base === "number") {
+          subText.push(`${pct(base)} always guessing the commonest`);
+          note += ` Always guessing the commonest answer gets ${pct(base)} (last 10 updates).`;
         }
       }
       if (m.key === "teach_c_best_play") {

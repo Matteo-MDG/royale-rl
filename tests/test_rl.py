@@ -1148,6 +1148,64 @@ class Encoding(unittest.TestCase):
             self.assertEqual(on, 1.0 if push else 0.0)
             self.assertEqual(x.grad.item(), -1.0 if push else 0.0)   # lower loss = higher entropy
 
+    def test_next_play_guess(self):
+        """--aux-next: the opponent's next-play output is built only when asked for (ClashNet.use_next),
+        changes no move and no value, is read only while learning, loads from a network without it and
+        is dropped by one without it; each decision's answer is the opponent's next card within 5 s (0:
+        none, -1: the battle ended first), and the loss skips decisions with none."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay as t
+        from rl.env import Vocab, TICK_MS
+        from rl.model import ClashNet, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs = to_torch([enc.observe(b, 0)] * 3)
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None].repeat(3, 1)
+        torch.manual_seed(2)
+        plain = ClashNet(len(vocab.units), len(vocab.cards))
+        self.assertIsNone(plain.nxt)
+        try:
+            ClashNet.use_next = True
+            withn = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_next = False
+        before = withn.nxt.weight.detach().clone()
+        withn.load_state_dict(plain.state_dict())                     # (none saved: keeps its own)
+        self.assertTrue(torch.equal(withn.nxt.weight, before))
+        with torch.no_grad():
+            la, va = plain(obs, mask)
+            lb, vb = withn(obs, mask)
+        self.assertTrue(torch.allclose(la, lb, atol=1e-6) and torch.allclose(va, vb, atol=1e-6))
+        self.assertIsNone(withn.last_next)                             # (not read when playing)
+        withn(obs, mask)
+        self.assertEqual(tuple(withn.last_next.shape), (3, len(vocab.cards)))
+        withn.last_next.sum().backward()
+        self.assertGreater(float(withn.nxt.weight.grad.abs().sum()), 0)
+        self.assertGreater(float(withn.trunk[0].weight.grad.abs().sum()), 0)     # (it shapes the decision vector)
+        plain.load_state_dict(withn.state_dict())                      # (a network without it ignores it)
+        self.assertFalse(any(k.startswith("nxt.") for k in plain.state_dict()))
+        # answers: the opponent's first play after the decision, if within 5 s; none in 5 s: 0; the
+        # battle over first: -1; the rest wait
+        ahead = t.NEXT_AHEAD_MS // TICK_MS
+        ids = {"Knight": 5, "Fireball": 9}
+        out = [-1] * 4
+        wait = [(0, 100, 0), (1, 100, 1), (2, 150, 2), (3, 160, 2)]
+        played = [(110, "Knight", 3), (100 + ahead + 1, "Fireball", 4)]
+        t.settle_next(wait, out, played, 100 + ahead + 1, ids.get)
+        self.assertEqual(out, [5, 0, -1, -1])
+        self.assertEqual([w[0] for w in wait], [2, 3])
+        t.settle_next(wait, out, played, 150 + ahead, ids.get)
+        self.assertEqual(out, [5, 0, 0, -1])
+        t.settle_next(wait, out, played, 170, ids.get, final=True)
+        self.assertEqual((out, wait), ([5, 0, 0, -1], []))
+        # the loss: decisions without an answer left out
+        lg = torch.tensor([[2.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 2.0]])
+        loss, ok = t.aux_next_loss(lg, torch.tensor([0, -1, 2]))
+        self.assertEqual(ok.tolist(), [True, False, True])
+        want = float(torch.nn.functional.cross_entropy(lg[[0, 2]], torch.tensor([0, 2])))
+        self.assertAlmostEqual(float(loss), want, places=6)
+        self.assertEqual(float(t.aux_next_loss(lg, torch.tensor([-1, -1, -1]))[0]), 0.0)
+
     def test_damage_taken_prediction(self):
         """--aux-damage: the damage-taken output is built only when asked for (ClashNet.use_dmg),
         changes no move and no value, is read only while learning, loads from a network without it
@@ -3072,22 +3130,29 @@ class Encoding(unittest.TestCase):
         # update: its last output, left held by the half-precision audit's pass (every update), stopped
         # the network's copy being made (run3 22088-22350: the probe off from each start's second
         # update, unseen)
+        # (and with the opponent's next-play guess on too, --aux-next: the same)
         try:
-            ClashNet.use_dmg = True
+            ClashNet.use_dmg = ClashNet.use_next = True
             netd = ClashNet(len(vocab.units), len(vocab.cards))
         finally:
-            ClashNet.use_dmg = False
-        ad = types.SimpleNamespace(**{k: v for k, v in vars(a).items() if not k.startswith("_")}, aux_damage=1.0)
+            ClashNet.use_dmg = ClashNet.use_next = False
+        ad = types.SimpleNamespace(**{k: v for k, v in vars(a).items() if not k.startswith("_")}, aux_damage=1.0,
+                                   aux_next=0.1)
         optd = torch.optim.Adam(netd.parameters(), lr=3e-3)
-        segd = dict(seg, dmg=np.linspace(0.0, 0.3, n).astype(np.float32))
+        segd = dict(seg, dmg=np.linspace(0.0, 0.3, n).astype(np.float32),
+                    nxt=np.array([(-1, 0, 3)[i % 3] for i in range(n)], np.int16))
         for want in (0, 1, 2):
             netd(t, mk)                         # (a pass that can learn, as the half-precision audit's: leaves the output held)
             self.assertIsNotNone(netd.last_dmg)
+            self.assertIsNotNone(netd.last_next)
             train_selfplay.ppo_update(netd, optd, [segd], ad, N_ACTIONS)
             self.assertFalse(getattr(ad, "_gap_off", False), getattr(ad, "_gap_off", ""))
             self.assertNotIn("gap_off", ad._times)
             self.assertEqual(ad._times["gap_versions"], want)
             self.assertIsNotNone(ad._times.get("aux_dmg_err"))
+            self.assertIsNotNone(ad._times.get("aux_next_acc"))
+            self.assertAlmostEqual(ad._times["aux_next_base"], 0.5, places=1)   # (0 and 3 half each)
+            self.assertAlmostEqual(ad._times["aux_next_play"], 0.5, places=1)
         # a probe that fails says so in every row from then on
         real = train_selfplay.gap_probe
         try:
@@ -3119,6 +3184,35 @@ class Encoding(unittest.TestCase):
         for k in names:
             self.assertAlmostEqual(got["use_" + k], w * got["layers_play"][k] + (1 - w) * got["layers_hold"][k], places=3)
         self.assertNotIn("layers_play", train_selfplay.input_use(net, tt, mk, act=torch.zeros_like(act_t)))
+
+    def test_ppo_clip_switches_shared(self):
+        """The half-precision check's policy term with the clip's switches given (ppo_live) is PPO's own
+        signal when the switches are the ratio's own; given full precision's switches, a row at the
+        clip's edge pushes the same way in both passes (run3 24747: one row at ratio 0.8029, advantage
+        -5.46, swung the comparison to 0.62)."""
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay as ts
+        g = torch.Generator().manual_seed(3)
+        logit = torch.randn(64, generator=g, requires_grad=True)
+        adv = torch.randn(64, generator=g) * 2
+        old = torch.randn(64, generator=g) * 0.3
+        ratio = torch.exp(logit - old)
+        clip = 0.2
+        want = torch.autograd.grad(-torch.min(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv).mean(), logit,
+                                   retain_graph=True)[0]
+        live = ts.ppo_live(ratio.detach(), adv, clip)
+        self.assertTrue(bool((~live).any()) and bool(live.any()))          # (some rows switched off)
+        got = torch.autograd.grad(ts.ppo_policy_loss(ratio, adv, live), logit)[0]
+        self.assertTrue(torch.allclose(got, want, atol=1e-6))
+        # a row just inside the low edge with a loss, pushed just past it: its own switch turns it off,
+        # the shared one keeps its push as it was
+        r = torch.tensor([0.8029, 0.7999], requires_grad=True)
+        a = torch.tensor([-5.46, -5.46])
+        self.assertEqual(ts.ppo_live(r.detach(), a, clip).tolist(), [True, False])
+        shared = ts.ppo_live(r.detach()[:1], a[:1], clip).expand(2)
+        gr = torch.autograd.grad(ts.ppo_policy_loss(r, a, shared), r)[0]
+        self.assertAlmostEqual(float(gr[0]), float(gr[1]))
 
     def test_half_precision_update(self):
         """--half: an update with the pass through the network in half precision learns (finite
@@ -3197,7 +3291,7 @@ class Encoding(unittest.TestCase):
         a = opts()
         train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
         train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.85}
-        train_selfplay.step_nudge_cos = lambda *args: [0.99, 0.85, 0.97]
+        train_selfplay.step_nudge_cos = lambda *args, **kw: [0.99, 0.85, 0.97]
         try:
             train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
         finally:
@@ -3205,11 +3299,20 @@ class Encoding(unittest.TestCase):
         self.assertEqual(a._times["half_on"], 1)
         self.assertTrue(a._times["half_check"]["kink"] and a._times["half_check"]["audit"])
         self.assertEqual(a._times["half_check"]["full_nudged"], [0.99, 0.85, 0.97])
+        # (within KINK_MARGIN of full precision's own swing still counts: 0.845 against 0.85)
+        train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.845}
+        train_selfplay.step_nudge_cos = lambda *args, **kw: [0.99, 0.85]
+        try:
+            train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+        finally:
+            train_selfplay.half_check, train_selfplay.step_nudge_cos = real, nudge
+        self.assertEqual(a._times["half_on"], 1)
+        self.assertTrue(a._times["half_check"]["kink"])
         a = opts()
         train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
         self.assertEqual(a._times["half_on"], 1)
         train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.85}
-        train_selfplay.step_nudge_cos = lambda *args: [0.99, 0.95]
+        train_selfplay.step_nudge_cos = lambda *args, **kw: [0.99, 0.95]
         try:
             train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
         finally:
@@ -3229,7 +3332,7 @@ class Encoding(unittest.TestCase):
             def step(cos=None, ref=None):
                 if cos is not None:
                     train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": cos}
-                    train_selfplay.step_nudge_cos = lambda *args: ref
+                    train_selfplay.step_nudge_cos = lambda *args, **kw: ref
                 try:
                     train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
                 finally:

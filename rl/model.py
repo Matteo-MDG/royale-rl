@@ -785,6 +785,12 @@ class ClashNet(nn.Module):
         # numbers; learned only, never used to pick a move): only when asked for (use_dmg)
         self.dmg = nn.Linear(width + len(OPP_KINDS), 1) if self.use_dmg else None
         self.last_dmg = None
+        # the opponent's next play (train_selfplay --aux-next: which card it plays in the next
+        # NEXT_AHEAD_MS of battle, id 0 for none; read from the decision vector the move picker reads, so
+        # what it learns shapes what the picker sees; learned only, never used to pick a move): only when
+        # asked for (use_next)
+        self.nxt = nn.Linear(width, n_cards) if self.use_next else None
+        self.last_next = None
         # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
         self.register_buffer("card_kind", card_kinds(n_cards))
         # the shared scorer for the hand's slots (SlotScore): only when asked for (use_slots) or when a
@@ -812,6 +818,11 @@ class ClashNet(nn.Module):
             sd = {k: v for k, v in sd.items() if not k.startswith("dmg.")}
             if self.dmg is not None:
                 sd.update({"dmg." + k: v.detach().clone() for k, v in self.dmg.state_dict().items()})
+        # (the opponent's next-play guess: the same way)
+        if any(k.startswith("nxt.") for k in sd) != (self.nxt is not None):
+            sd = {k: v for k, v in sd.items() if not k.startswith("nxt.")}
+            if self.nxt is not None:
+                sd.update({"nxt." + k: v.detach().clone() for k, v in self.nxt.state_dict().items()})
         if self.core is None and any(k.startswith("core.") for k in sd):      # (a network saved with its core: built for it)
             self.core = Core(self.trunk[2].out_features).to(next(self.parameters()).device)
         # the shared slot scorer (SlotScore): built for a network saved with one; a network saved
@@ -870,6 +881,8 @@ class ClashNet(nn.Module):
     use_core = False
     # build the damage-taken prediction into new networks: train_selfplay --aux-damage
     use_dmg = False
+    # build the opponent's next-play guess into new networks: train_selfplay --aux-next
+    use_next = False
     # build the shared slot scorer (SlotScore) into new networks: a run whose saved network has one,
     # and every network of its move server (an older one then loads with it off: the same moves)
     use_slots = False
@@ -1129,6 +1142,8 @@ class ClashNet(nn.Module):
             vin = torch.cat([x, kind.float()], -1)
             if self.dmg is not None and torch.is_grad_enabled():
                 self.last_dmg = self.dmg(vin).squeeze(-1)       # (read by the learning step: --aux-damage)
+            if self.nxt is not None and torch.is_grad_enabled():
+                self.last_next = self.nxt(x)                    # (read by the learning step: --aux-next)
             v = self.v(vin).squeeze(-1)
             real = obs.get("opp_real")
             if real is not None and self.opp_real is not None:

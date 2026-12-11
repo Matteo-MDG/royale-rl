@@ -111,6 +111,7 @@ CHANGES = {
     "roll-back-21850": "Rolled back again, to snapshot 21850: fully before the stronger move-choice lessons",
     "roll-back-21900": "Rolled back to snapshot 21900: move-choice lessons back to 0.5, no 3-elixir aim, no pre-tower-fall tile searches",
     "aux-damage": "Also learns to predict the tower damage it takes in the next 30 s (shapes what it sees, not a reward)",
+    "aux-next": "Also learns to guess the opponent's next card in the next 5 s (shapes what it sees, never picks moves)",
     "lower-share-floors": "Behind decks played more: even floor 32% of battles (was 80%), pairing floor 16% (was 32%)",
     "rf-own-handover": "Replayed losses to RoyaleFish get their own start time, moved by their own wins",
     "tile-fall-search": "A third of tile searches go to its plays in the 15 s before one of its towers fell",
@@ -653,6 +654,41 @@ def aux_damage_loss(pred, tgt):
     return (pred[ok].float() - tgt[ok]).pow(2).mean(), ok
 
 
+# --aux-next: each decision's answer is the card the opponent plays next if that comes within
+# NEXT_AHEAD_MS of battle (its vocabulary id), 0 if it plays nothing in that time, -1 where it can't be
+# told (the battle ended first, or the segment did: the waiting ones are left out)
+NEXT_AHEAD_MS = 5000
+
+
+def settle_next(wait: list, out: list, played_op: list, now_tick: int, card_id, final: bool = False) -> None:
+    """--aux-next: the decisions in `wait` [(index in out, battle tick, the opponent's plays then)] get
+    out[index] = card_id(the card of the opponent's first play after it) once that play is in
+    `played_op` (the battle's [(tick, card, cost)]; 0 if it came later than NEXT_AHEAD_MS), or 0 once
+    NEXT_AHEAD_MS has gone by with none; on the battle's end (`final`) the rest drop out at -1."""
+    from rl.env import TICK_MS
+    ahead = NEXT_AHEAD_MS // TICK_MS
+    keep = []
+    for i, t0, n0 in wait:
+        if len(played_op) > n0:
+            tk, card, _ = played_op[n0]
+            out[i] = card_id(card) if tk - t0 <= ahead else 0
+        elif now_tick - t0 >= ahead:
+            out[i] = 0
+        elif not final:
+            keep.append((i, t0, n0))
+    wait[:] = keep
+
+
+def aux_next_loss(logits, tgt):
+    """--aux-next: the next-play guess's cross-entropy over the decisions that have an answer
+    (tgt >= 0) -> (mean loss, the mask of those)."""
+    import torch.nn.functional as Fn
+    ok = tgt >= 0
+    if not bool(ok.any()):
+        return logits.new_zeros(()), ok
+    return Fn.cross_entropy(logits[ok].float(), tgt[ok].long()), ok
+
+
 def _new_episode(s, league, mix):
     s.pop("saves", None)
     s.pop("waits", None)
@@ -819,8 +855,9 @@ def _rollout(args):
         if s["obs"] is None:
             _new_episode(s, league, mix)
         s["buf"] = {k: [] for k in OBS_KEYS}
-        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck", "wall", "dmg")}
+        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck", "wall", "dmg", "nxt")}
         s["dmg_wait"] = []                      # (--aux-damage: this segment's decisions waiting for their target)
+        s["nxt_wait"] = []                      # (--aux-next: and for the opponent's next play)
     finished, crashed = [], 0
     client = _W["client"]
     t_ask, t_all = [0.0], time.perf_counter()
@@ -905,6 +942,8 @@ def _rollout(args):
                 moves[op] = s["opp"](s["obs"][op], mask[op], s["info"][op])
                 t_x["bot"] += time.perf_counter() - t_o
             t_c = time.perf_counter()
+            b_ = s["env"].battle
+            pre = (b_.tick, len(b_.played[op]))     # (--aux-next: the battle as this decision saw it)
             nobs, r, done, ninfo = s["env"].step(tuple(moves))
             s["big"] = s.get("big", 0.0) + s["env"].last_big[me]       # (logged)
             if "loss" in _W and "fell" not in s and s["env"].battle.crowns()[op]:
@@ -941,6 +980,8 @@ def _rollout(args):
                 tr["mask"].append(np.packbits(mask[me]))
                 tr["dmg"].append(float("nan"))
                 s["dmg_wait"].append((len(tr["dmg"]) - 1, s["info"][me]["t_ms"], float(s["obs"][me]["scalars"][11])))
+                tr["nxt"].append(-1)            # (recorded whether --aux-next is on or not: a few list steps)
+                s["nxt_wait"].append((len(tr["nxt"]) - 1, *pre))
             elif tr["rew"]:
                 # while the learner waits, what comes in belongs to its last decision
                 tr["rew"][-1] += r[me]
@@ -955,6 +996,13 @@ def _rollout(args):
                 else:
                     settle_dmg(s["dmg_wait"], tr["dmg"], ninfo[me]["t_ms"], b_.tower_fraction(me) if b_.towers else 0.0,
                                final=done)
+            if s["nxt_wait"]:                   # (--aux-next: the waiting decisions whose answer is in)
+                b_ = s["env"].battle
+                if done and b_.crashed:
+                    s["nxt_wait"] = []
+                else:
+                    cid = s["env"].enc.vocab.card_id
+                    settle_next(s["nxt_wait"], tr["nxt"], b_.played[op], b_.tick, lambda c: cid.get(c, -1), final=done)
             if done:
                 b = s["env"].battle
                 if b.crashed:
@@ -1049,7 +1097,7 @@ def _rollout(args):
                      "mask": np.stack(tr["mask"]), "last_val": float(lv),
                      "t_ms": np.array(tr["t_ms"], np.int64), "t_end": int(s["info"][s["side"]]["t_ms"]),
                      "deck": tr["deck"], "wall": np.array(tr["wall"], np.float64),
-                     "dmg": np.array(tr["dmg"], np.float32)})
+                     "dmg": np.array(tr["dmg"], np.float32), "nxt": np.array(tr["nxt"], np.int16)})
     # where this worker's time went (WORKER_PARTS; seconds): the steps' battle-program, reading and
     # observation time, less what starting new battles took of them
     eng, par, ob = (x - b - n for x, b, n in zip(spent(), base, t_x["new_in"]))
@@ -1616,13 +1664,32 @@ def regroup_opt_state(so: dict, layout: list, opt, net) -> dict:
 # only about 0.0 (-0.08 to 0.06), so the near misses sit far inside the noise every step has. User:
 # 0.90, the gap between the groups
 HALF_COS, HALF_AUDIT_ROWS = 0.90, 256
+# (a check under HALF_COS still counts as the network's own jumpy spot when half precision is no
+# more than KINK_MARGIN further from full than full precision is from itself one learning step on:
+# run3's checks landed within +-0.003 of that, 8 of them tripping by under 0.003 - rounding, not a
+# real difference. User 2026-12-11)
+KINK_MARGIN = 0.01
 # after a failed check the learning step runs in full precision and the check goes on; this many
 # clean ones in a row (plainly at or over HALF_COS) and half precision is back (user 2026-12-09:
 # the 22447 audit missed by 0.0002 and cost the rest of that start at half speed)
 HALF_REARM = 10
 
 
-def step_nudge_cos(net, ob, m, act, old_logp, adv, ret, a, lrs: dict, draws: int = 5) -> list:
+def ppo_live(ratio, adv, clip):
+    """PPO's clip as a switch per row: True where the row's policy term pushes (its ratio inside the
+    band, or outside it on the side that makes things worse), False where the clip has switched it off
+    (a gain past 1 + clip, a loss past 1 - clip)."""
+    return ~(((adv > 0) & (ratio > 1 + clip)) | ((adv < 0) & (ratio < 1 - clip)))
+
+
+def ppo_policy_loss(ratio, adv, live):
+    """PPO's policy term with the clip's switches given (ppo_live): the same signal as
+    -min(ratio * adv, clamp(ratio) * adv).mean() when `live` is the ratio's own, the switched-off rows
+    adding nothing to the signal."""
+    return -(ratio * adv * live).sum() / max(1, ratio.numel())
+
+
+def step_nudge_cos(net, ob, m, act, old_logp, adv, ret, a, lrs: dict, draws: int = 5, live=None) -> list:
     """How alike full precision's own learning signal on these rows stays when every weight moves by
     about one learning step (a random nudge of its group's learning rate, the size of an Adam step),
     `draws` times: [cosine against the signal before the nudge]. The weights move like that between
@@ -1630,7 +1697,8 @@ def step_nudge_cos(net, ob, m, act, old_logp, adv, ret, a, lrs: dict, draws: int
     at 0 on one tile switches on or off with a change that small and the signal swings with it (run3
     21713: one row of 256, one unit on one tile at -0.0004 in full precision and +0.0001 in half;
     nudges of 0.00005 gave full precision against itself 0.81-0.83 in 3 of 4 draws, the same swing).
-    The weights are put back exactly."""
+    The weights are put back exactly. live: the clip's switches to use (ppo_live; half_check's,
+    from full precision before the nudge), so a row at the clip's edge can't swing it either."""
     import torch
 
     from rl.model import masked_dist
@@ -1639,8 +1707,9 @@ def step_nudge_cos(net, ob, m, act, old_logp, adv, ret, a, lrs: dict, draws: int
         logits, v = net(ob, m)
         logp = masked_dist(logits.float(), m).log_prob(act)
         ratio = torch.exp(logp - old_logp)
-        loss = (-torch.min(ratio * adv, ratio.clamp(1 - a.clip, 1 + a.clip) * adv).mean()
-                + a.vf * 0.5 * (v.float() - ret).pow(2).mean())
+        pol = (ppo_policy_loss(ratio, adv, live) if live is not None
+               else -torch.min(ratio * adv, ratio.clamp(1 - a.clip, 1 + a.clip) * adv).mean())
+        loss = pol + a.vf * 0.5 * (v.float() - ret).pow(2).mean()
         net.zero_grad()
         loss.backward()
         return torch.cat([p.grad.reshape(-1).float() for p in net.parameters() if p.grad is not None])
@@ -1668,10 +1737,17 @@ def half_check(net, scaler, ob, m, act, old_logp, adv, ret, a, reps: int = 3) ->
     nothing learned from it: -> {ms32, ms16: the time of each (the best of `reps`), finite: no number went
     wrong in half, grad_cos: how alike the two learning signals are (the cosine between the two
     gradients, 1 = the same direction), grad_norm_ratio: their sizes, logp_diff / logp_diff_max: how
-    far the log chance of the move played is off in half}. The loss here is PPO's own two parts
-    (policy and value), without the floors."""
+    far the log chance of the move played is off in half, clip_flips: rows whose clip switch half
+    precision would set the other way, live: full precision's switches}. The loss here is PPO's own
+    two parts (policy and value), without the floors. Both passes use full precision's clip switches
+    (ppo_live): a row sitting at the clip's edge switches its whole push on or off with any change at
+    all - half precision's rounding, or full precision one learning step on - and one such row with
+    a big advantage swung the comparison to 0.62 at run3 24747 (row 156 of 256: ratio 0.8029 against
+    the edge at 0.80, advantage -5.46, 78% of the batch's signal). With the switches shared, the
+    comparison measures the arithmetic only (user 2026-12-11)."""
     from rl.model import masked_dist
     out, grads, logps = {}, {}, {}
+    live = None
     kind = act.device.type
 
     def done():
@@ -1687,8 +1763,12 @@ def half_check(net, scaler, ob, m, act, old_logp, adv, ret, a, reps: int = 3) ->
             logits, v = logits.float(), v.float()
             logp = masked_dist(logits, m).log_prob(act)
             ratio = torch.exp(logp - old_logp)
-            loss = (-torch.min(ratio * adv, ratio.clamp(1 - a.clip, 1 + a.clip) * adv).mean()
-                    + a.vf * 0.5 * (v - ret).pow(2).mean())
+            own = ppo_live(ratio.detach(), adv, a.clip)
+            if not on:
+                live = own
+            else:
+                out["clip_flips"] = int((own != live).sum())
+            loss = ppo_policy_loss(ratio, adv, live) + a.vf * 0.5 * (v - ret).pow(2).mean()
             net.zero_grad()
             (scaler.scale(loss) if on else loss).backward()
             done()
@@ -1706,6 +1786,7 @@ def half_check(net, scaler, ob, m, act, old_logp, adv, ret, a, reps: int = 3) ->
         out["grad_norm_ratio"] = round(float(g16.norm() / g32.norm().clamp_min(1e-20)), 4)
         diff = (logps["32"] - logps["16"]).abs()
         out["logp_diff"], out["logp_diff_max"] = round(float(diff.mean()), 5), round(float(diff.max()), 5)
+    out["live"] = live
     return out
 
 
@@ -2098,6 +2179,14 @@ def ppo_update(net, opt, segs, a, n_actions):
         dmg = torch.as_tensor(np.concatenate([s.get("dmg", np.full(len(s["act"]), np.nan, np.float32)) for s in segs]),
                               device=dev).float()
         d_sum = [0.0, 0, 0.0, 0.0]
+    # (--aux-next: each decision's answer for the opponent's next-play guess, -1 where none; its
+    # first-pass numbers for the log: [cross-entropy sum, right, n], and the answers seen, to measure
+    # it against always guessing the commonest)
+    nxt_on = getattr(a, "aux_next", 0.0) > 0 and getattr(net, "nxt", None) is not None
+    if nxt_on:
+        nxt = torch.as_tensor(np.concatenate([s.get("nxt", np.full(len(s["act"]), -1, np.int16)) for s in segs]).astype(np.int64),
+                              device=dev)
+        x_sum = [0.0, 0.0, 0]
     # (the win prediction's first-pass error and its targets' spread, logged the same way as the
     # damage prediction's: [sq error, n, sum, sum sq])
     v_sum = [0.0, 0, 0.0, 0.0]
@@ -2165,12 +2254,14 @@ def ppo_update(net, opt, segs, a, n_actions):
             # really differs, and the learning step goes to full precision for the session)
             lrs = {id(p): g["lr"] for g in opt.param_groups for p in g["params"]}
             try:
-                chk["full_nudged"] = step_nudge_cos(net, ob, mask[idx], act[idx], old_logp[idx], adv[idx], ret[idx], a, lrs)
+                chk["full_nudged"] = step_nudge_cos(net, ob, mask[idx], act[idx], old_logp[idx], adv[idx], ret[idx], a, lrs,
+                                                    live=chk.get("live"))
             except Exception as e:              # noqa: BLE001 (then it stands as a failure)
                 chk["full_nudged"] = f"{type(e).__name__}: {e}"[:120]
             ref = chk["full_nudged"]
-            if isinstance(ref, list) and ref and chk["grad_cos"] >= min(ref):
+            if isinstance(ref, list) and ref and chk["grad_cos"] >= min(ref) - KINK_MARGIN:
                 ok = chk["kink"] = True
+        chk.pop("live", None)                   # (a tensor: not for the log)
         net.core_checkpoint = was
         return ok, chk, ob
 
@@ -2546,6 +2637,8 @@ def ppo_update(net, opt, segs, a, n_actions):
                 # probe off from each start's second update, 22088-22350 - nothing reads it here)
                 if getattr(net, "last_dmg", None) is not None:
                     net.last_dmg = None
+                if getattr(net, "last_next", None) is not None:      # (--aux-next: the same)
+                    net.last_next = None
                 a._gap_net = copy.deepcopy(net)         # (its own weights: see gap_probe)
             when = None
             if all("wall" in s for s in segs):
@@ -2664,6 +2757,16 @@ def ppo_update(net, opt, segs, a, n_actions):
                     d_sum[1] += int(d_ok.sum())
                     d_sum[2] = d_sum[2] + tg.sum()
                     d_sum[3] = d_sum[3] + tg.pow(2).sum()
+            if nxt_on and net.last_next is not None:
+                g_lg, net.last_next = net.last_next[:m_rows], None  # (not left on the network: it can't be copied with it)
+                x_loss, x_ok = aux_next_loss(g_lg, nxt[idx])
+                loss = loss + a.aux_next * x_loss
+                if parts is not None:
+                    parts["next_play"] = a.aux_next * x_loss
+                if epoch == 0 and bool(x_ok.any()):
+                    x_sum[0] = x_sum[0] + x_loss.detach() * int(x_ok.sum())
+                    x_sum[1] = x_sum[1] + (g_lg[x_ok].detach().argmax(-1) == nxt[idx][x_ok]).sum()
+                    x_sum[2] += int(x_ok.sum())
             if cpick is not None and len(cpick):
                 if c_graded:
                     c_ce = choice_graded_lesson(f_logits[m_rows + n_tile:], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
@@ -2818,6 +2921,16 @@ def ppo_update(net, opt, segs, a, n_actions):
         teach_out["aux_dmg_err"] = round((float(d_sum[0]) / n_) ** 0.5, 4)
         teach_out["aux_dmg_r2"] = round(1 - float(d_sum[0]) / n_ / var, 4) if var > 0 else None
         teach_out["aux_dmg_n"] = round(n_ / n, 4)
+    if nxt_on and x_sum[2]:
+        # (--aux-next, first pass: its cross-entropy, how often its likeliest guess was the answer, and
+        # the same for always guessing the batch's commonest answer - mostly "none in 5 s" - to beat;
+        # the share of decisions with an answer, and of those the share where the opponent played)
+        have = nxt[nxt >= 0]
+        teach_out["aux_next_ce"] = round(float(x_sum[0]) / x_sum[2], 4)
+        teach_out["aux_next_acc"] = round(float(x_sum[1]) / x_sum[2], 4)
+        teach_out["aux_next_base"] = round(float(torch.bincount(have).max()) / max(1, len(have)), 4)
+        teach_out["aux_next_n"] = round(len(have) / n, 4)
+        teach_out["aux_next_play"] = round(float((have > 0).float().mean()), 4)
     if v_sum[1]:
         # (the win prediction, the same two numbers: its typical miss of the return it learns toward,
         # and the share of the returns' spread it explains - the damage prediction's way, user 2026-12-09)
@@ -3576,6 +3689,49 @@ def keep_awake() -> bool:
         return False
 
 
+def drift_watchers(run: Path) -> list:
+    """The process ids of tools/drift_watch.py processes watching `run` (any run when its --run is
+    missing: the default is runs/run3)."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    out = []
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            c = p.info["cmdline"] or []
+            if "python" not in (p.info["name"] or "").lower() or not any(x.endswith("drift_watch.py") for x in c):
+                continue
+            r = c[c.index("--run") + 1] if "--run" in c[:-1] else "runs/run3"
+            if Path(r).name == run.name:
+                out.append(p.info["pid"])
+        except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+            continue
+    return out
+
+
+def start_drift_watch(run: Path) -> str:
+    """Start tools/drift_watch.py for this run unless one is running: the viewer's "change between
+    snapshots" graphs come from it. Until 2026-12-11 it was started by hand in a terminal tab and
+    stopped with that tab (the graphs went empty from 24550 until noticed at ~24880, and before); now
+    training starts it, detached from any window so closing a tab doesn't end it, its output in
+    runs/<run>/drift_watch.log. It catches up on every snapshot it missed. -> what was done."""
+    if drift_watchers(run):
+        return "already running"
+    try:
+        import subprocess
+        flags = 0
+        if sys.platform == "win32":
+            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        with open(run / "drift_watch.log", "a", encoding="utf-8") as log:
+            subprocess.Popen([sys.executable, "-I", str(ROOT / "tools" / "drift_watch.py"), "--run", str(run)],
+                             cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             creationflags=flags, close_fds=True)
+        return "started"
+    except Exception as e:                  # noqa: BLE001 (only the drift graphs depend on it)
+        return f"not started ({type(e).__name__}: {e})"
+
+
 def save_atomic(obj, path: Path):
     """Write a checkpoint so a reader (or a run killed mid-write) never sees half a file: to a
     temporary file first, then moved over the old one."""
@@ -3787,6 +3943,10 @@ def main(argv=None):
     ap.add_argument("--aux-damage", type=float, default=0.0,
                     help="weight of the damage-taken prediction: beside the win prediction it learns how much of its "
                          "own towers' health it loses in the next 30 s (0: off, the network has no such output)")
+    ap.add_argument("--aux-next", type=float, default=0.0,
+                    help="weight of the opponent's next-play guess: from the decision vector the move picker reads, "
+                         "it learns which card the opponent plays in the next 5 s, or none (0: off, the network has "
+                         "no such output; the answers are recorded either way)")
     ap.add_argument("--ent", type=float, default=0.01,
                     help="strength of the bonus for varied choices (wait / which card, not the tile), which only "
                          "pushes below --ent-floor (see entropy_term). 0 = off")
@@ -4249,6 +4409,8 @@ def main(argv=None):
         a.overlap = a.device != "cpu"           # a CPU update would fight the workers for the cores
     run = ROOT / "runs" / a.name
     run.mkdir(parents=True, exist_ok=True)
+    if not a.smoke and (run / "drift_states.npz").exists():
+        print(f"drift watch (the viewer's change-between-snapshots graphs): {start_drift_watch(run)}", flush=True)
     from rl.cards import CardTable
     vocab = Vocab(CardTable())
     # each card id's elixir cost, for the big-card floors (id 0 = no card)
@@ -4287,6 +4449,9 @@ def main(argv=None):
     if a.aux_damage > 0:                # (--aux-damage: the damage-taken prediction built in before the optimizer's groups)
         from rl.model import ClashNet
         ClashNet.use_dmg = True
+    if a.aux_next > 0:                  # (--aux-next: the opponent's next-play guess, the same way)
+        from rl.model import ClashNet
+        ClashNet.use_next = True
     net = _make_net(vocab).to(a.device)
     # parameter groups: the network, then each layer that can be added switched off (ADDED_LAYERS),
     # which learns faster for a while after it goes in (layer_boost)

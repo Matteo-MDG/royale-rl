@@ -148,6 +148,20 @@ def main():
     run = Path(a.run)
     if not run.is_absolute():
         run = ROOT / run
+    if not (a.once or a.backfill):
+        # (training starts one: examples/train_selfplay.py start_drift_watch; two would write each row twice)
+        try:
+            import psutil
+            me = os.getpid()
+            for p in psutil.process_iter(["pid", "name", "cmdline"]):
+                c = p.info["cmdline"] or []
+                if (p.info["pid"] != me and "python" in (p.info["name"] or "").lower()
+                        and any(x.endswith("drift_watch.py") for x in c) and "--once" not in c and "--backfill" not in c
+                        and Path(c[c.index("--run") + 1] if "--run" in c[:-1] else "runs/run3").name == run.name):
+                    print(f"a drift watch for {run.name} is already running (process {p.info['pid']}): leaving", flush=True)
+                    return
+        except ImportError:
+            pass
     out = run / "drift.jsonl"
     torch.set_num_threads(1)
     low_priority()
