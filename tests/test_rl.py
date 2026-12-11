@@ -3125,7 +3125,7 @@ class Encoding(unittest.TestCase):
         nudge = train_selfplay.step_nudge_cos
         a = opts()
         train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
-        train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.9}
+        train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.85}
         train_selfplay.step_nudge_cos = lambda *args: [0.99, 0.85, 0.97]
         try:
             train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
@@ -3137,7 +3137,7 @@ class Encoding(unittest.TestCase):
         a = opts()
         train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
         self.assertEqual(a._times["half_on"], 1)
-        train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.9}
+        train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.85}
         train_selfplay.step_nudge_cos = lambda *args: [0.99, 0.95]
         try:
             train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
@@ -3146,7 +3146,7 @@ class Encoding(unittest.TestCase):
         self.assertEqual(a._times["half_on"], 0)
         self.assertTrue(a._times["half_check"]["audit"])
         self.assertNotIn("kink", a._times["half_check"])
-        self.assertEqual(a._times["half_audit"], 0.9)
+        self.assertEqual(a._times["half_audit"], 0.85)
         train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
         self.assertEqual(a._times["half_on"], 0)                            # (and it stays there...)
         self.assertEqual(a._times["half_clean"], 1)
@@ -3165,7 +3165,7 @@ class Encoding(unittest.TestCase):
                     train_selfplay.half_check, train_selfplay.step_nudge_cos = real, nudge
                 return a._times["half_on"], a._times.get("half_clean"), a._times.get("half_back")
             self.assertEqual(step(), (0, 2, None))
-            self.assertEqual(step(0.9, [0.99, 0.85]), (0, 0, None))         # (a kink: not clean)
+            self.assertEqual(step(0.85, [0.99, 0.85]), (0, 0, None))         # (a kink: not clean)
             self.assertNotIn("half_check", a._times)                        # (no second failure logged)
             self.assertEqual(step(0.5, [0.99, 0.95]), (0, 0, None))
             self.assertEqual([step(), step()], [(0, 1, None), (0, 2, None)])
@@ -3174,7 +3174,7 @@ class Encoding(unittest.TestCase):
             self.assertFalse(a._half_off)
             self.assertEqual(step(), (1, None, None))                       # (half precision again)
             self.assertGreater(a._times["half_audit"], 0.98)
-            self.assertEqual(step(0.9, [0.99, 0.95]), (0, 0, None))         # (and it can go off again)
+            self.assertEqual(step(0.85, [0.99, 0.95]), (0, 0, None))         # (and it can go off again)
             self.assertTrue(a._times["half_check"]["audit"])
             a.half_audit = 0                                                # (--half-audit 0: nothing compared,
             self.assertEqual(step(), (0, 0, None))                          # so it never comes back)

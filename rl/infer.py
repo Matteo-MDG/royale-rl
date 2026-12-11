@@ -186,7 +186,10 @@ class PolicyServer(threading.Thread):
     """Answers the workers' PolicyClient requests. connections(): the current list of pipe ends
     (read each round, so a replaced worker's new pipe is picked up). make_net(): a fresh network."""
 
-    CACHE = 24                      # saved policies kept loaded (league snapshots, ~7 MB each)
+    # saved policies kept loaded (league snapshots, ~7 MB each). 24 until 2026-12-11: --snapshot-focus
+    # draws from the last 20 and the stage's kept ones (23 at 24451, one more every 500 updates); with
+    # the frozen opponent and the AI that was over 24, and one was dropped and loaded again from disk
+    CACHE = 48
     # Saved policies kept in networks of their own, each with its graphs and GPU stream (see
     # _answer_streams): a round answers each network asked on its own stream, all at once.
     SLOTS = 3

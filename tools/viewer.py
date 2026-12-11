@@ -449,6 +449,9 @@ class RunStats:
                "deck_focus": lambda a, b: "Deck shares: by the gap below 80% " +
                                           ("squared" if a == 2 else f"to the power {a}") + " → " +
                                           ("in proportion to the gap" if b == 1 else f"to the power {b}"),
+               "snapshot_focus": lambda a, b: (f"Past snapshots picked by how often we lose to them, to the power {a:g} → {b:g}"
+                                               if a and b else "Past snapshots picked by how often we lose to them" if b
+                                               else "Past snapshots picked evenly again"),
                "deck_min_share": lambda a, b: f"Each deck's smallest share of training battles {a:.0%} → {b:.0%}",
                "deck_exams": lambda a, b: f"Deck shares judged on the last {a} → {b} exams",
                # (the stages by name: a stage added at the end gets its own amber line when it begins)
@@ -456,6 +459,9 @@ class RunStats:
                "lr": lambda a, b: f"Learning rate {a:g} → {b:g}" + (" (smaller, steadier steps)" if b < a else " (bigger steps)"),
                "pair_window": lambda a, b: f"Pairing shares and the bot check judged on the last {a} → {b} updates",
                "stage_opponents": lambda a, b: _mixes_line(a, b)}
+    # settings added with no CHANGES entry: a line when one first appears turned on (2026-12-11:
+    # --snapshot-focus went live at 24451 with no line, user asked why)
+    _ADDED_ON = {"snapshot_focus"}
     _NOT_TRAINING = {"name", "iterations", "watch", "smoke", "stall_timeout", "timing", "exam_workers", "exam_games",
                      "device", "max_engines", "overlap", "tf32", "seed",
                      "free_gpu_cache", "snapshot_keep_every", "snapshot_keep_last",
@@ -495,6 +501,9 @@ class RunStats:
         old, new = prev.get("settings") or {}, d.get("settings") or {}
         for k in sorted(set(old) | set(new)):
             if k in self._OWN_LINES or k in self._NOT_TRAINING or old.get(k) == new.get(k):
+                continue
+            if k in self._ADDED_ON and k not in old and new.get(k):
+                self.events.append({"it": d["start"], "what": self._LABELS[k](None, new[k])})
                 continue
             if k not in old or k not in new:
                 continue                    # a setting just added (or retired): its line is a CHANGES entry

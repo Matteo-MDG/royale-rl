@@ -1608,10 +1608,14 @@ def regroup_opt_state(so: dict, layout: list, opt, net) -> dict:
     return {"state": {i: v for i, v in so["state"].items() if i in used}, "param_groups": groups}
 
 
-# --half: the two learning signals count as the same from this cosine up (passes measure 0.997-1.0;
-# the failures seen 0.87-0.99), and a later update's audit compares this many rows (a quarter of a
-# minibatch: ~0.1 s and no more GPU memory than the update's own pass)
-HALF_COS, HALF_AUDIT_ROWS = 0.98, 256
+# --half: the two learning signals count as the same from this cosine up (passes measure 0.997-1.0),
+# and a later update's audit compares this many rows (a quarter of a minibatch: ~0.1 s and no more
+# GPU memory than the update's own pass). 0.98 until 2026-12-11: stage 7's 12 trips fell in two
+# groups, 0.935-0.977 (7: each ~15 min of full-precision learning at 70-170 s an update) and
+# 0.73-0.81 or broken numbers (5), nothing between; two halves of the same rows' exact signals agree
+# only about 0.0 (-0.08 to 0.06), so the near misses sit far inside the noise every step has. User:
+# 0.90, the gap between the groups
+HALF_COS, HALF_AUDIT_ROWS = 0.90, 256
 # after a failed check the learning step runs in full precision and the check goes on; this many
 # clean ones in a row (plainly at or over HALF_COS) and half precision is back (user 2026-12-09:
 # the 22447 audit missed by 0.0002 and cost the rest of that start at half speed)

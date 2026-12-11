@@ -1287,12 +1287,11 @@ const METRICS = [
     // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions
     // whose top move it changes, tracks it within a point and is logged only)
     // (the two as shares, user 2026-12-09; the KL and policy loss graphs go once these are logged)
-    // (the line under it: what pushes the learning steps hardest, and how many steps were capped -
-    // the Gradient size graph until 2026-12-11, folded in here: user "is the graph needed at all")
-    {key: "move_change", optional: true, sub: true, label: "Update size", avg: 10, fmt: v => pct(v), desc:
+    // (no line under it: the Gradient size graph folded in 2026-12-11, then its push shares dropped too, user
+    // "i dont think i will really need to know that info")
+    {key: "move_change", optional: true, label: "Update size", avg: 10, fmt: v => pct(v), desc:
       "How much one update changed its behavior: how far each move's chance moved on average (10%: " +
-      "40% became 36% or 44%). Small on purpose; near 0: it stopped learning. Under it: what pushes " +
-      "hardest."},
+      "40% became 36% or 44%). Small on purpose; near 0: it stopped learning."},
     {key: "kl0", gone: "move_change", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
       "How much one update changed its behavior. Kept small on purpose so it can't throw away what it learned. Near 0 would mean it has stopped learning."},
     {key: "clip0", label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
@@ -2093,9 +2092,11 @@ function renderCards(rows, deck, stageStarts, events, deckCards, listCards) {
   // the deck's 8 cards now (the server reads rl/decks.py), so a card swapped out of its list gets no
   // graph; for a deck it doesn't know, every card logged for it
   // (a deck family, stage 7: the cards of its other lists too, once one has been played)
-  const cards = deckCards && deckCards[deck]
+  // (by name, A to Z - any card added later falls into place: user 2026-12-11)
+  const cards = (deckCards && deckCards[deck]
     ? deckCards[deck].concat(((deckCards._more || {})[deck] || []).filter(c => rows.some(r => ((deckB(r, deck) || {}).cards || {})[c])))
-    : [...new Set(rows.filter(r => (deckB(r, deck) || {}).cards).flatMap(r => Object.keys(deckB(r, deck).cards)))];
+    : [...new Set(rows.filter(r => (deckB(r, deck) || {}).cards).flatMap(r => Object.keys(deckB(r, deck).cards)))])
+    .slice().sort((x, y) => nameOf(x).localeCompare(nameOf(y)));
   const fam = (listCards && deck && listCards[deck]) || null, famN = fam ? Object.keys(fam).length : 0;
   // the lists of the family that hold a card (null: all of them, or no family)
   const holders = c => { const h = fam ? Object.keys(fam).filter(n => fam[n].includes(c)) : []; return h.length && h.length < famN ? h : null; };
@@ -2779,20 +2780,6 @@ async function pollStats(cached) {
                   `lost (that moment rebuilt by replay): ${fn.toFixed(1)} an update` +
                   (typeof fm === "number" ? `, and at ${pct(fm)} of them the search's best tile wasn't the one it played.` : ".");
         }
-      }
-      if (m.key === "move_change") {
-        // (grad_parts, every measured update: [size, share of the push] per part of the loss)
-        const PART = {win: "win signal", value: "win guess", floors: "floors", damage: "damage guess",
-                      tiles: "tile lessons", wait_play: "wait-or-play lessons"};
-        const gp = rows.map(r => r.grad_parts).filter(g => g && !g.off).slice(-20), sh = {};
-        for (const g of gp) for (const [k, x] of Object.entries(g)) sh[k] = (sh[k] || 0) + x[1] / gp.length;
-        const top = Object.entries(sh).sort((a, b) => b[1] - a[1]).slice(0, 3);
-        // (one line: whole percents, user 2026-12-11)
-        if (top.length) subText.push("pushed by " + top.map(([k, x]) => `${PART[k] || k} ${Math.round(100 * x)}%`).join(", "));
-        const cl = avgOf(rows, "grad0_clipped", 10);
-        if (typeof cl === "number") note += ` ${Math.round(100 * cl)}% of steps capped.`;
-        const rest = Object.entries(sh).sort((a, b) => b[1] - a[1]).slice(3).filter(([, x]) => Math.abs(x) >= 0.005);
-        if (rest.length) note += " Also: " + rest.map(([k, x]) => `${PART[k] || k} ${pct(x)}`).join(", ") + ".";
       }
       if (m.key === "teach_c_best_play") {
         const own = rows.slice(-20).map(r => r.teach_c_picked_play).filter(v => v != null);
