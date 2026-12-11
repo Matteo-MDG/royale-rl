@@ -99,6 +99,7 @@ CHANGES = {
     "choice-fast": "Wait-or-play searches step their battle copies at once: about twice the lessons",
     "opp-real": "Win prediction sees the opponent's real hand, next card and cycle (its moves still don't)",
     "paired-copies": "Searches compare options on shared futures (each copy's dice and card guess the same for every option)",
+    "level-boost-clock": "Card-level layer's 5x boost runs out (its clock no longer restarts without mixed levels)",
     "paired-moves": "Search copies also share their move draws: options compared on the same moves where the battles still look alike",
     "choice-two-teachers": "A second wait-or-play teacher: 2 tile and 2 wait-or-play teachers",
     "choice-teacher-back": "Wait-or-play lessons back at weight 30, on their own teacher, from bigger searches (16 copies, 30 s)",
@@ -1508,6 +1509,17 @@ def _input_use(net, obs, mask, n: int, act=None) -> dict:
 # added layers for features not in play yet, and the observation part each needs: their 5x boost
 # (layer_boost) starts only once a batch has that input
 WAITING_LAYERS = {"card_live": "card_live", "tower_kind": "tower_kind", "card_level": "card_level"}
+
+
+def wait_for_input(born: dict, it: int, has_input: dict) -> None:
+    """Move a waiting layer's start (born, as layer_boost takes it) to the next update while no
+    update has had its input yet; from the first update that has it, its clock runs and is never
+    moved again. Until 2026-12-10 it moved on every update without the input: card levels differ
+    in only some battles, so card_level's clock went back every 5-20 updates and its 5x boost
+    never ran out (user: fix it). A start of `it` means the clock has not run yet."""
+    for n in WAITING_LAYERS:
+        if n in born and born[n] >= it and not has_input.get(n):
+            born[n] = it + 1
 
 
 def layer_boost(it: int, born: int | None, boost: float, length: int, taper: int) -> float:
@@ -5033,9 +5045,8 @@ def main(argv=None):
             # a layer for a feature not in play yet (evolutions, tower troops, mixed levels: its input
             # all 0 in every battle) can't learn: its boost waits, starting from the first update whose
             # battles have the input
-            for n, k in WAITING_LAYERS.items():
-                if n in layer_born and layer_born[n] <= it and not any(bool(np.any(sg["obs"][k])) for sg in segs if k in sg["obs"]):
-                    layer_born[n] = it + 1
+            wait_for_input(layer_born, it, {n: any(bool(np.any(sg["obs"][k])) for sg in segs if k in sg["obs"])
+                                            for n, k in WAITING_LAYERS.items() if layer_born.get(n, -1) >= it})
             set_lrs(it)                             # (the added layers' boosts, tapering: layer_boost)
             if teachers:
                 # --teach: the labels in since the last update, kept for --teach-keep updates

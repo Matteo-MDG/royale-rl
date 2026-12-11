@@ -2331,12 +2331,21 @@ class Encoding(unittest.TestCase):
 
     def test_waiting_layers(self):
         """The layers whose boost waits for their input are added layers, each with its own part."""
+        sys.path.insert(0, str(ROOT / "examples"))
         import train_selfplay
         from rl.env import OBS_KEYS
         from rl.model import ADDED_LAYERS
         for n, k in train_selfplay.WAITING_LAYERS.items():
             self.assertIn(n, ADDED_LAYERS)
             self.assertIn(k, OBS_KEYS)
+        # a waiting layer's clock starts with the first update that has its input, and runs on
+        # through later updates without it (card_level: mixed levels in only some battles)
+        born, seen = {"card_level": 100, "card_live": 100}, []
+        for it, has in zip(range(100, 108), (False, False, True, False, True, False, False, False)):
+            train_selfplay.wait_for_input(born, it, {"card_level": has})
+            seen.append(born["card_level"])
+        self.assertEqual(seen, [101, 102, 102, 102, 102, 102, 102, 102])
+        self.assertEqual(born["card_live"], 108)                     # never had its input: still waiting
 
     def test_tower_troops(self):
         """Each side's tower troop is an input of its own (0 for the Tower Princess); a network
