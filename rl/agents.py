@@ -87,7 +87,7 @@ class HeuristicAgent(_Bot):
             return WAIT
         kinds = {s: enc.cards.kind(pl.hand[s]) for s in slots}
         enemies = [u for u in b.units if u.team != team and not u.tower]
-        view = lambda u: (u.x, enc.view_y(team, u.y))
+        view = lambda u: (enc.view_x(team, u.x), enc.view_y(team, u.y))
         threats = sorted((u for u in enemies if view(u)[1] < 16000), key=lambda u: view(u)[1])
         # a spell on a clump of 3+ enemies
         for s in slots:

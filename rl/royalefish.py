@@ -252,8 +252,11 @@ class RoyaleFishAgent:
             return wait_action(DECIDE)
         E, G, H, M, ready, S = self.inp.build(b, self.history, team)
         legal = tiles.reshape(N_SLOTS, 32, W)
-        if team == 1:
-            legal = legal[:, :, ::-1]                  # their frame mirrors x for team 1 (rows already own-side first)
+        # their frame mirrors x for team 1 (rows already own-side first); ours flips a side's view
+        # left-right when the encoder says so (rl.env FLIP): swap where the two differ
+        swap = (team == 1) != bool(info["encoder"].flip[team])
+        if swap:
+            legal = legal[:, :, ::-1]
         legal = legal.reshape(N_SLOTS, CELLS)
         theirs = np.zeros((N_SLOTS, CELLS), bool)
         theirs[:, :15 * W] = True
@@ -272,7 +275,7 @@ class RoyaleFishAgent:
         if 1 <= choice <= 4:
             slot = choice - 1
             cy, cx = divmod(int(cell), W)
-            col = 17 - cx if team == 1 else cx
+            col = 17 - cx if swap else cx
             a = play_action(slot, col, cy)
             if mask[a]:
                 self.stats["plays"] += 1

@@ -20,11 +20,14 @@ CTRL_C_EVENT = 0
 
 def find(match: str) -> list:
     me = psutil.Process().pid
+    # (and whatever started this one: tools/restart_at_snapshot.py names train_selfplay.py in its
+    # own --files, and on 2026-12-10 that made two matches and stopped nothing)
+    mine = {me} | {q.pid for q in psutil.Process().parents()}
     out = []
     for p in psutil.process_iter(["pid", "name", "cmdline", "ppid"]):
         try:
             cmd = p.info["cmdline"] or []
-            if p.info["pid"] == me or not p.info["name"] or "python" not in p.info["name"].lower():
+            if p.info["pid"] in mine or not p.info["name"] or "python" not in p.info["name"].lower():
                 continue
             if any(match in c for c in cmd):
                 out.append(p)
@@ -47,6 +50,24 @@ def send_ctrl_c(pid: int) -> None:
         time.sleep(1.0)                                 # (delivered before we let go of the console)
     finally:
         k.FreeConsole()
+        # back to the console we were started from: run inside a terminal (tools/restart_at_snapshot.py)
+        # its window was let go above, and the next print failed (2026-12-11: training stopped, the
+        # restart reported a failure and started nothing)
+        k.AttachConsole(ctypes.c_uint32(-1).value)      # (ATTACH_PARENT_PROCESS; fails harmlessly without one)
+        for name in ("stdout", "stderr"):
+            try:
+                setattr(sys, name, open("CONOUT$", "w", encoding="utf-8", errors="replace")
+                        if getattr(sys, name).isatty() else getattr(sys, name))
+            except OSError:
+                pass
+
+
+def say(text: str) -> None:
+    """print, where a lost console never turns a stop that worked into a failure"""
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass
 
 
 def main() -> int:
@@ -69,13 +90,13 @@ def main() -> int:
     if a.dry_run:
         return 0
     send_ctrl_c(p.pid)
-    print("Ctrl-C sent; waiting for it to finish...", flush=True)
+    say("Ctrl-C sent; waiting for it to finish...")
     try:
         p.wait(a.wait)
     except psutil.TimeoutExpired:
-        print(f"still running after {a.wait:.0f} s (it may be finishing an update; check its window)")
+        say(f"still running after {a.wait:.0f} s (it may be finishing an update; check its window)")
         return 3
-    print("stopped")
+    say("stopped")
     return 0
 
 

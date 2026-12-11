@@ -97,6 +97,15 @@ from .engine import ARENA_H, ARENA_W, MIRROR, TOWER_PLAIN, EngineBattle
 
 W, H = 18, 32
 TILE = 1000
+# Left-right view of each side (user 2026-12-10, stage 8). Every side has always seen its own king at the
+# bottom (view_y); left-right was the arena's for both, so red saw a mirror image, not the game's
+# 180-degree turn, and self-play was always left lane vs left lane (the AI plays ~100% on its own
+# left). FLIP_MODES: "off" - that old view; "turn" - red turned 180 degrees as in the game (blue as
+# is); "random" - each side's view also flipped left-right at random, each battle, on its own (from
+# the battle's seed). The play log and replays keep the arena's columns, whatever the view.
+# "off" until stage 8: the user (2026-12-10) wants it from stage 8, which starts when stage 7 passes.
+FLIP_MODES = ("off", "turn", "random")
+FLIP = "off"
 CELLS = W * H
 N_SLOTS = 4
 # ticks a wait runs before the player decides again (an event ends it sooner). Any later tick is
@@ -595,6 +604,15 @@ class Encoder:
     def __init__(self, cards: CardTable):
         self.cards, self.vocab = cards, Vocab(cards)
         self.fx = Effects.shared()
+        self.flip = [False, False]              # each side's view flipped left-right (FLIP: set per battle by the env)
+
+    def view_x(self, team, x):
+        """An arena x in `team`'s view (the left-right flip is its own inverse)."""
+        return ARENA_W - x if self.flip[team] else x
+
+    def view_col(self, team, col):
+        """An arena tile column in `team`'s view and back (its own inverse)."""
+        return W - 1 - col if self.flip[team] else col
 
     def real_cards(self, b, team) -> np.ndarray:
         """A side's real cards as its own "hand" + "cycle" show them: its 4 hand cards (slot order),
@@ -640,7 +658,7 @@ class Encoder:
         # (with the death bombs on their fuse: no HP, their fuse is their deploy timer - from run3 ~14300)
         for u in b.units + getattr(b, "bombs", []):
             vy = self.view_y(team, u.y)
-            col, row = min(W - 1, max(0, u.x // TILE)), min(H - 1, max(0, vy // TILE))
+            col, row = self.view_col(team, min(W - 1, max(0, u.x // TILE))), min(H - 1, max(0, vy // TILE))
             own = u.team == team
             cat = 3 if u.tower else 2 if u.building else 1 if u.air else 0
             if (own or u.state != UNDERGROUND) and u.hp > 0:     # an enemy underground: no HP shown
@@ -662,16 +680,18 @@ class Encoder:
         rows.sort(key=lambda r: (r[0], r[1]))
         by_id = {u.id: u for u in b.units}
         sgn = 1.0 if team == 0 else -1.0
+        sx = -1.0 if self.flip[team] else 1.0           # (x the same way: its left-right flip)
+        vx = lambda x: self.view_x(team, x) / ARENA_W
         for i, (_, _, u, vy, own) in enumerate(rows[:MAX_UNITS]):
             if isinstance(u, tuple):                      # a spell in flight (kind 4) or an area (3)
                 kind, name, ex, ey, edx, edy = u[1], u[3], u[4], u[5], u[6], u[7]
                 # a spell flying from the king tower: where it lands (its effect shows that in the game)
                 land = u[8] if len(u) > 8 else None
-                tdx = (land[0] - ex) / ARENA_W if land else 0.0
+                tdx = sx * (land[0] - ex) / ARENA_W if land else 0.0
                 tdy = sgn * (land[1] - ey) / ARENA_H if land else 0.0
-                units[i] = ([ex / ARENA_W, vy / ARENA_H] + [0.0] * 2 + [float(own)] + [0.0] * 4 + [1.0]
+                units[i] = ([vx(ex), vy / ARENA_H] + [0.0] * 2 + [float(own)] + [0.0] * 4 + [1.0]
                             + [0.0] * 6 + [float(land is not None), tdx, tdy, 0.0]
-                            + [edx / 100.0, sgn * edy / 100.0, float(kind == 4), float(kind == 3), 0.0])
+                            + [sx * edx / 100.0, sgn * edy / 100.0, float(kind == 4), float(kind == 3), 0.0])
                 ids[i] = self.vocab.unit(name)
                 if kind == 3:                     # an area: how long it has been down, how long it has left
                     born = getattr(b, "fx_born", {}).get(u[0], b.tick)
@@ -682,19 +702,19 @@ class Encoder:
             under = u.state == UNDERGROUND
             hidden = under and not own
             tg = None if hidden else by_id.get(u.target)
-            tdx = (tg.x - u.x) / ARENA_W if tg else 0.0
+            tdx = sx * (tg.x - u.x) / ARENA_W if tg else 0.0
             tdy = sgn * (tg.y - u.y) / ARENA_H if tg else 0.0
             dig = getattr(b, "dig_target", {}).get(u.id) if hidden else None
             if dig:                               # a mirrored digger: its effect shows where it comes up
-                tdx, tdy = (dig[0] - u.x) / ARENA_W, sgn * (dig[1] - u.y) / ARENA_H
+                tdx, tdy = sx * (dig[0] - u.x) / ARENA_W, sgn * (dig[1] - u.y) / ARENA_H
             hp, mhp = (0, 0) if hidden or u.hp < 0 else (u.hp, u.max_hp)     # (a bomb: no HP)
-            units[i] = [u.x / ARENA_W, vy / ARENA_H, hp / max(1, mhp), hp / 1000.0, float(own),
+            units[i] = [vx(u.x), vy / ARENA_H, hp / max(1, mhp), hp / 1000.0, float(own),
                         float(u.air), float(u.building), float(u.tower), mhp / 1000.0, 1.0,
                         float(u.state == 1), float(u.state == 2), float(u.state == 4),
                         float(u.state not in (0, 1, 2, 4)),
                         max(0, u.clock) / 2000.0, max(0, u.load) / 2000.0,
                         float(tg is not None or bool(dig)), tdx, tdy, float(bool(tg and tg.tower)),
-                        u.dx / 100.0, sgn * u.dy / 100.0, 0.0, 0.0, float(under)]
+                        sx * u.dx / 100.0, sgn * u.dy / 100.0, 0.0, 0.0, float(under)]
             ids[i] = self.vocab.unit(u.name)
             # the effects on it: its game tags, its state, what its buffs do, its shield (an enemy
             # underground: only that it is underground)
@@ -733,8 +753,8 @@ class Encoder:
             ex, ey, edx, edy = e[4], e[5], e[6], e[7]
             speed = float(np.hypot(edx, edy))                      # (per tick; 0 the first time it is seen)
             left = float(np.hypot(to[0] - ex, to[1] - ey)) / speed * TICK_MS / 1000.0 if speed > 0 else 0.0
-            shots[i] = [1.0, ex / ARENA_W, self.view_y(team, ey) / ARENA_H, float(e[2] == team),
-                        edx / 100.0, sgn_ * edy / 100.0, (to[0] - ex) / ARENA_W, sgn_ * (to[1] - ey) / ARENA_H,
+            shots[i] = [1.0, vx(ex), self.view_y(team, ey) / ARENA_H, float(e[2] == team),
+                        sx * edx / 100.0, sgn_ * edy / 100.0, sx * (to[0] - ex) / ARENA_W, sgn_ * (to[1] - ey) / ARENA_H,
                         float(speed > 0), min(1.0, left / 5.0)]
             shot_ids[i] = self.vocab.unit(e[3])
         pl = b.players[team]
@@ -787,7 +807,7 @@ class Encoder:
         if history is not None:
             for i, (mine, card, x, y, age, on_way, mirrored) in enumerate(history.seen_by(team, b.tick)[:MAX_PLAYS]):
                 where = x is not None
-                plays[i] = [1.0, float(mine), x / ARENA_W if where else 0.0,
+                plays[i] = [1.0, float(mine), vx(x) if where else 0.0,
                             self.view_y(team, y) / ARENA_H if where else 0.0, float(where),
                             min(1.0, age / PLAY_AGES[0]), min(1.0, age / PLAY_AGES[1]), float(on_way),
                             min(1.0, age / PLAY_AGES[2]),       # (the 5-minute scale: added later)
@@ -881,7 +901,7 @@ class Encoder:
             return ("save", None if action == SAVE_BANK else action - SAVE_BASE)
         slot, cell = divmod(action - PLAY_BASE, CELLS)
         row, col = divmod(cell, W)
-        return slot, col * TILE + TILE // 2, self.view_y(team, row * TILE + TILE // 2)
+        return slot, self.view_col(team, col) * TILE + TILE // 2, self.view_y(team, row * TILE + TILE // 2)
 
     @staticmethod
     def save_cost(b: EngineBattle, team: int, slot: int):
@@ -973,6 +993,14 @@ class Encoder:
                 continue                        # nothing to copy yet
             p = zones[team][s]
             if p is not None:
+                if self.flip[team]:
+                    # (the arena's columns as its view's. A corner card goes on the tile's lower-left
+                    # corner in the player's own view (_play_now): flipped, that is the arena tile's
+                    # right corner - the left corner of the tile to its right, which is where the
+                    # game's drop check for the arena's tile c + 1 was made)
+                    if self.cards.anchor(b.mirrored(team) if c == MIRROR else c) == "corner":
+                        p = np.concatenate([p[:, 1:], np.zeros((p.shape[0], 1), bool)], 1)
+                    p = p[:, ::-1]
                 plays[s] = p.reshape(-1)
         if not (mask[ABILITY] or plays.any()):
             mask[:IDLE_WAIT] = False            # nothing to time: see IDLE_WAIT
@@ -1194,16 +1222,31 @@ class _Base:
         self.on_run = None
         self.rcfg = reward or RewardConfig()
         self.rng = random.Random(seed)
+        self.flip_mode = FLIP
+        self._seed = None                      # (the seed reset was given: this battle's flips come from it)
         self.battle: EngineBattle | None = None
         self.decks = (None, None)
         self.observation_space = observation_space(self.enc)
         self.action_space = spaces.Discrete(N_ACTIONS)
+
+    def battle_flip(self) -> list:
+        """Each side's left-right view flip for a new battle (FLIP_MODES): red turned 180 degrees as in
+        the game, and with "random" each side flipped again at random, on its own - from the seed reset
+        was given, so a battle played again (an exam's, a replay) has the same views."""
+        if self.flip_mode == "off":
+            return [False, False]
+        turn = [False, True]
+        if self.flip_mode == "turn":
+            return turn
+        r = random.Random(f"flip{self._seed}") if self._seed is not None else self.rng
+        return [t != bool(r.getrandbits(1)) for t in turn]
 
     def _new_battle(self, decks=None):
         old, self.battle = self.battle, None     # its backend process plays the next battle
         if decks is None:
             decks = (self.pool.sample(self.rng), self.pool.sample(self.rng))
         self.decks = decks
+        self.enc.flip = self.battle_flip()
         # every card play as (tick, team, hand card, col, row) - replay's form - and whether that
         # is the whole battle (no ability used: replay sends card plays only)
         self.play_log, self.play_log_whole = [], True
@@ -1386,7 +1429,8 @@ class _Base:
             # (each play as replay takes it: the tick, team, hand card and tile in its own view -
             # --loss-start-share starts battles from its own losses again)
             cell = (int(action) - PLAY_BASE) % CELLS
-            self.play_log.append((b.tick, team, b.players[team].hand[slot], cell % W, cell // W))
+            # (the arena's column, whatever its view: a replay works in any view, and older logs stay good)
+            self.play_log.append((b.tick, team, b.players[team].hand[slot], self.enc.view_col(team, cell % W), cell // W))
             real = b.mirrored(team) if card == MIRROR else card
             if self._play_now(team, slot, x, y):
                 self.history.sent(b, team, card, real, x, y)     # (the tile it picked, for both players' history)
@@ -1667,8 +1711,9 @@ class _Base:
         if card == MIRROR:
             card = self.battle.mirrored(team)
         if card is not None and self.cards.anchor(card) == "corner":
-            # the tile's lower-left corner in the player's view: lands the same way for both sides
-            x, y = x - TILE // 2, self.enc.view_y(team, self.enc.view_y(team, y) - TILE // 2)
+            # the tile's lower-left corner in the player's view: lands the same way for both sides,
+            # and with its view flipped left-right (FLIP) too
+            x, y = self.enc.view_x(team, self.enc.view_x(team, x) - TILE // 2), self.enc.view_y(team, self.enc.view_y(team, y) - TILE // 2)
         # (its own of that kind standing before this play: the new one never counts itself)
         siege = card in self.SIEGE
         own = [u for u in self.battle.units if u.name == card and u.team == team and u.hp > 0] if siege else []
@@ -1997,6 +2042,7 @@ class ClashEnv(_Base, gym.Env):
 
     def reset(self, *, seed=None, options=None):
         gym.Env.reset(self, seed=seed)
+        self._seed = seed
         if seed is not None:
             self.rng = random.Random(seed)
             if hasattr(self.opponent, "seed"):
@@ -2058,6 +2104,7 @@ class TwoPlayerEnv(_Base):
         """start: {"plays": [(tick, team, card, col, row)], "until": tick} - a recorded battle's
         opening played again first (replay; needs that battle's seed and decks), the players
         taking over at `until`. started_at: the tick they took over at (0: a battle from the start)."""
+        self._seed = seed
         if seed is not None:
             self.rng = random.Random(seed)
         self._new_battle(decks)
@@ -2082,6 +2129,7 @@ class TwoPlayerEnv(_Base):
         while not b.over and b.tick < until:
             while i < len(plays) and plays[i][0] <= b.tick:
                 _, team, card, col, row = plays[i]
+                col = self.enc.view_col(team, col)         # (logged in the arena's columns)
                 i += 1
                 hand = list(b.players[team].hand[:N_SLOTS])
                 if card not in hand or not self._mask(team)[play_action(hand.index(card), col, row)]:

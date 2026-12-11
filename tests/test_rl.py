@@ -1325,6 +1325,44 @@ class Encoding(unittest.TestCase):
             self.assertTrue(torch.allclose(again(obs, mask)[0], lc, atol=1e-5))
         self.assertTrue(torch.isfinite(masked_dist(lc, mask).probs).all())
 
+    def test_core_worked_out_again_on_the_way_back(self):
+        """Learning in full precision on the GPU recomputes the attention core on the way back
+        (ClashNet.core_checkpoint, set by ppo_update) to fit the 4 GB card: the same loss and the
+        same gradient for every weight as keeping its in-between results."""
+        import torch
+        from rl.env import Vocab
+        from rl.model import ClashNet, masked_dist, to_torch
+        torch.manual_seed(5)
+        enc, vocab = Encoder(CARDS), Vocab(CARDS)
+        obs = to_torch([enc.observe(FakeBattle(elixir=e), 0) for e in (3.0, 6.0, 10.0)])
+        mask = torch.as_tensor(np.stack([enc.action_mask(FakeBattle(elixir=e), 0) for e in (3.0, 6.0, 10.0)]))
+        try:
+            ClashNet.use_core = True
+            net = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_core = False
+        with torch.no_grad():
+            for lin in (net.core.x_out, net.core.u_out, net.pi_type):
+                lin.weight.normal_(0, 0.5)
+        act = torch.stack([torch.nonzero(m)[0, 0] for m in mask])
+        out = []
+        for ck in (False, True):
+            net.core_checkpoint = ck
+            net.zero_grad()
+            logits, v = net(obs, mask)
+            loss = -masked_dist(logits, mask).log_prob(act).sum() + v.pow(2).sum()
+            loss.backward()
+            out.append((loss.detach(), [p.grad.clone() if p.grad is not None else None for p in net.parameters()]))
+        self.assertTrue(torch.allclose(out[0][0], out[1][0], rtol=1e-6, atol=1e-6))
+        moved = 0
+        for g0, g1 in zip(out[0][1], out[1][1]):
+            self.assertEqual(g0 is None, g1 is None)
+            if g0 is not None:
+                self.assertTrue(torch.allclose(g0, g1, rtol=1e-5, atol=1e-7))
+                moved += int(g0.abs().sum() > 0)
+        self.assertGreater(moved, 10)
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in net.core.parameters()))
+
     def test_attention_core_without_its_empty_rows(self):
         """While learning the core leaves its list's empty rows out (Core.forward's trim: each
         decision's own items moved to the front, the decisions in groups of like size, the last
@@ -4939,6 +4977,37 @@ class WithBackend(unittest.TestCase):
         self.assertAlmostEqual(per_deck["Golem Beatdown"], sum(marks[("Golem Beatdown", y)] for y in ARCHETYPES) / 20)
         self.assertAlmostEqual(overall, sum(marks.values()) / len(marks))
 
+    def test_snap_shares(self):
+        """--snapshot-focus: a past snapshot the AI loses to more is drawn more; each keeps at least
+        --snapshot-min of its even share; a snapshot with no battles counts as an even match (the
+        prior); the shares add to 1; and the worker draws the snapshot by them."""
+        import random
+        from examples import train_selfplay as ts
+        names = ["snap_a.pt", "snap_b.pt", "snap_c.pt", "snap_new.pt"]
+        stats = {"snap_a.pt": (20, 100), "snap_b.pt": (50, 100), "snap_c.pt": (80, 100)}
+        sh = ts.snap_shares(stats, names, 2.0, 10.0, 0.5)
+        self.assertAlmostEqual(sum(sh.values()), 1.0, places=3)
+        self.assertGreater(sh["snap_a.pt"], sh["snap_b.pt"])
+        self.assertGreater(sh["snap_b.pt"], sh["snap_c.pt"])
+        self.assertAlmostEqual(sh["snap_new.pt"], sh["snap_b.pt"], places=4)   # (no battles: as an even match)
+        self.assertGreaterEqual(min(sh.values()), 0.5 / 4 - 1e-4)
+        even = ts.snap_shares({}, names, 2.0, 10.0, 0.5)
+        self.assertTrue(all(abs(v - 0.25) < 1e-3 for v in even.values()))
+        self.assertIsNone(ts.snap_shares({}, [], 2.0, 10.0, 0.5))
+        old = dict(ts._W)
+        try:
+            ts._W.update(rng=random.Random(3), snap_weights={"p/a.pt": 0.9, "p/b.pt": 0.1})
+            got = [ts._pick_opponent(["p/c.pt"], {"snapshot": 1.0}) for _ in range(2000)]
+            self.assertTrue(all(k == "snapshot" for k, _ in got))
+            a = sum(1 for _, x in got if x == "p/a.pt") / len(got)
+            self.assertGreater(a, 0.85)
+            self.assertFalse(any(x == "p/c.pt" for _, x in got))
+            ts._W["snap_weights"] = None                          # (off: the league evenly, as before)
+            self.assertEqual({x for _, x in (ts._pick_opponent(["p/c.pt"], {"snapshot": 1.0}) for _ in range(20))}, {"p/c.pt"})
+        finally:
+            ts._W.clear()
+            ts._W.update(old)
+
     def test_list_shares(self):
         """--list-focus: inside a family, a list that loses more is drawn more as the AI's deck; each
         keeps at least --list-min of its even share; the family's shares add to 1; a family with a
@@ -5740,6 +5809,105 @@ class WithBackend(unittest.TestCase):
             runs.append((env.battle.tick, [(u.name, u.x, u.y, u.hp) for u in env.battle.units]))
             env.close()
         self.assertEqual(runs[0], runs[1])
+
+    def test_view_flip(self):
+        """Each side's left-right view flip (rl.env FLIP, user 2026-12-10): the flips come from the
+        battle's seed, all four pairs happen; a flipped view is the other one mirrored - the board,
+        the units' x and their left-right motion, the legal tiles - the rest unchanged, and a move
+        lands on the mirrored arena tile; the play log keeps the arena's columns, so a battle played
+        with both sides flipped plays again the same with no flips."""
+        import numpy as np
+        from rl.agents import HeuristicAgent
+        from rl.env import CELLS, PLAY_BASE, W, TwoPlayerEnv, play_action
+        env = TwoPlayerEnv(seed=5)
+        env.flip_mode = "random"
+        try:
+            pairs = set()
+            for s in range(40):
+                env.reset(seed=s)
+                pairs.add(tuple(env.enc.flip))
+            self.assertEqual(len(pairs), 4)
+            seed = next(x for x in range(1, 200) if env.reset(seed=x) and env.enc.flip == [True, True])
+            decks = env.decks
+            obs, info = env.reset(seed=seed, decks=decks)
+            self.assertEqual(env.enc.flip, [True, True])
+            bots = (HeuristicAgent(seed=1), HeuristicAgent(seed=2))
+            checked = 0
+            for n in range(1, 400):
+                if env.battle.over or env.battle.tick > 2400:
+                    break
+                if n % 20 == 0:
+                    for t in (0, 1):
+                        o1, m1 = env._obs(t), env._mask(t)
+                        env.enc.flip[t] = False
+                        o2, m2 = env._obs(t), env._mask(t)
+                        env.enc.flip[t] = True
+                        np.testing.assert_allclose(o1["grid"], o2["grid"][:, :, ::-1])
+                        live = o1["units"][:, 9] > 0
+                        np.testing.assert_allclose(o1["units"][live, 0], 1 - o2["units"][live, 0], atol=1e-6)
+                        for k in (17, 20):
+                            np.testing.assert_allclose(o1["units"][live, k], -o2["units"][live, k], atol=1e-6)
+                        rest = [k for k in range(o1["units"].shape[1]) if k not in (0, 17, 20)]
+                        np.testing.assert_allclose(o1["units"][:, rest], o2["units"][:, rest])
+                        corner = [env.cards.anchor(c) == "corner" for c in env.battle.players[t].hand[:4]]
+                        for sl in range(4):          # (a corner card: see the end)
+                            if not corner[sl]:
+                                self.assertTrue((m1[PLAY_BASE:].reshape(4, -1, W)[sl] == m2[PLAY_BASE:].reshape(4, -1, W)[sl][:, ::-1]).all())
+                        for a in np.flatnonzero(m1[PLAY_BASE:])[:20]:
+                            slot, cell = divmod(int(a), CELLS)
+                            row, col = divmod(cell, W)
+                            d1 = env.enc.decode(t, PLAY_BASE + int(a))
+                            env.enc.flip[t] = False
+                            self.assertEqual(d1, env.enc.decode(t, play_action(slot, W - 1 - col, row)))
+                            env.enc.flip[t] = True
+                        checked += 1
+                m = env.action_masks()
+                obs, _, _, info = env.step([bots[t](obs[t], m[t], info[t]) for t in (0, 1)])
+            self.assertGreater(checked, 10)
+            plays, tick = list(env.play_log), env.battle.tick
+            crowns, units = env.battle.crowns(), sorted((u.name, u.x, u.y, u.hp) for u in env.battle.units)
+            self.assertGreater(len(plays), 10)
+            env.flip_mode = "off"
+            env.reset(seed=seed, decks=decks, start={"plays": plays, "until": tick})
+            self.assertEqual(env.enc.flip, [False, False])
+            self.assertTrue(env.start_matched)
+            self.assertEqual(env.battle.crowns(), crowns)
+            self.assertEqual(sorted((u.name, u.x, u.y, u.hp) for u in env.battle.units), units)
+            env.flip_mode = "turn"
+            env.reset(seed=seed)
+            self.assertEqual(env.enc.flip, [False, True])
+            # a corner card (2x2 building on the tile's lower-left corner in the player's own view, as
+            # before for blue and red): on an empty board the same tiles in either view, and a play
+            # lands on the mirror spot
+            from rl.decks import DeckEntry, LISTS, to_internal
+            from rl.env import ARENA_W
+            n = next(n for n in sorted(LISTS) if "Tesla" in to_internal(env.cards, LISTS[n]))
+            d = DeckEntry(to_internal(env.cards, LISTS[n]), "list", n)
+            for team in (0, 1):
+                sd = next(x for x in range(1, 300) if env.reset(seed=x, decks=(d, d)) and "Tesla" in env.battle.players[team].hand[:4])
+                got = {}
+                for fl in (False, True):
+                    env.reset(seed=sd, decks=(d, d))
+                    env.enc.flip = [fl, fl]
+                    while env.battle.tick < env.battle.FIRST_PLAY_TICK:
+                        env.step([0, 0])
+                    sl = env.battle.players[team].hand.index("Tesla")
+                    m = env._mask(team)[PLAY_BASE:].reshape(4, -1, W)[sl].copy()
+                    acts = [0, 0]
+                    acts[team] = play_action(sl, 11, 7)
+                    self.assertTrue(m[7, 11])
+                    env.step(acts)
+                    for _ in range(80):
+                        u = [u for u in env.battle.units if u.name == "Tesla"]
+                        if u:
+                            break
+                        env.step([0, 0])
+                    got[fl] = (m, u[0].x, u[0].y)
+                self.assertTrue((got[False][0] == got[True][0]).all())
+                self.assertEqual(ARENA_W - got[False][1], got[True][1])
+                self.assertEqual(got[False][2], got[True][2])
+        finally:
+            env.close()
 
     def test_short_runs_same_battle(self):
         """The recorded battle (train_selfplay --watch) runs the engine at most 4 ticks at a time

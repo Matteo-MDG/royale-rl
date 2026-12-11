@@ -222,6 +222,7 @@ def battle_loop(rec: Recorder, a):
     while True:
         rec.wait_for_viewer(gid)
         env = TwoPlayerEnv(cards, seed=rng.randrange(2 ** 31), fast_wake=False)
+        env.flip_mode = "turn"                 # (each side as it sees the game: red turned 180 degrees, rl.env FLIP)
         cards = env.cards
         decks = None
         if a.deck0 or a.deck1:

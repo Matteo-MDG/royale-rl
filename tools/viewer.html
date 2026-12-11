@@ -1287,17 +1287,16 @@ const METRICS = [
     // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions
     // whose top move it changes, tracks it within a point and is logged only)
     // (the two as shares, user 2026-12-09; the KL and policy loss graphs go once these are logged)
-    {key: "move_change", optional: true, label: "Update size", avg: 10, fmt: v => pct(v), desc:
-      "How much one update changed its behavior: how far the chance of each move it made moved, on " +
-      "average (10%: a 40% move became 36% or 44%). Kept small on purpose so it can't throw away what " +
-      "it learned. Near 0 would mean it has stopped learning."},
+    // (the line under it: what pushes the learning steps hardest, and how many steps were capped -
+    // the Gradient size graph until 2026-12-11, folded in here: user "is the graph needed at all")
+    {key: "move_change", optional: true, sub: true, label: "Update size", avg: 10, fmt: v => pct(v), desc:
+      "How much one update changed its behavior: how far each move's chance moved on average (10%: " +
+      "40% became 36% or 44%). Small on purpose; near 0: it stopped learning. Under it: what pushes " +
+      "hardest."},
     {key: "kl0", gone: "move_change", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
       "How much one update changed its behavior. Kept small on purpose so it can't throw away what it learned. Near 0 would mean it has stopped learning."},
     {key: "clip0", label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
       "Share of decisions where the update hit PPO's step limit. Up to ~20% is normal; much more means the steps are too big."},
-    {key: "grad0", optional: true, sub: true, label: "Gradient size", avg: 10, fmt: v => v.toFixed(3), desc:
-      "How hard each learning step pushes the weights, before the cap at 0.5. High for updates in a row: " +
-      "something pushes hard one way. Under it: the parts that push most."},
     {key: "pg_right", optional: true, label: "Moves pushed the right way", avg: 10, fmt: v => pct(v), desc:
       "Of the push each update gives (moves that went better than expected made more likely, worse ones " +
       "less), the share that moved the chances the right way, each move counted by how much better or " +
@@ -2781,16 +2780,17 @@ async function pollStats(cached) {
                   (typeof fm === "number" ? `, and at ${pct(fm)} of them the search's best tile wasn't the one it played.` : ".");
         }
       }
-      if (m.key === "grad0") {
+      if (m.key === "move_change") {
         // (grad_parts, every measured update: [size, share of the push] per part of the loss)
         const PART = {win: "win signal", value: "win guess", floors: "floors", damage: "damage guess",
                       tiles: "tile lessons", wait_play: "wait-or-play lessons"};
         const gp = rows.map(r => r.grad_parts).filter(g => g && !g.off).slice(-20), sh = {};
         for (const g of gp) for (const [k, x] of Object.entries(g)) sh[k] = (sh[k] || 0) + x[1] / gp.length;
         const top = Object.entries(sh).sort((a, b) => b[1] - a[1]).slice(0, 3);
-        if (top.length) subText.push(top.map(([k, x]) => `${PART[k] || k} ${pct(x)}`).join(", "));
+        // (one line: whole percents, user 2026-12-11)
+        if (top.length) subText.push("pushed by " + top.map(([k, x]) => `${PART[k] || k} ${Math.round(100 * x)}%`).join(", "));
         const cl = avgOf(rows, "grad0_clipped", 10);
-        if (typeof cl === "number") note += ` ${pct(cl)} of steps capped.`;
+        if (typeof cl === "number") note += ` ${Math.round(100 * cl)}% of steps capped.`;
         const rest = Object.entries(sh).sort((a, b) => b[1] - a[1]).slice(3).filter(([, x]) => Math.abs(x) >= 0.005);
         if (rest.length) note += " Also: " + rest.map(([k, x]) => `${PART[k] || k} ${pct(x)}`).join(", ") + ".";
       }

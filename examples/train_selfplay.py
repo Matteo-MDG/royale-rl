@@ -404,6 +404,24 @@ def list_shares(stats: dict, families: dict, focus: float, prior: float, min_fra
     return out or None
 
 
+def snap_shares(stats: dict, names: list, focus: float, prior: float, min_frac: float) -> dict | None:
+    """{snapshot: its share of the battles against past snapshots} from {snapshot: (score, battles)}
+    (score: wins + half the draws, the AI's): drawn by how often the AI loses to it, (1 - q) ** focus,
+    q its win rate against it blended with `prior` battles at 50% (a new one starts as an even match,
+    a few battles move it little); each keeps at least min_frac of its even share, so the ones it
+    beats are still met. (Queue item "Old snapshots we lose to get more battles", PFSP; user
+    2026-12-11: stage 7 flat at 61-63% for 9 exams.) None with no snapshots."""
+    if not names:
+        return None
+    w = []
+    for n in names:
+        sc, b = stats.get(n, (0.0, 0))
+        w.append(max(1e-6, 1.0 - (sc + 0.5 * prior) / (b + prior)) ** focus)
+    floor = min(1.0, max(0.0, min_frac)) / len(names)
+    rest = 1.0 - floor * len(names)
+    return {n: round(floor + rest * x / sum(w), 4) for n, x in zip(names, w)}
+
+
 def deck_weights(exams: list, decks: list, mark, min_share: float, focus: float) -> dict | None:
     """{deck: share of training battles} from recent exams' per-deck scores (`exams`: a list of
     {deck: score}): each deck gets min_share, the rest goes to the decks below `mark` (one for all,
@@ -535,6 +553,10 @@ def _pick_opponent(league, mix):
     """-> (kind, opp): opp is a league snapshot path, an agent callable, or None for the current policy."""
     rng = _W["rng"]
     kind = rng.choices(list(mix), weights=list(mix.values()))[0]
+    if kind == "snapshot" and _W.get("snap_weights"):
+        # (--snapshot-focus: the stage's snapshots drawn by how often it loses to them, snap_shares)
+        sw = _W["snap_weights"]
+        return "snapshot", rng.choices(list(sw), weights=list(sw.values()))[0]
     if kind == "snapshot" and league:
         return "snapshot", rng.choice(league)
     if kind.endswith(".pt"):                    # a fixed saved AI (a stage's opponent): moves from its network
@@ -777,6 +799,8 @@ def _rollout(args):
     if len(more) > 8:
         # (--list-focus: how often each list is drawn inside its family for the AI's deck; None: evenly)
         _W["stage"].list_weights = more[8]
+    if len(more) > 9:
+        _W["snap_weights"] = more[9]            # (--snapshot-focus: {snapshot path: share}; None: the league evenly)
     if len(more) > 6:
         _W["since"] = more[6]                   # (the first update of the stage now: which snapshots are from before it)
     if len(more) > 5 and more[5] is not None and "loss" in _W:
@@ -945,6 +969,8 @@ def _rollout(args):
                     w = b.winner()
                     finished.append({"ret": s["ep_ret"], "won": w == me, "draw": w in (None, -1),
                                      "opp": s["opp_kind"], "ticks": b.tick, "plays": len(b.played[me]),
+                                     # (a past snapshot: which one, for --snapshot-focus)
+                                     "snap": os.path.basename(str(s["opp"])) if s["opp_kind"] == "snapshot" else None,
                                      # (a battle begun part way through a recorded one: the tick it took over at)
                                      "start_tick": getattr(s["env"], "started_at", 0),
                                      "saves": s.pop("saves", 0), "waits": s.pop("waits", 0), "big": s.pop("big", 0.0),
@@ -2117,6 +2143,12 @@ def ppo_update(net, opt, segs, a, n_actions):
     def compare(idx, reps):
         ob = {k_: obs[k_][idx].float() if obs[k_].dtype == torch.float16 else obs[k_][idx] for k_ in OBS_KEYS}
         ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
+        # (the comparison's full-precision passes with the core worked out again on the way back, as
+        # full-precision learning does below: 2026-12-10 at 24266 an audit's comparison ran them with
+        # the core kept, the peak went to 2.6 GB and the card spilled 1.6 GB into system memory;
+        # the same numbers either way)
+        was = net.core_checkpoint
+        net.core_checkpoint = dev.type == "cuda"
         try:
             chk = half_check(net, scaler, ob, mask[idx], act[idx], old_logp[idx], adv[idx], ret[idx], a, reps)
         except Exception as e:                  # noqa: BLE001 (full precision still works)
@@ -2135,6 +2167,7 @@ def ppo_update(net, opt, segs, a, n_actions):
             ref = chk["full_nudged"]
             if isinstance(ref, list) and ref and chk["grad_cos"] >= min(ref):
                 ok = chk["kink"] = True
+        net.core_checkpoint = was
         return ok, chk, ob
 
     def keep(chk, ob, idx, **more):
@@ -2194,6 +2227,18 @@ def ppo_update(net, opt, segs, a, n_actions):
                 a._half_off, a._half_back = False, True
                 print(f"half precision: {HALF_REARM} clean checks in a row in full precision -> "
                       "half precision again from the next update", flush=True)
+    # Learning in full precision on the GPU (after a failed half-precision check, or --half 0): the
+    # attention core's in-between results are worked out again on the way back instead of kept
+    # (ClashNet.core_checkpoint: the same numbers). Full precision keeps twice the bytes, and on
+    # the 4 GB card that was more than it holds: 2026-12-10 at 24169 an audit failed, the learning
+    # step's peak went 2.0 -> 2.4-2.6 GB, the card filled and ~2.3 GB spilled into system memory,
+    # and learning took 76-108 s instead of 14. A 1,024-row full-precision pass keeps 1,267 MB for
+    # the way back, 656 MB with the core recomputed (measured on that minibatch, CPU).
+    net.core_checkpoint = dev.type == "cuda" and not half
+    if dev.type == "cuda" and not half:
+        # (and the memory the comparisons' passes left reserved handed back first: once the card
+        # has spilled, blocks kept in system memory are used again update after update)
+        torch.cuda.empty_cache()
     # --graph-learn: the network's body recorded for a full minibatch (rl.model.graph_body), once, and
     # checked against the plain pass (graph_check); a learning signal that differs and it is taken out
     if (half and dev.type == "cuda" and getattr(a, "graph_learn", 0) and n >= a.minibatch
@@ -2264,7 +2309,11 @@ def ppo_update(net, opt, segs, a, n_actions):
                                              "groups": r["groups"], "scores": [round(x, 4) for x in r["scores"]],
                                              "se": [round(x, 4) if math.isfinite(x) else None for x in r.get("se", [])],
                                              "taught": cp[i] is not None, "best": r["best"], "picked": r["picked"],
-                                             "seconds": r["seconds"], "lp": [round(x, 3) for x in lp]}) + "\n")
+                                             "seconds": r["seconds"], "lp": [round(x, 3) for x in lp],
+                                             # (the cards in hand, by slot: which card each "card" candidate was -
+                                             # user 2026-12-10, rarely played cards)
+                                             "hand": [a._card_names[int(c)] if 0 < int(c) < len(a._card_names) else None
+                                                      for c in r["obs"]["hand"][:4]] if getattr(a, "_card_names", None) else None}) + "\n")
             from rl.env import PLAY_BASE
             teach_out["teach_c_graded"] = round(float(np.mean([cp[i] is not None for i in c_fresh])), 4)
             # (logged only: how unlikely it found the search's best kind of move - its share of all its
@@ -2706,14 +2755,41 @@ def ppo_update(net, opt, segs, a, n_actions):
     every = max(1, getattr(a, "measure_every", 1))
     a._measure_n = getattr(a, "_measure_n", -1) + 1
     if a._measure_n % every == 0:
+        # (why this step takes 12-40 s in training when it takes ~2 s alone, 2026-12-10: each
+        # part's time, the GPU waits, and how often the memory manager had to hand memory back
+        # to the GPU and ask again - each such retry waits for every stream, the move server's too)
+        cuda = dev.type == "cuda"
+        if cuda:
+            # the learning passes' spare memory handed back first: the measuring passes (512 rows,
+            # every row, full precision) need blocks of other sizes, and with the learning's still
+            # held the card's 4 GB overflowed into system memory (2026-12-10 9 PM: the trainer's
+            # use swung 1.9 -> 3.9 GB with 0.5-2 GB spilled; measure_s 10-40 s since 4:13 PM, when
+            # max_split_size_mb:128 stopped big blocks being split for other sizes)
+            torch.cuda.empty_cache()
+        keys = ("num_alloc_retries", "num_device_alloc", "num_device_free", "num_sync_all_streams", "num_ooms")
+        ms0 = torch.cuda.memory_stats() if cuda else {}
+        t_a = time.time()
+        if cuda:
+            torch.cuda.synchronize()
+        t_b = time.time()
         a._attn_effect = unit_attn_effect(net, obs, mask)
+        if cuda:
+            torch.cuda.synchronize()
+        t_c = time.time()
         a._input_use = input_use(net, obs, mask, act=act)
+        if cuda:
+            torch.cuda.synchronize()
+        t_d = time.time()
+        ms1 = torch.cuda.memory_stats() if cuda else {}
+        a._measure_parts = {"wait_gpu": round(t_b - t_a, 2), "attn": round(t_c - t_b, 2), "input_use": round(t_d - t_c, 2),
+                            **{k: ms1.get(k, 0) - ms0.get(k, 0) for k in keys if k in ms1}}
     else:
-        a._attn_effect = a._input_use = None
+        a._attn_effect = a._input_use = a._measure_parts = None
     # (logged: the update's parts; measure = the Layers numbers, which change nothing; probe = the
     # numbers above the passes; passes = how many times it went through the batch, of a.epochs:
     # fewer when the policy had moved past --target-kl from the one that played)
     a._times = {"prep_s": round(t_prep, 2), "learn_s": round(t_learn, 2), "measure_s": round(lap(), 2),
+                **({"measure_parts": a._measure_parts} if getattr(a, "_measure_parts", None) else {}),
                 "measure_every": every, "probe_s": round(t_probe, 2),
                 "passes": round(len(stats) / max(1, per_pass), 2), "stopped_early": int(too_far), **probe}
     gl = g_sums.tolist()
@@ -3796,6 +3872,14 @@ def main(argv=None):
                     help="a \"families\" stage: inside each family, draw the AI's own list by how often it loses "
                          "(over the last --pair-window updates' whole battles), to the power of this; 0 = every list "
                          "of a family alike (as until 2026-12-08). The family's own share is not changed (list_shares)")
+    ap.add_argument("--snapshot-focus", type=float, default=0.0,
+                    help="the 'snapshot' share of battles: draw the past snapshot by how often the AI loses to it "
+                         "(over the last --pair-window updates), to the power of this, from the league and the "
+                         "stage's kept older snapshots; 0 = the last 20 alike (as until 2026-12-11)")
+    ap.add_argument("--snapshot-prior", type=float, default=10.0,
+                    help="--snapshot-focus: each snapshot's results blended with this many battles at 50%%")
+    ap.add_argument("--snapshot-min", type=float, default=0.5,
+                    help="--snapshot-focus: each snapshot keeps at least this much of its even share")
     ap.add_argument("--list-prior", type=float, default=30.0,
                     help="--list-focus: each list's results blended with this many battles' worth of its family's")
     ap.add_argument("--list-min", type=float, default=0.5,
@@ -4167,6 +4251,7 @@ def main(argv=None):
     _table = CardTable()
     a.card_cost = torch.tensor([0] + [max(0, _table.cost(c)) for c in vocab.cards[1:]], device=a.device)
     a.xbow_id = vocab.card_id.get("Xbow")                    # (the X-Bow placement floor)
+    a._card_names = list(vocab.cards)                        # (card id -> name: the search rows' hands)
     a.xbow_tile_mask = xbow_tiles(a.device)
     # where it places some cards (logged): {name: (card id, tiles)}
     a.places = {name: (vocab.card_id[card], place_tiles(kind, a.device)) for name, (card, kind) in PLACES.items()
@@ -4896,16 +4981,21 @@ def main(argv=None):
     # in a "families" stage: the last --pair-window updates' whole battles by the AI's list
     # ({list: [score, battles]}, logged as list_all), for --list-focus
     list_window: deque = deque(maxlen=max(1, a.pair_window))
+    # (and against past snapshots: {snapshot file: [score, battles]} an update, logged as snap_all, for --snapshot-focus)
+    snap_window: deque = deque(maxlen=max(1, a.pair_window))
     if not a.smoke:
         for ln in log_lines(run / "log.jsonl"):
-            if '"list_all"' not in ln:
+            if '"list_all"' not in ln and '"snap_all"' not in ln:
                 continue
             try:
                 r = json.loads(ln)
             except ValueError:
                 continue
             if r.get("it", -1) >= cur["since"] and r.get("stage") == stages[cur["stage"]][0]:
-                list_window.append(r["list_all"])
+                if "list_all" in r:
+                    list_window.append(r["list_all"])
+                if "snap_all" in r:
+                    snap_window.append(r["snap_all"])
 
     # in a stage against a frozen AI: the last --pair-window updates' battles against the heuristic
     # bot, by pairing (logged as pair_bot), for --bot-guard
@@ -4969,6 +5059,45 @@ def main(argv=None):
             return {key: value}
         return {key: None} if had and not has else {}
 
+    def snap_pool() -> list:
+        """The past snapshots to draw from: the league (the last 20) and, with --snapshot-focus, the
+        stage's kept older ones (every --snapshot-keep-every since the stage began)."""
+        out = {Path(x).name: str(x) for x in league}
+        if a.snapshot_focus:
+            for f in run.glob("snap_*.pt"):
+                m = re.search(r"snap_0*(\d+)", f.name)
+                if m and int(m.group(1)) > cur["since"]:
+                    out.setdefault(f.name, str(f))
+        return [out[k] for k in sorted(out)]
+
+    def snap_weights_now():
+        """--snapshot-focus: {snapshot path: share} (snap_shares over snap_window); None when off."""
+        if not a.snapshot_focus:
+            return None
+        paths = snap_pool()
+        tot = {}
+        for d in snap_window:
+            for n, (sc, b) in d.items():
+                t = tot.setdefault(n, [0.0, 0])
+                t[0] += sc
+                t[1] += b
+        sh = snap_shares(tot, [Path(x).name for x in paths], a.snapshot_focus, a.snapshot_prior, a.snapshot_min)
+        return {x: sh[Path(x).name] for x in paths} if sh else None
+
+    def snap_table_now():
+        """For the log: {snapshot: [share, win rate against it, battles]} over the window."""
+        sw = snap_weights_now()
+        if not sw:
+            return None
+        tot = {}
+        for d in snap_window:
+            for n, (sc, b) in d.items():
+                t = tot.setdefault(n, [0.0, 0])
+                t[0] += sc
+                t[1] += b
+        return {Path(x).name: [v, round(tot[Path(x).name][0] / tot[Path(x).name][1], 4) if tot.get(Path(x).name, [0, 0])[1] else None,
+                               tot.get(Path(x).name, [0, 0])[1]] for x, v in sw.items()}
+
     def list_weights_now():
         """--list-focus: {list: its share inside its family} (list_shares over list_window) for the
         stage's families; None when off, not a "families" stage, or no family has the battles yet."""
@@ -5008,7 +5137,7 @@ def main(argv=None):
                      pair_weights_now(), rf_hc[0] if rf_on else None,
                      (loss_back[0], loss_back[0] + loss_back[1]) if loss_on else None, cur["since"],
                      (loss_back_rf[0], loss_back_rf[0] + loss_back_rf[1]) if loss_on else None,
-                     list_weights_now()))
+                     list_weights_now(), snap_weights_now()))
         return True
 
     def batch(pending, it):
@@ -5150,6 +5279,8 @@ def main(argv=None):
                    **table("pair_weights", it, pair_weights_now()),
                    # (--list-focus: each list's share inside its family as drawn for the AI's deck)
                    **table("list_weights", it, list_weights_now()),
+                   # (--snapshot-focus: each past snapshot's share, the AI's win rate against it, battles)
+                   **table("snap_weights", it, snap_table_now()),
                    # the AI's mirror results against the bot by deck, that its marks allow for (bot_edges)
                    **({"bot_mirror": {d: round(w / n, 4) for d, (w, n) in bot_mirrors(list(targets_now()[1])).items()},
                        "bot_mirror_weight": a.bot_mirror_weight}
@@ -5358,6 +5489,16 @@ def main(argv=None):
                         row[key] = ls_
                         if key == "list_all":
                             list_window.append(ls_)
+                # against past snapshots: each one's [score, battles] (snap_all; --snapshot-focus)
+                sa = {}
+                for e in eps:
+                    if e.get("snap"):
+                        t = sa.setdefault(e["snap"], [0.0, 0])
+                        t[0] += e["won"] + 0.5 * e["draw"]
+                        t[1] += 1
+                if sa:
+                    row["snap_all"] = sa
+                    snap_window.append(sa)
                 if frozen_now():                    # against a frozen AI: the bot battles too (--bot-guard)
                     vb = {}
                     for e in eps:
