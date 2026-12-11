@@ -1096,6 +1096,43 @@ class Encoding(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_shared_move_draws(self):
+        """Shared move draws (paired search copies, rl.model.draw_table): rows with the same draw pick
+        the same move from the same odds, on the server as in pick_moves; over many draws the moves
+        still follow the network's odds; -1 is a draw of its own."""
+        import math
+        import multiprocessing as mp
+        import torch
+        from rl.env import N_ACTIONS, Vocab
+        from rl.infer import PolicyClient, PolicyServer
+        from rl.model import ClashNet, pick_moves
+        logits = torch.zeros(2000, N_ACTIONS)
+        logits[:, 1] = math.log(3)
+        mask = torch.zeros(2000, N_ACTIONS, dtype=torch.bool)
+        mask[:, :2] = True
+        a, _ = pick_moves(logits, mask, False, draw=torch.arange(2000) % 1024)
+        self.assertTrue(torch.equal(a[:976], a[1024:]))
+        self.assertAlmostEqual(float((a == 1).float().mean()), 0.75, delta=0.05)
+        a, _ = pick_moves(logits, mask, False, draw=torch.full((2000,), -1))
+        self.assertAlmostEqual(float((a == 1).float().mean()), 0.75, delta=0.05)
+        enc, b = Encoder(CARDS), FakeBattle(elixir=10.0)
+        vocab = Vocab(CARDS)
+        mine, theirs = mp.Pipe()
+        server = PolicyServer(lambda: [theirs], lambda: ClashNet(len(vocab.units), len(vocab.cards)))
+        server.set_net("play", ClashNet(len(vocab.units), len(vocab.cards)).state_dict())
+        server.start()
+        try:
+            obs, m = enc.observe(b, 0), enc.action_mask(b, 0)
+            c, picked = PolicyClient(mine), []
+            for d in range(8):
+                c.send([("play", [obs, obs], [m, m], False, [d, d]), ("play", [obs], [m], False, None)])
+                (x, _, _), _ = c.recv()
+                self.assertEqual(x[0], x[1])
+                picked.append(x[0])
+            self.assertTrue(all(m[x] for x in picked) and len(set(picked)) > 1)
+        finally:
+            server.stop()
+
     def test_entropy_floor(self):
         """The exploration bonus pushes the choice entropy up only below --ent-floor; with no
         floor it always does (the constant bonus of run2 / run3)."""
@@ -4284,18 +4321,22 @@ class BattleCopies(unittest.TestCase):
 
     def test_search_copies_are_paired(self):
         """Paired copies (the default): copy j of every candidate starts from the same dice and the
-        same guess of the opponent's cards; "u1" gives every copy its own. The row keeps each pair's
-        standard error of the difference (dse) only when paired."""
-        from rl.env import TwoPlayerEnv
+        same guess of the opponent's cards, and draws its moves from the same shared draws; "u1"
+        gives every copy its own. The row keeps each pair's standard error of the difference (dse)
+        only when paired."""
+        from collections import Counter
+        from rl.env import DRAW_ROWS, TwoPlayerEnv
         from rl.search import SearchConfig, TileSearch
 
         class Client:                               # candidates: legal tiles; every move a wait, every value 0
             slots = 2
             legal: list = []
             asks: list = []
+            draws: list = []
 
             def send(self, parts, slot=0, greedy=False):
                 self.asks.append(parts)
+                self.draws += [p[4][0] for p in parts if p[3] is False]
 
             def recv(self):
                 return [([self.legal[p[3][2] + 1] if isinstance(p[3], tuple) else 0], [0.0], [0.0])
@@ -4344,6 +4385,14 @@ class BattleCopies(unittest.TestCase):
                     self.assertEqual(all(h == hp[0] for h in hp), paired)
                 dse = ts.rows[0]["dse"]
                 self.assertEqual(dse is not None, paired)
+                # (the copies' moves: with shared draws, each draw asked by every candidate's copy alike)
+                self.assertTrue(client.draws)
+                if paired:
+                    self.assertTrue(all(0 <= d < DRAW_ROWS for d in client.draws))
+                    self.assertTrue(all(k % n == 0 for k in Counter(client.draws).values()))
+                else:
+                    self.assertEqual(set(client.draws), {None})
+                client.draws.clear()
                 if paired:
                     self.assertEqual([dse[i][i] for i in range(n)], [0.0] * n)
         finally:
@@ -4389,7 +4438,7 @@ class BattleCopies(unittest.TestCase):
 
             def recv(self):
                 out = []
-                for _, obs, masks, how in self.asks.pop(0):
+                for _, obs, masks, how, *_ in self.asks.pop(0):
                     acts = []
                     for m in masks:
                         legal = np.flatnonzero(m)

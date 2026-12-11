@@ -99,6 +99,7 @@ CHANGES = {
     "choice-fast": "Wait-or-play searches step their battle copies at once: about twice the lessons",
     "opp-real": "Win prediction sees the opponent's real hand, next card and cycle (its moves still don't)",
     "paired-copies": "Searches compare options on shared futures (each copy's dice and card guess the same for every option)",
+    "paired-moves": "Search copies also share their move draws: options compared on the same moves where the battles still look alike",
     "choice-two-teachers": "A second wait-or-play teacher: 2 tile and 2 wait-or-play teachers",
     "choice-teacher-back": "Wait-or-play lessons back at weight 30, on their own teacher, from bigger searches (16 copies, 30 s)",
     "choice-graded": "Wait-or-play lessons graded like tile lessons (every kind of move it tried teaches), 8 copies",

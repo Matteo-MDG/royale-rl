@@ -1347,13 +1347,39 @@ def _sharp(lg: torch.Tensor, t: float) -> torch.Tensor:
     return lg.argmax(-1) if t <= 0 else torch.distributions.Categorical(logits=lg / t).sample()
 
 
-def pick_moves(logits: torch.Tensor, mask: torch.Tensor, how=False):
+_DRAW_TABLES: dict = {}
+
+
+def draw_table(device) -> torch.Tensor:
+    """The shared move draws (paired search copies, rl/search.py; user 2026-12-10): DRAW_ROWS rows
+    of numbers in (0, 1), one per action, the same on every device (made on the CPU from a fixed
+    seed). A move drawn with row d is argmax(logits + Gumbel noise of row d): still a sample of the
+    network's odds, and two battle copies drawing with the same row pick the same move wherever
+    their odds are alike, so luck in the moves is shared by the options a search compares."""
+    from .env import DRAW_ROWS
+    key = str(device)
+    t = _DRAW_TABLES.get(key)
+    if t is None:
+        g = torch.Generator().manual_seed(20261210)
+        t = torch.rand((DRAW_ROWS, N_ACTIONS), generator=g).clamp_(1e-7, 1 - 1e-7).to(device)
+        _DRAW_TABLES[key] = t
+    return t
+
+
+def pick_moves(logits: torch.Tensor, mask: torch.Tensor, how=False, draw=None):
     """Moves for a batch (how: see pick_how) -> (actions, their log-probabilities under the
-    network's own distribution, temperature 1)."""
+    network's own distribution, temperature 1). draw: for sampled moves, each row's row of the
+    shared move draws (draw_table), -1 for a draw of its own."""
     lg = logits.masked_fill(~mask, -1e9)
     d = torch.distributions.Categorical(logits=lg)
     if how is False or how is None:
         a = d.sample()
+        if draw is not None:
+            dr = torch.as_tensor(draw, device=lg.device, dtype=torch.long)
+            on = dr >= 0
+            if bool(on.any()):
+                u = draw_table(lg.device)[dr.clamp_min(0)]
+                a = torch.where(on, (lg - torch.log(-torch.log(u))).argmax(-1), a)
     elif isinstance(how, (tuple, list)) and how[0] == "rank":
         # ("rank", slot, i): the i-th most likely tile for the card in `slot` (rl/search.py's
         # candidates); the most likely move when that card has fewer legal tiles

@@ -78,6 +78,11 @@ def _views(buf, spec, n_slots, rows):
     return out, off
 
 
+def _draws(v, s, i, n) -> np.ndarray:
+    """Rows i..i+n of slot s's shared move draws (-1 where a block has none: an older client)."""
+    return v["draw"][s, i:i + n] if "draw" in v else np.full(n, -1, np.int64)
+
+
 class PolicyClient:
     """A worker's end: hand over observations, get moves (torch-free). slots: battles that may
     have a request out at the same time (slot `slots` is used by policy())."""
@@ -90,25 +95,28 @@ class PolicyClient:
         self.pending: deque = deque()
 
     def _setup(self, obs, mask):
-        spec = [(k, tuple(obs[k].shape), obs[k].dtype.str) for k in OBS_KEYS] + [("mask", tuple(mask.shape), "|b1")]
+        spec = ([(k, tuple(obs[k].shape), obs[k].dtype.str) for k in OBS_KEYS] + [("mask", tuple(mask.shape), "|b1")]
+                + [("draw", (), "<i8")])        # (a row's shared move draw, -1: its own; rl.model.draw_table)
         n_slots = self.slots + 1
         size = sum((n_slots * ROWS * int(np.prod(s)) * np.dtype(d).itemsize + 63) // 64 * 64 for _, s, d in spec)
         self.shm = shared_memory.SharedMemory(create=True, size=size)
         self.views, _ = _views(self.shm.buf, spec, n_slots, ROWS)
         self.conn.send(("hello", self.shm.name, spec, n_slots, ROWS))
 
-    def _put(self, slot, row, obs, mask):
+    def _put(self, slot, row, obs, mask, draw=-1):
         if self.shm is None:
             self._setup(obs, mask)
         for k in OBS_KEYS:
             self.views[k][slot, row] = obs[k]
         self.views["mask"][slot, row] = mask
+        self.views["draw"][slot, row] = draw
 
     def send(self, parts: list, slot: int = 0, greedy=False):
         """Ask without waiting. parts: [(key, obs_list, mask_list), ...] (lists may be empty).
         greedy: how the moves are picked (rl.model.pick_how / pick_moves; anything but False is
         answered without the recorded graphs, which sample as in training); a part may carry its
-        own as a 4th item (key, obs_list, mask_list, how)."""
+        own as a 4th item (key, obs_list, mask_list, how), and as a 5th each observation's row of
+        the shared move draws (rl.model.draw_table; -1 or None: a draw of its own)."""
         msg, row = [], 0
         for part in parts:
             key, obs_list, mask_list = part[:3]
@@ -118,8 +126,9 @@ class PolicyClient:
                 continue
             if row + len(obs_list) > ROWS:
                 raise ValueError(f"a request holds at most {ROWS} observations")
-            for o, m in zip(obs_list, mask_list):
-                self._put(slot, row, o, m)
+            draws = part[4] if len(part) > 4 and part[4] is not None else [-1] * len(obs_list)
+            for o, m, dw in zip(obs_list, mask_list, draws):
+                self._put(slot, row, o, m, -1 if dw is None else int(dw))
                 row += 1
             msg.append((key, slot, row - len(obs_list), len(obs_list), how))
         if all(m is None for m in msg):
@@ -318,6 +327,7 @@ class PolicyServer(threading.Thread):
         graphs = {}
         from .env import (CARD_SLOTS, CL_F, FX_F, GRID_C, H, MAX_PLAYS, MAX_SHOTS, MAX_UNITS, N_ACTIONS, N_SCALARS, OPP_KINDS,
                           PLAY_F, SHOT_F, UNIT_F, US_F, W)
+        from .model import draw_table
         shapes = {"grid": ((GRID_C, H, W), torch.float32), "units": ((MAX_UNITS, UNIT_F), torch.float32),
                   "unit_ids": ((MAX_UNITS,), torch.int64), "hand": ((5,), torch.int64), "cycle": ((3,), torch.int64),
                   "opp": ((8,), torch.int64), "scalars": ((N_SCALARS,), torch.float32),
@@ -341,7 +351,7 @@ class PolicyServer(threading.Thread):
             # that queues behind the learning step's (run3 16200, py-spy: the per-part copies were
             # ~30% of the server's time while learning ran)
             lay, off = {}, 0
-            for k, (s, d) in list(shapes.items()) + [("mask", ((N_ACTIONS,), torch.bool))]:
+            for k, (s, d) in list(shapes.items()) + [("mask", ((N_ACTIONS,), torch.bool)), ("draw", ((), torch.int64))]:
                 nb = P * math.prod(s) * torch.empty((), dtype=d).element_size()
                 lay[k] = (off, nb, s, d)
                 off += (nb + 255) // 256 * 256      # (each part aligned)
@@ -355,13 +365,17 @@ class PolicyServer(threading.Thread):
             st_m = part(dev_b, "mask")
             st_m[:, 0] = True                       # (a legal move in every row while recording)
             st_u = torch.rand((P, N_ACTIONS), device=self.device)
-            host_np = {k: part(host_b, k).numpy() for k in list(shapes) + ["mask"]}
+            st_d = part(dev_b, "draw")              # (each row's shared move draw, -1: its own)
+            table = draw_table(self.device)
+            host_np = {k: part(host_b, k).numpy() for k in list(shapes) + ["mask", "draw"]}
 
             def body():
                 logits, v = net(st, st_m)
                 lg = logits.masked_fill(~st_m, -1e9)
-                # Gumbel-max: argmax(logits + Gumbel noise) is a sample of softmax(logits)
-                a = (lg - torch.log(-torch.log(st_u.clamp_min(1e-20)))).argmax(-1)
+                # Gumbel-max: argmax(logits + Gumbel noise) is a sample of softmax(logits); a row
+                # with a shared move draw takes its noise from that row of the table
+                u = torch.where((st_d >= 0)[:, None], table[st_d.clamp_min(0)], st_u)
+                a = (lg - torch.log(-torch.log(u.clamp_min(1e-20)))).argmax(-1)
                 return a, torch.log_softmax(lg, -1).gather(1, a[:, None])[:, 0], v.reshape(-1)
 
             with torch.inference_mode():
@@ -400,6 +414,7 @@ class PolicyServer(threading.Thread):
                 h = hn[k]
                 np.concatenate([v[k][s, i:i + c] for v, s, i, c in parts], out=h[:n])
                 h[n:] = h[0]                        # padding rows: copies of a real one
+            np.concatenate([_draws(v, s, i, c) for v, s, i, c in parts], out=hn["draw"][:n])
             self.timing["fill"] += time.perf_counter() - t0
             self.timing["obs"] += n
             self.timing["rows"] += P
@@ -638,7 +653,8 @@ class PolicyServer(threading.Thread):
                     ob[k] = ob[k].float()
             m = torch.as_tensor(np.concatenate([v["mask"][s, i:i + n] for v, s, i, n in parts]), device=self.device)
             logits, val = net(ob, m)
-            a, lp = pick_moves(logits, m, greedy)
+            dr = np.concatenate([_draws(v, s, i, n) for v, s, i, n in parts])
+            a, lp = pick_moves(logits, m, greedy, draw=dr if (dr >= 0).any() else None)
             a, lp, val = a.tolist(), lp.tolist(), val.reshape(-1).tolist()
         self.timing["s_plain"] += time.perf_counter() - t_g
         self.timing["obs"] += n_all

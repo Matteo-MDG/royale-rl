@@ -20,11 +20,12 @@ The copies know only what the searching side could know (the user's design, 2026
   * every copy rolls its own dice (the battle's random numbers start from a fresh seed), so a
     tile can't win on the one future that really comes;
   * the copies are paired (user 2026-12-10; "u1" goes back to unpaired): copy j of every candidate
-    starts from the same dice and the same guess of the opponent's cards, so the candidates are
-    compared on the same futures and luck common to them cancels in their difference. The
-    network's moves in the copies are still drawn on their own (the move server draws them), so
-    the futures part once the copies' moves differ. Each pair of candidates' standard error of the
-    difference comes from those paired differences (dse).
+    starts from the same dice and the same guess of the opponent's cards, and draws its moves
+    from the same shared draws (rl.model.draw_table: one row per copy, player and tick), so the
+    candidates are compared on the same futures and luck common to them cancels in their
+    difference. Where two copies' battles still look alike their players pick the same moves;
+    the futures part only where the candidates made them differ. Each pair of candidates'
+    standard error of the difference comes from those paired differences (dse).
 
 Only plays are searched, never a wait (HastyCR: searching at waits made it play too much, 93% ->
 62%), and only a share of them (each copy needs the network's moves for both sides, and network
@@ -42,7 +43,7 @@ import random
 import time
 from dataclasses import dataclass
 
-from .env import ABILITY, CELLS, N_SLOTS, PLAY_BASE, SAVE_BASE
+from .env import ABILITY, CELLS, DRAW_ROWS, N_SLOTS, PLAY_BASE, SAVE_BASE
 
 # the kinds of move a move-choice search compares (ChoiceSearch): (name, first action, end)
 MOVE_GROUPS = (("wait", 0, ABILITY), ("ability", ABILITY, ABILITY + 1), ("save", SAVE_BASE, PLAY_BASE)) + tuple(
@@ -156,6 +157,12 @@ def guess_cards(deck: list[str], played: list[str], queue: list[int], rng: rando
     return rest[:4], rest[4:] + known, swaps
 
 
+def move_draw(seed: int, team: int, tick: int) -> int:
+    """The row of the shared move draws (rl.model.draw_table) a paired copy's player draws its move
+    at `tick` from: the same for copy j of every candidate (seed: that copy's dice)."""
+    return (hash((seed, team, tick)) & 0x7FFFFFFF) % DRAW_ROWS
+
+
 def pair_se(a: dict, b: dict) -> float:
     """The standard error of the mean of a - b over the copies both have ({copy j: score}); inf
     with fewer than 2."""
@@ -217,20 +224,21 @@ class TileSearch:
     def seed(self, s: int):
         self.rng = random.Random(self.cfg.seed * 1_000_003 + s)
 
-    def _ask(self, obs_list, mask_list, hows) -> tuple[list[int], list[float]]:
+    def _ask(self, obs_list, mask_list, hows, draws=None) -> tuple[list[int], list[float]]:
         """The network's moves and values for many observations (hows: how each move is picked,
         rl.model.pick_moves). A request holds rl.infer.ROWS of them; they go out in every slot
         of the client at once (the server answers all of a round's requests in one pass), so a
-        search's copies wait for the network about once per step instead of once per 4 copies."""
+        search's copies wait for the network about once per step instead of once per 4 copies.
+        draws: each move's row of the shared move draws (paired copies), or None."""
         from .infer import ROWS
         slots = getattr(self.client, "slots", 0) + 1
-        items = list(zip(obs_list, mask_list, hows))
+        items = list(zip(obs_list, mask_list, hows, draws or [None] * len(obs_list)))
         reqs = [items[i:i + ROWS] for i in range(0, len(items), ROWS)]
         acts, vals = [], []
         for w in range(0, len(reqs), slots):
             wave = reqs[w:w + slots]
             for s, req in enumerate(wave):
-                self.client.send([(self.key, [o], [m], h) for o, m, h in req], slot=s)
+                self.client.send([(self.key, [o], [m], h, [d]) for o, m, h, d in req], slot=s)
             for _ in wave:
                 for a, _, v in self.client.recv():
                     acts.append(int(a[0]))
@@ -312,7 +320,8 @@ class TileSearch:
                 # the moves of every copy's players deciding now (both sides), asked at once
                 ask = [(r, t) for r in live for t in (0, 1) if t not in r[2] and r[1]._acting(t)]
                 if ask:
-                    acts, _ = self._ask([r[1]._obs(t) for r, t in ask], [r[1]._mask(t) for r, t in ask], [False] * len(ask))
+                    draws = [move_draw(seeds[r[3]], t, r[1].battle.tick) for r, t in ask] if seeds else None
+                    acts, _ = self._ask([r[1]._obs(t) for r, t in ask], [r[1]._mask(t) for r, t in ask], [False] * len(ask), draws)
                     for (r, t), a in zip(ask, acts):
                         r[2][t] = int(a)
                 self._step_all(live)

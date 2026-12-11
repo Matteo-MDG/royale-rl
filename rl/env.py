@@ -128,6 +128,8 @@ SAVE_LONG = 600                        # (ticks: a save ends by its elixir or a 
 FULL_WAKE = 9.0                        # a normal wait ends at this much elixir (see BANK)
 PLAY_BASE = SAVE_BASE + len(SAVES)
 N_ACTIONS = PLAY_BASE + N_SLOTS * CELLS
+# shared move draws (rl.model.draw_table): rows of the table a paired search copy draws its moves from
+DRAW_ROWS = 1024
 MAX_UNITS = 64
 UNDERGROUND = 6                        # unit state while travelling underground (Miner, Goblin Drill)
 GRID_C = 10
