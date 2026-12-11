@@ -51,6 +51,34 @@ from rl.env import TICK_MS, TwoPlayerEnv, Vocab  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.replay import PlayLog, display_names, frame_of, result_of  # noqa: E402
 
+
+_TRAINING_SEEN = {}
+
+
+def training_running(run: str) -> bool | None:
+    """Whether a trainer for this run (examples/train_selfplay.py --name <run>) is running now, looked
+    up at most every 10 s; None if it can't be told. While it isn't, the page shows no "Next result"
+    time (user 2026-12-11: none while training is stopped)."""
+    at, was = _TRAINING_SEEN.get(run, (0.0, None))
+    if time.time() - at < 10:
+        return was
+    try:
+        import psutil
+        now = False
+        for p in psutil.process_iter(["name", "cmdline"]):
+            try:
+                c = p.info["cmdline"] or []
+                if "python" in (p.info["name"] or "").lower() and any(x.endswith("train_selfplay.py") for x in c) \
+                        and run in [c[i + 1] for i, x in enumerate(c[:-1]) if x == "--name"]:
+                    now = True
+                    break
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+    except ImportError:
+        now = None
+    _TRAINING_SEEN[run] = (time.time(), now)
+    return now
+
 PAGE = Path(__file__).resolve().parent / "viewer.html"
 NAMES = display_names(CardTable())
 CARD_KEYS = CardTable().playable_cards()
@@ -516,6 +544,8 @@ class RunStats:
             else:
                 what = f"--{k.replace('_', '-')} {show(old.get(k))} \u2192 {show(new.get(k))}"
             ev = {"it": d["start"], "what": what}
+            if k == "stage_opponents":
+                ev["stage_mix"] = True
             if k == "stages":               # (left out if the stage it adds begins right there)
                 ev["added"] = _stages_added(old.get(k), new.get(k))
             self.events.append(ev)
@@ -529,8 +559,20 @@ class RunStats:
         """The setting lines, less a --stages change whose added stages all began within a few
         updates of it (the stage's own "Stage N began here" line says it already)."""
         began = lambda st, it: any(str(x["stage"]) == st and abs(x["it"] - it) <= 5 for x in self.stage_starts)  # noqa: E731
+        # (the mix an update logs changing right where a line in words gives the very same shares - a
+        # --stage-opponents change, or a CHANGES line such as 7124's "Stage 3: 50% itself, ..." - is
+        # left out: one line, the worded one (user 2026-12-11, two lines at 24531). Only then: a mix
+        # change with no worded line giving its shares keeps its own line, so a change is never left
+        # without one (the user, after --snapshot-focus had none at 24451)
+        text = lambda e: self._change_text.get(e.get("cid"), e["what"])  # noqa: E731
+        shares = lambda t: sorted(int(x) for x in re.findall(r"(\d+)%", t))  # noqa: E731
+        worded = [(e["it"], shares(seg)) for e in self.events if not e.get("mix")
+                  and (e.get("stage_mix") or "% itself" in text(e)) for seg in text(e).split("; ")]
+        said = lambda e: bool(e.get("mix")) and any(abs(e["it"] - w) <= 5 and sh == shares(e["what"])  # noqa: E731
+                                                    for w, sh in worded)
         return [{"it": e["it"], "what": self._change_text.get(e.get("cid"), e["what"])} for e in self.events
-                if not (e.get("added") and "dropped" not in e["what"] and all(began(st, e["it"]) for st in e["added"]))]
+                if not (e.get("added") and "dropped" not in e["what"] and all(began(st, e["it"]) for st in e["added"]))
+                and not said(e)]
 
     def _rolled_back(self, d: dict):
         """A roll back (train_selfplay --roll-back logs a note: rolled_back snap_N.pt): the training
@@ -643,7 +685,7 @@ class RunStats:
                         self.events.append({"it": d["it"], "what": f"Credit horizon (lam) {was} → {v}"})
                     elif k == "battle mix":
                         mix = ", ".join(f"{kind} {float(w):.0%}" for kind, w in (x.split(":") for x in str(v).split(",")))
-                        self.events.append({"it": d["it"], "what": f"Battle mix: {mix}"})
+                        self.events.append({"it": d["it"], "what": f"Battle mix: {mix}", "mix": True})
                     elif k == "save kind":
                         self.events.append({"it": d["it"], "what": "Save-ups now: for a card in hand or to 9 elixir; only threats wake them"})
                     elif k == "network":
@@ -785,7 +827,8 @@ class RunStats:
             log = self.folder / "log.jsonl"
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
-            return {"run": self.folder.name, **self._rows_for(since, token), "seq": self.count, "token": self.token,
+            return {"run": self.folder.name, "training": training_running(self.folder.name),
+                    **self._rows_for(since, token), "seq": self.count, "token": self.token,
                     "keep": self.KEEP, "stopped": self._stopped(), "totals": self.totals, "exam": exam, "drift": drift, "rf_exam": yard,
                     "stage_starts": self.stage_starts, "frozen": self.frozen, "events": self._events(), "deck_cards": decks_now()["cards"],
                     "family_cards": decks_now()["family_cards"], "family_lists": decks_now()["family_lists"],

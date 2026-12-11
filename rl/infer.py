@@ -172,6 +172,23 @@ class PolicyClient:
             self.shm = None
 
 
+def _pieces(parts: list, size: int) -> list:
+    """parts ((views, slot, start, n), ...) cut into pieces of at most `size` rows, in order (a part
+    split across two pieces where it has to be): the rows come back in the same order."""
+    out, cur, k = [], [], 0
+    for v, s, i, n in parts:
+        while n:
+            take = min(n, size - k)
+            cur.append((v, s, i, take))
+            k, i, n = k + take, i + take, n - take
+            if k == size:
+                out.append(cur)
+                cur, k = [], 0
+    if cur:
+        out.append(cur)
+    return out
+
+
 class RemoteAgent:
     """An agent(obs, mask, info) whose moves come from the server's network `key`."""
 
@@ -220,7 +237,7 @@ class PolicyServer(threading.Thread):
         # putting the inputs together, "obs" the observations answered, "rows" with the padding)
         self.timing = {"rounds": 0, "requests": 0, "groups": 0, "read": 0.0, "answer": 0.0, "send": 0.0,
                        "n_play": 0, "s_play": 0.0, "n_spare": 0, "s_spare": 0.0, "n_copied": 0, "s_copied": 0.0,
-                       "n_plain": 0, "s_plain": 0.0, "fill": 0.0, "obs": 0, "rows": 0}
+                       "n_plain": 0, "s_plain": 0.0, "fill": 0.0, "obs": 0, "rows": 0, "n_picked": 0, "n_pieces": 0}
         self.timing_print = bool(os.environ.get("CRTIMING"))
         # the saved-policy slots (prepare): each {"net", "graphs", "stream", "key", "holds", "last"};
         # "key"/"holds" the saved policy whose weights it has (as spare_key/spare_holds)
@@ -379,7 +396,10 @@ class PolicyServer(threading.Thread):
                 # with a shared move draw takes its noise from that row of the table
                 u = torch.where((st_d >= 0)[:, None], table[st_d.clamp_min(0)], st_u)
                 a = (lg - torch.log(-torch.log(u.clamp_min(1e-20)))).argmax(-1)
-                return a, torch.log_softmax(lg, -1).gather(1, a[:, None])[:, 0], v.reshape(-1)
+                # (lg also comes out: a forced pick - a search's "i-th best tile" or "best of this
+                # kind of move", or greedy - is made from it after the replay, see _graph_moves.
+                # It is computed anyway; as an output it only stays where it is, P x N_ACTIONS floats)
+                return a, torch.log_softmax(lg, -1).gather(1, a[:, None])[:, 0], v.reshape(-1), lg
 
             with torch.inference_mode():
                 cap.wait_stream(torch.cuda.current_stream())
@@ -391,7 +411,7 @@ class PolicyServer(threading.Thread):
                 with torch.cuda.graph(g, stream=cap, capture_error_mode="thread_local"):
                     out = body()
             graphs[P] = {"g": g, "in": st, "m": st_m, "u": st_u, "dev_b": dev_b, "host_b": host_b, "host_np": host_np,
-                         "out": out}
+                         "out": out[:3], "lg": out[3]}
         return graphs
 
     def _answer_graph(self, name, parts, n):
@@ -426,14 +446,23 @@ class PolicyServer(threading.Thread):
             gr["g"].replay()
         return gr
 
-    def _graph_moves(self, name, key, src, parts, n):
+    def _graph_moves(self, name, key, src, parts, n, how=False):
         """_answer_graph on the server's own stream (own_stream), a saved policy's weights (`src`)
         put into the spare network first. Everything here works on memory set aside before: the
-        stream takes no GPU memory of its own."""
-        with (self.torch.cuda.stream(self.stream) if self.stream is not None else contextlib.nullcontext()):
+        stream takes no GPU memory of its own. how: a pick other than sampling (rl.model.pick_how:
+        greedy, a temperature, a search's forced pick) is made by pick_moves from the graph's
+        logits after the replay - as the plain way (_answer) makes it from the network's."""
+        torch = self.torch
+        with (torch.cuda.stream(self.stream) if self.stream is not None else contextlib.nullcontext()):
             if src is not None:
                 self._to_spare(key, src)
-            return self._answer_graph(name, parts, n)
+            if how is False or how is None:
+                return self._answer_graph(name, parts, n)
+            from .model import pick_moves
+            gr = self._launch(self.graphs[name], parts, n)
+            with torch.inference_mode():
+                a, lp = pick_moves(gr["lg"][:n], gr["m"][:n], how)
+                return a.tolist(), lp.tolist(), gr["out"][2][:n].tolist()
 
     @staticmethod
     def _weights(net) -> list:
@@ -621,25 +650,39 @@ class PolicyServer(threading.Thread):
         from .model import pick_moves
         n_all = sum(p[3] for p in parts)
         name = "play" if key == "play" else "spare"
-        if not greedy and name in self.graphs and n_all <= self.BUCKETS[-1] and self._fits(name, parts):
+        # Through the recorded graphs: every pick (a sampled move, or one pick_moves makes from the
+        # graph's logits: greedy, a temperature, a search's forced pick), and more rows than the
+        # largest graph in pieces of it. Until 2026-12-11 only sampled moves of at most 64 rows
+        # went this way; the rest - mostly the searches' forced candidate picks, ~9 per search -
+        # went the plain way, op by op on the default stream behind the learning step's work:
+        # ~50 ms each, 12-17 s of the server's ~31 s per update with 4 search teachers (run3 24600)
+        if name in self.graphs and self._fits(name, parts):
             with self.lock:
                 # (a saved policy is loaded on the default stream, like everything that takes GPU memory)
                 src = self._net(key) if name == "spare" else None
                 copies, t_g = self.spare_copies, time.perf_counter()
-                try:
-                    a, lp, val = self._graph_moves(name, key, src, parts, n_all)
-                except Exception as e:              # noqa: BLE001
-                    if self.stream is None:
-                        raise
-                    # its own stream failed: back to the default one for good, and this answer again
-                    print(f"policy server: its own GPU stream failed ({type(e).__name__}: {e}); "
-                          "using the default stream", file=sys.stderr, flush=True)
-                    self.stream = None
-                    self.spare_key = self.spare_holds = None
-                    a, lp, val = self._graph_moves(name, key, src, parts, n_all)
+                a, lp, val = [], [], []
+                pieces = _pieces(parts, self.BUCKETS[-1])
+                for piece in pieces:
+                    n = sum(p[3] for p in piece)
+                    try:
+                        x = self._graph_moves(name, key, src, piece, n, greedy)
+                    except Exception as e:              # noqa: BLE001
+                        if self.stream is None:
+                            raise
+                        # its own stream failed: back to the default one for good, and this answer again
+                        print(f"policy server: its own GPU stream failed ({type(e).__name__}: {e}); "
+                              "using the default stream", file=sys.stderr, flush=True)
+                        self.stream = None
+                        self.spare_key = self.spare_holds = None
+                        x = self._graph_moves(name, key, src, piece, n, greedy)
+                    a += x[0]; lp += x[1]; val += x[2]
                 kind = "play" if src is None else "copied" if self.spare_copies > copies else "spare"
                 self.timing["n_" + kind] += 1
                 self.timing["s_" + kind] += time.perf_counter() - t_g
+                if not (greedy is False or greedy is None):
+                    self.timing["n_picked"] += 1        # (a pick made from the graph's logits)
+                self.timing["n_pieces"] += len(pieces) - 1
             out, j = [], 0
             for *_, n in parts:
                 out.append((a[j:j + n], lp[j:j + n], val[j:j + n]))

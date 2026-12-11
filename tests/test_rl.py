@@ -2842,6 +2842,77 @@ class Encoding(unittest.TestCase):
             self.assertAlmostEqual(val[i], float(v.reshape(-1)[0]), places=4)
         self.assertNotAlmostEqual(val[0], val[2], places=6)            # (the rows really differ)
 
+    def test_pieces_keep_row_order(self):
+        """_pieces cuts a group's parts into pieces of at most the largest graph's rows, splitting a
+        part where it has to, every row once and in order."""
+        from rl.infer import _pieces
+        parts = [("a", 0, 0, 30), ("b", 1, 2, 50), ("c", 0, 5, 1), ("d", 2, 0, 70)]
+        pieces = _pieces(parts, 64)
+        self.assertTrue(all(sum(p[3] for p in pc) <= 64 for pc in pieces))
+        self.assertEqual([sum(p[3] for p in pc) for pc in pieces], [64, 64, 23])
+        rows = [(v, s, i + j) for pc in pieces for v, s, i, n in pc for j in range(n)]
+        self.assertEqual(rows, [(v, s, i + j) for v, s, i, n in parts for j in range(n)])
+        self.assertEqual(_pieces(parts[:1], 64), [parts[:1]])
+
+    def test_graph_forced_picks_match_plain(self):
+        """Since 2026-12-11 every pick goes through the recorded graphs, in pieces of the largest
+        when a group has more rows (the searches' forced picks went the plain way before, ~50 ms
+        each): the moves are the very ones a plain pass of the network picks - greedy, a search's
+        i-th best tile of a card, the best of a kind of move, a shared move draw - and the
+        log-chances and values the same, for 1 to 150 rows."""
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest("needs a GPU (the tests usually run without one: CUDA_VISIBLE_DEVICES=-1)")
+        from rl.env import Vocab
+        from rl.infer import PolicyServer
+        from rl.model import ClashNet, pick_moves
+        from rl.search import MOVE_GROUPS
+        vocab, enc = Vocab(CARDS), Encoder(CARDS)
+        make = lambda: ClashNet(len(vocab.units), len(vocab.cards))                 # noqa: E731
+        server = PolicyServer(lambda: [], make, device="cuda")
+        torch.manual_seed(7)
+        server.set_net("play", make().state_dict())
+        self.assertIn("play", server.graphs)
+        hands = (("Knight", "Fireball", "Archer", "Cannon"), ("Cannon", "Knight", "Fireball", "Archer"),
+                 ("Archer", "Cannon", "Knight", "Fireball"), ("Fireball", "Archer", "Cannon", "Knight"))
+        obs = []
+        for i in range(150):                                         # (different positions)
+            b = FakeBattle(elixir=float(i % 11), hand=hands[i % 4])
+            if i % 3 == 0:
+                b.units = b.units[:-1]
+            obs.append((enc.observe(b, 0), enc.action_mask(b, 0)))
+        views = {k: np.stack([np.asarray(o[k]) for o, _ in obs])[None] for k in obs[0][0]}
+        views["mask"] = np.stack([np.asarray(m) for _, m in obs])[None]
+        views["draw"] = (np.arange(150, dtype=np.int64) * 7 % 1024)[None]   # (every row a shared draw)
+        ob = {k: torch.as_tensor(views[k][0], device="cuda") for k in obs[0][0]}
+        mk = torch.as_tensor(views["mask"][0], device="cuda")
+        with torch.inference_mode():
+            logits, v = server.nets["play"](ob, mk)
+        hows = [True, ("rank", 0, 0), ("rank", 1, 2), ("rank", 3, 5), False] + [("top", lo, hi) for _, lo, hi in MOVE_GROUPS[:4]]
+        before = dict(server.timing)
+        for how in hows:
+            for n in (1, 9, 64, 65, 150):
+                for start in (0, 150 - n):
+                    (a, lp, val), = server._answer("play", how, [(views, 0, start, n)])
+                    rows = slice(start, start + n)
+                    with torch.inference_mode():
+                        dr = torch.as_tensor(views["draw"][0, rows], device="cuda")
+                        ea, elp = pick_moves(logits[rows], mk[rows], how, draw=dr if how is False else None)
+                    self.assertEqual(a, ea.tolist(), f"{how} {n} rows from {start}")
+                    np.testing.assert_allclose(lp, elp.tolist(), atol=2e-4, err_msg=f"{how} {n}")
+                    np.testing.assert_allclose(val, v.reshape(-1)[rows].tolist(), atol=2e-4, err_msg=f"{how} {n}")
+        # (all through the graphs: none the plain way; 65 and 150 rows in pieces)
+        self.assertEqual(server.timing["n_plain"], before["n_plain"])
+        self.assertGreater(server.timing["n_picked"], before["n_picked"])
+        self.assertEqual(server.timing["n_pieces"] - before["n_pieces"], len(hows) * 2 * (1 + 2))
+        # several parts in one group, split across pieces: each part gets its own rows back
+        parts = [(views, 0, 0, 40), (views, 0, 40, 50), (views, 0, 90, 60)]
+        res = server._answer("play", ("rank", 0, 1), parts)
+        with torch.inference_mode():
+            ea, _ = pick_moves(logits, mk, ("rank", 0, 1))
+        self.assertEqual([x for r in res for x in r[0]], ea.tolist())
+        self.assertEqual([len(r[0]) for r in res], [40, 50, 60])
+
     def test_learning_by_deck(self):
         """An update also reports its learning numbers per deck (each decision tagged with its
         battle's deck, a segment may hold two); each deck's numbers average its own decisions."""
@@ -3968,6 +4039,31 @@ class Encoding(unittest.TestCase):
             rs._read_log()
         self.assertEqual([e["what"] for e in rs.events], ["Learning rate 0.0003 → 0.0001 (smaller, steadier steps)", "B"])
         self.assertTrue(all(e["it"] == 1 for e in rs.events))
+
+    def test_viewer_mix_lines(self):
+        """A battle-mix change shows one line: the per-update mix line is left out when a worded
+        --stage-opponents line gives the same shares at the same restart (24531 had both), and kept
+        when nothing worded gives its shares, so a change never goes without a line."""
+        import json
+        import tempfile
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        mix = lambda m: m.replace("7=", "")                                          # noqa: E731
+        old = "7=self:0.55,stage:0.2,heuristic:0.15,snapshot:0.1"
+        new = "7=self:0.4,stage:0.2,heuristic:0.15,snapshot:0.25"
+        upd = lambda it, o: {"it": it, "episodes": 1, "steps": 10, "sps": 10, "opponents": mix(o)}   # noqa: E731
+        rows = [{"start": 0, "settings": {"name": "x", "stage_opponents": old}, "changes": {}}, upd(0, old), upd(1, old),
+                {"start": 2, "settings": {"name": "x", "stage_opponents": new}, "changes": {}}, upd(2, new), upd(3, new),
+                # (a mix change with no worded line: a stage moved on, say)
+                upd(9, "stage:0.7,self:0.2,snapshot:0.1")]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            rs = viewer.RunStats(Path(tmp))
+            rs._read_log()
+        lines = [(e["it"], e["what"]) for e in rs._events()]
+        self.assertEqual([w for it, w in lines if it in (2, 3)],
+                         ["Stage 7 battle mix: 40% itself, 20% the stage's opponent, 15% the bot, 25% older snapshots"])
+        self.assertEqual([w for it, w in lines if it == 9], ["Battle mix: stage 70%, self 20%, snapshot 10%"])
 
     def test_viewer_rollback_time(self):
         """A roll back sets the training time, battles and decisions back to what the snapshot it went

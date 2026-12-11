@@ -2372,7 +2372,8 @@ async function pollStats(cached) {
     const EXAM_S = took.length ? took[Math.floor(took.length / 2)] : 1200, SNAP_EVERY = 50;
     const examMin = `about ${Math.max(1, Math.round(EXAM_S / 60))} minutes`;
     const nextResult = m => {
-      if (!m) return null;
+      // (training stopped: no next result to wait for, so none shown - user 2026-12-11)
+      if (!m || d.training === false) return null;
       const x = d.exam_now;
       if (x && !x.waiting && examOf(m, x.opponent, x.decks))
         return {at: x.eta, why: `the exam of the snapshot saved at update ${+((x.player.match(/snap_0*(\d+)/) || [])[1] || 0)} ` +
@@ -2506,7 +2507,7 @@ async function pollStats(cached) {
           if (!seen || y.done < seen.done) yardSeen.set(sn, {done: y.done, at: d.now});
           const s0 = yardSeen.get(sn), rate = d.now - s0.at > 120 && y.done > s0.done ? (y.done - s0.done) / (d.now - s0.at) : 0;
           txt = `Snapshot ${sn}: ${y.done}/${y.games} battles in` + (rate ? ` · result ~${clock(d.now + (y.games - y.done) / rate)}` : "");
-        } else if (last && perUpdate && (d.rf_exam_every || 0) > 0) {
+        } else if (last && perUpdate && (d.rf_exam_every || 0) > 0 && d.training !== false) {
           const ev = d.rf_exam_every, at = Math.ceil((last.it + 2) / ev) * ev;
           txt = `Next match: snapshot ${at}, from ~${clock(d.now + (at - last.it - 1) * perUpdate)}`;
         }
