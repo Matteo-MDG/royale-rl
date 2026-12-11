@@ -451,6 +451,28 @@ class TileLesson(unittest.TestCase):
         self.assertEqual(train_selfplay.pair_order([-1.0, -2.0, -0.5], scores, se, 2.0), (1, 2))
         self.assertEqual(train_selfplay.pair_order([-1.0, -2.0, -0.5], scores, None, 2.0), (0, 0))
 
+    def test_paired_copies_sharpen_the_gaps(self):
+        """Paired copies (dse: each pair's standard error from their copies' own differences) make a
+        gap clear that two independent means can't tell from noise: luck common to both cancels."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        from rl.env import CELLS, PLAY_BASE
+        from rl.search import pair_se
+        a = {0: 0.10, 1: 0.60, 2: -0.40, 3: 0.20}                   # (copy j's score: big shared luck)
+        b = {0: 0.00, 1: 0.52, 2: -0.49, 3: 0.09}                   # (b about 0.09 under a in every copy)
+        self.assertAlmostEqual(pair_se(a, b), 0.00645, places=4)
+        self.assertEqual(pair_se(a, {0: 1.0}), float("inf"))        # (fewer than 2 copies in common)
+        c = [PLAY_BASE + 2 * CELLS + 5, PLAY_BASE + 2 * CELLS + 6]
+        lab = {"cands": c, "scores": [0.025, 0.115], "se": [0.22, 0.22]}
+        self.assertIsNone(train_selfplay.graded_target(lab, 1.0, 3.0))          # (unpaired: 0.09 is noise)
+        lab["dse"] = [[0.0, 0.01], [0.01, 0.0]]
+        cells, z = train_selfplay.graded_target(lab, 1.0, 3.0)
+        self.assertEqual([round(float(x), 4) for x in z], [0.0, 2.0])          # (9 errors: capped 3-1)
+        self.assertEqual(train_selfplay.pair_order([-1.0, -0.5], lab["scores"], lab["se"], 2.0, lab["dse"]), (1, 1))
+        gain = []
+        train_selfplay.pair_gain(lab, gain)
+        self.assertAlmostEqual(gain[0], 0.01 / (0.22 * 2 ** 0.5), places=4)
+
     def test_graded_lesson_moves_only_the_searched_tiles(self):
         """The graded lesson: no push at z = 0; a better scored tile gains and a worse one loses,
         among the searched tiles only - their total odds and every other tile stay put."""
@@ -4259,6 +4281,73 @@ class BattleCopies(unittest.TestCase):
         finally:
             env.close()
 
+
+    def test_search_copies_are_paired(self):
+        """Paired copies (the default): copy j of every candidate starts from the same dice and the
+        same guess of the opponent's cards; "u1" gives every copy its own. The row keeps each pair's
+        standard error of the difference (dse) only when paired."""
+        from rl.env import TwoPlayerEnv
+        from rl.search import SearchConfig, TileSearch
+
+        class Client:                               # candidates: legal tiles; every move a wait, every value 0
+            slots = 2
+            legal: list = []
+            asks: list = []
+
+            def send(self, parts, slot=0, greedy=False):
+                self.asks.append(parts)
+
+            def recv(self):
+                return [([self.legal[p[3][2] + 1] if isinstance(p[3], tuple) else 0], [0.0], [0.0])
+                        for p in self.asks.pop(0)]
+
+        env = TwoPlayerEnv(CARDS)
+        try:
+            env.reset(seed=5, decks=(HOG, HOG))
+            for _ in range(100):
+                if env._acting(0) and env._mask(0)[PLAY_BASE:].any():
+                    break
+                env.step([6, 6])
+            mask = env._mask(0)
+            client = Client()
+            client.legal = [a for a in range(PLAY_BASE, len(mask)) if mask[a]]
+            slot = (client.legal[0] - PLAY_BASE) // CELLS
+            client.legal = [a for a in client.legal if (a - PLAY_BASE) // CELLS == slot][::7][:4]
+            act = client.legal[0]
+            fork = env.battle.fork
+            for how, paired in (("", True), ("u1", False)):
+                seeds, hands = [], []
+
+                def spy(seed=None, hide=None):
+                    seeds.append(seed)
+                    b = fork(seed=seed, hide=hide)
+                    rc = b.recard
+
+                    def recard(opp, hand, queue, swaps):
+                        hands.append((tuple(hand), tuple(queue), tuple(sorted(swaps.items()))))
+                        return rc(opp, hand, queue, swaps)
+                    b.recard = recard
+                    return b
+                env.battle.fork = spy
+                cfg = SearchConfig.parse("k3,c3,h40,p1" + ("," + how if how else ""))
+                cfg.keep_rows = True
+                ts = TileSearch(client, "net", cfg, decks=[HOG.cards, PUMP.cards])
+                ts.choose(env, 0, env._obs(0), mask, act)
+                del env.battle.fork
+                n = len(ts.rows[0]["cands"])
+                self.assertEqual(len(seeds), 3 * n)
+                per = [seeds[i * 3:(i + 1) * 3] for i in range(n)]       # (candidate-major, copy j)
+                self.assertEqual(all(p == per[0] for p in per), paired)
+                self.assertEqual(len(set(per[0])), 3)                    # (the copies themselves differ)
+                if hands:
+                    hp = [hands[i * 3:(i + 1) * 3] for i in range(n)]
+                    self.assertEqual(all(h == hp[0] for h in hp), paired)
+                dse = ts.rows[0]["dse"]
+                self.assertEqual(dse is not None, paired)
+                if paired:
+                    self.assertEqual([dse[i][i] for i in range(n)], [0.0] * n)
+        finally:
+            env.close()
 
     def test_search_steps_without_observations_and_at_once(self):
         """A search's copies step without observations (step observe=False: the same battle and

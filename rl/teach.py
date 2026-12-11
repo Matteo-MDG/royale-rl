@@ -220,6 +220,8 @@ def label_of(row: dict, obs, version, seconds: float, aim: str = "any") -> dict:
             "kinds": list(row.get("kinds") or ["top"] * len(row["cands"])),
             "kind": row.get("kind", "tile"), "groups": [int(g) for g in row.get("groups") or []],
             "se": [float(s) for s in row.get("se") or [float("inf")] * len(row["cands"])],
+            # (paired copies: each pair of candidates' standard error of the difference; rl/search.py)
+            **({"dse": [[float(x) for x in r_] for r_ in row["dse"]]} if row.get("dse") else {}),
             "version": version, "seconds": round(seconds, 2), "aim": aim}
 
 

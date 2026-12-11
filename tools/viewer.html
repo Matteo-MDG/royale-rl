@@ -1439,9 +1439,9 @@ const METRICS = [
       "Only measured: ~8% at random (22% before the xbow-reach line, when whole rows counted)."},
     {key: "hog_bridge", optional: true, card: "HogRider", label: "Hog Riders placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Hog Rider, how often it went to the 3 rows before the river (any column: it jumps the river), where it crosses at once. About 22% at random."},
-    {key: "xbow_with_own", counts: true, optional: true, global: true, card: "Xbow", label: "X-Bows played with one of its own standing", avg: 20, fmt: v => pct(v), desc:
+    {key: "xbow_with_own", counts: true, optional: true, card: "Xbow", label: "X-Bows played with one of its own standing", avg: 20, fmt: v => pct(v), desc:
       "Of the X-Bows it played, how many while one of its own still stood. Only measured."},
-    {key: "xbow_in_front", counts: true, optional: true, global: true, card: "Xbow", label: "X-Bows placed in front of their own", avg: 20, fmt: v => pct(v), desc:
+    {key: "xbow_in_front", counts: true, optional: true, card: "Xbow", label: "X-Bows placed in front of their own", avg: 20, fmt: v => pct(v), desc:
       "Of the X-Bows played while one of its own stood, how many went 1+ tile nearer the enemy than the standing one, within 3 tiles to its side: " +
       "stacking further forward. Only measured."},
     {key: "xbow_in_range", optional: true, card: "Xbow", label: "X-Bows aimed in range", avg: 20, fmt: v => pct(v), desc:
@@ -1468,26 +1468,26 @@ const METRICS = [
     {key: "ram_bridge", optional: true, card: "BattleRam", label: "Battle Rams placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Battle Ram, how much of that choice went to the bridge (its 3 columns, 3 rows deep): the usual " +
       "bridge-spam punish. Only measured: about 8% at random."},
-    {key: "pekka_defend", optional: true, card: "Pekka", global: true, label: "P.E.K.K.As placed on an attacker", avg: 20, fmt: v => pct(v), desc:
+    {key: "pekka_defend", optional: true, card: "Pekka", label: "P.E.K.K.As placed on an attacker", avg: 20, fmt: v => pct(v), desc:
       "Of the P.E.K.K.As it played, the share placed on an enemy troop on its own half: used to defend, as the deck intends."},
-    {key: "pekka_calm", optional: true, card: "Pekka", global: true, label: "P.E.K.K.As played with nothing to defend", avg: 20, fmt: v => pct(v), desc:
+    {key: "pekka_calm", optional: true, card: "Pekka", label: "P.E.K.K.As played with nothing to defend", avg: 20, fmt: v => pct(v), desc:
       "Of the P.E.K.K.As it played, the share played with no enemy troop on its half: the start of a slow push rather than an answer."},
-    {key: "mk_defend", optional: true, card: "MegaKnight", global: true, label: "Mega Knights placed on an attacker", avg: 20, fmt: v => pct(v), desc:
+    {key: "mk_defend", optional: true, card: "MegaKnight", label: "Mega Knights placed on an attacker", avg: 20, fmt: v => pct(v), desc:
       "Of the Mega Knights it played, the share placed on an enemy troop on its own half: jumping onto a push to defend."},
-    {key: "mk_calm", optional: true, card: "MegaKnight", global: true, label: "Mega Knights played with nothing to defend", avg: 20, fmt: v => pct(v), desc:
+    {key: "mk_calm", optional: true, card: "MegaKnight", label: "Mega Knights played with nothing to defend", avg: 20, fmt: v => pct(v), desc:
       "Of the Mega Knights it played, the share played with no enemy troop on its half: the start of a push rather than an answer."},
-    {key: "musk3_defend", optional: true, card: "ThreeMusketeers", global: true, label: "Three Musketeers placed on an attacker", avg: 20, fmt: v => pct(v), desc:
+    {key: "musk3_defend", optional: true, card: "ThreeMusketeers", label: "Three Musketeers placed on an attacker", avg: 20, fmt: v => pct(v), desc:
       "Of the Three Musketeers it played, the share placed on an enemy troop on its own half: used to defend."},
-    {key: "musk3_calm", optional: true, card: "ThreeMusketeers", global: true, label: "Three Musketeers played with nothing to defend", avg: 20, fmt: v => pct(v), desc:
+    {key: "musk3_calm", optional: true, card: "ThreeMusketeers", label: "Three Musketeers played with nothing to defend", avg: 20, fmt: v => pct(v), desc:
       "Of the Three Musketeers it played, the share played with no enemy troop on its half: usually split at the back to build a push."},
     {key: "rg_bridge", optional: true, card: "RoyalGiant", label: "Royal Giants placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Royal Giant, how much of that choice went to the bridge (its 3 columns, 3 rows deep), from where " +
       "its range reaches a Princess Tower quickly. Only measured: about 8% at random."},
     {key: "gy_tower", optional: true, card: "Graveyard", label: "Graveyards on a tower", avg: 20, fmt: v => pct(v), desc:
       "When it could cast a Graveyard, how often it went on a standing enemy tower, where the skeletons land around it. About 15% at random."},
-    {key: "mortar_with_own", counts: true, optional: true, global: true, card: "Mortar", label: "Mortars played with one of its own standing", avg: 20, fmt: v => pct(v), desc:
+    {key: "mortar_with_own", counts: true, optional: true, card: "Mortar", label: "Mortars played with one of its own standing", avg: 20, fmt: v => pct(v), desc:
       "Of the Mortars it played, how many while one of its own still stood. Only measured."},
-    {key: "mortar_in_front", counts: true, optional: true, global: true, card: "Mortar", label: "Mortars placed in front of their own", avg: 20, fmt: v => pct(v), desc:
+    {key: "mortar_in_front", counts: true, optional: true, card: "Mortar", label: "Mortars placed in front of their own", avg: 20, fmt: v => pct(v), desc:
       "Of the Mortars played while one of its own stood, how many went 1+ tile nearer the enemy than the standing one, within 3 tiles to its side: " +
       "stacking further forward. Only measured."},
     {key: "mortar_in_range", optional: true, card: "Mortar", label: "Mortars aimed in range", avg: 20, fmt: v => pct(v), desc:
@@ -1975,6 +1975,18 @@ const DECK_BATTLES = {ep_s: "battle", plays: "battle", saves: "battle", waits: "
                       draws: "update", refused: "total"};
 // the learning graphs by deck (training logs deck_learn: each averaged over that deck's moves)
 // (cards_low: the deck's own cards under the card floor, from ~12250)
+// graphs logged as one number over every deck with the card, split by family here: X-Bow / Mortar
+// stacking (deck_battles[family].siege[card] = [played, with its own standing, ., ., in front], from
+// ~23742) and P.E.K.K.A / Mega Knight / Three Musketeers roles (deck_roles[family][card] = [played,
+// with an enemy on its half, on an attacker], from the restart after 23950; before that the all-decks
+// number, which is the family's own for a card one family holds)
+const BY_FAMILY = {
+  xbow_with_own: ["siege", "Xbow", s => [s[1], s[0]]], xbow_in_front: ["siege", "Xbow", s => [s[4], s[1]]],
+  mortar_with_own: ["siege", "Mortar", s => [s[1], s[0]]], mortar_in_front: ["siege", "Mortar", s => [s[4], s[1]]],
+  pekka_defend: ["roles", "Pekka", x => [x[2], x[0]]], pekka_calm: ["roles", "Pekka", x => [x[0] - x[1], x[0]]],
+  mk_defend: ["roles", "MegaKnight", x => [x[2], x[0]]], mk_calm: ["roles", "MegaKnight", x => [x[0] - x[1], x[0]]],
+  musk3_defend: ["roles", "ThreeMusketeers", x => [x[2], x[0]]], musk3_calm: ["roles", "ThreeMusketeers", x => [x[0] - x[1], x[0]]],
+};
 const DECK_LEARN = new Set(["ent_choice", "entropy", "vf", "kl0", "clip0", "pg", "cards_low", "move_change", "pg_right"]);
 
 // rows of graphs made per deck (Cards played, Saving up for big cards): items [{label, desc(count),
@@ -2640,7 +2652,23 @@ async function pollStats(cached) {
           (n ? ` (${n} battles)` : "") + `; the line is for all decks.`;
         if (!ys.length) wait = "no battles yet";
         split = true;
-      } else if (deck && m.cardDecks && !m.global) {
+      } else if (deck && m.cardDecks && BY_FAMILY[m.key]) {
+        // this family's own plays of the card, added up over the graph's window (back until MIN_BATTLES)
+        const [kind, card, f] = BY_FAMILY[m.key], n = m.avg || 20, one = m.cardDecks.length === 1;
+        const get = kind === "siege"
+          ? r => { const s = (((r.deck_battles || {})[deck] || {}).siege || {})[card];
+                   return s && s.length > 4 ? f(s) : Array.isArray(r[m.key]) ? [0, 0] : null; }
+          : r => { if (r.deck_roles) { const x = (r.deck_roles[deck] || {})[card]; return x ? f(x) : [0, 0]; }
+                   const k = r[m.key.replace(/_(defend|calm)$/, "_n")];
+                   return one && typeof r[m.key] === "number" && k ? [r[m.key] * k, k] : null; };
+        ser = pooled(rows, get, n, MIN_BATTLES, MAX_WINDOW);
+        v = ser.ys.length ? ser.ys[ser.ys.length - 1] : null;
+        note = ` Showing ${dn(deck)} only` + (m.cardDecks.length > 1 ? " (each deck with it has its own line)" : "") +
+               `: its plays of it added up over the last ${ser.n || n} updates${mins(ser.n || n)}` +
+               (ser.n > n ? `, back until it has ${MIN_BATTLES} plays.` : ".");
+        if (!ser.ys.length) wait = one || kind === "siege" ? "no plays yet" : "from the next restart";
+        split = true;
+      } else if (deck && m.cardDecks) {
         // a deck's own win-condition / building number: training logs them by deck from ~11720 (where
         // it places: deck_learn[deck].places; the buildings' answers: deck_answers, counts); before
         // that one number over every deck that had the card (one deck each, until stage 5)

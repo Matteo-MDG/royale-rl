@@ -18,7 +18,13 @@ The copies know only what the searching side could know (the user's design, 2026
     and so does the order the searching side can work out: the last 4 cards played are the
     queue, oldest first (a played card goes to the back), the other 4 the hand;
   * every copy rolls its own dice (the battle's random numbers start from a fresh seed), so a
-    tile can't win on the one future that really comes.
+    tile can't win on the one future that really comes;
+  * the copies are paired (user 2026-12-10; "u1" goes back to unpaired): copy j of every candidate
+    starts from the same dice and the same guess of the opponent's cards, so the candidates are
+    compared on the same futures and luck common to them cancels in their difference. The
+    network's moves in the copies are still drawn on their own (the move server draws them), so
+    the futures part once the copies' moves differ. Each pair of candidates' standard error of the
+    difference comes from those paired differences (dse).
 
 Only plays are searched, never a wait (HastyCR: searching at waits made it play too much, 93% ->
 62%), and only a share of them (each copy needs the network's moves for both sides, and network
@@ -81,10 +87,12 @@ class SearchConfig:
     # battle copies stepped at once (threads): each copy's engine answers while the others' are
     # worked out, instead of one round trip after another. 1: one at a time
     threads: int = 1
+    # paired copies (see the top): copy j of every candidate shares its dice and card guess
+    paired: bool = True
 
     @classmethod
     def parse(cls, text: str) -> "SearchConfig":
-        """"k8,c4,h180,p0.25,gall,r2" (any of them, in any order; "" = the defaults)."""
+        """"k8,c4,h180,p0.25,gall,r2,u1" (any of them, in any order; "" = the defaults)."""
         cfg = cls()
         for item in filter(None, (text or "").split(",")):
             key, val = item[0], item[1:]
@@ -104,9 +112,11 @@ class SearchConfig:
                 cfg.rand = int(val)
             elif key == "t":
                 cfg.threads = max(1, int(val))
+            elif key == "u":
+                cfg.paired = not int(val)
             else:
                 raise ValueError(f"unknown search setting {item!r}: k<tiles>, c<copies>, h<ticks>, p<share>, s<seed>, "
-                                 "gdecks / gall, r<random tiles>, t<threads>")
+                                 "gdecks / gall, r<random tiles>, t<threads>, u1 (unpaired copies)")
         return cfg
 
 
@@ -146,6 +156,16 @@ def guess_cards(deck: list[str], played: list[str], queue: list[int], rng: rando
     return rest[:4], rest[4:] + known, swaps
 
 
+def pair_se(a: dict, b: dict) -> float:
+    """The standard error of the mean of a - b over the copies both have ({copy j: score}); inf
+    with fewer than 2."""
+    d = [a[j] - b[j] for j in a if j in b]
+    if len(d) < 2:
+        return float("inf")
+    m = sum(d) / len(d)
+    return (sum((x - m) ** 2 for x in d) / (len(d) - 1) / len(d)) ** 0.5
+
+
 def copy_env(env, battle):
     """A copy of a TwoPlayerEnv around `battle` (a fork of env.battle): its own state, the same
     card table and deck pool; no viewer recording."""
@@ -173,17 +193,25 @@ class TileSearch:
         self.stats = {"plays": 0, "searched": 0, "moved": 0, "copies": 0, "real_cards": 0, "failed": 0,
                       "seconds": 0.0}
 
-    def _hide_cards(self, b, opp: int) -> bool:
-        """In battle copy b, the opponent's cards as the searching side knows them (guess_cards)."""
+    def _guess(self, b, opp: int):
+        """A guess of the opponent's cards in battle copy b as the searching side knows them
+        (guess_cards), or None."""
         decks = self.decks if self.cfg.guess == "decks" else ()
         cards = self.cards
         if self.cfg.guess == "all" and self.decks:      # (the cards the stage's decks hold between them: no
             cards = sorted({c for d in self.decks for c in d})  # card the network never met in a battle)
-        g = guess_cards(list(b.decks[opp]), [c for _, c, _ in b.played[opp]], list(b.players[opp].queue),
-                        self.rng, decks, cards)
+        return guess_cards(list(b.decks[opp]), [c for _, c, _ in b.played[opp]], list(b.players[opp].queue),
+                           self.rng, decks, cards)
+
+    def _hide_cards(self, b, opp: int, g=False) -> bool:
+        """In battle copy b, the opponent's cards as the searching side knows them: guess g (a
+        paired copy's, shared), or a new guess (_guess)."""
+        if g is False:
+            g = self._guess(b, opp)
         if g is None:
             return False
-        b.recard(opp, *g)
+        hand, queue, swaps = g
+        b.recard(opp, list(hand), list(queue), dict(swaps))
         return True
 
     def seed(self, s: int):
@@ -241,7 +269,8 @@ class TileSearch:
         if self.cfg.keep_rows:
             self.rows.append({"obs": obs, "mask": mask, "team": team, "tick": env.battle.tick, "picked": action,
                               "best": choice, "cands": cands, "kinds": kinds, "scores": scores,
-                              "se": list(getattr(self, "last_se", [float("inf")] * len(cands)))})
+                              "se": list(getattr(self, "last_se", [float("inf")] * len(cands))),
+                              "dse": getattr(self, "last_dse", None)})
         return choice
 
     def _outside(self, env, team: int, mask, slot: int, cands: list[int]) -> list[tuple[int, str]]:
@@ -256,13 +285,19 @@ class TileSearch:
     def _score(self, env, team: int, cands: list[int]) -> list[float] | None:
         """Each candidate's mean value over its copies (see the top); None if no copy could be made."""
         cfg = self.cfg
-        runs = []                                   # [candidate index, env copy, the next moves {team: action}]
+        runs = []                                   # [candidate index, env copy, the next moves {team: action}, copy j]
+        # paired (cfg.paired): copy j of every candidate gets dice seeds[j] and card guess guesses[j],
+        # the guess made on the first candidate's copy j (all copies start alike)
+        seeds = [self.rng.randrange(1, 2 ** 31) for _ in range(cfg.copies)] if cfg.paired else None
+        guesses = {}
         try:
             for ci, a in enumerate(cands):
-                for _ in range(cfg.copies):
-                    b = env.battle.fork(seed=self.rng.randrange(1, 2 ** 31), hide=1 - team)
-                    runs.append([ci, copy_env(env, b), {team: a}])
-                    if not self._hide_cards(b, 1 - team):
+                for j in range(cfg.copies):
+                    b = env.battle.fork(seed=seeds[j] if seeds else self.rng.randrange(1, 2 ** 31), hide=1 - team)
+                    runs.append([ci, copy_env(env, b), {team: a}, j])
+                    if seeds and j not in guesses:
+                        guesses[j] = self._guess(b, 1 - team)
+                    if not self._hide_cards(b, 1 - team, guesses[j] if seeds else False):
                         self.stats["real_cards"] += 1
         except RuntimeError:
             for r in runs:
@@ -292,6 +327,7 @@ class TileSearch:
                 vals = {id(r): float(x) for r, x in zip(going, v)}
             total, n = [0.0] * len(cands), [0] * len(cands)
             each = [[] for _ in cands]
+            by = [{} for _ in cands]                # (copy j's score, per candidate: the pairs)
             rc = env.rcfg
             for r in ok:
                 if id(r) in vals:
@@ -302,6 +338,7 @@ class TileSearch:
                 total[r[0]] += s
                 n[r[0]] += 1
                 each[r[0]].append(s)
+                by[r[0]][r[3]] = s
         finally:
             for r in runs:
                 r[1].close()
@@ -309,6 +346,10 @@ class TileSearch:
         # fewer than 2 copies)
         self.last_se = [(sum((x - sum(v) / len(v)) ** 2 for x in v) / (len(v) - 1) / len(v)) ** 0.5
                         if len(v) > 1 else float("inf") for v in each]
+        # (each pair of candidates' standard error of the difference, from their paired copies' own
+        # differences; None unpaired: the teacher then takes the two means as independent)
+        self.last_dse = [[pair_se(by[i], by[k]) if i != k else 0.0 for k in range(len(cands))]
+                         for i in range(len(cands))] if cfg.paired else None
         return [t / k if k else float("-inf") for t, k in zip(total, n)]
 
     def _step_all(self, live):
@@ -375,5 +416,6 @@ class ChoiceSearch(TileSearch):
             self.rows.append({"obs": obs, "mask": mask, "team": team, "tick": env.battle.tick, "picked": action,
                               "best": choice, "cands": cands, "groups": gs, "kind": "choice",
                               "kinds": ["top"] * len(cands), "scores": scores,
-                              "se": list(getattr(self, "last_se", [float("inf")] * len(cands)))})
+                              "se": list(getattr(self, "last_se", [float("inf")] * len(cands))),
+                              "dse": getattr(self, "last_dse", None)})
         return choice

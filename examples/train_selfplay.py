@@ -98,6 +98,7 @@ CHANGES = {
     "slots-shared": "Hand slots share one scorer: slot order no longer changes its choices (warm-started from its old choices)",
     "choice-fast": "Wait-or-play searches step their battle copies at once: about twice the lessons",
     "opp-real": "Win prediction sees the opponent's real hand, next card and cycle (its moves still don't)",
+    "paired-copies": "Searches compare options on shared futures (each copy's dice and card guess the same for every option)",
     "choice-two-teachers": "A second wait-or-play teacher: 2 tile and 2 wait-or-play teachers",
     "choice-teacher-back": "Wait-or-play lessons back at weight 30, on their own teacher, from bigger searches (16 copies, 30 s)",
     "choice-graded": "Wait-or-play lessons graded like tile lessons (every kind of move it tried teaches), 8 copies",
@@ -1727,6 +1728,31 @@ def tile_lesson(logits, mask, best, target=None):
     return ce, lg.argmax(1) == tgt.squeeze(1)
 
 
+def diff_se(se, dse, i: int, j: int) -> float:
+    """The standard error of search candidate i's score minus candidate j's: from their paired
+    copies' own differences (dse, rl/search.py: copy k of every candidate shares its dice and card
+    guess, so luck common to both cancels), else as two independent means (se)."""
+    if dse is not None:
+        return dse[i][j]
+    return math.sqrt(se[i] * se[i] + se[j] * se[j])
+
+
+def pair_gain(label: dict, acc: list):
+    """Measured only: for a search with paired copies, each candidate's standard error of the
+    difference to the network's own pick (the first candidate, or the kind it picked) from the
+    pairs, over the same as two independent means (below 1: pairing made the comparison sharper).
+    Appended to acc."""
+    dse, se = label.get("dse"), label.get("se")
+    if not dse or not se:
+        return
+    cands = label["cands"]
+    ref = cands.index(label["picked"]) if label.get("kind") == "choice" and label.get("picked") in cands else 0
+    for i in range(len(cands)):
+        un = math.sqrt(se[i] * se[i] + se[ref] * se[ref])
+        if i != ref and math.isfinite(un) and un > 0 and math.isfinite(dse[i][ref]):
+            acc.append(dse[i][ref] / un)
+
+
 def lesson_target(label: dict, z: float):
     """What a search taught (--teach), as weights over its card's tiles: shared evenly by the
     candidates that beat the network's own top tile (its first candidate) by more than z standard
@@ -1735,8 +1761,8 @@ def lesson_target(label: dict, z: float):
     best - top 0.02-0.08, the network's top tile won 3 of 9)."""
     from rl.env import CELLS, PLAY_BASE
     sc, se, cands = label["scores"], label.get("se") or [float("inf")] * len(label["cands"]), label["cands"]
-    better = [c for c, s, e in zip(cands, sc, se)
-              if s - sc[0] > z * math.sqrt(e * e + se[0] * se[0])]
+    dse = label.get("dse")
+    better = [c for i, (c, s) in enumerate(zip(cands, sc)) if s - sc[0] > z * diff_se(se, dse, i, 0)]
     if not better:
         return None
     w = np.zeros(CELLS, np.float32)
@@ -1745,7 +1771,7 @@ def lesson_target(label: dict, z: float):
     return w
 
 
-def pair_order(lp, scores, se, z: float) -> tuple[int, int]:
+def pair_order(lp, scores, se, z: float, dse=None) -> tuple[int, int]:
     """Of a search's clear pairs of tiles (one scored more than z standard errors of the difference
     above the other), how many the network already orders the same way (higher log-odds lp for the
     better one). -> (same, pairs). Half of them at random; the search's own ranking, not just its top."""
@@ -1753,7 +1779,7 @@ def pair_order(lp, scores, se, z: float) -> tuple[int, int]:
     same = n = 0
     for i in range(len(scores)):
         for j in range(len(scores)):
-            den = math.sqrt(se[i] * se[i] + se[j] * se[j])
+            den = diff_se(se, dse, i, j)
             if i != j and math.isfinite(den) and scores[i] - scores[j] > z * den:
                 n += 1
                 same += lp[i] > lp[j]
@@ -1765,11 +1791,11 @@ def _clear_pairs(label: dict, z: float, key):
     above the other - as (key(better) [P], key(worse) [P], weights [P]): a pair counts more the
     bigger its gap, gap / z, up to 2. key(i): candidate i as the lesson names it. None when none."""
     sc = label["scores"]
-    se = label.get("se") or [float("inf")] * len(sc)
+    se, dse = label.get("se") or [float("inf")] * len(sc), label.get("dse")
     hi, lo, w = [], [], []
     for i in range(len(sc)):
         for j in range(len(sc)):
-            den = math.sqrt(se[i] * se[i] + se[j] * se[j])
+            den = diff_se(se, dse, i, j)
             if i != j and math.isfinite(den) and den > 0 and (g := (sc[i] - sc[j]) / den) > z:
                 hi.append(key(i))
                 lo.append(key(j))
@@ -1837,10 +1863,10 @@ def graded_target(label: dict, shrink: float, zmax: float):
     -> (the candidates' tiles [K] within the card, z [K]) or None when no gap is past the noise."""
     from rl.env import CELLS, PLAY_BASE
     sc, cands = label["scores"], label["cands"]
-    se = label.get("se") or [float("inf")] * len(cands)
+    se, dse = label.get("se") or [float("inf")] * len(cands), label.get("dse")
     z = []
-    for s, e in zip(sc, se):
-        den = math.sqrt(e * e + se[0] * se[0])
+    for i, s in enumerate(sc):
+        den = diff_se(se, dse, i, 0)
         g = (s - sc[0]) / den if math.isfinite(den) and den > 0 else 0.0
         z.append(math.copysign(min(max(abs(g) - shrink, 0.0), zmax - shrink), g))
     z[0] = 0.0
@@ -1893,12 +1919,12 @@ def graded_progress(logits, mask, best, cells, z, ok, beta: float, anchor, has):
     return (w * m * d).sum(1), (w * d * d).sum(1)
 
 
-def _z_gap(sc, se, ref: int, shrink: float, zmax: float) -> list:
+def _z_gap(sc, se, ref: int, shrink: float, zmax: float, dse=None) -> list:
     """Each candidate's score gap to candidate ref in standard errors of the difference, minus
     `shrink` toward 0, capped at zmax (graded_target's rule); ref's own is 0."""
     z = []
-    for s, e in zip(sc, se):
-        den = math.sqrt(e * e + se[ref] * se[ref])
+    for i, s in enumerate(sc):
+        den = diff_se(se, dse, i, ref)
         g = (s - sc[ref]) / den if math.isfinite(den) and den > 0 else 0.0
         z.append(math.copysign(min(max(abs(g) - shrink, 0.0), zmax - shrink), g))
     z[ref] = 0.0
@@ -1913,7 +1939,7 @@ def choice_graded_target(label: dict, shrink: float, zmax: float):
     sc, cands = label["scores"], label["cands"]
     se = label.get("se") or [float("inf")] * len(cands)
     ref = cands.index(label["picked"]) if label.get("picked") in cands else 0
-    z = _z_gap(sc, se, ref, shrink, zmax)
+    z = _z_gap(sc, se, ref, shrink, zmax, label.get("dse"))
     if not any(z):
         return None
     return np.array(label["groups"], np.int64), np.array(z, np.float32)
@@ -2205,13 +2231,14 @@ def ppo_update(net, opt, segs, a, n_actions):
                 g, _ = group_logodds(c_lg, c_mask[ix])
                 # (as log-probabilities: the kind of move's share of the network's odds)
                 g = (g - torch.logsumexp(c_lg.float().masked_fill(~c_mask[ix], -1e4), 1, keepdim=True)).cpu()
-            pairs, c_n, c_quiet = [0, 0], 0, 0
+            pairs, c_n, c_quiet, c_gain = [0, 0], 0, 0, []
             for j, i in enumerate(c_fresh):
                 r = chosen[i]
                 lp = [float(g[j, x]) for x in r["groups"]]
                 if c_graded and getattr(a, "teach_anchor", 0) and "anchor" not in r:
                     r["anchor"] = lp          # (its kinds' log-odds before learning: the fixed starting point)
-                same, n_p = pair_order(lp, r["scores"], r.get("se"), getattr(a, "teach_z", 2.0))
+                same, n_p = pair_order(lp, r["scores"], r.get("se"), getattr(a, "teach_z", 2.0), r.get("dse"))
+                pair_gain(r, c_gain)
                 pairs[0] += same
                 pairs[1] += n_p
                 if cp[i] is not None and not c_graded:
@@ -2235,6 +2262,8 @@ def ppo_update(net, opt, segs, a, n_actions):
                 teach_out["teach_c_ce"] = round(float(np.mean(c_ce)), 4)
             if pairs[1]:
                 teach_out["teach_c_pairs"], teach_out["teach_c_pairs_n"] = round(pairs[0] / pairs[1], 4), pairs[1]
+            if c_gain:
+                teach_out["teach_c_pair_se"] = round(float(np.median(c_gain)), 4)
             if c_n:
                 teach_out["teach_c_quiet"] = round(c_quiet / c_n, 4)
             # (logged only: how often the search's best kind of move is a card play, and the network's pick;
@@ -2345,7 +2374,7 @@ def ppo_update(net, opt, segs, a, n_actions):
                 # each candidate's log-odds among the card's legal tiles, before learning from it: for
                 # the pairs measure and the teach file (a look at the labels)
                 from rl.env import CELLS, PLAY_BASE
-                lps, pairs = [], [0, 0]
+                lps, pairs, t_gain = [], [0, 0], []
                 for j, i in enumerate(fresh):
                     r = teach[i]
                     sl = (r["best"] - PLAY_BASE) // CELLS
@@ -2357,7 +2386,8 @@ def ppo_update(net, opt, segs, a, n_actions):
                         # kept with the label as its graded lesson's fixed starting point)
                         r["anchor"] = [float(lps[-1][1][c - PLAY_BASE - sl * CELLS]) for c in r["cands"]]
                     p_same, p_n = pair_order([float(lps[-1][1][c - PLAY_BASE - sl * CELLS]) for c in r["cands"]],
-                                             r["scores"], r.get("se"), getattr(a, "teach_z", 2.0))
+                                             r["scores"], r.get("se"), getattr(a, "teach_z", 2.0), r.get("dse"))
+                    pair_gain(r, t_gain)
                     pairs[0] += p_same           # (not n or ok: n is the batch's size, used below)
                     pairs[1] += p_n
                 if getattr(a, "_teach_file", None):
@@ -2400,6 +2430,8 @@ def ppo_update(net, opt, segs, a, n_actions):
                     teach_out["teach_quiet"] = round(rk_quiet / rk_n, 4)
             if pairs[1]:
                 teach_out["teach_pairs"], teach_out["teach_pairs_n"] = round(pairs[0] / pairs[1], 4), pairs[1]
+            if t_gain:
+                teach_out["teach_pair_se"] = round(float(np.median(t_gain)), 4)
             teach_out.update(teach_agree=round(float(agree.float().mean()), 4), teach_ce=round(float(ce.mean()), 4),
                              teach_moved=round(float(np.mean([r["best"] != r["picked"] for r in (teach[i] for i in fresh)])), 4),
                              teach_search_s=round(float(np.mean([r["seconds"] for r in (teach[i] for i in fresh)])), 2))
@@ -5285,6 +5317,18 @@ def main(argv=None):
                         row[key + "_n"] = pk[0]
                         row[key + "_defend"] = round(pk[2] / pk[0], 4)
                         row[key + "_calm"] = round(1 - pk[1] / pk[0], 4)
+                # the same by deck family ({family: {card: [played, with an enemy on its half, on an
+                # attacker]}}): a card several families hold (P.E.K.K.A: 4) gets each family's own line
+                droles = {}
+                for e in eps:
+                    for card in ROLE_KEYS:
+                        x = (e.get("roles") or {}).get(card)
+                        if x and x[0] and e.get("deck"):
+                            t = droles.setdefault(e["deck"], {}).setdefault(card, [0, 0, 0])
+                            for i in range(3):
+                                t[i] += x[i]
+                if droles:
+                    row["deck_roles"] = droles
                 if pairs:
                     row["pair_stats"] = pairs
                     pair_window.append(pairs)
