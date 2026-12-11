@@ -249,8 +249,12 @@ N_STATES = 16                          # unit states (unit_bits[..., 1]): 0 idle
 # the observation's parts. "opp_kind" (which kind of opponent this battle is against, one-hot over
 # OPP_KINDS) is for training's win prediction only: the policy never reads it, a player wouldn't
 # know it. The env leaves it 0; the trainer fills it in for the learner's side
+# "opp_real" (the opponent's real hand, its next card and its cycle, as "hand" + "cycle" are for
+# itself) is the same: the win prediction's only (user 2026-12-10), the policy never reads it. In a
+# search's battle copy it is the opponent's guessed cards there
 OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars", "opp_kind", "plays", "play_ids",
-            "unit_fx", "unit_bits", "unit_state", "shots", "shot_ids", "card_live", "tower_kind", "deck", "card_level")
+            "unit_fx", "unit_bits", "unit_state", "shots", "shot_ids", "card_live", "tower_kind", "deck", "card_level",
+            "opp_real")
 OPP_KINDS = ("heuristic", "random", "self", "snapshot")
 
 
@@ -590,6 +594,23 @@ class Encoder:
         self.cards, self.vocab = cards, Vocab(cards)
         self.fx = Effects.shared()
 
+    def real_cards(self, b, team) -> np.ndarray:
+        """A side's real cards as its own "hand" + "cycle" show them: its 4 hand cards (slot order),
+        its next card, then the three after the next (its last three plays, most recent last; 0
+        until played). For the other side's win prediction only (obs "opp_real")."""
+        out = np.zeros(8, np.int64)
+        pl = b.players[team]
+        for s, c in enumerate(pl.hand[:4]):
+            out[s] = self.vocab.card_id.get(c, 0)
+        deck = b.decks[team]
+        nxt = deck[pl.queue[0]] if pl.queue and 0 <= pl.queue[0] < len(deck) else None
+        if nxt:
+            out[4] = self.vocab.card_id.get(nxt, 0)
+        last = [c for _, c, _ in b.played[team]][-3:]
+        for k, c in enumerate(last):
+            out[8 - len(last) + k] = self.vocab.card_id.get(c, 0)
+        return out
+
     @staticmethod
     def view_y(team, y):
         return y if team == 0 else ARENA_H - y
@@ -771,7 +792,7 @@ class Encoder:
                             float(mirrored)]                    # (played through a Mirror: added last)
                 play_ids[i] = self.vocab.card_id.get(card, 0)
         return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "cycle": cycle, "opp": opp,
-                "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32),
+                "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32), "opp_real": self.real_cards(b, 1 - team),
                 "plays": plays, "play_ids": play_ids, "unit_fx": unit_fx, "unit_bits": unit_bits,
                 "unit_state": unit_state, "shots": shots, "shot_ids": shot_ids,
                 "card_live": self.card_live(b, team, hand, cycle, opp),
@@ -966,6 +987,7 @@ def observation_space(enc: Encoder) -> spaces.Dict:
         "opp": spaces.Box(0, len(enc.vocab.cards), (8,), np.int64),
         "scalars": spaces.Box(-np.inf, np.inf, (N_SCALARS,), np.float32),
         "opp_kind": spaces.Box(0, 1, (len(OPP_KINDS),), np.float32),
+        "opp_real": spaces.Box(0, len(enc.vocab.cards), (8,), np.int64),
         "plays": spaces.Box(0, 1, (MAX_PLAYS, PLAY_F), np.float32),
         "play_ids": spaces.Box(0, len(enc.vocab.cards), (MAX_PLAYS,), np.int64),
         "unit_fx": spaces.Box(0, np.inf, (MAX_UNITS, FX_F), np.float32),
@@ -1199,8 +1221,10 @@ class _Base:
         self.enemy_xbows = [{}, {}]            # per player: the opponent's X-Bow id -> [first tick seen, last]
         # measured only (user 2026-12-09: it seemed to place X-Bows in front of its own): per player
         # and siege building (SIEGE), [its plays, with one of its own of that kind standing then, with
-        # one within SIEGE_NEAR of the spot, the enemy's tower HP its units took (a share of the total)]
-        self.siege = [{n: [0, 0, 0, 0.0] for n in self.SIEGE} for _ in (0, 1)]
+        # one within SIEGE_NEAR of the spot, the enemy's tower HP its units took (a share of the total),
+        # with the new one in front of a standing one (user 2026-12-10: stacking further forward):
+        # 1+ tile nearer the enemy, within SIEGE_NEAR to either side]
+        self.siege = [{n: [0, 0, 0, 0.0, 0] for n in self.SIEGE} for _ in (0, 1)]
         # the battle takes each deck in cycle order (the first 4 are the starting hand); the
         # shuffle is part of setting the match up, as in the game
         perm = [self.rng.sample(range(len(d.cards)), len(d.cards)) for d in decks]
@@ -1620,8 +1644,8 @@ class _Base:
     def siege_summary(self, team) -> dict:
         """{siege building: [its plays this battle, with one of its own of that kind standing, with
         one within SIEGE_NEAR of the new one's spot, the share of the enemy's total tower HP its
-        units took]} for the ones it played (measured only)."""
-        return {n: v[:3] + [round(v[3], 5)] for n, v in self.siege[team].items() if v[0]}
+        units took, placed in front of a standing one]} for the ones it played (measured only)."""
+        return {n: v[:3] + [round(v[3], 5)] + v[4:] for n, v in self.siege[team].items() if v[0]}
 
     def save_summary(self, team) -> dict:
         """{card: counts} of this battle's big-card save-ups (SAVE_KEYS); one still under way
@@ -1652,6 +1676,8 @@ class _Base:
             st[0] += 1
             st[1] += bool(own)
             st[2] += any((u.x - x) ** 2 + (u.y - y) ** 2 <= self.SIEGE_NEAR ** 2 for u in own)
+            vy = Encoder.view_y(team, y)
+            st[4] += any(vy - Encoder.view_y(team, u.y) >= TILE and abs(u.x - x) <= self.SIEGE_NEAR for u in own)
         return ok
 
     def _acting(self, team):

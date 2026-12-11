@@ -58,7 +58,7 @@ KINDS = ("troop", "building", "spell")    # one tile picker each (by the card da
 # before): a network saved before one loads with this network's own starting one, and training
 # boosts its learning rate for a while (train_selfplay layer_boost). In the order they came
 ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist", "unit_fx", "unit_state", "card_stat", "unit_stat",
-                "shots", "card_live", "tower_kind", "own_deck", "card_level", "play_long", "core")
+                "shots", "card_live", "tower_kind", "own_deck", "card_level", "play_long", "core", "opp_real")
 STATS_FILE = Path(__file__).resolve().parent / "card_stats.json"      # (tools/make_card_stats.py)
 POS_F = 8                                 # learned features per tile: where on the board it is
 
@@ -508,6 +508,26 @@ class OwnDeck(nn.Module):
         return self.out(torch.cat([mean, top], -1))
 
 
+class OppReal(nn.Module):
+    """The opponent's real cards for the win prediction only (obs "opp_real": its 4 hand cards, its
+    next card and the three after that; user 2026-12-10). Each card's own learned code (not the
+    policy's card codes, so this lesson moves nothing the moves are picked from), kept in its place
+    (hand, next, cycle mean different things), through a small layer to a number added to the win
+    prediction. The last layer starts at zero: a network from before it predicts as it did."""
+
+    def __init__(self, n_cards: int, d: int = 16, hidden: int = 64):
+        super().__init__()
+        self.emb = nn.Embedding(n_cards + 1, d, padding_idx=0)
+        self.net = nn.Sequential(nn.Linear(8 * d, hidden), nn.ReLU())
+        self.out = nn.Linear(hidden, 1)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, cards: torch.Tensor) -> torch.Tensor:
+        """cards [B, 8] ids -> [B] added to the value."""
+        return self.out(self.net(self.emb(cards.long()).flatten(1))).squeeze(-1)
+
+
 class TowerKind(nn.Module):
     """Each side's tower troop when it isn't the Tower Princess (obs "tower_kind": the unit id of
     its own princess towers and of the opponent's, 0 for the Tower Princess): each one's code (its
@@ -770,6 +790,10 @@ class ClashNet(nn.Module):
         # the shared scorer for the hand's slots (SlotScore): only when asked for (use_slots) or when a
         # saved network has one (load_state_dict); built on, a network loaded from before it has it off
         self.slots = SlotScore(width, self.trunk[0].out_features) if self.use_slots else None
+        # the opponent's real cards for the win prediction (OppReal): only when asked for (use_opp_real:
+        # training with --opp-real, or resuming a run whose network has it); a network from before it
+        # gets a fresh one that adds nothing until it learns (ADDED_LAYERS)
+        self.opp_real = OppReal(n_cards) if self.use_opp_real else None
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         """Also loads a network saved with an older set of save-up actions (run3 before update
@@ -792,6 +816,10 @@ class ClashNet(nn.Module):
             self.core = Core(self.trunk[2].out_features).to(next(self.parameters()).device)
         # the shared slot scorer (SlotScore): built for a network saved with one; a network saved
         # before it gets this one's own with `on` off, so it plays exactly as it did
+        # (the opponent's real cards, OppReal: a network built without it - an exam's, a tool's - drops
+        # a saved one's: it picks no moves, so every network of a move server keeps one layout)
+        if self.opp_real is None and any(k.startswith("opp_real.") for k in sd):
+            sd = {k: v for k, v in sd.items() if not k.startswith("opp_real.")}
         if any(k.startswith("slots.") for k in sd):
             if self.slots is None:
                 self.slots = SlotScore(self.trunk[2].out_features, self.trunk[0].out_features).to(next(self.parameters()).device)
@@ -845,6 +873,8 @@ class ClashNet(nn.Module):
     # build the shared slot scorer (SlotScore) into new networks: a run whose saved network has one,
     # and every network of its move server (an older one then loads with it off: the same moves)
     use_slots = False
+    # build the opponent's-real-cards layer (OppReal) into new networks: train_selfplay --opp-real
+    use_opp_real = False
     # the attention core left out of the pass (train_selfplay input_use measures what it changes)
     core_off = False
     # while learning, the core's in-between results worked out again on the way back instead of kept
@@ -1099,7 +1129,11 @@ class ClashNet(nn.Module):
             vin = torch.cat([x, kind.float()], -1)
             if self.dmg is not None and torch.is_grad_enabled():
                 self.last_dmg = self.dmg(vin).squeeze(-1)       # (read by the learning step: --aux-damage)
-            return logits, self.v(vin).squeeze(-1)
+            v = self.v(vin).squeeze(-1)
+            real = obs.get("opp_real")
+            if real is not None and self.opp_real is not None:
+                v = v + self.opp_real(real).to(v.dtype)
+            return logits, v
 
 
 # the observation parts ClashNet._body reads (the optional ones only when there)

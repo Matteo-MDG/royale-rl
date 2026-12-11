@@ -1439,6 +1439,11 @@ const METRICS = [
       "Only measured: ~8% at random (22% before the xbow-reach line, when whole rows counted)."},
     {key: "hog_bridge", optional: true, card: "HogRider", label: "Hog Riders placed at the bridge", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Hog Rider, how often it went to the 3 rows before the river (any column: it jumps the river), where it crosses at once. About 22% at random."},
+    {key: "xbow_with_own", counts: true, optional: true, global: true, card: "Xbow", label: "X-Bows played with one of its own standing", avg: 20, fmt: v => pct(v), desc:
+      "Of the X-Bows it played, how many while one of its own still stood. Only measured."},
+    {key: "xbow_in_front", counts: true, optional: true, global: true, card: "Xbow", label: "X-Bows placed in front of their own", avg: 20, fmt: v => pct(v), desc:
+      "Of the X-Bows played while one of its own stood, how many went 1+ tile nearer the enemy than the standing one, within 3 tiles to its side: " +
+      "stacking further forward. Only measured."},
     {key: "xbow_in_range", optional: true, card: "Xbow", label: "X-Bows aimed in range", avg: 20, fmt: v => pct(v), desc:
       "When it could play an X-Bow in reach of a standing enemy tower, how often it did. About 17% at random with all towers up. " +
       "Before the xbow-reach line the middle spots weren't counted, though they reach."},
@@ -1480,6 +1485,11 @@ const METRICS = [
       "its range reaches a Princess Tower quickly. Only measured: about 8% at random."},
     {key: "gy_tower", optional: true, card: "Graveyard", label: "Graveyards on a tower", avg: 20, fmt: v => pct(v), desc:
       "When it could cast a Graveyard, how often it went on a standing enemy tower, where the skeletons land around it. About 15% at random."},
+    {key: "mortar_with_own", counts: true, optional: true, global: true, card: "Mortar", label: "Mortars played with one of its own standing", avg: 20, fmt: v => pct(v), desc:
+      "Of the Mortars it played, how many while one of its own still stood. Only measured."},
+    {key: "mortar_in_front", counts: true, optional: true, global: true, card: "Mortar", label: "Mortars placed in front of their own", avg: 20, fmt: v => pct(v), desc:
+      "Of the Mortars played while one of its own stood, how many went 1+ tile nearer the enemy than the standing one, within 3 tiles to its side: " +
+      "stacking further forward. Only measured."},
     {key: "mortar_in_range", optional: true, card: "Mortar", label: "Mortars aimed in range", avg: 20, fmt: v => pct(v), desc:
       "When it could play a Mortar in reach of a standing enemy tower, how often it did: the siege play. About 17% at random. " +
       "Before the xbow-reach line the middle spots weren't counted, though they reach."},
@@ -1732,18 +1742,11 @@ function sparkHover(cnv, e) {
   const where = placeOf(d.xs[k]);
   // on the amber line (within 3 px of it: a graph has up to 300 points in 96 px): which stage began there
   const n = d.ys.length, mx = e.clientX - r.left, lx = i => 1 + (r.width - 2) * (i - 0.5) / (n - 1);
-  // (a stage first, then the nearest; at most 2, so lines bunched together keep the box small.
-  // Lines that fall on the same point can't be told apart by moving: a click lists them all, until
-  // the mouse moves to other lines or leaves the graph)
+  // (a stage first, then the nearest; every line there is listed, however many: user 2026-12-10)
   const near = (d.marks || []).filter(m => Math.abs(mx - lx(m.i)) <= 3)
     .sort((a, b) => (b.color === STAGE_LINE) - (a.color === STAGE_LINE) || Math.abs(mx - lx(a.i)) - Math.abs(mx - lx(b.i)));
-  const key = near.map(m => m.i + m.label).join("|");
-  if (cnv._allKey !== key) cnv._all = false;
-  cnv._allKey = key;
-  const shown = cnv._all ? near : near.slice(0, 2), more = near.length - shown.length;
   tip.innerHTML = `<div class="where">${esc(d.what + (where || "earlier"))}</div><div class="v">${esc(d.fmt(d.ys[k]))}</div>` +
-                  shown.map(m => `<div class="where mark" style="color:${m.color};opacity:1">${esc(m.label)}</div>`).join("") +
-                  (more > 0 ? `<div class="where mark" style="color:${near[shown.length].color};opacity:1">+${more} more line${more > 1 ? "s" : ""} here: click to see ${more > 1 ? "them all" : "it"}</div>` : "") +
+                  near.map(m => `<div class="where mark" style="color:${m.color};opacity:1">${esc(m.label)}</div>`).join("") +
                   (d.line ? `<div class="where">${esc(d.line)}</div>` : "");
   tip.classList.remove("text");
   tip.hidden = false;
@@ -1770,14 +1773,12 @@ document.addEventListener("mouseout", e => {
   const el = e.target.closest && e.target.closest("[data-tip]");
   if (el && !(e.relatedTarget && el.contains(e.relatedTarget))) $("tip").hidden = true;
 });
-// a click on a graph: every line at that point in the box (again: back to 2)
+// a click on a graph: the same box (every line at that point is always listed)
 function sparkClick(cnv, e) {
-  cnv._all = !cnv._all;
   sparkHover(cnv, e);
 }
 function sparkLeave(cnv) {
   cnv._hover = undefined;
-  cnv._all = false;
   spark(cnv);
   $("tip").hidden = true;
 }

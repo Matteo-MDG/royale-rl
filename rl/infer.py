@@ -321,7 +321,7 @@ class PolicyServer(threading.Thread):
         shapes = {"grid": ((GRID_C, H, W), torch.float32), "units": ((MAX_UNITS, UNIT_F), torch.float32),
                   "unit_ids": ((MAX_UNITS,), torch.int64), "hand": ((5,), torch.int64), "cycle": ((3,), torch.int64),
                   "opp": ((8,), torch.int64), "scalars": ((N_SCALARS,), torch.float32),
-                  "opp_kind": ((len(OPP_KINDS),), torch.float32),
+                  "opp_kind": ((len(OPP_KINDS),), torch.float32), "opp_real": ((8,), torch.int64),
                   "plays": ((MAX_PLAYS, PLAY_F), torch.float32), "play_ids": ((MAX_PLAYS,), torch.int64),
                   "unit_fx": ((MAX_UNITS, FX_F), torch.float32), "unit_bits": ((MAX_UNITS, 2), torch.int64),
                   "unit_state": ((MAX_UNITS, US_F), torch.float32),

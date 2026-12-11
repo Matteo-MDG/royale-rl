@@ -3616,7 +3616,8 @@ class Encoding(unittest.TestCase):
 
     def test_own_siege_stacked(self):
         """Measured only: each X-Bow / Mortar it plays, whether one of its own of that kind was
-        standing then and whether one stood within 3 tiles of the new spot (a mirrored one counts;
+        standing then, whether one stood within 3 tiles of the new spot and whether the new one went
+        1+ tile nearer the enemy than one, within 3 tiles to its side (a mirrored one counts;
         a refused play, another card, the other kind or the opponent's don't), and the share of the
         enemy's tower HP their units took (split with the other units on the tower)."""
         import types
@@ -3624,7 +3625,7 @@ class Encoding(unittest.TestCase):
         from rl.env import TwoPlayerEnv
         env = object.__new__(TwoPlayerEnv)
         env.cards = CARDS
-        env.siege = [{n: [0, 0, 0, 0.0] for n in TwoPlayerEnv.SIEGE} for _ in (0, 1)]
+        env.siege = [{n: [0, 0, 0, 0.0, 0] for n in TwoPlayerEnv.SIEGE} for _ in (0, 1)]
         units = []
         accept = [True]
 
@@ -3637,21 +3638,23 @@ class Encoding(unittest.TestCase):
         env.battle = types.SimpleNamespace(units=units, players=[types.SimpleNamespace(hand=hand)] * 2,
                                            play=play, mirrored=lambda team: "Xbow")
         env._play_now(0, 0, 9000, 12000)                    # the first: none standing
-        env._play_now(0, 0, 9000, 14000)                    # 2 tiles in front of it: standing and near
+        env._play_now(0, 0, 9000, 14000)                    # 2 tiles in front of it: standing, near, in front
         env._play_now(0, 2, 3000, 12000)                    # a mirrored one 6 tiles away: standing, not near
         env._play_now(0, 1, 9000, 13000)                    # a Knight: not counted
         env._play_now(0, 3, 9000, 13000)                    # a Mortar by the X-Bows: none of its own kind
         env._play_now(0, 3, 10000, 13000)                   # a Mortar beside it: standing and near
         env._play_now(1, 0, 9000, 12000)                    # the opponent's first, on ours: none of its own
+        env._play_now(1, 0, 11000, 10000)                   # its second, 2 tiles nearer us: in front (its view)
+        env._play_now(1, 0, 9000, 13000)                    # behind both of its own: standing, near, not in front
         accept[0] = False
         env._play_now(0, 0, 9000, 12500)                    # refused: not counted
-        self.assertEqual(env.siege_summary(0), {"Xbow": [3, 2, 1, 0.0], "Mortar": [2, 1, 1, 0.0]})
-        self.assertEqual(env.siege_summary(1), {"Xbow": [1, 0, 0, 0.0]})
+        self.assertEqual(env.siege_summary(0), {"Xbow": [3, 2, 1, 0.0, 1], "Mortar": [2, 1, 1, 0.0, 0]})
+        self.assertEqual(env.siege_summary(1), {"Xbow": [3, 2, 2, 0.0, 1]})
         for u in units:
             u.hp = 0                                        # (destroyed ones don't count as standing)
         accept[0] = True
         env._play_now(0, 0, 9000, 12000)
-        self.assertEqual(env.siege_summary(0)["Xbow"], [4, 2, 1, 0.0])
+        self.assertEqual(env.siege_summary(0)["Xbow"], [4, 2, 1, 0.0, 1])
         # tower damage: an X-Bow and a Knight on a 3000-HP tower take 300 (a tenth of its side's
         # towers): half of that is the X-Bow's
         tower = Unit(id=100, team=1, name="PrincessTower", x=3500, y=25500, hp=2700, max_hp=3000, tower=True)
@@ -4389,6 +4392,65 @@ class WithBackend(unittest.TestCase):
         self.assertIn(w, (0, 1, None))
         self.assertGreater(info["t_ms"], 60000)
         env.close()
+
+    def test_opp_real_for_the_win_prediction_only(self):
+        """obs "opp_real" is the other side's real cards as its own "hand" + "cycle" show them, all
+        battle long; the network's win prediction reads it (once its layer has learned anything),
+        its move chances never do; a network saved before it predicts exactly as it did."""
+        import random
+        import torch
+        from rl.env import TwoPlayerEnv
+        from rl.model import ClashNet, to_torch
+        env = TwoPlayerEnv(seed=3)
+        obs, _ = env.reset(seed=3)
+        rng = random.Random(0)
+        for _ in range(150):
+            for t in (0, 1):
+                np.testing.assert_array_equal(obs[t]["opp_real"],
+                                              np.concatenate([obs[1 - t]["hand"], obs[1 - t]["cycle"]]))
+            m = env.action_masks()
+            obs, _, done, _ = env.step([int(rng.choice(np.flatnonzero(m[t]))) if rng.random() < 0.3 else 0
+                                        for t in (0, 1)])
+            if done:
+                break
+        self.assertTrue(any(obs[0]["opp_real"][5:]))                 # (its cycle filled in by its plays)
+        m = env.action_masks()
+        env.close()
+        torch.manual_seed(0)
+        try:
+            ClashNet.use_opp_real = True
+            net = ClashNet(len(env.enc.vocab.units), len(env.enc.vocab.cards)).eval()
+        finally:
+            ClashNet.use_opp_real = False
+        self.assertIsNone(ClashNet(len(env.enc.vocab.units), len(env.enc.vocab.cards)).opp_real)   # (only when asked)
+        x, mk = to_torch([obs[0], obs[1]]), torch.as_tensor(np.stack(m))
+        blank = dict(x, opp_real=torch.zeros_like(x["opp_real"]))
+        with torch.no_grad():
+            (l1, v1), (l0, v0) = net(x, mk), net(blank, mk)
+            self.assertTrue(torch.equal(v1, v0))                        # (its last layer starts at zero)
+            v_plain = v0
+            torch.nn.init.normal_(net.opp_real.out.weight)
+            (l1, v1), (l0, v0) = net(x, mk), net(blank, mk)
+        self.assertTrue(torch.equal(l1, l0))
+        self.assertFalse(torch.equal(v1, v0))
+        # a network saved before it, built with it: a fresh one that adds nothing; one saved with it,
+        # built without (an exam's, a tool's): left out, the same moves
+        old = {k: v for k, v in net.state_dict().items() if not k.startswith("opp_real.")}
+        try:
+            ClashNet.use_opp_real = True
+            fresh = ClashNet(len(env.enc.vocab.units), len(env.enc.vocab.cards)).eval()
+        finally:
+            ClashNet.use_opp_real = False
+        fresh.load_state_dict(old)
+        self.assertEqual(fresh.added_layers, ["opp_real"])
+        with torch.no_grad():
+            self.assertTrue(torch.equal(fresh(x, mk)[1], fresh(blank, mk)[1]))
+        plain = ClashNet(len(env.enc.vocab.units), len(env.enc.vocab.cards)).eval()
+        plain.load_state_dict(net.state_dict())
+        self.assertIsNone(plain.opp_real)
+        with torch.no_grad():
+            pl, pv = plain(x, mk)
+        self.assertTrue(torch.equal(pl, l1) and torch.equal(pv, v_plain))
 
     def test_wait_action(self):
         """A wait decides again after exactly its ticks when nothing happens first, and is cut

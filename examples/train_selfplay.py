@@ -97,6 +97,7 @@ CHANGES = {
     # (keep these short: one line on the graph, user 2026-12-03)
     "slots-shared": "Hand slots share one scorer: slot order no longer changes its choices (warm-started from its old choices)",
     "choice-fast": "Wait-or-play searches step their battle copies at once: about twice the lessons",
+    "opp-real": "Win prediction sees the opponent's real hand, next card and cycle (its moves still don't)",
     "choice-two-teachers": "A second wait-or-play teacher: 2 tile and 2 wait-or-play teachers",
     "choice-teacher-back": "Wait-or-play lessons back at weight 30, on their own teacher, from bigger searches (16 copies, 30 s)",
     "choice-graded": "Wait-or-play lessons graded like tile lessons (every kind of move it tried teaches), 8 copies",
@@ -3654,6 +3655,10 @@ def main(argv=None):
                          "of its 31.9 GB commit limit) from then on"),
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf", type=float, default=0.5)
+    ap.add_argument("--opp-real", action="store_true",
+                    help="the win prediction also sees the opponent's real hand, next card and cycle (obs opp_real; "
+                         "the move picker never does). Starts adding nothing and learns at the new-layer boost; "
+                         "kept once a saved network has it")
     ap.add_argument("--aux-damage", type=float, default=0.0,
                     help="weight of the damage-taken prediction: beside the win prediction it learns how much of its "
                          "own towers' health it loses in the next 30 s (0: off, the network has no such output)")
@@ -3953,6 +3958,13 @@ def main(argv=None):
     ap.add_argument("--free-gpu-cache", action=argparse.BooleanOptionalAction, default=True,
                     help="hand PyTorch's spare GPU memory back after each update (logged as gpu_cache_mb): on Windows "
                          "the driver reserves system memory for GPU memory, so a full cache grew pagefile.sys")
+    ap.add_argument("--gpu-cap-mb", type=int, default=0,
+                    help="a hard cap on the GPU memory PyTorch may hold (0 = none: a cap too low stops training - "
+                         "3072 did at the 23782 start, the move server's recorded graphs hold ~1 GB more than "
+                         "gpu_peak_mb shows). Always on the GPU: blocks over 128 MB never split, and spare blocks "
+                         "handed back once 80% of the card is held - its spare blocks grew past ~3.4 GB of the "
+                         "4 GB card in long runs and spilled into system memory: updates ~2x slower until a restart "
+                         "(21700, 22400, 23700)")
     ap.add_argument("--snapshot-every", type=int, default=50,
                     help="iterations between saved versions (snap_*.pt, ~5 MB each; they join the league, the last "
                          "20 are played against). 50 iterations is about 7 minutes")
@@ -4072,6 +4084,17 @@ def main(argv=None):
     a = ap.parse_args(argv)
     # the settings as given (before the run adds its own working values to `a`), logged at start
     settings = {k: v for k, v in vars(a).items() if v is None or isinstance(v, (str, int, float, bool))}
+    if str(a.device).startswith("cuda") and torch.cuda.is_available():
+        # (before anything is put on the GPU: big blocks unsplit, so a small long-lived tensor can't
+        # pin a big block; spare blocks handed back once 80% of the cap is held; the cap itself)
+        conf = "max_split_size_mb:128,garbage_collection_threshold:0.8"
+        if hasattr(torch._C, "_accelerator_setAllocatorSettings"):
+            torch._C._accelerator_setAllocatorSettings(conf)
+        else:
+            torch.cuda.memory._set_allocator_settings(conf)
+        if a.gpu_cap_mb:
+            total = torch.cuda.get_device_properties(0).total_memory
+            torch.cuda.set_per_process_memory_fraction(min(1.0, a.gpu_cap_mb * 2**20 / total), 0)
     if not a.smoke and keep_awake():
         print("keeping the PC and its screen awake while training runs (released when it stops)", flush=True)
     if a.smoke:
@@ -4124,6 +4147,9 @@ def main(argv=None):
     if any(k.startswith("slots.") for k in saved_keys):
         from rl.model import ClashNet
         ClashNet.use_slots = True
+    if a.opp_real or any(k.startswith("opp_real.") for k in saved_keys):
+        from rl.model import ClashNet
+        ClashNet.use_opp_real = True    # (the win prediction sees the opponent's real cards: rl.model.OppReal)
     if a.aux_damage > 0:                # (--aux-damage: the damage-taken prediction built in before the optimizer's groups)
         from rl.model import ClashNet
         ClashNet.use_dmg = True
@@ -5333,7 +5359,7 @@ def main(argv=None):
                             b["enemy_xbows"] = [x + y for x, y in zip(b.get("enemy_xbows", [0, 0.0, 0]), ex)]
                         for nm, xs in (e.get("siege") or {}).items():
                             sg = b.setdefault("siege", {})
-                            sg[nm] = [round(x + y, 5) for x, y in zip(sg.get(nm, [0, 0, 0, 0.0]), xs)]
+                            sg[nm] = [round(x + y, 5) for x, y in zip(sg.get(nm, [0, 0, 0, 0.0, 0]), xs)]
                         add_end(b, e)
                         fi = e.get("finish")
                         if fi and fi[0]:
@@ -5345,6 +5371,13 @@ def main(argv=None):
                                 to[k] = to.get(k, 0) + v
                 if bat:
                     row["deck_battles"] = bat
+                    # X-Bows / Mortars played with one of its own standing, and of those placed in
+                    # front of it (rl/env.py siege): [count, out of], all decks (the viewer adds up)
+                    for nm, k in (("Xbow", "xbow"), ("Mortar", "mortar")):
+                        sg = [b["siege"][nm] for b in bat.values() if nm in b.get("siege", {}) and len(b["siege"][nm]) > 4]
+                        if sg:
+                            row[f"{k}_with_own"] = [sum(s[1] for s in sg), sum(s[0] for s in sg)]
+                            row[f"{k}_in_front"] = [sum(s[4] for s in sg), sum(s[1] for s in sg)]
                 row["draws"] = sum(e["draw"] for e in eps)
                 row["refused"] = sum(e["refused"] for e in eps)
             if crashed:
