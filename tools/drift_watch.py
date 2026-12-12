@@ -136,6 +136,30 @@ class Drift:
                 "choice_states": int(rows.sum())}
 
 
+def code_stamp() -> float:
+    """The newest change time of the code this watcher runs (rl/, examples/train_selfplay.py, this
+    file): a watcher whose code changed after it started restarts itself (2026-12-11: one started at
+    2:12 PM kept the old network loader after the next-play guess went in at 2:55 PM, failed on every
+    new snapshot and left the graphs empty for 3.5 hours)."""
+    files = [*(ROOT / "rl").glob("*.py"), ROOT / "examples" / "train_selfplay.py", Path(__file__).resolve()]
+    return max((f.stat().st_mtime for f in files if f.is_file()), default=0.0)
+
+
+def restart_self():
+    """Start a fresh copy of this watcher (same arguments, detached, same log) and leave: the new
+    one waits for this process to end before its one-per-run check, then catches up."""
+    import subprocess
+    flags = 0
+    if sys.platform == "win32":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    env = {**os.environ, "DRIFT_WATCH_AFTER": str(os.getpid())}
+    subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), *sys.argv[1:]], cwd=str(ROOT), env=env,
+                     stdout=sys.stdout, stderr=sys.stderr, stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+    print(f"{time.strftime('%I:%M %p')} the code changed: restarting with it", flush=True)
+    sys.stdout.flush()
+    os._exit(0)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", default="runs/run3")
@@ -148,6 +172,13 @@ def main():
     run = Path(a.run)
     if not run.is_absolute():
         run = ROOT / run
+    after = os.environ.pop("DRIFT_WATCH_AFTER", "")
+    if after:                                          # (restart_self: let the old copy end first)
+        try:
+            import psutil
+            psutil.Process(int(after)).wait(60)
+        except Exception:                              # noqa: BLE001 (gone already)
+            pass
     if not (a.once or a.backfill):
         # (training starts one: examples/train_selfplay.py start_drift_watch; two would write each row twice)
         try:
@@ -185,7 +216,10 @@ def main():
         print(f"filled in {n} of {len(rows)} rows", flush=True)
         return
     failed = set()
+    started_code = code_stamp()
     while True:
+        if not (a.once or a.backfill) and code_stamp() > started_code:
+            restart_self()                             # (also retries the snapshots that failed)
         done = set()
         if out.exists():
             for ln in out.read_text(encoding="utf-8").splitlines():

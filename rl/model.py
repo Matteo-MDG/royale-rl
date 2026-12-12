@@ -1343,19 +1343,7 @@ def masked_dist(logits: torch.Tensor, mask: torch.Tensor):
 #                 varied as in training, only what and where get sharper (user 2026-12-05:
 #                 near-greedy play, a dial because always the same move is predictable)
 # HastyCR measured that sampling at 1 costs ~20 points of win rate against sampling at 0.1.
-def pick_how(text: str):
-    """A play-time pick from its text: "" or "t1" sample, "t0" / "greedy" most likely, "t0.3", "split0.3"."""
-    text = (text or "").strip().lower()
-    if text in ("", "sample"):
-        return False
-    if text == "greedy":
-        return True
-    if text.startswith("split"):
-        return ("split", float(text[5:] or 0))
-    if text.startswith("t"):
-        t = float(text[1:])
-        return False if t == 1 else True if t <= 0 else t
-    raise ValueError(f"unknown move pick {text!r}: use t<temperature>, split<temperature> or greedy")
+from .pick import pick_how  # noqa: E402,F401  (kept under this name; rl/pick.py: read without loading torch)
 
 
 def _sharp(lg: torch.Tensor, t: float) -> torch.Tensor:

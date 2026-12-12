@@ -130,7 +130,7 @@
   .leftside { display: flex; flex-direction: column; gap: 16px; max-width: 100%; }
   .leftrow { display: flex; gap: 16px; justify-content: center; align-items: flex-start; flex-wrap: wrap; }
   .queue b { display: block; font-size: 14px; font-weight: 600; color: var(--muted); margin: 8px 0 2px; }
-  .queue ul { margin: 0; padding-left: 16px; }
+  .queue ol { margin: 0; padding-left: 22px; }
   .queue li { margin: 2px 0; }
   .queue .since { color: var(--muted); }
   .metric canvas { width: 96px; height: 24px; }
@@ -1285,10 +1285,9 @@ const METRICS = [
       "Beside who will win, it guesses how much of its towers' health it loses in the next 30 s. The share of " +
       "that it explains (0%: no better than always guessing the average). Higher: it sees counter-pushes coming."},
     // (--aux-next, built 2026-12-11: off until turned on - the graphs show once the run logs them)
-    {key: "aux_next_acc", optional: true, sub: true, label: "Opponent's next card guessed", avg: 10, fmt: v => pct(v), desc:
-      "From what the move picker sees, it guesses which card the opponent plays in the next 5 s, or none. " +
-      "How often its likeliest guess is right. A lesson only: it never picks a move. Under it: always " +
-      "guessing the commonest answer (mostly 'none in 5 s'); above that, it reads the opponent's cycle and timing."},
+    {key: "aux_next_acc", optional: true, label: "Opponent's next card guessed", avg: 10, fmt: v => pct(v), desc:
+      "How often it guesses right which card the opponent plays in the next 5 s, or none. " +
+      "Beating always guessing 'no card': it reads the opponent's cycle."},
     // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions
     // whose top move it changes, tracks it within a point and is logged only)
     // (the two as shares, user 2026-12-09; the KL and policy loss graphs go once these are logged)
@@ -1422,6 +1421,8 @@ const METRICS = [
       "Game time per battle. Regulation is 3:00; level battles go to overtime, up to 5:00."},
     {key: "plays", label: "Cards per battle", avg: 20, fmt: v => v.toFixed(1), desc:
       "Cards the learning AI plays in a battle."},
+    {key: "lane_left", optional: true, label: "Plays on its left lane", avg: 20, fmt: v => pct(v), desc:
+      "Of its troop and building plays, the share on its left lane as the game shows the board. 50%: no favorite lane."},
     {key: "waits", optional: true, label: "Waits per battle", avg: 20, fmt: v => v.toFixed(1), desc:
       "How often a battle it chose a normal wait: keep its elixir and decide again within 2 s, or sooner if something happens."},
     {key: "saves", optional: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:
@@ -1687,8 +1688,7 @@ function placeOf(x) {
   const snap = x.player !== undefined && (String(x.player).match(/snap_0*(\d+)/) || [])[1];
   const which = snap ? `snapshot ${snap}` : x.it !== undefined ? `update ${x.it}` : "";
   if (x.at_s === undefined) return which;
-  const s = x.at_s, h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
-  return `${which ? which + " · " : ""}${h ? h + " h " : ""}${m} min · ${x.at_battles.toLocaleString()} battles`;
+  return `${which ? which + " · " : ""}${dur(x.at_s)} · ${x.at_battles.toLocaleString()} battles`;
 }
 // a trend line. data: {ys, xs (the update of each point), goal, fmt, what}; cnv._hover: the
 // point under the mouse (marked, and its value shown in the tooltip)
@@ -2280,8 +2280,10 @@ function renderEnds(rows, deck, stageStarts, events) {
   dynRows("endRows", "e", "ends|" + deck, has ? items : [], stageStarts, events);
 }
 
-const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
-  return h ? `${h} h ${m} min` : m ? `${m} min` : `${s} s`; };
+// (days from 24 h on: user 2026-12-11)
+function dur(s) { s = Math.max(0, Math.round(s)); const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600),
+  m = Math.floor(s % 3600 / 60);
+  return d ? `${d} d ${h} h ${m} min` : h ? `${h} h ${m} min` : m ? `${m} min` : `${s} s`; }
 // the last /stats answer (a deck pick redraws from it), and whether a fetch is still out (the
 // 5 s timer skips a round instead of stacking requests while the server or the page is busy)
 // statsVer: the version of the run's logs that answer was (the server sends the whole thing, ~6 MB,
@@ -2304,12 +2306,11 @@ function renderQueue(q) {
   sec.hidden = !(q && q.groups && q.groups.length);
   if (sec.hidden) return;
   const info = $("queueInfo");
-  info.dataset.tip = "What is planned for training, kept current as changes are agreed: what went live (and from which " +
-    "update), what waits on your answer, what comes next, what stays, and what is for later.";
+  info.dataset.tip = "What could be built for training, kept current as changes are agreed. In order: the top item is built first; new items go where they fit.";
   $("queueNote").textContent = q.updated ? `Updated ${ampm(String(q.updated).slice(11, 16))}` : "";
-  $("queueRows").innerHTML = q.groups.map(g => `<div><b>${esc(g.name)}</b><ul>` + (g.items || []).map(i =>
+  $("queueRows").innerHTML = q.groups.map(g => `<div>${g.name ? `<b>${esc(g.name)}</b>` : ""}<ol>` + (g.items || []).map(i =>
     `<li>${esc(i.what)}` + (i.since !== undefined ? ` <span class="since">· since ${Number(i.since).toLocaleString()}</span>` : "") +
-    `</li>`).join("") + `</ul></div>`).join("");
+    `</li>`).join("") + `</ol></div>`).join("");
 }
 
 const ANY_SHOWN = 50;           // updates a health check stays shown after its last non-zero one
@@ -2787,13 +2788,16 @@ async function pollStats(cached) {
                   (typeof fm === "number" ? `, and at ${pct(fm)} of them the search's best tile wasn't the one it played.` : ".");
         }
       }
+      if (m.key === "lane_left") {
+        // (as its own view showed the board: stage 8 flips that view left-right at random each battle)
+        const vl = avgOf(rows, "lane_view_left", 20);
+        if (typeof vl === "number") note += ` As its own view showed it: ${pct(vl)}.`;
+      }
       if (m.key === "aux_next_acc") {
-        // (--aux-next: what always guessing the commonest answer gets - the number it has to beat)
+        // (--aux-next: what always guessing the commonest answer gets - in the tooltip, not a dashed
+        // line: those are for floors, ceilings and goals, user 2026-12-11)
         const base = avgOf(rows, "aux_next_base", 10);
-        if (typeof base === "number") {
-          subText.push(`${pct(base)} always guessing the commonest`);
-          note += ` Always guessing the commonest answer gets ${pct(base)} (last 10 updates).`;
-        }
+        if (typeof base === "number") note += ` Always 'no card' gets ${pct(base)}.`;
       }
       if (m.key === "teach_c_best_play") {
         const own = rows.slice(-20).map(r => r.teach_c_picked_play).filter(v => v != null);

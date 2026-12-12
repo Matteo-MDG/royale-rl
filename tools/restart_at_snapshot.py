@@ -5,7 +5,14 @@ full (user 2026-12-10). Run it in a terminal tab of its own: the new trainer the
 
     python -I tools/restart_at_snapshot.py --cmd-file plan/start_command.txt \
         --copy-from <dev copy> --files examples/train_selfplay.py tests/test_rl.py
+    python -I tools/restart_at_snapshot.py --cmd-file ... --now         # stop and start right away
     python -I tools/restart_at_snapshot.py --cmd-file ... --dry-run     # only say what it would do
+
+Every restart goes through here, --now included, never a stop by hand and a start after: this runs
+in its tab before anything stops, so a tab that can't open stops nothing (2026-12-11: training was
+stopped twice by hand and then its new tab was refused - down 3 and 11 minutes). If the new
+command dies within FALL_BACK_S (an error, not a Ctrl-C), the files copied in are put back and the
+command training ran before is started again.
 
 The start command is read from a file (one line, shell quoting), so this process's own command line
 never holds "train_selfplay.py" and tools/stop_training.py finds only the trainer. Exam-code changes
@@ -21,6 +28,46 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+FALL_BACK_S = 600       # a new start that dies sooner than this gets the old files and command back
+
+
+def trainer_cmd():
+    """The running trainer's command line (a list), or None."""
+    import psutil
+    mine = {psutil.Process().pid} | {q.pid for q in psutil.Process().parents()}
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            c = p.info["cmdline"] or []
+            if p.info["pid"] not in mine and "python" in (p.info["name"] or "").lower() and any(
+                    x.endswith("train_selfplay.py") for x in c):
+                return list(c)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return None
+
+
+def run_trainer(cmd) -> int:
+    """Start `cmd` in this tab and wait for it; Ctrl-C reaches it as in its own tab. -> its exit
+    code, or None when it died (non-zero) within FALL_BACK_S of starting."""
+    t0 = time.time()
+    try:
+        proc = subprocess.Popen(cmd, cwd=ROOT)
+    except OSError as e:
+        print(f"{time.strftime('%I:%M:%S %p')} the new start failed to run: {e}", flush=True)
+        return None
+    while True:
+        try:
+            code = proc.wait()
+            break
+        except KeyboardInterrupt:                       # (the trainer gets the Ctrl-C too and stops itself)
+            continue
+    if code not in (0, 130, -2, 3221225786) and time.time() - t0 < FALL_BACK_S:
+        print(f"{time.strftime('%I:%M:%S %p')} the new start exited with {code} after {time.time() - t0:.0f} s",
+              flush=True)
+        return None
+    return code
 
 
 def trainer_running() -> bool:
@@ -67,6 +114,8 @@ def main() -> int:
     ap.add_argument("--copy-from", default="", help="the dev copy the files come from")
     ap.add_argument("--files", nargs="*", default=[], help="paths relative to the repository")
     ap.add_argument("--after-exam", action="store_true", help="wait for the running exam to land instead")
+    ap.add_argument("--now", action="store_true",
+                    help="stop and start right away (a running exam is called off and picked up again later)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     run = ROOT / "runs" / a.run
@@ -79,7 +128,9 @@ def main() -> int:
             raise SystemExit(f"missing {f} in --copy-from")
     it = last_update(run)
     snap = None
-    if a.after_exam:
+    if a.now:
+        what = "nothing (--now)" + (": the running exam is called off and picked up again later" if exam_running(run) else "")
+    elif a.after_exam:
         what = "the running exam to land" if exam_running(run) else "nothing (no exam running)"
     else:
         nxt = (it // 50 + 1) * 50
@@ -89,7 +140,9 @@ def main() -> int:
     if a.dry_run:
         return 0
     signal.signal(signal.SIGINT, signal.SIG_IGN)        # (the Ctrl-C sent to the old trainer is not ours)
-    if snap is None:
+    if a.now:
+        pass
+    elif snap is None:
         while exam_running(run):
             time.sleep(5)
     else:
@@ -100,6 +153,7 @@ def main() -> int:
             size = snap.stat().st_size
             time.sleep(1)
     print(f"{time.strftime('%I:%M:%S %p')} ready: stopping training", flush=True)
+    old_cmd = trainer_cmd()                             # (started again if the new start dies)
     r = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "stop_training.py")], cwd=ROOT)
     # (what counts is that the trainer is gone, not what the stop tool said: on 2026-12-11 it stopped
     # training, then failed on a print, and this started nothing)
@@ -110,15 +164,26 @@ def main() -> int:
         raise SystemExit(f"training still running (stop tool exit {r.returncode}): nothing copied, nothing started")
     if r.returncode != 0:
         print(f"(the stop tool exited {r.returncode}, but training has stopped: going on)", flush=True)
+    backup = run / "restart_backup" / time.strftime("%Y%m%d_%H%M%S")
     for f in a.files:
+        if (ROOT / f).is_file():
+            (backup / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / f, backup / f)
         shutil.copyfile(src / f, ROOT / f)
         print(f"copied {f}", flush=True)
     print(f"{time.strftime('%I:%M:%S %p')} starting", flush=True)
-    signal.signal(signal.SIGINT, signal.default_int_handler)
-    try:
-        return subprocess.call(cmd, cwd=ROOT)
-    except KeyboardInterrupt:
-        return 130
+    code = run_trainer(cmd)
+    if code is not None:
+        return code
+    if old_cmd is None:
+        print("no earlier command to fall back to (training wasn't running): training is STOPPED", flush=True)
+        return 1
+    for f in a.files:
+        if (backup / f).is_file():
+            shutil.copyfile(backup / f, ROOT / f)
+            print(f"put back {f}", flush=True)
+    print(f"{time.strftime('%I:%M:%S %p')} FALLING BACK: starting the command training ran before:\n  {old_cmd}", flush=True)
+    return run_trainer(old_cmd) or 0
 
 
 if __name__ == "__main__":

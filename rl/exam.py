@@ -67,15 +67,21 @@ def policy_spec(spec: str):
     spec = spec.partition("+search")[0]
     if "@" in spec and not spec.rsplit("@", 1)[1].endswith(".pt"):
         path, pick = spec.rsplit("@", 1)
-        from .model import pick_how
+        from .pick import pick_how             # (not rl.model: the battle programs never load torch)
         return path, pick_how(pick)
     return spec, False
 
 
 def is_frozen(opponent) -> bool:
-    """Whether an exam's opponent is a saved AI of ours (a stage's frozen winner), which in a
-    "families" stage plays the 20 archetypes it knows; RoyaleFish and the bots play any list."""
-    return str(opponent).endswith(".pt") and not str(opponent).startswith("royalefish:")
+    """Whether the opponent is a saved AI from before the deck families (rl.decks.knows_families):
+    in a "families" stage it plays the 20 archetypes' main lists, the decks it knows. One saved
+    from stage 7 on plays every list, as RoyaleFish and the bots do. (A pick after its name,
+    "snap.pt@split0.1", doesn't change which decks it knows.)"""
+    path = policy_spec(str(opponent))[0]
+    if not path.endswith(".pt") or str(opponent).startswith("royalefish:"):
+        return False
+    from .decks import knows_families
+    return not knows_families(path)
 
 
 def draw_decks(stage, g: int, side: int, balanced: bool = False, frozen: bool = False):
@@ -192,7 +198,8 @@ def _agent(spec, seed, role):
 
 def _game(g: int) -> dict:
     from .agents import play_match
-    from .env import ABILITY, PLAY_BASE
+    from .env import ABILITY, PLAY_BASE, TICK_MS
+    from collections import Counter
     seed = BASE_SEED + g
     me = _agent(_X["player"], seed, "player")
     op = _agent(_X["opponent"], seed + 7, "opponent")
@@ -204,7 +211,7 @@ def _game(g: int) -> dict:
             return op(obs, mask, info)
     side = g % 2
     # the examined player's moves counted: plays (cards), waits (a sharper pick can get stuck waiting)
-    count = {"plays": 0, "waits": 0}
+    count = {"plays": 0, "waits": 0, "ability": 0}
     search = getattr(me, "search", None)        # tile search (rl/search.py, "+search" in the spec)
 
     def counted(obs, mask, info):
@@ -215,12 +222,14 @@ def _game(g: int) -> dict:
             count["plays"] += 1
         elif a < ABILITY:
             count["waits"] += 1
+        elif a == ABILITY:
+            count["ability"] += 1               # (a champion's or hero's button pressed)
         return a
 
     decks = draw_decks(_X["stage"], g, side, _X["balanced"], is_frozen(_X["opponent"]))     # (the examined player's deck at `side`)
     env = _X["env"]
     for attempt in range(3):                    # a battle whose backend died is played again
-        count.update(plays=0, waits=0)
+        count.update(plays=0, waits=0, ability=0)
         before = dict(search.stats) if search is not None else None
         if hasattr(me, "_next_ms"):
             me._next_ms = 0                     # (play_match does this for the agents it is given)
@@ -230,11 +239,19 @@ def _game(g: int) -> dict:
     else:
         raise RuntimeError(f"exam game {g}: the battle backend died 3 times")
     labels = [d.label or d.source for d in env.decks]
+    # measured only: the elixir each side held on average and wasted at a full bar (own, opponent's),
+    # how the battle ended and its length in seconds
+    end = env.end_summary(side) if env.battle is not None else None
     return {"game": g, "side": side, "won": w == side, "lost": w == 1 - side, "draw": w is None,
             "deck": labels[side], "opp_deck": labels[1 - side], "crowns": env.battle.crowns() if env.battle else None,
             # (a "families" exam: the list played inside the deck's family)
             **({"list": env.decks[side].name} if getattr(env.decks[side], "name", "") else {}),
-            "plays": count["plays"], "waits": count["waits"]} | (
+            "plays": count["plays"], "waits": count["waits"], "ability": count["ability"],
+            **({"held": end["held"], "leak": end["leak"], "how": end["how"],
+                "secs": round(env.battle.tick * TICK_MS / 1000, 1),
+                # crown-tower health left (own, opponent's) and the examined player's plays by card
+                "tower_hp": [round(env.battle.tower_fraction(t), 3) for t in (side, 1 - side)],
+                "cards": dict(Counter(c for _, c, _ in env.battle.played[side]))} if end else {})} | (
         {"search": {k: round(v - before[k], 2) for k, v in search.stats.items()}} if search is not None else {})
 
 
@@ -319,7 +336,7 @@ def record(res: dict, run_dir, log: str = "exam.jsonl"):
 
 
 def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: int = 200, workers: int = 2,
-              opponent="heuristic", report=print, since=None, balanced=False, between=None):
+              opponent="heuristic", report=print, since=None, balanced=False, between=None, pick=None):
     """Score every snapshot of a run as it appears, newest first (so the score shown is current;
     older ones are filled in afterwards), on a running policy server. Until `stop` is set.
     opponent / decks: a player spec / deck spec, or a function giving it (read before each exam:
@@ -328,7 +345,11 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
     giving it (see the top). Each snapshot is examined on the deck lists it trained with
     (rl.decks.era_spec: the spec as it was at its update, tagged with that deck era), so a change
     to the lists doesn't send the older snapshots back for another exam. between: called whenever
-    no stage exam is left to run and after each one (the RoyaleFish yardstick, yardstick())."""
+    no stage exam is left to run and after each one (the RoyaleFish yardstick, yardstick()).
+    pick: how both sides' moves are picked ("split0.1": as the AI plays for real, stage 8 on; None
+    or "": sampled as in training), or a function giving it; a bot opponent plays as it does. The
+    result keeps the plain names (what the viewer, the stage check and scored_specs go by) and
+    says the pick in "pick"."""
     import re
     from pathlib import Path
     from .decks import era_spec
@@ -339,6 +360,8 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
         decks = deck_spec() if callable(deck_spec) else deck_spec
         first = since() if since else 0
         even = balanced() if callable(balanced) else balanced
+        how = (pick() if callable(pick) else pick) or ""
+        at = lambda who: f"{who}@{how}" if how and str(who).endswith(".pt") else str(who)   # noqa: E731
         done = scored_specs(run, opp)
 
         def update_of(p):
@@ -350,7 +373,7 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
                 if spec_of(s) not in done.get(s.name, ()) and update_of(s) >= first]
         # half-done exams (from before a restart): a matching one goes first, the rest are stale
         pdir = run / "exam_partial"
-        keep = {s.stem + "_" + partial_key(str(s), opp, spec_of(s), games, even) + ".jsonl": s for s in todo}
+        keep = {s.stem + "_" + partial_key(at(s), at(opp), spec_of(s), games, even) + ".jsonl": s for s in todo}
         for f in (list(pdir.glob("*.jsonl")) if pdir.exists() else []):
             if f.name not in keep:
                 f.unlink(missing_ok=True)
@@ -363,17 +386,19 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
                 stop.wait(30)
             continue
         spec = spec_of(todo[0])
-        partial = pdir / (todo[0].stem + "_" + partial_key(str(todo[0]), opp, spec, games, even) + ".jsonl")
+        partial = pdir / (todo[0].stem + "_" + partial_key(at(todo[0]), at(opp), spec, games, even) + ".jsonl")
         clock = {"started": time.time()}
         tell = lambda n: _progress(run, {"player": todo[0].name, "opponent": opp, "decks": spec, "games": games,  # noqa: E731
                                          "done": n, "started": clock["started"]})
         try:
-            res = exam(str(todo[0]), opp, spec, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=even,
+            res = exam(at(todo[0]), at(opp), spec, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=even,
                        partial=partial, clock=clock)
         except ExamStopped:
             _progress(run, None)
             return
         res["seconds"] = round(time.time() - clock["started"])   # how long it took, resumed or not (the viewer's estimates)
+        if how:
+            res.update(player=str(todo[0]), opponent=opp, pick=how)
         record(res, run)
         partial.unlink(missing_ok=True)
         report(res)
@@ -633,6 +658,10 @@ def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 
             | ({"plays": round(sum(r["plays"] for r in rows) / len(rows), 1),
                 "waits": round(sum(r["waits"] for r in rows) / len(rows), 1)}
                if rows and all("plays" in r for r in rows) else {})
+            | ({"held": [round(sum(r["held"][i] for r in rows) / len(rows), 2) for i in (0, 1)],
+                "leak": [round(sum(r["leak"][i] for r in rows) / len(rows), 2) for i in (0, 1)],
+                "secs": round(sum(r["secs"] for r in rows) / len(rows), 1)}
+               if rows and all("held" in r for r in rows) else {})
             | ({"search": {k: round(sum(r["search"][k] for r in rows if "search" in r), 1) for k in rows[0]["search"]}}
                if rows and "search" in rows[0] else {})
             | ({"balanced": True} if balanced else {}) | ({"resumed": resumed} if resumed else {}))

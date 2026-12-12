@@ -65,18 +65,21 @@ ARCHETYPES = {
 # the family's main list. The 20 archetypes are the main lists of their own families (ARCHETYPES above
 # holds their cards); here are each family's other lists, and seven new families for cards and decks
 # that had no home (Ram Rider, Giant Skeleton, Rune Giant, Suspicious Bush, Minion Giant, Goblin
-# Drill, Giant Graveyard), whose first list is the main one. Between them the lists hold every base
-# card in the game (all but the champions). Every list is a deck that exists outside this project
-# (user 2026-12-07: real, well known decks built around their cards, never a known list with a new
-# card dropped in). Collected 2026-12-07:
+# Drill, Giant Graveyard), whose first list is the main one. Between them the lists hold every card
+# in the game: every base card since stage 7, the 8 champions since stage 8 (2026-12-12). A list
+# with a champion is the game's own Classic deck for that family, or a deck played widely enough to
+# be known by itself (battles from DeckShop, 2026-12-12; user that day: it need not be a Classic,
+# only well known; the Classic "Monk E-Drag" went in beside Elixir Golem Goblin Curse). Every list
+# is a deck that exists
+# outside this project (user 2026-12-07: real, well
+# known decks built around their cards, never a known list with a new card dropped in). Collected
+# 2026-12-07:
 #   * [official]     a named deck in the game's own files (decoded/csv_logic/predefined_decks.csv:
 #                    Classic Decks, challenge and tournament decks), as it stands there
 #   * [played N]     a list played on the ladder now, with its battles in the last 7 days (DeckShop's
 #                    card pages, 2026-12-07) or where it is listed; its evolutions and heroes as their
 #                    base cards, no champion in it. For the newer cards these are the most played
 #                    decks holding them
-#   * [adapted N]    a played list with its one champion swapped for a base card: CHAMPION_SWAPS says
-#                    which, to put the champion back once champions are in
 #   * [classic]      an older well known list that is in none of the above
 # The number in front is how many cards differ from the family's main list.
 FAMILY_LISTS = {
@@ -88,6 +91,8 @@ FAMILY_LISTS = {
         "Hog EQ Valkyrie Delivery": ["Hog Rider", "Earthquake", "Valkyrie", "Firecracker", "Skeletons", "Royal Delivery", "Tesla", "The Log"],   # 1 [played 1.7K]
         "Hog-Quake": ["Hog Rider", "Earthquake", "Valkyrie", "Archers", "Skeletons", "Inferno Tower", "Barbarian Barrel", "Giant Snowball"],   # 4 [official]
         "Hog Exenado": ["Hog Rider", "Executioner", "Tornado", "Valkyrie", "Goblins", "Ice Spirit", "Rocket", "The Log"],   # 4 [official]
+        "Hog Mortar Mighty Miner": ["Hog Rider", "Earthquake", "Mighty Miner", "Mortar", "Musketeer", "Goblins", "Ice Spirit", "The Log"],   # 4 [official: the game's Classic Champion deck "MM Hog"]
+        "Hog EQ Mighty Miner": ["Hog Rider", "Earthquake", "Mighty Miner", "Firecracker", "Skeletons", "Electro Spirit", "Cannon", "Barbarian Barrel"],   # 4 [played 203.5K: the most played champion deck]
     },
     "Classic Log Bait": {
         "Log Bait Valkyrie": ["Goblin Barrel", "Princess", "Goblin Gang", "Valkyrie", "Inferno Tower", "Rocket", "The Log", "Ice Spirit"],   # 1 [official]
@@ -99,16 +104,20 @@ FAMILY_LISTS = {
         "Golem Pump": ["Golem", "Night Witch", "Baby Dragon", "Mega Minion", "Lumberjack", "Tornado", "Lightning", "Elixir Collector"],   # 1 [official]
         "Golem Guards Poison": ["Golem", "Night Witch", "Lumberjack", "Mega Minion", "Guards", "Elixir Collector", "Poison", "Zap"],   # 3 [official]
         "Golem Phoenix": ["Golem", "Night Witch", "Phoenix", "Elite Barbarians", "Mini P.E.K.K.A", "Bomber", "Zap", "Arrows"],   # 5 [played 161.2K]
-        "Golem Miner Goblin Curse": ["Golem", "Miner", "Night Witch", "Inferno Dragon", "Skeleton Army", "Lumberjack", "Goblin Curse", "Zap"],   # 4 [adapted 169.8K: Lumberjack for Skeleton King]
+        "Golem Little Prince": ["Golem", "Little Prince", "Battle Healer", "Electro Dragon", "Barbarians", "Tornado", "Zap", "Elixir Collector"],   # 5 [official: the game's Classic Deck "Golem"]
+        "Golem Miner Goblin Curse": ["Golem", "Miner", "Night Witch", "Inferno Dragon", "Skeleton Army", "Skeleton King", "Goblin Curse", "Zap"],   # 5 [played 146K; trained to 25683 with Lumberjack for the Skeleton King]
     },
     "X-Bow 3.0": {
         "Ice Bow": ["X-Bow", "Tesla", "Archers", "Ice Golem", "Ice Spirit", "Skeletons", "Fireball", "The Log"],   # 1 [official]
         "X-Bow Mega Minion": ["X-Bow", "Tesla", "Archers", "Ice Golem", "Ice Spirit", "Mega Minion", "Fireball", "The Log"],   # 2 [official]
+        "X-Bow Little Prince": ["X-Bow", "Tesla", "Little Prince", "Knight", "Electro Spirit", "Skeletons", "Rocket", "The Log"],   # 3 [official: Classic Deck "XBow"; played 1.7K]
+        "X-Bow Archer Queen": ["X-Bow", "Tesla", "Archer Queen", "Knight", "Electro Spirit", "Skeletons", "Fireball", "The Log"],   # 2 [played 28.5K]
     },
     "LavaLoon": {
         "LavaLoon Void": ["Lava Hound", "Balloon", "Mega Minion", "Skeleton Dragons", "Barbarians", "Tombstone", "Void", "Giant Snowball"],   # 3 [official]
         "LavaLoon Spirit Empress": ["Lava Hound", "Balloon", "Spirit Empress", "Skeleton Dragons", "Valkyrie", "Tombstone", "Fireball", "Zap"],   # 3 [played 2.5K]
         "Lava Spirit Empress": ["Lava Hound", "Spirit Empress", "Skeleton Dragons", "Dark Prince", "Goblin Cage", "Fireball", "Zap", "Barbarian Barrel"],   # 5 [played 14K]
+        "Lava Miner Skeleton King": ["Lava Hound", "Skeleton King", "Miner", "Phoenix", "Flying Machine", "Skeleton Dragons", "Tombstone", "Arrows"],   # 6 [official: the game's Classic Champion deck "SK LH"]
         "Lava Miner Goblin Curse": ["Lava Hound", "Miner", "Phoenix", "Flying Machine", "Barbarians", "Tombstone", "Goblin Curse", "Zap"],   # 4 [played 22.2K]
         "Lava Clone": ["Lava Hound", "Baby Dragon", "Flying Machine", "Lumberjack", "Bats", "Skeleton Army", "Clone", "Zap"],   # 6 [official]
     },
@@ -120,23 +129,27 @@ FAMILY_LISTS = {
     "PEKKA Bridge Spam": {
         "PEKKA Bridge Spam Dark Prince": ["P.E.K.K.A", "Battle Ram", "Bandit", "Dark Prince", "Electro Wizard", "Minions", "Poison", "Zap"],   # 2 [official]
         "Bridge Spam Cannon Cart": ["Battle Ram", "Bandit", "Royal Ghost", "Electro Wizard", "Magic Archer", "Cannon Cart", "Heal Spirit", "Barbarian Barrel"],   # 3 [official]
+        "Bridge Spam Archer Queen": ["Battle Ram", "Archer Queen", "Elite Barbarians", "Magic Archer", "Royal Ghost", "Bandit", "Heal Spirit", "Rage"],   # 4 [official: the game's Classic Champion deck "AQ Ebarbs"]
     },
     "Royal Giant Fisherman": {
         "Royal Giant Fisher Hunter": ["Royal Giant", "Fisherman", "Hunter", "Heal Spirit", "Skeleton Dragons", "Skeletons", "Fireball", "The Log"],   # 3 [official]
         "Royal Giant Furnace": ["Royal Giant", "Electro Wizard", "Baby Dragon", "Mega Minion", "Furnace", "Guards", "Lightning", "Barbarian Barrel"],   # 6 [official]
         "Royal Giant Huts": ["Royal Giant", "Barbarian Hut", "Goblin Hut", "Archers", "Goblins", "Minions", "Poison", "Arrows"],   # 7 [official]
+        "Royal Giant Monk": ["Royal Giant", "Fisherman", "Hunter", "Monk", "Royal Ghost", "Electro Spirit", "Fireball", "The Log"],   # 2 [official: Classic Deck "RoyalGiant"]
     },
     "Splashyard": {
         "Splashyard Bomb Tower": ["Graveyard", "Poison", "Baby Dragon", "Ice Wizard", "Knight", "Tornado", "Barbarian Barrel", "Bomb Tower"],   # 1 [official]
         "Graveyard Control Goblin Cage": ["Graveyard", "Poison", "Baby Dragon", "Ice Wizard", "Knight", "Skeletons", "Barbarian Barrel", "Goblin Cage"],   # 2 [played 40.6K]
         "Splashyard Cannon Cart": ["Graveyard", "Poison", "Baby Dragon", "Ice Wizard", "Cannon Cart", "Tornado", "Barbarian Barrel", "Goblin Cage"],   # 2 [official]
         "Bowler Graveyard": ["Graveyard", "Poison", "Baby Dragon", "Ice Wizard", "Bowler", "Tornado", "Ice Golem", "Guards"],   # 3 [official]
+        "Skeleton King Graveyard": ["Graveyard", "Skeleton King", "Phoenix", "Ice Wizard", "Tornado", "Earthquake", "Barbarian Barrel", "Tombstone"],   # 3 [official: the game's Classic Champion deck "SK GY"]
     },
     "Mortar Bait": {
         "Mortar Miner Rascals": ["Mortar", "Miner", "Rascals", "Minion Horde", "Goblin Gang", "Spear Goblins", "Fireball", "The Log"],   # 3 [official]
         "Mortar Bait Berserker": ["Mortar", "Skeleton Barrel", "Berserker", "Cannon Cart", "Rascals", "Minions", "Fireball", "Barbarian Barrel"],   # 5 [played 53.2K]
         "Mortar Bait Demolisher": ["Mortar", "Skeleton Barrel", "Goblin Demolisher", "Ice Wizard", "Rascals", "Goblin Gang", "Fireball", "Barbarian Barrel"],   # 4 [played 6.1K]
         "Mortar Bait Ronin": ["Mortar", "Skeleton Barrel", "Ronin", "Goblins", "Rascals", "Minions", "Fireball", "Barbarian Barrel"],   # 5 [played 2.9K]
+        "Mortar Goblinstein": ["Mortar", "Goblinstein", "Cannon Cart", "Mother Witch", "Minion Horde", "Skeletons", "Fireball", "Barbarian Barrel"],   # 6 [played 19K]
     },
     "Giant Double Prince": {
         "Giant Prince Electro Dragon": ["Giant", "Prince", "Electro Dragon", "Mega Minion", "Miner", "Fireball", "Zap", "The Log"],   # 2 [official]
@@ -154,6 +167,8 @@ FAMILY_LISTS = {
         "Three Musketeers Lumberjack": ["Three Musketeers", "Elixir Collector", "Lumberjack", "Ice Golem", "Miner", "Minion Horde", "Goblin Gang", "Zap"],   # 2 [official]
         "Three Musketeers Bandit": ["Three Musketeers", "Elixir Collector", "Bandit", "Valkyrie", "Miner", "Minion Horde", "Goblin Gang", "Barbarian Barrel"],   # 3 [official]
         "Giant Three Musketeers": ["Three Musketeers", "Elixir Collector", "Battle Ram", "Giant", "Bats", "Minion Horde", "Goblin Gang", "Zap"],   # 3 [official]
+        "Three Musketeers Golden Knight": ["Three Musketeers", "Elixir Collector", "Golden Knight", "Elite Barbarians", "Royal Ghost", "Bandit", "Heal Spirit", "Barbarian Barrel"],   # 6 [official: the game's Classic Champion deck "GK 3M"]
+        "Three Musketeers Monk": ["Three Musketeers", "Elixir Collector", "Monk", "Elite Barbarians", "Knight", "Archers", "Heal Spirit", "Rage"],   # 6 [played 36.2K]
     },
     "Goblin Giant Sparky": {
         "Goblin Giant Sparky Rage": ["Goblin Giant", "Sparky", "Wizard", "Electro Wizard", "Mini P.E.K.K.A", "Minions", "Rage", "Arrows"],   # 5 [official]
@@ -170,20 +185,24 @@ FAMILY_LISTS = {
     "Electro Giant": {
         "Electro Giant Phoenix": ["Electro Giant", "Phoenix", "Bowler", "Bomber", "Knight", "Cannon", "Lightning", "Tornado"],   # 4 [official]
         "Electro Giant Bowler": ["Electro Giant", "Bowler", "Baby Dragon", "Goblin Demolisher", "Goblin Hut", "Lightning", "Tornado", "Barbarian Barrel"],   # 5 [played 4.3K]
+        "Electro Giant Golden Knight": ["Electro Giant", "Golden Knight", "Phoenix", "Bomber", "Cannon", "Lightning", "Tornado", "Barbarian Barrel"],   # 4 [official: Classic Champion deck "GK Nado"]
     },
     "Royal Hogs Recruits": {
         "Royal Hogs Recruits Berserker": ["Royal Hogs", "Royal Recruits", "Flying Machine", "Zappies", "Goblin Cage", "Berserker", "Barbarian Barrel", "Arrows"],   # 2 [played 1.1K]
-        "Royal Hogs EQ": ["Royal Hogs", "Earthquake", "Musketeer", "Royal Delivery", "Cannon", "Goblins", "Ice Spirit", "The Log"],   # 7 [adapted 4K: Musketeer for Archer Queen]
+        "Royal Hogs Recruits Golden Knight": ["Royal Hogs", "Royal Recruits", "Golden Knight", "Flying Machine", "Zappies", "Goblin Cage", "Arrows", "Barbarian Barrel"],   # 2 [played 27.5K]
+        "Royal Hogs EQ": ["Royal Hogs", "Earthquake", "Archer Queen", "Royal Delivery", "Cannon", "Skeletons", "Ice Spirit", "The Log"],   # 7 [official: the game's Classic Deck "RHogs AQ"; trained to 25683 with Musketeer for the Archer Queen and Goblins for Skeletons]
     },
     "Elixir Golem": {
         "Elixir Golem Night Witch": ["Elixir Golem", "Battle Healer", "Electro Dragon", "Elite Barbarians", "Inferno Dragon", "Night Witch", "Rage", "Arrows"],   # 1 [played: the Clash Royale wiki's Elixir Golem Ebarbs Rage]
-        "Elixir Golem Goblin Curse": ["Elixir Golem", "Battle Healer", "Night Witch", "Witch", "Skeleton Army", "Goblin Curse", "Lightning", "Arrows"],   # 5 [adapted 98.3K: Battle Healer for Skeleton King]
+        "Elixir Golem Monk": ["Elixir Golem", "Monk", "Battle Healer", "Electro Dragon", "Elite Barbarians", "Night Witch", "Rage", "Arrows"],   # 2 [official: the game's Classic Champion deck "Monk E-Drag"]
+        "Elixir Golem Goblin Curse": ["Elixir Golem", "Skeleton King", "Night Witch", "Witch", "Skeleton Army", "Goblin Curse", "Lightning", "Arrows"],   # 6 [played 98.3K on 2026-12-07; 94.5K on 2026-12-12; trained to 25683 with Battle Healer for the Skeleton King]
         "Double Golem": ["Elixir Golem", "Golem", "Witch", "Mini P.E.K.K.A", "Inferno Dragon", "Goblin Curse", "Arrows", "Zap"],   # 4 [played 20.9K]
     },
     # new families: the first list is the family's main list
     "Ram Rider Rush": {
         "Ram Rider Rush": ["Ram Rider", "Bandit", "Lumberjack", "Musketeer", "Ice Golem", "Minions", "Giant Snowball", "Barbarian Barrel"],   # [official]
         "PEKKA Ram Rider": ["Ram Rider", "P.E.K.K.A", "Bandit", "Electro Wizard", "Firecracker", "Minions", "Poison", "Arrows"],   # 5 [official]
+        "Ram Rider Boss Bandit": ["Ram Rider", "Boss Bandit", "Executioner", "Ronin", "Royal Ghost", "Giant Snowball", "Lightning", "Barbarian Barrel"],   # 5 [played 7.8K]
     },
     "Giant Skeleton Battle Ram": {
         "Giant Skeleton Battle Ram": ["Giant Skeleton", "Battle Ram", "Bandit", "Lumberjack", "Electro Wizard", "Mother Witch", "Furnace", "Heal Spirit"],   # [played 49.1K]
@@ -218,18 +237,28 @@ FAMILY_LISTS = {
         "Giant Graveyard Guards": ["Giant", "Graveyard", "Witch", "Bowler", "Zappies", "Guards", "Giant Snowball", "Arrows"],   # 2 [played 895]
     },
 }
-# [adapted] lists: list name -> (the base card standing in, the champion the real list plays there).
-# When champions are added to training, these go back in (user 2026-12-07)
-CHAMPION_SWAPS = {
-    "Golem Miner Goblin Curse": ("Lumberjack", "Skeleton King"),
-    "Elixir Golem Goblin Curse": ("Battle Healer", "Skeleton King"),
-    "Royal Hogs EQ": ("Musketeer", "Archer Queen"),
-}
+# The first update of run3 that trained on the families (stage 7): a saved AI from before it knows
+# the 20 archetypes' main lists only; one from then on plays every list as it is now, the champion
+# lists it never trained on too (user 2026-12-12: the stage 7 AIs play the current decks).
+FAMILIES_FROM = 21530
+
+
+def knows_families(who) -> bool:
+    """Whether a saved AI trained on the deck families, by its file's name (snap_025450.pt,
+    run3_stage7_passed_snap025450.pt: saved after update 25449): from FAMILIES_FROM on."""
+    import re
+    m = re.search(r"snap_?0*(\d+)", str(who).replace("\\", "/").rsplit("/", 1)[-1])
+    return bool(m) and int(m.group(1)) - 1 >= FAMILIES_FROM
+
+
 # family -> {list name: cards}, the main list first
 FAMILIES = {f: ({f: ARCHETYPES[f], **ls} if f in ARCHETYPES else dict(ls)) for f, ls in FAMILY_LISTS.items()}
 # every list by its name, and the family each belongs to
 LISTS = {n: d for ls in FAMILIES.values() for n, d in ls.items()}
 FAMILY_OF = {n: f for f, ls in FAMILIES.items() for n in ls}
+CHAMPIONS = ("Archer Queen", "Boss Bandit", "Goblinstein", "Golden Knight", "Little Prince", "Mighty Miner", "Monk", "Skeleton King")
+
+
 # A family's name as shown (the viewer, reports): a broader one where its lists go beyond the main
 # list's own style (user 2026-12-07: "Hog EQ" also holds Hog Exenado, "LavaLoon" Lava Clone without a
 # Balloon). Only what is shown: the logs, exams and pass marks keep the family's own key, so a run's
@@ -527,7 +556,7 @@ class DeckStage:
       "families"                   all of them. A deck's label is its family's name (what results,
                                    pass marks and shares are kept by), its .name the list's own.
                                    An opponent from before these lists (sample(frozen=True): a
-                                   stage's frozen AI, a snapshot older than the stage) is given
+                                   saved AI older than stage 7, see knows_families) is given
                                    the main list of one of the 20 archetypes, the decks it knows
     """
     spec: str

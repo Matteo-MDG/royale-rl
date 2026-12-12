@@ -150,7 +150,8 @@
   "electro_dragon_ev1_lightning_1": 253,
   "electro_dragon_ev1_lightning_1_continued": 254,
   "goblin_machine_rocket_target_signal": 256,
-  "prj_goblinstein_doctor": 263
+  "prj_goblinstein_doctor": 263,
+  "dead_goblinstein": 266
  },
  "names": [
   "AOE_goblinstein_ability",
@@ -759,6 +760,7 @@
   "goblinstein_doctor",
   "ice_wizardProjectile",
   "prj_goblinstein_doctor",
-  "xbow_projectile"
+  "xbow_projectile",
+  "dead_goblinstein"
  ]
 }

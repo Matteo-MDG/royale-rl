@@ -55,10 +55,12 @@ class Decks(unittest.TestCase):
 
 
     def test_deck_families(self):
-        """The deck families (rl.decks.FAMILIES): every list is a legal deck without a champion, no
+        """The deck families (rl.decks.FAMILIES): every list is a legal deck (one champion at most), no
         two lists are the same, each of the 20 archetypes is the main (first) list of the family
-        with its name, and between them the lists hold every base card in the game."""
-        from rl.decks import CHAMPION_SWAPS, FAMILIES, FAMILY_OF, LISTS
+        with its name, and between them the lists hold every card in the game - the 8 champions
+        too (stage 8), none of them in a family's main list, each in one to four lists. A saved AI is
+        known to have trained on the families by its file's name (knows_families)."""
+        from rl.decks import CHAMPIONS, FAMILIES, FAMILY_OF, LISTS, knows_families
         self.assertEqual(len(FAMILIES), 27)
         self.assertEqual(sum(len(ls) for ls in FAMILIES.values()), len(LISTS))      # (no list name twice)
         display = {c["display_name"]: c for c in DATA.cards.values()}
@@ -71,15 +73,21 @@ class Decks(unittest.TestCase):
                 self.assertEqual(FAMILY_OF[label], family)
                 validate(DATA, to_internal(DATA, names))
                 self.assertTrue(all(n in display for n in names), label)             # (written in display names)
-                self.assertFalse([n for n in names if display[n]["Rarity"] == "Champion"], label)
+                self.assertLessEqual(len([n for n in names if display[n]["Rarity"] == "Champion"]), 1, label)
                 self.assertNotIn(frozenset(names), seen, label)
                 seen[frozenset(names)] = label
-        base = {n for n, c in display.items() if c["Rarity"] != "Champion"}
-        self.assertEqual(base - {n for names in LISTS.values() for n in names}, set())
-        # a list with its champion swapped out says which base card stands in for which champion
-        for label, (stand_in, champion) in CHAMPION_SWAPS.items():
-            self.assertIn(stand_in, LISTS[label], label)
-            self.assertEqual(display[champion]["Rarity"], "Champion", label)
+            main = next(iter(lists.values()))
+            self.assertFalse([n for n in main if display[n]["Rarity"] == "Champion"], family)
+        self.assertEqual(set(display) - {n for names in LISTS.values() for n in names}, set())
+        self.assertEqual(set(CHAMPIONS), {n for n, c in display.items() if c["Rarity"] == "Champion"})
+        held = [n for n, names in LISTS.items() if set(names) & set(CHAMPIONS)]
+        self.assertEqual(len(held), 19)
+        for champion in CHAMPIONS:
+            self.assertIn(sum(1 for n in held if champion in LISTS[n]), (1, 2, 3, 4), champion)
+        for name, knows in (("runs/snapshots/run3_stage7_passed_snap025450.pt", True), ("snap_021550.pt", True),
+                            ("runs/snapshots/run3_stage6_passed_snap021500.pt", False), ("snap_021500.pt", False),
+                            ("C:\\runs\\run3\\snap_025650.pt", True), ("heuristic", False)):
+            self.assertIs(knows_families(name), knows, name)
 
     def test_family_stage_draws(self):
         """A "families" deck stage: a deck is labelled with its family and named after its list; each

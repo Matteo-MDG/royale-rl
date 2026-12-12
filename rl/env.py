@@ -81,6 +81,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import sys
 import zlib
@@ -103,9 +104,12 @@ TILE = 1000
 # left). FLIP_MODES: "off" - that old view; "turn" - red turned 180 degrees as in the game (blue as
 # is); "random" - each side's view also flipped left-right at random, each battle, on its own (from
 # the battle's seed). The play log and replays keep the arena's columns, whatever the view.
-# "off" until stage 8: the user (2026-12-10) wants it from stage 8, which starts when stage 7 passes.
+# "off" unless CRFLIP says otherwise (the trainer's --flip sets it, for its battles and its exams'):
+# stage 8 trains with "random" (user 2026-12-10: from stage 8 on), the earlier stages saw "off".
 FLIP_MODES = ("off", "turn", "random")
-FLIP = "off"
+FLIP = os.environ.get("CRFLIP", "off")
+if FLIP not in FLIP_MODES:
+    raise ValueError(f"CRFLIP={FLIP!r}: one of {FLIP_MODES}")
 CELLS = W * H
 N_SLOTS = 4
 # ticks a wait runs before the player decides again (an event ends it sooner). Any later tick is
@@ -1472,6 +1476,21 @@ class _Base:
         """{card of ROLE_CARDS: [plays, plays with an enemy troop on its half, plays placed within
         ON_ENEMY of one]} this battle (measured only, until the battle is decided)."""
         return {c: list(v) for c, v in self.role_plays[team].items()}
+
+    def lane_summary(self, team) -> list:
+        """[left, right, view left, view right]: its troop and building plays this battle by lane
+        (measured only; user 2026-12-11, for stage 8's random left-right view flip). Left as the game
+        shows the board from its seat (red's turned 180 degrees: the arena's right side), and as its own
+        view showed it (FLIP); the two middle columns and spells (they go where the enemy is) left
+        out, and a battle begun part way counts only the plays after it took over."""
+        out = [0, 0, 0, 0]
+        since = getattr(self, "started_at", 0)
+        for tick, t, card, col, _ in self.play_log:
+            if t != team or tick < since or not card or col in (W // 2 - 1, W // 2) or self.cards.kind(card) == "spell":
+                continue
+            out[0 if (col < W // 2) != (team == 1) else 1] += 1
+            out[2 if self.enc.view_col(team, col) < W // 2 else 3] += 1
+        return out
 
     BUILDING_CARDS = ("Cannon", "Tesla", "InfernoTower", "Bomb Tower", "BombTower", "Tombstone", "GoblinCage")
 

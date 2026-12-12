@@ -1148,6 +1148,30 @@ class Encoding(unittest.TestCase):
             self.assertEqual(on, 1.0 if push else 0.0)
             self.assertEqual(x.grad.item(), -1.0 if push else 0.0)   # lower loss = higher entropy
 
+    def test_lane_summary(self):
+        """lane_summary: its troop and building plays by lane, left as the game shows the board from its
+        seat (red: the arena's right) and as its own view showed it (flipped or not); spells, the
+        middle two columns, the other side's plays and plays before a part-way start left out."""
+        import types
+        from rl.env import _Base, Encoder
+        enc = Encoder(CARDS)
+        kind = {"Knight": "troop", "Cannon": "building", "Fireball": "spell"}
+        fake = types.SimpleNamespace(cards=types.SimpleNamespace(kind=lambda c: kind.get(c, "troop")), enc=enc,
+                                     started_at=10)
+        fake.play_log = [(5, 0, "Knight", 2, 20),           # (before the start: out)
+                         (20, 0, "Knight", 2, 20), (30, 0, "Cannon", 15, 20), (40, 0, "Knight", 3, 20),
+                         (50, 0, "Fireball", 2, 10),        # (a spell: out)
+                         (60, 0, "Knight", 8, 20),          # (a middle column: out)
+                         (70, 1, "Knight", 2, 20), (80, 1, "Knight", 14, 20)]
+        enc.flip = [False, False]
+        self.assertEqual(_Base.lane_summary(fake, 0), [2, 1, 2, 1])
+        self.assertEqual(_Base.lane_summary(fake, 1), [1, 1, 1, 1])
+        fake.play_log.append((90, 1, "Cannon", 16, 20))     # (red, the arena's right: its left in the game)
+        self.assertEqual(_Base.lane_summary(fake, 1), [2, 1, 1, 2])
+        enc.flip = [True, True]                             # (each view flipped left-right)
+        self.assertEqual(_Base.lane_summary(fake, 0), [2, 1, 1, 2])
+        self.assertEqual(_Base.lane_summary(fake, 1), [2, 1, 2, 1])
+
     def test_next_play_guess(self):
         """--aux-next: the opponent's next-play output is built only when asked for (ClashNet.use_next),
         changes no move and no value, is read only while learning, loads from a network without it and
@@ -4265,6 +4289,14 @@ class MovePick(unittest.TestCase):
         self.assertEqual(pick_how("t0.3"), 0.3)
         self.assertEqual(pick_how("split0.1"), ("split", 0.1))
         self.assertRaises(ValueError, pick_how, "x")
+        # an exam's battle programs read the pick ("snap.pt@split0.1") and must not load torch for
+        # it: 20 of them reserved ~16 GB more in the first stage 8 dry run (2026-12-12)
+        import subprocess
+        out = subprocess.run([sys.executable, "-I", "-c",
+                              "import sys; sys.path.insert(0, '.'); import rl.exam, rl.infer, rl.env, rl.agents; "
+                              "print(rl.exam.policy_spec('a.pt@split0.1'), 'torch' in sys.modules)"],
+                             capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(out.stdout.strip().splitlines()[-1], "('a.pt', ('split', 0.1)) False", out.stderr[-300:])
         self.assertEqual(policy_spec("runs/a/snap_1.pt"), ("runs/a/snap_1.pt", False))
         self.assertEqual(policy_spec("runs/a/snap_1.pt@t0.3"), ("runs/a/snap_1.pt", 0.3))
         self.assertEqual(policy_spec("runs/a/snap_1.pt@split0.1+search:k8,p0.25"), ("runs/a/snap_1.pt", ("split", 0.1)))
@@ -5175,6 +5207,55 @@ class WithBackend(unittest.TestCase):
         self.assertAlmostEqual(marks[("Bush Bait", "Golem Beatdown")], 0.7)       # (no odds listed: an even pairing)
         self.assertAlmostEqual(per_deck["Golem Beatdown"], sum(marks[("Golem Beatdown", y)] for y in ARCHETYPES) / 20)
         self.assertAlmostEqual(overall, sum(marks.values()) / len(marks))
+
+    def test_stage8_setup(self):
+        """Stage 8: 'with-8' adds the families again against the frozen stage 7 winner. It trained on
+        the families, so it is not "frozen" to the 20 main lists (with or without a pick after its
+        name): the exam is 1458 games, every family against every family once a side, and both the
+        examined AI and its opponent play every list in turn - the 19 with a champion too. In a
+        training battle a stage 7 snapshot plays any list; one from before the families a main
+        list. The view flip comes from CRFLIP."""
+        import os
+        import random
+        import subprocess
+        from examples.train_selfplay import STAGE_SETS, exam_draws, expand_stages
+        from rl.decks import ARCHETYPES, CHAMPIONS, FAMILIES, LISTS, DeckStage
+        from rl.exam import draw_decks, is_frozen
+        self.assertEqual(STAGE_SETS[-1], "with-8")
+        spec = "families:" + "|".join(FAMILIES)
+        self.assertEqual(expand_stages("with-8"), expand_stages("with-7") + ",8=winner@7:0.7;" + spec)
+        snap = "runs/snapshots/run3_stage7_passed_snap025450.pt"
+        self.assertFalse(is_frozen(snap) or is_frozen(snap + "@split0.1") or is_frozen(snap + "@t0.3"))
+        self.assertTrue(is_frozen("runs/snapshots/run3_stage6_passed_snap021500.pt@split0.1"))
+        self.assertFalse(is_frozen("heuristic") or is_frozen("royalefish:models/B.pt"))
+        cards = CardTable()
+        even = exam_draws(spec, 1458, cards, balanced=True, frozen=is_frozen(snap))
+        self.assertEqual((len(even), set(even.values())), (27 * 27, {2}))
+        stage = DeckStage.parse(spec, cards)
+        champion = {n for n in LISTS if set(LISTS[n]) & set(CHAMPIONS)}
+        self.assertEqual(len(champion), 19)
+        mine, theirs, sides = {}, {}, set()
+        for g in range(1458):
+            d = draw_decks(stage, g, g % 2, balanced=True, frozen=is_frozen(snap))
+            a, b = d[g % 2], d[1 - g % 2]
+            mine[a.name] = mine.get(a.name, 0) + 1
+            theirs[b.name] = theirs.get(b.name, 0) + 1
+            sides.add((a.label, b.label, g % 2))
+        self.assertEqual(len(sides), 1458)
+        self.assertEqual((set(mine), set(theirs)), (set(LISTS), set(LISTS)))
+        # (a family's 54 games over its lists: 6-10 each with 5-7 lists, Hog 2.6's 2 lists 26-28)
+        self.assertGreaterEqual(min(mine.values()), 54 // max(len(ls) for ls in FAMILIES.values()) - 1)
+        self.assertGreaterEqual(min(theirs.values()), 54 // max(len(ls) for ls in FAMILIES.values()) - 1)
+        # training battles: what the stage's saved opponents are given (sample's `frozen`)
+        rng, new, old = random.Random(8), set(), set()
+        for i in range(6000):
+            new.add(stage.sample(rng, i % 2, frozen=False)[1 - i % 2].name)
+            old.add(stage.sample(rng, i % 2, frozen=True)[1 - i % 2].name)
+        self.assertEqual((new, old), (set(LISTS), set(ARCHETYPES)))
+        for mode in ("off", "random"):
+            out = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, '.'); import rl.env; print(rl.env.FLIP)"],
+                                 capture_output=True, text=True, cwd=str(ROOT), env={**os.environ, "CRFLIP": mode})
+            self.assertEqual(out.stdout.strip().splitlines()[-1], mode, out.stderr[-300:])
 
     def test_snap_shares(self):
         """--snapshot-focus: a past snapshot the AI loses to more is drawn more; each keeps at least

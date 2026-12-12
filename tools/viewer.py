@@ -16,8 +16,10 @@ These are the viewer's own battles, not the training run's: to watch the current
 
 Players: "heuristic", "random", or the path of a saved policy (.pt state dict, as the trainer
 writes: latest.pt, snap_*.pt). The bottom player's policy picks its moves at PLAY_PICK (split 0.1:
-when to act as trained, the card and tile sharper - the best pick measured 2026-12-05, used
-wherever the AI plays for real; training and stage exams sample as trained) unless its path ends
+the card and tile sharper, when to act as trained - 2026-12-12 on snap 25450 over the stage 7
+exam's 1080 games it tied t0.3 exactly, both ~2.4 points over sampling as trained, and its timing
+can't freeze: two t0.3 AIs sat out whole games without a play; used wherever the AI plays for real;
+training samples as trained) unless its path ends
 in its own "@<pick>" ("@t1": as in training). The top player, its opponent, plays as given -
 except a saved policy against a saved policy (two snapshots compared): the top one without its
 own "@<pick>" takes the bottom one's, so neither side has the sharper pick's edge.
@@ -149,7 +151,7 @@ def off_board() -> list:
 
 OFF_BOARD = off_board()
 # how the AI's (bottom player's) moves are picked when it plays for real: see the top
-PLAY_PICK = "split0.1"
+PLAY_PICK = "split0.1"       # (t0.3 for 2026-12-12 0:20-2:40 AM; back to split, user: "switch everything to split 0.1")
 KEEP = 30           # battles kept in memory (~5 MB each)
 AHEAD = 2           # finished battles the server may be ahead of the page
 

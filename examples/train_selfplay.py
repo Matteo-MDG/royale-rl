@@ -48,7 +48,7 @@ sys.path.insert(0, str(ROOT))
 # imports it in main().
 from rl.agents import HeuristicAgent, RandomAgent  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
-from rl.decks import DeckStage  # noqa: E402
+from rl.decks import FAMILIES_FROM, DeckStage, knows_families  # noqa: E402
 from rl.env import (ABILITY, N_ACTIONS, OBS_KEYS, OPP_KINDS, PLAY_BASE, RECENT_PLAYS, SAVE_BASE, WAIT, RewardConfig,  # noqa: E402
                     TwoPlayerEnv, Vocab)
 from rl.infer import PolicyClient  # noqa: E402
@@ -94,6 +94,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
     # (keep these short: one line on the graph, user 2026-12-03)
     "slots-shared": "Hand slots share one scorer: slot order no longer changes its choices (warm-started from its old choices)",
     "choice-fast": "Wait-or-play searches step their battle copies at once: about twice the lessons",
@@ -699,13 +700,14 @@ def _new_episode(s, league, mix):
     s["side"] = _W["rng"].randrange(2)
     seed = _W["rng"].randrange(2 ** 31)
     # (the opponent first: which kind of battle may start part way, and in a "families" stage one
-    # from before its lists - the stage's frozen AI, a snapshot older than the stage - is given
-    # one of the 20 decks it knows)
+    # from before the families - a frozen AI or a snapshot older than stage 7 - is given one of
+    # the 20 decks it knows)
     opp = _pick_opponent(league, mix)
-    old = opp[0] == "frozen"
+    old = opp[0] == "frozen" and not knows_families(opp[1])
     if opp[0] == "snapshot" and _W.get("since") is not None:
+        # (older than the stage, and than the families: a stage 7 snapshot in stage 8 plays every list)
         m = re.search(r"snap_0*(\d+)", str(opp[1]))
-        old = bool(m) and int(m.group(1)) - 1 < _W["since"]
+        old = bool(m) and int(m.group(1)) - 1 < min(_W["since"], FAMILIES_FROM)
     decks = _W["stage"].sample(_W["rng"], s["side"], frozen=old)
     real, loss, start = _W.get("real"), _W.get("loss"), None
     s["loss_start"] = False
@@ -1043,6 +1045,8 @@ def _rollout(args):
                                      "end": s["env"].end_summary(me),
                                      # its defensive buildings: plays, and those with an enemy on its half
                                      "buildings": s["env"].building_summary(me),
+                                     # its troop and building plays by lane: [left, right, view left, view right]
+                                     "lanes": s["env"].lane_summary(me),
                                      # its P.E.K.K.As: plays, with an enemy troop on its half, placed on one
                                      "roles": s["env"].role_summary(me),
                                      "loss_start": s.get("loss_start", False),
@@ -3850,7 +3854,7 @@ def bot_check(window, labels: list) -> tuple:
         return None, n
     return sum(tot[k][0] / tot[k][1] for k in keys) / len(keys), n
 
-STAGE_SETS = ("with-1.5", "with-3", "with-4", "with-5", "with-6", "with-7")
+STAGE_SETS = ("with-1.5", "with-3", "with-4", "with-5", "with-6", "with-7", "with-8")
 
 
 def expand_stages(spec: str) -> str:
@@ -3886,7 +3890,12 @@ def expand_stages(spec: str) -> str:
             + (f",4=heuristic:0.9;archetypes:{eight}" if upto >= 2 else "")
             + (f",5=heuristic:0.9;archetypes:{twenty}" if upto >= 3 else "")
             + (f",6=winner@5:0.7;archetypes:{twenty}" if upto >= 4 else "")
-            + (f",7=winner@6:0.7;families:{families}" if upto >= 5 else ""))
+            + (f",7=winner@6:0.7;families:{families}" if upto >= 5 else "")
+            # stage 8: the families again, now with the champions in their lists, against itself as it
+            # passed stage 7 frozen (called by hand at snap 25450; it trained on the families, so it
+            # plays every list: the exam is 1458 games, every family against every family),
+            # --flip random, exams at split 0.1 (user 2026-12-12)
+            + (f",8=winner@7:0.7;families:{families}" if upto >= 6 else ""))
 
 
 def stage_winner(run: Path, stage: str) -> Path:
@@ -4312,6 +4321,14 @@ def main(argv=None):
     ap.add_argument("--stop-on-pass", action=argparse.BooleanOptionalAction, default=True,
                     help="stop training whenever a stage is passed (after its winner is kept and the next stage's start "
                          "saved), so each new stage begins only when started by hand (user 2026-12-07)")
+    ap.add_argument("--flip", default="", choices=("", "off", "turn", "random"),
+                    help="each side's left-right view (rl.env FLIP) in this run's battles and exams: 'random' = red "
+                         "turned 180 degrees as in the game and each side flipped again at random each battle "
+                         "(stage 8 on, user 2026-12-10); default: CRFLIP, else 'off' (the view to stage 7)")
+    ap.add_argument("--exam-pick", default="auto",
+                    help="how both sides pick their moves in the stage exams: 'auto' = split0.1 from stage 8 on (as the "
+                         "AI plays for real: card and tile sharpened, when to act as trained; user 2026-12-12), sampled "
+                         "as in training before; or a pick (t1, split0.1, t0.3, greedy)")
     ap.add_argument("--move-to", default="",
                     help="on resuming, move to this stage now (by name, e.g. 2) without passing the one the run is "
                          "in; logged as a note. Saved in trainer.pt, so later restarts need not repeat it. (run3 "
@@ -4375,6 +4392,10 @@ def main(argv=None):
     ap.add_argument("--exam-games", type=int, default=200)
     ap.add_argument("--smoke", action="store_true", help="2 workers, 2 tiny iterations")
     a = ap.parse_args(argv)
+    if a.flip:
+        # (before any battle process starts: they read it as they load rl.env)
+        import rl.env
+        os.environ["CRFLIP"] = rl.env.FLIP = a.flip
     # the settings as given (before the run adds its own working values to `a`), logged at start
     settings = {k: v for k, v in vars(a).items() if v is None or isinstance(v, (str, int, float, bool))}
     if str(a.device).startswith("cuda") and torch.cuda.is_available():
@@ -4637,6 +4658,8 @@ def main(argv=None):
     # a stage against a frozen AI (stage 3): its pass score is the mark for an even pairing (the
     # matchup marks' mirror), its exam balanced (each pairing alike), and --bot-guard applies
     frozen_now = lambda: stages[cur["stage"]][1].endswith(".pt")   # noqa: E731
+    # (and one from before the deck families plays the 20 archetypes' main lists only: rl.exam.is_frozen)
+    mains_now = lambda: frozen_now() and not knows_families(stages[cur["stage"]][1])   # noqa: E731
 
     def balanced_now():
         """Whether this stage's exam gives every pairing the same games: in a stage where each side
@@ -4646,8 +4669,8 @@ def main(argv=None):
         if not spec.startswith(OWN_DECKS):
             return False
         n = len([x for x in spec.partition(":")[2].split("|") if x.strip()])
-        if spec.startswith("families:") and frozen_now():
-            # (the frozen AI plays the 20 archetypes among them: families x those)
+        if spec.startswith("families:") and mains_now():
+            # (a frozen AI from before the families plays the 20 archetypes among them: families x those)
             from rl.decks import ARCHETYPES
             m = sum(1 for x in spec.partition(":")[2].split("|") if x.strip() in ARCHETYPES) or n
             return a.exam_games % (2 * n * m) == 0
@@ -4957,6 +4980,15 @@ def main(argv=None):
             return yardstick(run, exam_pipes, exam_stop, "royalefish:" + a.real_start_rf, f"vs:{names}/{names}",
                              a.rf_exam_games, a.exam_workers, a.rf_exam_every, first=cur["since"])
 
+        def exam_pick_now():
+            # --exam-pick: "auto" = as the AI plays for real from stage 8 on, sampled before
+            if a.exam_pick != "auto":
+                return "" if a.exam_pick in ("t1", "sample") else a.exam_pick
+            try:
+                return "split0.1" if float(stages[cur["stage"]][0]) >= 8 else ""
+            except ValueError:
+                return ""
+
         def exam_loop():
             # the run's snapshots, scored as they appear against the current stage's opponent (only
             # snapshots saved in this stage); a failure is logged and tried again later
@@ -4964,7 +4996,7 @@ def main(argv=None):
                 try:
                     watch_run(run, exam_pipes, exam_stop, decks_now, a.exam_games, a.exam_workers, report=report,
                               opponent=lambda: stages[cur["stage"]][1], since=lambda: cur["since"],
-                              balanced=balanced_now, between=rf_yardstick)
+                              balanced=balanced_now, between=rf_yardstick, pick=exam_pick_now)
                 except Exception as e:          # noqa: BLE001
                     # Ctrl+C reaches the exam's battle programs too: when training is stopping, a
                     # battle that died with it isn't a problem
@@ -5081,7 +5113,7 @@ def main(argv=None):
         even = balanced_now()
         mirror = stages[cur["stage"]][2] if frozen_now() else a.matchup_mirror     # (against a frozen AI: the stage's mark)
         if (spec, even) not in draws_cache:
-            draws_cache[(spec, even)] = exam_draws(spec, a.exam_games, CardTable(), even, frozen_now())
+            draws_cache[(spec, even)] = exam_draws(spec, a.exam_games, CardTable(), even, mains_now())
         labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
         mirrors = bot_mirrors(labels) if a.bot_mirror_weight and not frozen_now() else {}
         key = (spec, cur["stage"], self_version[0] if a.matchup_source == "self" else -1,
@@ -5601,6 +5633,12 @@ def main(argv=None):
                     if n:
                         row[f"{name}_answer"] = round(sum((e.get("buildings") or {}).get(card, [0, 0])[1]
                                                           for e in eps) / n, 4)
+                # its troop and building plays by lane, all its battles: the share on its left as the
+                # game shows the board from its seat, and as its own (maybe flipped) view showed it
+                ln = [sum((e.get("lanes") or [0, 0, 0, 0])[i] for e in eps) for i in range(4)]
+                if ln[0] + ln[1]:
+                    row["lane_left"] = round(ln[0] / (ln[0] + ln[1]), 4)
+                    row["lane_view_left"] = round(ln[2] / (ln[2] + ln[3]), 4)
                 # the same by deck: {deck: {name: [plays, answers]}} (counts: the viewer pools them
                 # over its window, a deck plays only a few of each in an update)
                 ans = {}
@@ -5751,6 +5789,12 @@ def main(argv=None):
             if (it + 1) % a.snapshot_every == 0:
                 snap = run / f"snap_{it + 1:06d}.pt"
                 save_atomic(cpu_state(), snap)
+                if not a.smoke and (run / "drift_states.npz").exists():
+                    # (and again at each snapshot, not only at the start: a watcher that died since is
+                    # started again; one whose code changed restarts itself - tools/drift_watch.py)
+                    dw = start_drift_watch(run)
+                    if dw != "already running":
+                        print(f"drift watch: {dw}", flush=True)
                 league = (league + [str(snap)])[-20:]
                 if a.snapshot_keep_every:
                     _, s_opp, _, s_decks = stages[cur["stage"]]
