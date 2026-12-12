@@ -41,11 +41,17 @@ def trainer_cmd():
         try:
             c = p.info["cmdline"] or []
             if p.info["pid"] not in mine and "python" in (p.info["name"] or "").lower() and any(
-                    x.endswith("train_selfplay.py") for x in c):
+                    x.endswith("train_selfplay.py") for x in c) and not is_restart_tool(c):
                 return list(c)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     return None
+
+
+def is_restart_tool(cmdline) -> bool:
+    """Whether a command line is this tool's (another copy waiting in its own tab): it names
+    train_selfplay.py in its --files, so it would pass for the trainer (2026-12-12)."""
+    return any(x.endswith("restart_at_snapshot.py") for x in cmdline)
 
 
 def run_trainer(cmd) -> int:
@@ -64,8 +70,8 @@ def run_trainer(cmd) -> int:
         except KeyboardInterrupt:                       # (the trainer gets the Ctrl-C too and stops itself)
             continue
     if code not in (0, 130, -2, 3221225786) and time.time() - t0 < FALL_BACK_S:
-        print(f"{time.strftime('%I:%M:%S %p')} the new start exited with {code} after {time.time() - t0:.0f} s",
-              flush=True)
+        print(f"{time.strftime('%I:%M:%S %p')} the new start exited with {code} after {time.time() - t0:.0f} s "
+              f"(its error: runs/last_crash.txt)", flush=True)
         return None
     return code
 
@@ -78,7 +84,8 @@ def trainer_running() -> bool:
         try:
             if p.info["pid"] in mine or "python" not in (p.info["name"] or "").lower():
                 continue
-            if any(c.endswith("train_selfplay.py") for c in p.info["cmdline"] or []):
+            c = p.info["cmdline"] or []
+            if any(x.endswith("train_selfplay.py") for x in c) and not is_restart_tool(c):
                 return True
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
@@ -100,9 +107,36 @@ def last_update(run: Path) -> int:
     raise SystemExit("no update found in the log")
 
 
+def exams_landed(run: Path) -> int:
+    """How many exam results the run has (rows of exam.jsonl)."""
+    try:
+        with open(run / "exam.jsonl", "rb") as f:
+            return sum(1 for ln in f if ln.strip())
+    except OSError:
+        return 0
+
+
+def run_check(check: str) -> bool:
+    """--check: the command, run with training stopped and the new files in; a failure is tried
+    once more (one GPU stream test has failed now and then). -> whether it passed."""
+    for attempt in (1, 2):
+        print(f"{time.strftime('%I:%M:%S %p')} check {attempt}: {check}", flush=True)
+        try:
+            r = subprocess.run(shlex.split(check), cwd=ROOT, timeout=900)
+            if r.returncode == 0:
+                print(f"{time.strftime('%I:%M:%S %p')} check passed", flush=True)
+                return True
+            print(f"check failed (exit {r.returncode})", flush=True)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"check failed ({type(e).__name__}: {e})", flush=True)
+    return False
+
+
 def exam_running(run: Path) -> bool:
     try:
-        return not json.loads((run / "exam_now.json").read_text(encoding="utf-8")).get("waiting", True)
+        # (a running exam's progress has no "waiting" key: only the wait for the next snapshot does.
+        # Until 2026-12-12 a missing key counted as waiting, so a running exam looked like none)
+        return not json.loads((run / "exam_now.json").read_text(encoding="utf-8")).get("waiting", False)
     except (OSError, ValueError):
         return False
 
@@ -113,7 +147,13 @@ def main() -> int:
     ap.add_argument("--cmd-file", required=True, help="a file holding the start command (one line)")
     ap.add_argument("--copy-from", default="", help="the dev copy the files come from")
     ap.add_argument("--files", nargs="*", default=[], help="paths relative to the repository")
-    ap.add_argument("--after-exam", action="store_true", help="wait for the running exam to land instead")
+    ap.add_argument("--after-exam", action="store_true",
+                    help="wait for the running exam to land instead (its result in exam.jsonl: the next exam may "
+                         "start at once, so the exam showing as running is no sign)")
+    ap.add_argument("--check", default="",
+                    help="a command run after training stops and the files are copied in, before the start (e.g. "
+                         "GPU tests, which can't run beside training); failing twice puts the files back and starts "
+                         "the command training ran before")
     ap.add_argument("--now", action="store_true",
                     help="stop and start right away (a running exam is called off and picked up again later)")
     ap.add_argument("--dry-run", action="store_true")
@@ -136,15 +176,18 @@ def main() -> int:
         nxt = (it // 50 + 1) * 50
         snap = run / f"snap_{nxt:06d}.pt"
         what = f"{snap.name} (now at update {it})"
-    print(f"waiting for {what}; then stop, copy {len(a.files)} file(s), start:\n  {cmd}", flush=True)
+    print(f"waiting for {what}; then stop, copy {len(a.files)} file(s), " + (f"check ({a.check}), " if a.check else "") +
+          f"start:\n  {cmd}", flush=True)
     if a.dry_run:
         return 0
     signal.signal(signal.SIGINT, signal.SIG_IGN)        # (the Ctrl-C sent to the old trainer is not ours)
     if a.now:
         pass
     elif snap is None:
-        while exam_running(run):
-            time.sleep(5)
+        if exam_running(run):
+            landed = exams_landed(run)
+            while exams_landed(run) <= landed:
+                time.sleep(5)
     else:
         while not snap.exists():
             time.sleep(2)
@@ -171,8 +214,11 @@ def main() -> int:
             shutil.copyfile(ROOT / f, backup / f)
         shutil.copyfile(src / f, ROOT / f)
         print(f"copied {f}", flush=True)
-    print(f"{time.strftime('%I:%M:%S %p')} starting", flush=True)
-    code = run_trainer(cmd)
+    if a.check and not run_check(a.check):
+        code = None                                     # (as a start that died: the old files and command)
+    else:
+        print(f"{time.strftime('%I:%M:%S %p')} starting", flush=True)
+        code = run_trainer(cmd)
     if code is not None:
         return code
     if old_cmd is None:

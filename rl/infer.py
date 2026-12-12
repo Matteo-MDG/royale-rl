@@ -584,14 +584,22 @@ class PolicyServer(threading.Thread):
         server's stream, each saved policy in a slot of its own (its weights copied in only when the
         slot held another). The networks' GPU work overlaps: a round of 3 networks took ~15-30%
         less time than one after another (measured 2026-12-04 with training running; the network
-        is small, so each pass leaves most of the GPU idle). -> ({(key, greedy): flat answers},
-        the groups left for _answer: greedy ones, too many rows, more saved policies than slots)."""
+        is small, so each pass leaves most of the GPU idle). A saved policy's moves picked another
+        way than sampling (rl.model.pick_how: an exam's "split0.1") go this way too, the pick made
+        from the graph's logits as _graph_moves does: until 2026-12-12 they went one after another
+        through the one spare network, its weights copied in for nearly every answer as the two
+        sides took turns - stage 8's first exam (both sides at split0.1) ran ~14 games a minute
+        against stage 7's ~62, and slowed training's own moves ~3x meanwhile.
+        -> ({(key, greedy): flat answers}, the groups left for _answer: the playing policy's
+        picked moves (the searches' forced picks), too many rows, more saved policies than slots)."""
         torch = self.torch
+        from .model import pick_moves
         done, rest, plan, want = {}, {}, [], []
         for (key, greedy), items in groups.items():
             parts = [it[2] for it in items]
             n = sum(p[3] for p in parts)
-            if greedy or n > self.BUCKETS[-1]:
+            picked = not (greedy is False or greedy is None)
+            if (picked and key == "play") or n > self.BUCKETS[-1]:
                 rest[(key, greedy)] = items
             elif key == "play":
                 if "play" in self.graphs and self._fits("play", parts):
@@ -637,7 +645,13 @@ class PolicyServer(threading.Thread):
                 launched.append((g, stream, self._launch(graphs, parts, n), n))
         for g, stream, gr, n in launched:
             with torch.cuda.stream(stream):
-                done[g] = self._collect(gr, n)
+                if g[1] is False or g[1] is None:
+                    done[g] = self._collect(gr, n)
+                else:                               # (a pick made from the graph's logits: _graph_moves)
+                    with torch.inference_mode():
+                        a, lp = pick_moves(gr["lg"][:n], gr["m"][:n], g[1])
+                        done[g] = (a.tolist(), lp.tolist(), gr["out"][2][:n].tolist())
+                    self.timing["n_picked"] += 1
         self.timing["n_streams"] += 1
         self.timing["b_streams"] += len(plan)
         self.timing["s_streams"] += time.perf_counter() - t0

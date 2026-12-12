@@ -29,7 +29,9 @@ def find(match: str) -> list:
             cmd = p.info["cmdline"] or []
             if p.info["pid"] in mine or not p.info["name"] or "python" not in p.info["name"].lower():
                 continue
-            if any(match in c for c in cmd):
+            # (nor any restart tool: one waiting in another tab names train_selfplay.py in its --files
+            # too, and its trainer, its child, would then be dropped below as a launcher's copy)
+            if any(match in c for c in cmd) and not any(c.endswith("restart_at_snapshot.py") for c in cmd):
                 out.append(p)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue

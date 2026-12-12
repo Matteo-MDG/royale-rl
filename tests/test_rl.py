@@ -1021,6 +1021,97 @@ class StagePass(unittest.TestCase):
         self.assertFalse(train_selfplay.overall_met([], 0.5, 0.015))
 
 
+class ViewerStages(unittest.TestCase):
+    """Every stage the trainer has (its largest --stages set) has its entries in the viewer: an exam
+    graph, a stage text, and for a stage against a frozen winner its opponent's name and the Bot check
+    and frozen-wins graphs (2026-12-12: stage 8 began without them and every old exam graph showed)."""
+
+    def test_every_stage_known_to_the_viewer(self):
+        import json
+        import re
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
+        table = lambda name: json.loads(re.search(r"const %s = (\{.*?\});" % name, html).group(1))  # noqa: E731
+        stage_exam, foe = table("STAGE_EXAM"), table("FROZEN_FOE")
+        text = re.search(r"const STAGE_TEXT = \{(.*?)\n\};", html, re.S).group(1)
+        texts = set(re.findall(r'^  "([\d.]+)":', text, re.M))
+        metrics = {m.group(1): m.group(0) for m in re.finditer(r'\{key: "(\w+)"[^\n]*', html)}
+        only = lambda key: set(json.loads(re.search(r'only: (\[[^\]]*\])', metrics[key]).group(1)))  # noqa: E731
+        sets = set(re.findall(r'"(with-[\d.]+)":', (ROOT / "tools" / "viewer.py").read_text(encoding="utf-8")))
+        self.assertEqual(sets, set(train_selfplay.STAGE_SETS), "tools/viewer.py _STAGE_SETS")
+        for part in train_selfplay.expand_stages(train_selfplay.STAGE_SETS[-1]).split(","):
+            stage, spec = part.split("=", 1)
+            with self.subTest(stage=stage):
+                self.assertIn(stage, stage_exam, "viewer.html STAGE_EXAM")
+                self.assertIn(stage_exam[stage], metrics, "viewer.html METRICS: the stage's exam graph")
+                self.assertIn(stage, texts, "viewer.html STAGE_TEXT")
+                won = re.match(r"winner@([\d.]+):", spec)
+                if won:
+                    self.assertIn(stage, foe, "viewer.html FROZEN_FOE")
+                    self.assertIn(f'vs: "stage{won.group(1)}"', metrics[stage_exam[stage]])
+                    for key in ("vs_bot", "win_vs_frozen"):
+                        self.assertIn(stage, only(key), f"viewer.html {key} only: [...]")
+
+
+class StillBoost(unittest.TestCase):
+    """--still-boost: only the weights equal in both saved networks move k times as far as the
+    optimizer moves them; every other weight steps as before."""
+
+    def test_still_weights_move_k_times(self):
+        import tempfile
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay as T
+        torch.manual_seed(0)
+        make = lambda: torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.ReLU(), torch.nn.Linear(3, 2))  # noqa: E731
+        old = make().state_dict()
+        new = {k: v.clone() for k, v in old.items()}
+        new["0.weight"][1:] += 0.5                      # rows 1-2 moved, row 0 sat still
+        new["2.bias"] += 0.5                            # all moved
+        with tempfile.TemporaryDirectory() as d:
+            torch.save(old, Path(d) / "a.pt")
+            torch.save({"net": new}, Path(d) / "b.pt")
+            net = make()
+            net.load_state_dict(new)
+            still = T.still_weights(net, Path(d) / "a.pt", Path(d) / "b.pt", skip=["2"], born=7)
+        self.assertEqual(still["born"], 7)
+        self.assertEqual(sorted(still["idx"]), ["0.bias", "0.weight"])        # (layer "2" skipped)
+        self.assertEqual(still["idx"]["0.weight"].tolist(), [0, 1, 2, 3])        # row 0
+        twin = make()
+        twin.load_state_dict(net.state_dict())
+        x = torch.randn(16, 4)
+        moved = []
+        for k, m in ((1.0, twin), (5.0, net)):
+            opt = torch.optim.Adam(m.parameters(), lr=0.01)
+            m(x).pow(2).sum().backward()
+            b0 = {n: q.detach().clone() for n, q in m.named_parameters()}
+            named = dict(m.named_parameters())
+            T._STILL.update(x=k, w=[(named[n], T.still_places(named[n], ix)) for n, ix in still["idx"].items()] if k != 1 else [])
+            T.still_step(opt.step)
+            moved.append({n: q.detach() - b0[n] for n, q in m.named_parameters()})
+        T._STILL.update(x=1.0, w=[])
+        one, five = moved
+        torch.testing.assert_close(five["0.weight"][0], 5 * one["0.weight"][0])
+        torch.testing.assert_close(five["0.bias"], 5 * one["0.bias"])
+        torch.testing.assert_close(five["0.weight"][1:], one["0.weight"][1:])
+        torch.testing.assert_close(five["2.weight"], one["2.weight"])
+        self.assertGreater(float(one["0.weight"][0].abs().sum()), 0)
+        # a parameter whose memory isn't one plain block (a transposed one): the same
+        w = torch.nn.Parameter(torch.randn(3, 4).t())
+        self.assertFalse(w.is_contiguous())
+        at = T.still_places(w, torch.tensor([0, 5]))
+        opt = torch.optim.SGD([w], lr=0.1)
+        w.sum().backward()
+        b0 = w.detach().clone()
+        T._STILL.update(x=5.0, w=[(w, at)])
+        T.still_step(opt.step)
+        T._STILL.update(x=1.0, w=[])
+        moved = (w.detach() - b0).reshape(-1)
+        torch.testing.assert_close(moved[[0, 5]], torch.full((2,), -0.5))
+        torch.testing.assert_close(moved[[1, 2, 3, 4]], torch.full((4,), -0.1))
+
+
 class Encoding(unittest.TestCase):
     def test_shapes(self):
         o = Encoder(CARDS).observe(FakeBattle(), 0)
@@ -2833,6 +2924,30 @@ class Encoding(unittest.TestCase):
             with server.lock:
                 server._answer_streams({g: groups[g] for g in list(groups)[:4]})
             self.assertEqual(server.slot_copies, copies + 1)
+            # moves picked another way (an exam's split0.1, greedy): a saved policy's on its stream
+            # too, the pick made from its logits as a plain pass's pick_moves makes it; the playing
+            # policy's picked moves (the searches' forced picks) still go one after another
+            from rl.model import pick_moves
+            from rl.pick import pick_how
+            for how in (pick_how("greedy"), pick_how("split0.1")):
+                picked = {(keys[0], how): groups[(keys[0], False)], ("play", how): groups[("play", False)]}
+                with server.lock:
+                    done, rest = server._answer_streams(picked)
+                self.assertEqual(list(done), [(keys[0], how)])
+                self.assertEqual(list(rest), [("play", how)])
+                a, lp, val = done[(keys[0], how)]
+                with torch.inference_mode():
+                    logits, v = server._net(keys[0])(ob, mk)
+                    torch.manual_seed(0)
+                    want = pick_moves(logits, mk, how)
+                for x, y in zip(a, lp):
+                    self.assertTrue(bool(m[x]))
+                    if how is True:
+                        self.assertEqual(x, int(want[0][0]))
+                    logp = torch.log_softmax(logits.masked_fill(~mk, -1e9), -1)[0]
+                    self.assertAlmostEqual(y, float(logp[x]), places=4)
+                for y in val:
+                    self.assertAlmostEqual(y, float(v.reshape(-1)[0]), places=4)
 
     def test_server_answers_one_network_at_a_time(self):
         """The one-after-another way (_answer: CRSTREAMS=0, and what side by side leaves over): every

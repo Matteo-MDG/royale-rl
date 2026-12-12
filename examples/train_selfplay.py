@@ -94,6 +94,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "still-boost": "Weights that never moved in stage 7 (champion button, ability inputs, champions' rows) learn at 5x",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
     # (keep these short: one line on the graph, user 2026-12-03)
     "slots-shared": "Hand slots share one scorer: slot order no longer changes its choices (warm-started from its old choices)",
@@ -931,6 +932,10 @@ def _rollout(args):
                         s["saves"] = s.get("saves", 0) + 1          # (how often it saves up: logged)
                     elif a < ABILITY:
                         s["waits"] = s.get("waits", 0) + 1          # (and how often it just waits: logged)
+                    elif a == ABILITY:
+                        s["presses"] = s.get("presses", 0) + 1      # (its champion's ability: logged)
+                    if mask[me][ABILITY]:
+                        s["offered"] = s.get("offered", 0) + 1      # (and how often it could press it)
             if snap:
                 moves[op] = rest[0][0][0]
             if mine is not None and "teach" in _W:
@@ -1024,6 +1029,7 @@ def _rollout(args):
                                      # (a battle begun part way through a recorded one: the tick it took over at)
                                      "start_tick": getattr(s["env"], "started_at", 0),
                                      "saves": s.pop("saves", 0), "waits": s.pop("waits", 0), "big": s.pop("big", 0.0),
+                                     "presses": s.pop("presses", 0), "offered": s.pop("offered", 0),
                                      "big_plays": sum(1 for _, _, c in b.played[me] if (c or 0) >= 5),
                                      "deck": s["env"].decks[me].label or s["env"].decks[me].source,
                                      "opp_deck": s["env"].decks[1 - me].label or s["env"].decks[1 - me].source,
@@ -1598,6 +1604,58 @@ def wait_for_input(born: dict, it: int, has_input: dict) -> None:
     for n in WAITING_LAYERS:
         if n in born and born[n] >= it and not has_input.get(n):
             born[n] = it + 1
+
+
+# --still-boost: the weights that never moved between two snapshots, which learn at the new-layer
+# boost from the start that adds it ("x": that boost now; "w": [(parameter, its places: one index
+# tensor per dimension, still_places)] on the device). Module-level, not on the settings: those go
+# to the worker processes
+_STILL = {"x": 1.0, "w": []}
+
+
+def still_weights(net, old_path, new_path, skip=(), born: int = 0) -> dict:
+    """The weights of `net` equal in two saved networks: none of the updates between them moved
+    them (2026-12-12, stage 8: the champion button's row of the move-type head, the units' ability
+    inputs and the champions' card and unit rows sat still all of stage 7, with nothing to learn
+    from). Parameters of the layers in `skip`, or missing or shaped differently in either file,
+    are left out. -> {"born": the start that adds them, "idx": {parameter name: flat indices}}."""
+    import torch
+
+    def load(path):
+        sd = torch.load(path, map_location="cpu", weights_only=False)
+        return sd["net"] if isinstance(sd, dict) and "net" in sd else sd
+    old, new = load(old_path), load(new_path)
+    idx = {}
+    for name, p in net.named_parameters():
+        if name.split(".")[0] in skip or name not in old or name not in new:
+            continue
+        if tuple(old[name].shape) != tuple(p.shape) or tuple(new[name].shape) != tuple(p.shape):
+            continue
+        same = (old[name] == new[name]).reshape(-1).nonzero().squeeze(1)
+        if len(same):
+            idx[name] = same
+    return {"born": int(born), "idx": idx, "from": [str(old_path), str(new_path)]}
+
+
+def still_places(p, ix):
+    """Flat indices into parameter `p` (row-major, as still_weights makes them) as one index tensor
+    per dimension: a parameter's memory need not be one plain block (a flat view of one failed at
+    the first update, 2026-12-12), its elements are reached this way whatever their layout."""
+    import torch
+    return torch.unravel_index(ix.to(p.device), tuple(p.shape))
+
+
+def still_step(step) -> None:
+    """Run the optimizer's `step` with the --still-boost weights moved _STILL["x"] times as far as
+    it moves them (the same as a learning rate that many times higher, for those weights only)."""
+    import torch
+    w = _STILL["w"] if _STILL["x"] != 1.0 else []
+    before = [p.detach()[at] for p, at in w]                   # (indexing copies)
+    step()
+    if w:
+        with torch.no_grad():
+            for (p, at), b0 in zip(w, before):
+                p.data[at] = b0 + _STILL["x"] * (p.data[at] - b0)
 
 
 def layer_boost(it: int, born: int | None, boost: float, length: int, taper: int) -> float:
@@ -2813,12 +2871,12 @@ def ppo_update(net, opt, segs, a, n_actions):
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
                 gnorm = torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
-                scaler.step(opt)
+                still_step(lambda: scaler.step(opt))     # (--still-boost)
                 scaler.update()
             else:
                 loss.backward()
                 gnorm = torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
-                opt.step()
+                still_step(opt.step)                     # (--still-boost)
             with torch.no_grad():
                 fin = torch.isfinite(gnorm)
                 gz = torch.where(fin, gnorm.float(), torch.zeros_like(gnorm, dtype=torch.float32))
@@ -4038,6 +4096,11 @@ def main(argv=None):
                          "--new-layer-taper updates (layer_boost). 1 = off. (User OK 2026-12-01 for the units on "
                          "tiles, 2026-12-02 for every added layer)")
     ap.add_argument("--new-layer-boost-for", type=int, default=1000)
+    ap.add_argument("--still-boost", default="",
+                    help="'<old.pt>,<new.pt>': the weights equal in both saved networks (none of the updates between "
+                         "them moved them) learn like a new layer (--new-layer-boost, -for, -taper) from the start that "
+                         "adds this; worked out once and kept in trainer.pt (still_weights). Stage 8 (user 2026-12-12): "
+                         "the champion button, the ability inputs and the champions' rows had never learned in stage 7")
     ap.add_argument("--new-layer-taper", type=int, default=300)
     ap.add_argument("--pair-window", type=int, default=100,
                     help="the updates whose battles against the bot score each pairing (~1 battle per pairing per update)")
@@ -4485,6 +4548,7 @@ def main(argv=None):
                            [{"params": list(getattr(net, n).parameters())} for n in added], lr=a.lr,
                            fused=str(a.device).startswith("cuda"))
     layer_born = {}                     # {added layer: the update it went in at}
+    still = [None]                      # (--still-boost: still_weights' answer, kept in trainer.pt)
 
     def boost_now(n, it):
         return layer_boost(it, layer_born.get(n), a.new_layer_boost, a.new_layer_boost_for, a.new_layer_taper)
@@ -4561,6 +4625,7 @@ def main(argv=None):
                     pad = v.new_zeros((len(SAVES),) + tuple(v.shape[1:]))
                     opt.state[p][k] = torch.cat([v[:SAVE_BASE], pad, v[SAVE_BASE + old:]], 0)
         start = st["iteration"] + 1
+        still[0] = st.get("still")
         rolled_back = st.get("rolled_back")
         if a.roll_back and a.roll_back != rolled_back:
             # the network as a saved snapshot had it (once: trainer.pt keeps which), with fresh
@@ -5348,6 +5413,18 @@ def main(argv=None):
             collect(it)
         return pool.gather()
 
+    # --still-boost: worked out once, at the start that adds it, then kept (added layers still on
+    # their own boost or waiting for their input are left to it)
+    if still[0] is None and a.still_boost:
+        old_p, new_p = [x.strip() for x in a.still_boost.split(",")]
+        still[0] = still_weights(net, old_p, new_p, born=start,
+                                 skip=[n for n in added if boost_now(n, start) > 1 or layer_born.get(n, -1) >= start])
+        print(f"--still-boost: {sum(len(v) for v in still[0]['idx'].values())} weights that never moved between "
+              f"{Path(old_p).name} and {Path(new_p).name} learn at {a.new_layer_boost:g}x from {start}", flush=True)
+    if still[0]:
+        named = dict(net.named_parameters())
+        _STILL["w"] = [(named[n], still_places(named[n], ix)) for n, ix in still[0]["idx"].items() if n in named]
+
     try:
         pending = collect(start) if a.overlap else None
         t_prev = time.time()
@@ -5378,6 +5455,8 @@ def main(argv=None):
             wait_for_input(layer_born, it, {n: any(bool(np.any(sg["obs"][k])) for sg in segs if k in sg["obs"])
                                             for n, k in WAITING_LAYERS.items() if layer_born.get(n, -1) >= it})
             set_lrs(it)                             # (the added layers' boosts, tapering: layer_boost)
+            _STILL["x"] = (layer_boost(it, still[0]["born"], a.new_layer_boost, a.new_layer_boost_for, a.new_layer_taper)
+                           if still[0] else 1.0)        # (--still-boost)
             if teachers:
                 # --teach: the labels in since the last update, kept for --teach-keep updates
                 tstat = {"teach_new": 0, "teach_none": 0, "teach_fail": 0}
@@ -5460,6 +5539,9 @@ def main(argv=None):
                        "layer_boost_taper": a.new_layer_taper,
                        # (layers whose boost waits for their input: WAITING_LAYERS)
                        "layer_waiting": [n for n in WAITING_LAYERS if layer_born.get(n) == it + 1]} if layer_born else {}),
+                   # (--still-boost: its learning rate as a multiple, until when, and how many weights)
+                   **({"still_lr_x": round(_STILL["x"], 3), "still_until": still[0]["born"] + a.new_layer_boost_for,
+                       "still_n": sum(len(v) for v in still[0]["idx"].values())} if still[0] else {}),
                    "stage": stages[cur["stage"]][0],
                    # the settings the viewer draws: the entropy floor (None: no floor) and the
                    # exam score this stage needs to pass
@@ -5639,6 +5721,14 @@ def main(argv=None):
                 if ln[0] + ln[1]:
                     row["lane_left"] = round(ln[0] / (ln[0] + ln[1]), 4)
                     row["lane_view_left"] = round(ln[2] / (ln[2] + ln[3]), 4)
+                # its champion's ability, in its battles with a champion in its list: presses and
+                # the moves it could have pressed at, per battle (user 2026-12-12)
+                from rl.decks import CHAMPIONS, LISTS
+                champ = [e for e in eps if set(LISTS.get(e.get("list") or "", ())) & set(CHAMPIONS)]
+                if champ:
+                    row["ability_presses"] = round(sum(e.get("presses", 0) for e in champ) / len(champ), 3)
+                    row["ability_offered"] = round(sum(e.get("offered", 0) for e in champ) / len(champ), 2)
+                    row["champ_battles"] = len(champ)
                 # the same by deck: {deck: {name: [plays, answers]}} (counts: the viewer pools them
                 # over its window, a deck plays only a few of each in an update)
                 ans = {}
@@ -5815,7 +5905,7 @@ def main(argv=None):
                 row["eval_vs_heuristic"] = res["win_rate"]
             check_stage(it)
             save_atomic({"net": cpu_state(), "opt": opt.state_dict(), "opt_layout": opt_layout(opt, net),
-                         "layer_born": layer_born, "iteration": it,
+                         "layer_born": layer_born, "still": still[0], "iteration": it,
                          "stage": cur["stage"], "stage_name": stages[cur["stage"]][0], "stage_since": cur["since"],
                          "rolled_back": rolled_back, "moved_to": moved_to}, ckpt)
             print(json.dumps(row), flush=True)
@@ -5866,4 +5956,15 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        # (the error also into runs/last_crash.txt: a start that dies in a terminal tab full of the
+        # trainer's own output lost its traceback on 2026-12-12, and restart_at_snapshot.py points here)
+        import traceback
+        try:
+            with open(ROOT / "runs" / "last_crash.txt", "w", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %I:%M:%S %p')}  {' '.join(sys.argv)}\n\n{traceback.format_exc()}")
+        except OSError:
+            pass
+        raise
