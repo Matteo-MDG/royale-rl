@@ -57,7 +57,7 @@ def is_restart_tool(cmdline) -> bool:
     return any(x.endswith("restart_at_snapshot.py") for x in cmdline)
 
 
-EXIT_MEANING = {0: "finished", 1: "a Python error or a stop with a reason (runs/last_crash.txt)",
+EXIT_MEANING = {0: "ended cleanly: finished, or stopped with Ctrl-C / the stop tool", 1: "a Python error or a stop with a reason (runs/last_crash.txt)",
                 130: "Ctrl-C", -2: "Ctrl-C", 3221225786: "Ctrl-C / its window closed",
                 3221225477: "crashed in native code (access violation)",
                 3221226505: "crashed in native code (fast fail)"}

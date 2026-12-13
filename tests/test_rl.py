@@ -3370,7 +3370,7 @@ class Encoding(unittest.TestCase):
         for good in (False, True):
             pg = ts.mirror_pg(logp, old, ad, 0.2, 1.0, good)
             self.assertTrue(bool(torch.isfinite(pg).all()))
-            self.assertTrue(bool((pg[:2] <= 3.0 * ad[:2].abs() + 1e-6).all()))
+            self.assertTrue(bool((pg[:2] <= 1.2 * ad[:2].abs() + 1e-6).all()))   # (the cap good ones have)
             self.assertAlmostEqual(float(pg[2]), -1.2 * 0.7, places=5)      # (a good one: PPO's clip)
             if good:
                 self.assertEqual(float(pg[:2].abs().sum()), 0.0)
@@ -3381,6 +3381,11 @@ class Encoding(unittest.TestCase):
         half = ts.mirror_pg(logp, old, ad, 0.2, bad=0.5)
         self.assertTrue(torch.allclose(half[:2], full[:2] * 0.5))
         self.assertAlmostEqual(float(half[2]), float(full[2]), places=6)
+        # the push each side gets, measured: a good one and a bad one of the same size push the same
+        up, down = ts.mirror_push(torch.tensor([-1.0, -1.0]), torch.tensor([-1.05, -1.05]),
+                                  torch.tensor([0.5, -0.5]), 0.2)
+        self.assertAlmostEqual(float(up), float(down), places=6)
+        self.assertGreater(float(up), 0.0)
         # (real rows keep plain PPO)
         self.assertAlmostEqual(float(ts.ppo_pg(torch.tensor([0.0]), torch.tensor([0.0]), torch.tensor([2.0]), 0.2)[0]), -2.0)
 

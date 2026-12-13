@@ -100,6 +100,7 @@ CHANGES = {
     "mirror-full": "Mirrored lessons count fully (they counted ~35%: weighted by how likely it found the mirrored move)",
     "mirror-good": "Rolled back to 26400: mirrored lessons' loss blew up from 26420 (lanes split); now capped, only moves that went well",
     "mirror-bad": "Mirrored moves that went badly teach again, under the cap (good ones alone spread its plays)",
+    "mirror-cap": "Mirrored bad moves capped like good ones (1.2x, was 3x: they outpushed good ones, lanes slid back)",
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
     "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
@@ -2235,7 +2236,22 @@ def ppo_pg(logp, old_logp, ad, clip):
     return -torch.min(ratio * ad, ratio.clamp(1 - clip, 1 + clip) * ad)
 
 
-MIRROR_DUAL_CLIP = 3.0
+def mirror_cap(clip):
+    """The most a mirrored move's push can grow to, x |advantage|: 1 + clip, the same for one that went
+    badly as PPO's clip gives one that went well. (It was 3 for bad ones, 2026-12-13 14:10-14:40: bad
+    rare weaker-lane moves then outpushed good ones and the lanes slid back toward its favorite.)"""
+    return 1.0 + clip
+
+
+def mirror_push(logp, old_logp, ad, clip):
+    """(push from mirrored moves that went well, push from those that went badly): each row's gradient
+    size on its own chance, ratio x |advantage| where its loss still has a gradient (measured only;
+    tensors, so the learning passes never wait on the GPU for it)."""
+    ratio = torch.exp((logp - old_logp).clamp(-20.0, 20.0))
+    up = (ad > 0) & (ratio < 1 + clip)
+    down = (ad < 0) & (ratio > 1 - clip) & (ratio < mirror_cap(clip))
+    size = ratio * ad.abs()
+    return (size * up).sum(), (size * down).sum()
 
 
 def mirror_pg(logp, old_logp, ad, clip, weight=1.0, good=False, bad=1.0):
@@ -2243,12 +2259,12 @@ def mirror_pg(logp, old_logp, ad, clip, weight=1.0, good=False, bad=1.0):
     unlikely (Lane symmetry ~1.5%), so between the two passes its chance can grow many times over;
     with a bad outcome plain PPO's loss grows with it, unbounded: on 2026-12-13 it reached 7e23 and
     then inf (26420-26458), and those rows' gradients pushed it onto its favorite lane. So: the
-    change in chance is capped (e^20) and a bad outcome's loss at MIRROR_DUAL_CLIP x |advantage|
-    (dual-clip PPO); a row that went worse than expected counts `bad` of a good one (--mirror-bad),
+    change in chance is capped (e^20) and a bad outcome's loss at mirror_cap(clip) x |advantage|
+    (dual-clip PPO, at the same ceiling a good one has); a row that went worse than expected counts `bad` of a good one (--mirror-bad),
     nothing with good (--mirror-good)."""
     ratio = torch.exp((logp - old_logp).clamp(-20.0, 20.0))
     pg = -torch.min(ratio * ad, ratio.clamp(1 - clip, 1 + clip) * ad)
-    pg = torch.where(ad < 0, torch.minimum(pg, -MIRROR_DUAL_CLIP * ad), pg)
+    pg = torch.where(ad < 0, torch.minimum(pg, -mirror_cap(clip) * ad), pg)
     if good:
         pg = torch.where(ad > 0, pg, torch.zeros_like(pg))
     elif bad != 1.0:
@@ -2787,6 +2803,7 @@ def ppo_update(net, opt, segs, a, n_actions):
     m_good = bool(getattr(a, "mirror_good", False))
     m_bad = float(getattr(a, "mirror_bad", 1.0))         # (how much a mirrored move that went badly counts)
     m_sum = torch.zeros(3, device=dev)
+    m_push = torch.zeros(2, device=dev)
     mir = float(getattr(a, "mirror", 0.0) or 0.0)
     if mir > 0 and getattr(a, "_mirror_corner", None) is not None and n:
         from rl.mirror import mirror_act, mirror_mask, mirror_obs, slot_corner
@@ -2908,6 +2925,10 @@ def ppo_update(net, opt, segs, a, n_actions):
                                                m_weight, m_good, m_bad)])
             else:
                 pg_each = ppo_pg(logp, old_logp[idx], ad, a.clip)
+            if n_r < m_rows:                    # (push from mirrored moves that went well / badly)
+                with torch.no_grad():
+                    pu, pd = mirror_push(logp[n_r:].detach(), old_logp[idx[n_r:]], ad[n_r:], a.clip)
+                m_push += torch.stack([pu, pd])
             if n_r < m_rows and epoch == 0:     # (how the mirrored lessons split: went well / badly)
                 m_sum += torch.stack([(ad[n_r:] > 0).float().sum(), ad[n_r:].sum(),
                                       ad.new_tensor(float(m_rows - n_r))])
@@ -3086,6 +3107,9 @@ def ppo_update(net, opt, segs, a, n_actions):
         if ms[2]:
             mir_out["mirror_good_share"] = round(ms[0] / ms[2], 4)   # (mirrored moves that went well)
             mir_out["mirror_adv"] = round(ms[1] / ms[2], 4)
+        mp = m_push.tolist()
+        if sum(mp) > 0:
+            mir_out["mirror_push_bad"] = round(mp[1] / sum(mp), 4)   # (share of mirrored push: bad)
         act, mask, old_logp, adv, ret, did = (x[:n_real] for x in (act, mask, old_logp, adv, ret, did))
         if dmg_on:
             dmg = dmg[:n_real]
