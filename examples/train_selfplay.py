@@ -99,6 +99,7 @@ CHANGES = {
     "mirror": "Mirror training: card plays, ability presses and 1 in 10 waits also learned flipped left-right",
     "mirror-full": "Mirrored lessons count fully (they counted ~35%: weighted by how likely it found the mirrored move)",
     "mirror-good": "Rolled back to 26400: mirrored lessons' loss blew up from 26420 (lanes split); now capped, only moves that went well",
+    "mirror-bad": "Mirrored moves that went badly teach again, under the cap (good ones alone spread its plays)",
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
     "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
@@ -2237,18 +2238,21 @@ def ppo_pg(logp, old_logp, ad, clip):
 MIRROR_DUAL_CLIP = 3.0
 
 
-def mirror_pg(logp, old_logp, ad, clip, weight=1.0, good=False):
+def mirror_pg(logp, old_logp, ad, clip, weight=1.0, good=False, bad=1.0):
     """Each mirrored row's policy loss (--mirror). A mirrored card play is often one the AI finds very
     unlikely (Lane symmetry ~1.5%), so between the two passes its chance can grow many times over;
     with a bad outcome plain PPO's loss grows with it, unbounded: on 2026-12-13 it reached 7e23 and
     then inf (26420-26458), and those rows' gradients pushed it onto its favorite lane. So: the
     change in chance is capped (e^20) and a bad outcome's loss at MIRROR_DUAL_CLIP x |advantage|
-    (dual-clip PPO); with good, rows that went worse than expected teach nothing."""
+    (dual-clip PPO); a row that went worse than expected counts `bad` of a good one (--mirror-bad),
+    nothing with good (--mirror-good)."""
     ratio = torch.exp((logp - old_logp).clamp(-20.0, 20.0))
     pg = -torch.min(ratio * ad, ratio.clamp(1 - clip, 1 + clip) * ad)
     pg = torch.where(ad < 0, torch.minimum(pg, -MIRROR_DUAL_CLIP * ad), pg)
     if good:
         pg = torch.where(ad > 0, pg, torch.zeros_like(pg))
+    elif bad != 1.0:
+        pg = torch.where(ad < 0, pg * bad, pg)
     return pg * weight
 
 
@@ -2781,6 +2785,7 @@ def ppo_update(net, opt, segs, a, n_actions):
     n_real, mir_on, mir_out = n, False, {}
     m_weight = float(getattr(a, "mirror_weight", 1.0))   # (each mirrored lesson's push against a real one's)
     m_good = bool(getattr(a, "mirror_good", False))
+    m_bad = float(getattr(a, "mirror_bad", 1.0))         # (how much a mirrored move that went badly counts)
     m_sum = torch.zeros(3, device=dev)
     mir = float(getattr(a, "mirror", 0.0) or 0.0)
     if mir > 0 and getattr(a, "_mirror_corner", None) is not None and n:
@@ -2900,7 +2905,7 @@ def ppo_update(net, opt, segs, a, n_actions):
             if n_r < m_rows:
                 pg_each = torch.cat([ppo_pg(logp[:n_r], old_logp[idx[:n_r]], ad[:n_r], a.clip),
                                      mirror_pg(logp[n_r:], old_logp[idx[n_r:]], ad[n_r:], a.clip,
-                                               m_weight, m_good)])
+                                               m_weight, m_good, m_bad)])
             else:
                 pg_each = ppo_pg(logp, old_logp[idx], ad, a.clip)
             if n_r < m_rows and epoch == 0:     # (how the mirrored lessons split: went well / badly)
@@ -4271,6 +4276,10 @@ def main(argv=None):
                          "then only ever says 'this worked on one lane, so its mirror works on the other'. At full "
                          "weight the mirrored bad moves - nearly all on its weaker side, as 89%% of its plays are on "
                          "its favorite - pushed it further onto its favorite lane (user 2026-12-13)")
+    ap.add_argument("--mirror-bad", type=float, default=1.0,
+                    help="how much a mirrored move that went worse than expected counts against one that went "
+                         "well (under the 3x cap): 1 = the same, 0 = as --mirror-good. Good ones alone spread "
+                         "its plays over both lanes, left-lane defense 98%% -> 83%% (2026-12-13)")
     ap.add_argument("--mirror-rest", type=float, default=0.1,
                     help="with --mirror-on plays: this share of the other decisions (waits, save-ups) also mirrored - "
                          "their timing can depend on which lane is pushed (user 2026-12-13). 0 = none")
@@ -5934,6 +5943,10 @@ def main(argv=None):
                         row[f"srv_ms_{srv_ph}"] = round(1000 * (srv_c1["answer"] - srv_c0.get("answer", 0)) / srv_rounds, 2)
             srv_prev, srv_served = srv_now, server.served
             t_prev = t2
+            if math.isfinite(pg) and abs(pg) > 1.0:
+                # (it is ~0.01: from 26420 on 2026-12-13 a few mirrored rows took it to 705, then 7e23,
+                # steering every update while update size and clipped share - real rows - looked fine)
+                problem(f"policy loss {pg:.3g} at update {it} (it is ~0.01): a few rows are steering the updates")
             if not all(math.isfinite(x) for x in (pg, vl, ent)):
                 raise SystemExit(f"stopped at iteration {it}: the update produced a non-number (loss {pg}, {vl}); "
                                  f"trainer.pt still holds iteration {it - 1}")
@@ -6305,9 +6318,12 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
+    except (Exception, SystemExit) as e:
         # (the error also into runs/last_crash.txt: a start that dies in a terminal tab full of the
-        # trainer's own output lost its traceback on 2026-12-12, and restart_at_snapshot.py points here)
+        # trainer's own output lost its traceback on 2026-12-12, and restart_at_snapshot.py points here;
+        # a stop with a reason - SystemExit("stopped at ...: a non-number") - too, since 2026-12-13)
+        if isinstance(e, SystemExit) and e.code in (None, 0):
+            raise
         import traceback
         try:
             with open(ROOT / "runs" / "last_crash.txt", "w", encoding="utf-8") as f:

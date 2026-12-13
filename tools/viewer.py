@@ -524,11 +524,12 @@ class RunStats:
     # CHANGES entries that say a setting's change in words: that setting's own line at the same
     # start is left out (user 2026-12-12: "--teach 4 -> 0" beside "Both search teachers off")
     _SAYS_SETTING = {"teachers-off": ("teach", "teach_choice"), "mirror": ("mirror", "mirror_on", "mirror_rest"),
-                     "mirror-full": ("mirror_weight",), "mirror-good": ("mirror_good",)}
+                     "mirror-full": ("mirror_weight",), "mirror-good": ("mirror_good",),
+                     "mirror-bad": ("mirror_good", "mirror_bad")}
     # a feature's own options: no line of their own when the feature itself turns on or off at the
     # same start, or while it stays off (user 2026-12-13: "--mirror-on plays -> all" and "--mirror-rest
     # 0.1 -> 0" beside "--mirror 1 -> 0" were confusing)
-    _PART_OF = {"mirror_on": "mirror", "mirror_rest": "mirror", "mirror_weight": "mirror", "mirror_good": "mirror"}
+    _PART_OF = {"mirror_on": "mirror", "mirror_rest": "mirror", "mirror_weight": "mirror", "mirror_good": "mirror", "mirror_bad": "mirror"}
 
     def _started(self, d: dict):
         """A training start (train_selfplay logs its settings and CHANGES): a line at its first

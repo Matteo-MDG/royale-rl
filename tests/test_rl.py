@@ -3340,6 +3340,22 @@ class Encoding(unittest.TestCase):
         self.assertEqual([x for r in res for x in r[0]], ea.tolist())
         self.assertEqual([len(r[0]) for r in res], [40, 50, 60])
 
+    def test_trainer_exit_recorded(self):
+        """The restart tool writes every trainer exit to a log: its code, what that means, how long
+        it ran (2026-12-13: a stop at 12:57 left no trace once its tab was cleared)."""
+        import importlib.util, subprocess, tempfile
+        spec = importlib.util.spec_from_file_location("rs_exit", ROOT / "tools" / "restart_at_snapshot.py")
+        rs = importlib.util.module_from_spec(spec); spec.loader.exec_module(rs)
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "exits.log"
+            code = subprocess.run([sys.executable, "-c", "raise SystemExit(1)"]).returncode
+            rs.record_exit(code, 3.0, log)
+            rs.record_exit(3221225786, 9.0, log)
+            lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("exit 1 (a Python error", lines[0])
+        self.assertIn("Ctrl-C", lines[1])
+
     def test_mirror_loss_bounded(self):
         """A mirrored move the AI found very unlikely whose chance then grows many times over: its
         loss stays finite and bounded (3 x |advantage| when it went badly), its gradient finite, and
@@ -3360,6 +3376,11 @@ class Encoding(unittest.TestCase):
                 self.assertEqual(float(pg[:2].abs().sum()), 0.0)
             g, = torch.autograd.grad(pg.sum(), logp)
             self.assertTrue(bool(torch.isfinite(g).all()))
+        # --mirror-bad: a bad one counts that share of its (capped) loss; good ones unchanged
+        full = ts.mirror_pg(logp, old, ad, 0.2)
+        half = ts.mirror_pg(logp, old, ad, 0.2, bad=0.5)
+        self.assertTrue(torch.allclose(half[:2], full[:2] * 0.5))
+        self.assertAlmostEqual(float(half[2]), float(full[2]), places=6)
         # (real rows keep plain PPO)
         self.assertAlmostEqual(float(ts.ppo_pg(torch.tensor([0.0]), torch.tensor([0.0]), torch.tensor([2.0]), 0.2)[0]), -2.0)
 

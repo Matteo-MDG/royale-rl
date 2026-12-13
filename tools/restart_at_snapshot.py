@@ -57,6 +57,35 @@ def is_restart_tool(cmdline) -> bool:
     return any(x.endswith("restart_at_snapshot.py") for x in cmdline)
 
 
+EXIT_MEANING = {0: "finished", 1: "a Python error or a stop with a reason (runs/last_crash.txt)",
+                130: "Ctrl-C", -2: "Ctrl-C", 3221225786: "Ctrl-C / its window closed",
+                3221225477: "crashed in native code (access violation)",
+                3221226505: "crashed in native code (fast fail)"}
+
+
+def record_exit(code, secs, log=None):
+    """Every trainer exit, one line in runs/trainer_exits.log: when, its exit code and what it means,
+    how long it ran, the last update logged. (2026-12-13: training stopped at 12:57 and nothing said
+    why - the tab it ran in was cleared by the next restart.)"""
+    log = Path(log) if log else ROOT / "runs" / "trainer_exits.log"
+    try:
+        last = last_update(ROOT / "runs" / RUN_NAME[0])
+    except (OSError, SystemExit):
+        last = "?"
+    line = (f"{time.strftime('%Y-%m-%d %I:%M:%S %p')}  exit {code} "
+            f"({EXIT_MEANING.get(code, 'crashed or was killed')}) after {secs:.0f} s; last update {last}")
+    print(line, flush=True)
+    try:
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+    return line
+
+
+RUN_NAME = ["run3"]
+
+
 def run_trainer(cmd) -> int:
     """Start `cmd` in this tab and wait for it; Ctrl-C reaches it as in its own tab. -> its exit
     code, or None when it died (non-zero) within FALL_BACK_S of starting."""
@@ -72,6 +101,7 @@ def run_trainer(cmd) -> int:
             break
         except KeyboardInterrupt:                       # (the trainer gets the Ctrl-C too and stops itself)
             continue
+    record_exit(code, time.time() - t0)
     if code not in (0, 130, -2, 3221225786) and time.time() - t0 < FALL_BACK_S:
         print(f"{time.strftime('%I:%M:%S %p')} the new start exited with {code} after {time.time() - t0:.0f} s "
               f"(its error: runs/last_crash.txt)", flush=True)
@@ -175,6 +205,7 @@ def main() -> int:
                     help="stop and start right away (a running exam is called off and picked up again later)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    RUN_NAME[0] = a.run
     run = ROOT / "runs" / a.run
     cmd = shlex.split(Path(a.cmd_file).read_text(encoding="utf-8").strip())
     if not any(c.endswith("train_selfplay.py") for c in cmd):
