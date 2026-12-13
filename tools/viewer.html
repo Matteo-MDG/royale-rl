@@ -1291,7 +1291,7 @@ const METRICS = [
     // (mirror training's own: shown while it runs, user 2026-12-13)
     {key: "mirror_w", col: 2, optional: true, label: "Lane symmetry", avg: 10, fmt: v => pct(v), desc:
       "Mirror training: how likely it finds each card play mirrored to the other lane, against the play it " +
-      "really made (capped at 100%). 100%: it plays both lanes alike; it was 36% when mirror training began."},
+      "really made (capped at 100%; card plays only from 26452). 100%: it plays both lanes alike."},
     // (--aux-damage, 2026-12-07: off until asked for - the graph shows once the run logs it)
     // (the win prediction measured the damage prediction's way - user 2026-12-09: both alike)
     {key: "win_r2", optional: true, label: "Win prediction", avg: 10, fmt: v => pct(v), desc:

@@ -3340,6 +3340,29 @@ class Encoding(unittest.TestCase):
         self.assertEqual([x for r in res for x in r[0]], ea.tolist())
         self.assertEqual([len(r[0]) for r in res], [40, 50, 60])
 
+    def test_mirror_loss_bounded(self):
+        """A mirrored move the AI found very unlikely whose chance then grows many times over: its
+        loss stays finite and bounded (3 x |advantage| when it went badly), its gradient finite, and
+        with good-moves-only a bad one teaches nothing (on 2026-12-13 this loss reached 7e23, then inf)."""
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay as ts
+        ts.torch = torch                                   # (main() imports it)
+        logp = torch.tensor([-2.0, -2.0, -2.0], requires_grad=True)
+        old = torch.tensor([-200.0, -60.0, -60.0])
+        ad = torch.tensor([-1.0, -0.5, 0.7])
+        for good in (False, True):
+            pg = ts.mirror_pg(logp, old, ad, 0.2, 1.0, good)
+            self.assertTrue(bool(torch.isfinite(pg).all()))
+            self.assertTrue(bool((pg[:2] <= 3.0 * ad[:2].abs() + 1e-6).all()))
+            self.assertAlmostEqual(float(pg[2]), -1.2 * 0.7, places=5)      # (a good one: PPO's clip)
+            if good:
+                self.assertEqual(float(pg[:2].abs().sum()), 0.0)
+            g, = torch.autograd.grad(pg.sum(), logp)
+            self.assertTrue(bool(torch.isfinite(g).all()))
+        # (real rows keep plain PPO)
+        self.assertAlmostEqual(float(ts.ppo_pg(torch.tensor([0.0]), torch.tensor([0.0]), torch.tensor([2.0]), 0.2)[0]), -2.0)
+
     def test_mirror_training_step(self):
         """--mirror: the update also learns each decision mirrored left-right (rl/mirror.py) as extra
         rows in the minibatches; its numbers per deck stay on the real decisions; the mirrored rows are
@@ -3367,7 +3390,7 @@ class Encoding(unittest.TestCase):
                     "mask": np.stack([np.packbits(mask)] * n),
                     "last_val": 0.0, "t_ms": np.arange(n, dtype=np.int64) * 1000, "t_end": n * 1000, "deck": decks}
 
-        def run(mirror, on="all", rest=0.0, weight=1.0):
+        def run(mirror, on="all", rest=0.0, weight=1.0, good=False):
             torch.manual_seed(0)
             np.random.seed(0)
             net = ClashNet(len(vocab.units), len(vocab.cards))
@@ -3375,7 +3398,7 @@ class Encoding(unittest.TestCase):
                                       card_floor=0.0, save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0,
                                       xbow_floor=0.0, xbow_id=None, card_cost=None, big_card_cost=5, gamma=0.996,
                                       lam=0.98, target_kl=None, mirror=mirror, mirror_on=on, mirror_rest=rest,
-                                      mirror_weight=weight)
+                                      mirror_weight=weight, mirror_good=good)
             if mirror:
                 a._mirror_corner, a._mirror_id = corner_table(vocab, CARDS), vocab.card_id.get(MIRROR, 0)
             rs = np.random.default_rng(3)
@@ -3408,6 +3431,11 @@ class Encoding(unittest.TestCase):
         # --mirror-weight: how much a mirrored lesson counts (user 2026-12-13: full by default)
         light, _, _, _ = run(1.0, weight=0.25)
         self.assertTrue(any(not torch.equal(x, y) for x, y in zip(mir.state_dict().values(), light.state_dict().values())))
+        # --mirror-good: only the mirrored moves that went well teach; the split is logged
+        self.assertTrue(0.0 <= a1._times["mirror_good_share"] <= 1.0)
+        good, a4, _, _ = run(1.0, good=True)
+        self.assertTrue(any(not torch.equal(x, y) for x, y in zip(mir.state_dict().values(), good.state_dict().values())))
+        self.assertEqual(a4._times["mirror_rows"], a1._times["mirror_rows"])
 
     def test_learning_by_deck(self):
         """An update also reports its learning numbers per deck (each decision tagged with its
@@ -5299,7 +5327,7 @@ class Mirror(unittest.TestCase):
         corner = corner_table(env.enc.vocab, CARDS)
         mid = env.enc.vocab.card_id[MIRROR]
         rng = random.Random(7)
-        checked = tiles = corners = 0
+        checked = tiles = corners = same = 0
         try:
             for seed in (3, 11):
                 env.reset(seed=seed, decks=(a_deck, b_deck))
@@ -5329,6 +5357,17 @@ class Mirror(unittest.TestCase):
                                     na, ok = mirror_act(torch.tensor([x]), cor)
                                     self.assertTrue(bool(ok[0]))
                                     self.assertTrue(bool(mm[0, na[0]]), "a legal tile's mirror is legal")
+                                    # (and it is the same move in the game: the same card on the same
+                                    # arena tile - corner cards are moved onto their corner when played)
+                                    slot = (x - PLAY_BASE) // ((len(mm[0]) - PLAY_BASE) // 4)
+                                    if not bool(cor[0, slot]):
+                                        env.enc.flip[t] = f
+                                        here = env.enc.decode(t, x)
+                                        env.enc.flip[t] = not f
+                                        there = env.enc.decode(t, int(na[0]))
+                                        env.enc.flip[:] = keep
+                                        self.assertEqual(here, there, "a mirrored play is the same play in the game")
+                                        same += 1
                                     tiles += 1
                                     corners += bool(cor[0, (x - PLAY_BASE) // (len(mm[0]) - PLAY_BASE) * 0 + (x - PLAY_BASE) // ((len(mm[0]) - PLAY_BASE) // 4)])
                                 checked += 1
@@ -5344,6 +5383,7 @@ class Mirror(unittest.TestCase):
         self.assertGreater(checked, 40)
         self.assertGreater(tiles, 1000)
         self.assertGreater(corners, 0, "a corner card's tiles were checked")
+        self.assertGreater(same, 1000, "mirrored plays checked against the game's own placement")
 
 
 @unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
