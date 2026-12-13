@@ -3454,6 +3454,9 @@ class Encoding(unittest.TestCase):
         self.assertEqual(a2._times["mirror_rows"] + a2._times["mirror_dropped"], key)
         _, a3, _, _ = run(1.0, "plays", rest=1.0)
         self.assertEqual(a3._times["mirror_rows"] + a3._times["mirror_dropped"], 12)
+        # (measured only: the mirrored plays judged against the mirrored situation's own win estimate)
+        self.assertIn("mirror_adv2", a3._times)
+        self.assertTrue(0.0 <= a3._times["mirror_adv2_good"] <= 1.0)
         # --mirror-weight: how much a mirrored lesson counts (user 2026-12-13: full by default)
         light, _, _, _ = run(1.0, weight=0.25)
         self.assertTrue(any(not torch.equal(x, y) for x, y in zip(mir.state_dict().values(), light.state_dict().values())))
@@ -3462,6 +3465,12 @@ class Encoding(unittest.TestCase):
         good, a4, _, _ = run(1.0, good=True)
         self.assertTrue(any(not torch.equal(x, y) for x, y in zip(mir.state_dict().values(), good.state_dict().values())))
         self.assertEqual(a4._times["mirror_rows"], a1._times["mirror_rows"])
+        # the win estimate learns from the real rows only: a mirrored row's error moves nothing
+        vl = torch.tensor([1.0, 3.0, 50.0, 1e6], requires_grad=True)
+        self.assertAlmostEqual(float(train_selfplay.value_loss(vl, 2)), 2.0)
+        train_selfplay.value_loss(vl, 2).backward()
+        self.assertEqual(vl.grad[2:].abs().sum().item(), 0.0)
+        self.assertAlmostEqual(float(train_selfplay.value_loss(torch.tensor([4.0, 6.0]), 2)), 5.0)
 
     def test_learning_by_deck(self):
         """An update also reports its learning numbers per deck (each decision tagged with its
@@ -4683,6 +4692,17 @@ class Encoding(unittest.TestCase):
             rs = viewer.RunStats(Path(tmp))
             rs._read_log()
         self.assertEqual([(e["it"], e["what"]) for e in rs._events()], [(1, "Mirror training off")])
+        # a roll back draws its own line; not a second one when a CHANGES line at that start says it
+        note = lambda at, n: {"note": "network rolled back", "rolled_back": f"rollback_snap_{n:06d}.pt", "at_update": at}  # noqa: E731
+        rows = [{"start": 0, "settings": on, "changes": {}}, upd(0),
+                {"start": 1, "settings": on, "changes": {"fix": "Rolled back to 0: a fix"}}, note(1, 0), upd(1),
+                {"start": 2, "settings": on, "changes": {"fix": "Rolled back to 0: a fix"}}, note(2, 1), upd(2)]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            rs = viewer.RunStats(Path(tmp))
+            rs._read_log()
+        self.assertEqual([(e["it"], e["what"]) for e in rs._events()],
+                         [(1, "Rolled back to 0: a fix"), (2, "Rolled back to snapshot 1")])
 
     def test_viewer_training_flag_without_new_rows(self):
         """The page's "no new rows" answer also says whether training runs: a stopped trainer writes

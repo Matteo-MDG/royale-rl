@@ -515,7 +515,7 @@ class RunStats:
     _OPTION_OF = {"teach-choice": "teach_choice", "teach-anchor": "teach_anchor", "loss-starts": "loss_start_share", "loss-back": "loss_start_share",
                   "rf-plays-on": "real_start_rf", "rf-handicap": "real_start_rf",
                   "rf-skip-3s": "real_start_rf", "rf-skip-scaled": "real_start_rf",
-                  "rf-band": "real_start_rf"}
+                  "rf-band": "real_start_rf", "mirror-good": "mirror_good"}
     _SPEED_ONLY = {"server-speed-2", "server-stream", "tiles-playable-rows", "server-side-by-side",
                    "aim-first-pass", "graph-learn", "graph-learn-off", "learn-no-waits"}
     # changes to what is measured only, not to the AI or its training: no line on the graphs either
@@ -552,8 +552,13 @@ class RunStats:
         if prev is None:
             return
         old, new = prev.get("settings") or {}, d.get("settings") or {}
-        said = {k for cid in (d.get("changes") or {}) if cid not in (prev.get("changes") or {})
-                for k in self._SAYS_SETTING.get(cid, ())}
+        # the CHANGES entries new at this start, and an off option's entry whose setting turns on here
+        # when it words that setting (2026-12-13: "mirror-good" came in off at 26453, its line belongs
+        # at 26458 where --mirror-good went on)
+        fresh = {cid for cid in (d.get("changes") or {}) if cid not in (prev.get("changes") or {})
+                 or (cid in self._OPTION_OF and cid in self._SAYS_SETTING
+                     and new.get(self._OPTION_OF[cid]) and not old.get(self._OPTION_OF[cid]))}
+        said = {k for cid in fresh for k in self._SAYS_SETTING.get(cid, ())}
         for k in sorted(set(old) | set(new)):
             if k in self._OWN_LINES or k in self._NOT_TRAINING or old.get(k) == new.get(k) or k in said:
                 continue
@@ -580,7 +585,7 @@ class RunStats:
                 ev["added"] = _stages_added(old.get(k), new.get(k))
             self.events.append(ev)
         for cid, what in (d.get("changes") or {}).items():
-            if cid not in (prev.get("changes") or {}) and cid not in self._SPEED_ONLY and cid not in self._NOT_AI:
+            if cid in fresh and cid not in self._SPEED_ONLY and cid not in self._NOT_AI:
                 if cid in self._OPTION_OF and not new.get(self._OPTION_OF[cid]):
                     continue                # (an option left off: nothing changed in training)
                 self.events.append({"it": d["start"], "what": what, "cid": cid})
@@ -612,6 +617,12 @@ class RunStats:
         m = re.search(r"snap_0*(\d+)", str(d["rolled_back"]))
         if not m:
             return
+        # its own line on the graphs, unless a CHANGES line at that start already says it (user
+        # 2026-12-13: the roll back to 26550 at 26624 had no code change, so no line)
+        at = d.get("at_update")
+        if at is not None and not any(e["it"] == at and "rolled back" in self._change_text.get(e.get("cid"), e["what"]).lower()
+                                      for e in self.events):
+            self.events.append({"it": at, "what": f"Rolled back to snapshot {int(m.group(1))}"})
         done = [k for k in self.at if k <= int(m.group(1)) - 1]
         if not done:
             return

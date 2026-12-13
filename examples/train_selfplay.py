@@ -101,6 +101,7 @@ CHANGES = {
     "mirror-good": "Rolled back to 26400: mirrored lessons' loss blew up from 26420 (lanes split); now capped, only moves that went well",
     "mirror-bad": "Mirrored moves that went badly teach again, under the cap (good ones alone spread its plays)",
     "mirror-cap": "Mirrored bad moves capped like good ones (1.2x, was 3x: they outpushed good ones, lanes slid back)",
+    "mirror-value": "Win estimate learns from real moves only, not mirrored ones (so it can judge its weaker side)",
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
     "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
@@ -2236,6 +2237,13 @@ def ppo_pg(logp, old_logp, ad, clip):
     return -torch.min(ratio * ad, ratio.clamp(1 - clip, 1 + clip) * ad)
 
 
+def value_loss(vl_each, n_r):
+    """The win estimate's loss over a minibatch's real rows only: its mirrored copies (rows past n_r,
+    --mirror) teach moves, not the estimate, so it rates each side of the arena on its own games
+    (2026-12-13: learning from them trained it to rate both sides alike, hiding the weaker lane)."""
+    return vl_each[:n_r].mean() if n_r else vl_each.sum() * 0.0
+
+
 def mirror_cap(clip):
     """The most a mirrored move's push can grow to, x |advantage|: 1 + clip, the same for one that went
     badly as PPO's clip gives one that went well. (It was 3 for bad ones, 2026-12-13 14:10-14:40: bad
@@ -2296,8 +2304,10 @@ def ppo_update(net, opt, segs, a, n_actions):
     advs, rets = zip(*(gae(s["rew"], s["val"], s["done"], s["last_val"], s["t_ms"], s["t_end"], a.gamma, a.lam)
                        for s in segs))
     adv, ret = np.concatenate(advs), np.concatenate(rets)
-    adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+    adv_sd = float(adv.std() + 1e-8)
+    adv = (adv - adv.mean()) / adv_sd
     adv, ret = torch.as_tensor(adv, device=dev).float(), torch.as_tensor(ret, device=dev).float()
+    val_roll = torch.as_tensor(np.concatenate([s["val"] for s in segs]), device=dev).float()   # (V(s) as played)
     n = len(act)
     # (--aux-damage: each decision's tower health lost in the next 30 s, NaN where unknown; its
     # prediction's first-pass error and the targets' spread, for the log: [sq error, n, sum, sum sq])
@@ -2804,6 +2814,7 @@ def ppo_update(net, opt, segs, a, n_actions):
     m_bad = float(getattr(a, "mirror_bad", 1.0))         # (how much a mirrored move that went badly counts)
     m_sum = torch.zeros(3, device=dev)
     m_push = torch.zeros(2, device=dev)
+    m_gap = torch.zeros(7, device=dev)
     mir = float(getattr(a, "mirror", 0.0) or 0.0)
     if mir > 0 and getattr(a, "_mirror_corner", None) is not None and n:
         from rl.mirror import mirror_act, mirror_mask, mirror_obs, slot_corner
@@ -2840,6 +2851,8 @@ def ppo_update(net, opt, segs, a, n_actions):
             m_wt = torch.ones(n_m, device=dev)                          # (each mirrored row's weight)
             m_play = mact >= _pb            # (Lane symmetry counts card plays only: a mirrored wait or
                                             # ability press is the same move, so it scores ~100%)
+            from rl.env import CELLS as _cells, W as _w
+            m_right = (((mact - _pb).clamp(min=0) % _cells) % _w) >= _w // 2   # (mirrored play on its right half)
             adv, ret, did = torch.cat([adv, adv[mpick]]), torch.cat([ret, ret[mpick]]), torch.cat([did, did[mpick]])
             if dmg_on:
                 dmg = torch.cat([dmg, dmg[mpick]])
@@ -2929,6 +2942,14 @@ def ppo_update(net, opt, segs, a, n_actions):
                 with torch.no_grad():
                     pu, pd = mirror_push(logp[n_r:].detach(), old_logp[idx[n_r:]], ad[n_r:], a.clip)
                 m_push += torch.stack([pu, pd])
+            if n_r < m_rows and epoch == 0:     # (measured only: each mirrored lesson judged against the
+                with torch.no_grad():           # mirrored situation's own win estimate, V(s) - V(s'))
+                    gap = (val_roll[mpick[mi]] - v[n_r:].detach()) / adv_sd
+                    a2 = ad[n_r:] + gap
+                    pl, rt = m_play[mi], m_right[mi]
+                    m_gap += torch.stack([(gap * (pl & rt)).sum(), (pl & rt).float().sum(),
+                                          (gap * (pl & ~rt)).sum(), (pl & ~rt).float().sum(),
+                                          (a2 * pl).sum(), ((a2 > 0) & pl).float().sum(), pl.float().sum()])
             if n_r < m_rows and epoch == 0:     # (how the mirrored lessons split: went well / badly)
                 m_sum += torch.stack([(ad[n_r:] > 0).float().sum(), ad[n_r:].sum(),
                                       ad.new_tensor(float(m_rows - n_r))])
@@ -2941,7 +2962,7 @@ def ppo_update(net, opt, segs, a, n_actions):
                 v_sum[3] = v_sum[3] + vt.pow(2).sum()
             ent_each = d.entropy()                  # over all actions (logged)
             ch_each = choice_entropy(d.probs)
-            pg, vl, ent, ent_choice = pg_each.mean(), vl_each.mean(), ent_each.mean(), ch_each.mean()
+            pg, vl, ent, ent_choice = pg_each.mean(), value_loss(vl_each, n_r), ent_each.mean(), ch_each.mean()
             # The bonus for varied play counts only the choice (wait / ability / which card), not
             # the tile: over the flat action space a card has hundreds of tiles against 7 waits,
             # so the bonus rewarded playing cards as often as possible on scattered tiles, and with
@@ -3107,6 +3128,14 @@ def ppo_update(net, opt, segs, a, n_actions):
         if ms[2]:
             mir_out["mirror_good_share"] = round(ms[0] / ms[2], 4)   # (mirrored moves that went well)
             mir_out["mirror_adv"] = round(ms[1] / ms[2], 4)
+        g = m_gap.tolist()
+        if g[1]:
+            mir_out["mirror_gap_right"] = round(g[0] / g[1], 4)   # (V(s) - V(s'), advantage units: plays mirrored onto its right)
+        if g[3]:
+            mir_out["mirror_gap_left"] = round(g[2] / g[3], 4)
+        if g[6]:
+            mir_out["mirror_adv2"] = round(g[4] / g[6], 4)        # (mirrored plays' outcome vs the mirrored situation)
+            mir_out["mirror_adv2_good"] = round(g[5] / g[6], 4)
         mp = m_push.tolist()
         if sum(mp) > 0:
             mir_out["mirror_push_bad"] = round(mp[1] / sum(mp), 4)   # (share of mirrored push: bad)
@@ -4302,7 +4331,7 @@ def main(argv=None):
                          "its favorite - pushed it further onto its favorite lane (user 2026-12-13)")
     ap.add_argument("--mirror-bad", type=float, default=1.0,
                     help="how much a mirrored move that went worse than expected counts against one that went "
-                         "well (under the 3x cap): 1 = the same, 0 = as --mirror-good. Good ones alone spread "
+                         "well (under the 1.2x cap): 1 = the same, 0 = as --mirror-good. Good ones alone spread "
                          "its plays over both lanes, left-lane defense 98%% -> 83%% (2026-12-13)")
     ap.add_argument("--mirror-rest", type=float, default=0.1,
                     help="with --mirror-on plays: this share of the other decisions (waits, save-ups) also mirrored - "
