@@ -135,6 +135,20 @@ def run_check(check: str) -> bool:
     return False
 
 
+def queue_reminder() -> str:
+    """The queue's items (plan/queue.json), with a reminder that whatever this restart put live leaves
+    it now (user 2026-12-13: mirror training stayed on it after going live, reworded to "watch it")."""
+    try:
+        q = json.loads((ROOT / "plan" / "queue.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    items = [it.get("what", "") for g in q.get("groups", []) for it in g.get("items", [])]
+    if not items:
+        return ""
+    return ("queue (take off any item this restart put live):\n" +
+            "".join(f"  - {w[:90]}\n" for w in items))
+
+
 def exam_running(run: Path) -> bool:
     try:
         # (a running exam's progress has no "waiting" key: only the wait for the next snapshot does.
@@ -221,6 +235,7 @@ def main() -> int:
         code = None                                     # (as a start that died: the old files and command)
     else:
         print(f"{time.strftime('%I:%M:%S %p')} starting", flush=True)
+        print(queue_reminder(), end="", flush=True)
         code = run_trainer(cmd)
     if code is not None:
         return code

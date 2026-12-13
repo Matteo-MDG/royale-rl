@@ -97,6 +97,7 @@ CHANGES = {
     "still-boost": "Weights that never moved in stage 7 (champion button, ability inputs, champions' rows) learn at 5x",
     "ability-floor": "Champion ability floor: each champion pressed on at least 2% of the moves it can be (training only)",
     "mirror": "Mirror training: card plays, ability presses and 1 in 10 waits also learned flipped left-right",
+    "mirror-full": "Mirrored lessons count fully (they counted ~35%: weighted by how likely it found the mirrored move)",
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
     "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
@@ -2747,12 +2748,13 @@ def ppo_update(net, opt, segs, a, n_actions):
     # its real rows first and its mirrored ones after, split where the CPU already knows (no waits on
     # the GPU: the first version's per-row masks stalled the GPU it shares with the battles, learning
     # 15 -> ~40 s, 2026-12-13). A mirrored row's chance before learning is its own on the first pass
-    # (as the real rows' is about the network as it is), and its push is weighted by min(1,
-    # p(mirrored move | mirrored view) / p(real move | real view)) - the mirrored move was never drawn
-    # from the policy, so where it plays the two lanes differently it teaches less (truncated
-    # importance weight). The value learns the same return for both (the game is left-right
-    # symmetric). Measures (per-deck numbers, placements, predictions) stay on the real rows.
+    # (as the real rows' is about the network as it is), and its push counts --mirror-weight (1: as a
+    # real one; user 2026-12-13 - weighting each by min(1, p(mirrored move) / p(real move)) left it at
+    # ~35% and the lane numbers flat: the moves to learn counted least). That ratio is still measured
+    # (mirror_w: the viewer's Lane symmetry). The value learns the same return for both (the game
+    # is left-right symmetric). Measures (per-deck numbers, placements, predictions) stay on real rows.
     n_real, mir_on, mir_out = n, False, {}
+    m_weight = float(getattr(a, "mirror_weight", 1.0))   # (each mirrored lesson's push against a real one's)
     mir = float(getattr(a, "mirror", 0.0) or 0.0)
     if mir > 0 and getattr(a, "_mirror_corner", None) is not None and n:
         from rl.mirror import mirror_act, mirror_mask, mirror_obs, slot_corner
@@ -2863,12 +2865,12 @@ def ppo_update(net, opt, segs, a, n_actions):
                 if epoch == 0:                  # (their chance before learning: this first pass's)
                     lm = logp[n_r:].detach()
                     old_logp[idx[n_r:]] = lm
-                    m_wt[mi] = torch.exp(lm - real_lp[mi]).clamp(max=1.0)
+                    m_wt[mi] = torch.exp(lm - real_lp[mi]).clamp(max=1.0)   # (measured: Lane symmetry)
             ratio = torch.exp(logp - old_logp[idx])
             ad = adv[idx]
             pg_each = -torch.min(ratio * ad, ratio.clamp(1 - a.clip, 1 + a.clip) * ad)
-            if n_r < m_rows:
-                pg_each = torch.cat([pg_each[:n_r], pg_each[n_r:] * m_wt[mi]])
+            if n_r < m_rows and m_weight != 1.0:
+                pg_each = torch.cat([pg_each[:n_r], pg_each[n_r:] * m_weight])
             vl_each = 0.5 * (v - ret[idx]).pow(2)
             if epoch == 0:
                 vt = ret[idx][:n_r]
@@ -4221,6 +4223,10 @@ def main(argv=None):
                     help="which decisions --mirror draws from: 'all', or 'plays' - only its card plays on a tile, where "
                          "the lane is chosen, and its champion ability presses (~26 of ~180 decisions a battle: about a "
                          "seventh of the learning cost; user 2026-12-13)")
+    ap.add_argument("--mirror-weight", type=float, default=1.0,
+                    help="how much each mirrored lesson counts against a real one (user 2026-12-13: full). Until "
+                         "then each was weighted by min(1, p(mirrored move) / p(real move)) - ~0.35 on average, so "
+                         "the moves it rarely makes on its weaker side, the ones to learn, counted least")
     ap.add_argument("--mirror-rest", type=float, default=0.1,
                     help="with --mirror-on plays: this share of the other decisions (waits, save-ups) also mirrored - "
                          "their timing can depend on which lane is pushed (user 2026-12-13). 0 = none")

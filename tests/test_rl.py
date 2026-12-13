@@ -3367,14 +3367,15 @@ class Encoding(unittest.TestCase):
                     "mask": np.stack([np.packbits(mask)] * n),
                     "last_val": 0.0, "t_ms": np.arange(n, dtype=np.int64) * 1000, "t_end": n * 1000, "deck": decks}
 
-        def run(mirror, on="all", rest=0.0):
+        def run(mirror, on="all", rest=0.0, weight=1.0):
             torch.manual_seed(0)
             np.random.seed(0)
             net = ClashNet(len(vocab.units), len(vocab.cards))
             a = types.SimpleNamespace(epochs=2, minibatch=6, clip=0.2, vf=0.5, ent=0.0, ent_floor=None, card_coef=0.0,
                                       card_floor=0.0, save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0,
                                       xbow_floor=0.0, xbow_id=None, card_cost=None, big_card_cost=5, gamma=0.996,
-                                      lam=0.98, target_kl=None, mirror=mirror, mirror_on=on, mirror_rest=rest)
+                                      lam=0.98, target_kl=None, mirror=mirror, mirror_on=on, mirror_rest=rest,
+                                      mirror_weight=weight)
             if mirror:
                 a._mirror_corner, a._mirror_id = corner_table(vocab, CARDS), vocab.card_id.get(MIRROR, 0)
             rs = np.random.default_rng(3)
@@ -3404,6 +3405,9 @@ class Encoding(unittest.TestCase):
         self.assertEqual(a2._times["mirror_rows"] + a2._times["mirror_dropped"], key)
         _, a3, _, _ = run(1.0, "plays", rest=1.0)
         self.assertEqual(a3._times["mirror_rows"] + a3._times["mirror_dropped"], 12)
+        # --mirror-weight: how much a mirrored lesson counts (user 2026-12-13: full by default)
+        light, _, _, _ = run(1.0, weight=0.25)
+        self.assertTrue(any(not torch.equal(x, y) for x, y in zip(mir.state_dict().values(), light.state_dict().values())))
 
     def test_learning_by_deck(self):
         """An update also reports its learning numbers per deck (each decision tagged with its
