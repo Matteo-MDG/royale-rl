@@ -16,7 +16,10 @@ command training ran before is started again.
 
 The start command is read from a file (one line, shell quoting), so this process's own command line
 never holds "train_selfplay.py" and tools/stop_training.py finds only the trainer. Exam-code changes
-(rl/exam.py CODE_FILES) go with --after-exam: a restart mid-exam would throw that exam's games away."""
+(rl/exam.py CODE_FILES) go with --after-exam: a restart mid-exam would throw that exam's games away.
+Changes no longer wait for an x00/x50 snapshot (user 2026-12-13: it delayed too much): --now for
+anything that doesn't touch exam code, --after-exam (restarts as soon as the running exam lands) for
+what does. Waiting for the next snapshot (no flag) is still there if it's ever wanted."""
 import argparse
 import json
 import shlex
@@ -188,7 +191,7 @@ def main() -> int:
             landed = exams_landed(run)
             while exams_landed(run) <= landed:
                 time.sleep(5)
-    else:
+    if snap is not None and not a.now:
         while not snap.exists():
             time.sleep(2)
         size = -1

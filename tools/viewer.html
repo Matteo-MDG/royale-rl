@@ -1268,23 +1268,30 @@ const METRICS = [
   ["Learning", [
     {key: "ent_choice", label: "Choice entropy", avg: 10, fmt: v => v.toFixed(2), desc:
       "How spread out its choices are between waiting and each card (0 = always the same). Below the floor (dashed line) training pushes it up, so it can't lock into one habit. Falling slowly is normal."},
-    {key: "entropy", label: "Entropy (all moves)", avg: 10, fmt: v => v.toFixed(2), desc:
+    {key: "entropy", col: 2, label: "Entropy (all moves)", avg: 10, fmt: v => v.toFixed(2), desc:
       "The same over every possible move, tiles included (0 = always the same move, up to ~7.7). Not " +
       "rewarded any more: rewarding this one made run2 spam cheap cards on scattered tiles."},
     {key: "cards_low", optional: true, label: "Cards under the floor", avg: 10, fmt: v => v.toFixed(1), desc:
       "How many of its cards it plays less often than the card floor. Those are pushed back up so it keeps trying them; above it, wins alone decide. Falling toward 0 is good."},
-    {key: "calm_one_tile", optional: true, label: "Empty-board troops on one tile", avg: 20, fmt: v => pct(v), desc:
+    {key: "calm_one_tile", col: 2, optional: true, label: "Empty-board troops on one tile", avg: 20, fmt: v => pct(v), desc:
       "On an empty board (mostly a battle's first play), how much of a troop card's placement goes to its likeliest tile: 100% = always one tile. Measured only; the push is on the next graph. Snapshot checks: 82% beside the King Tower at 11550, 92% at 14350."},
     {key: "calm_shared_tile", optional: true, line: 0.5, lineName: "Pushed down above", label: "Empty-board troops on the busiest tile", avg: 20, fmt: v => pct(v), desc:
       "On an empty board, the share of all troop placement on the single busiest tile. Above the dashed line training pushes that tile down (the tile only, not whether or what to play); each card can keep its own spot."},
     // (the lane habit, user 2026-12-12: here, not in Battles. As its own view showed the board - stage 8
     // flips that view left-right at random, so the game's own left lane is ~50% by itself: not shown)
-    {key: "lane_view_left", optional: true, label: "Plays on its left lane", avg: 20, fmt: v => pct(v), desc:
+    {key: "lane_view_left", col: 2, optional: true, label: "Plays on its left lane", avg: 20, fmt: v => pct(v), desc:
       "Of its troop and building plays, the share on its left lane as it saw the board (stage 8 flips its view " +
       "at random). 50%: no favorite lane; it was ~97% before the flips."},
-    {key: "lane_def_right", optional: true, label: "— defending its right lane", avg: 20, fmt: v => pct(v), desc:
-      "When enemy troops come down its right lane (its less-used side, as it sees the board): the share of its " +
-      "troop and building plays that go to that lane. Middle columns left out. Under the graph: the same for its left lane."},
+    {key: "lane_def_left", col: 2, optional: true, label: "— defending its left lane", avg: 20, fmt: v => pct(v), desc:
+      "When enemy troops come down its left lane (as it sees the board): the share of its troop and building " +
+      "plays that go to that lane. Middle columns left out."},
+    {key: "lane_def_right", col: 2, optional: true, label: "— defending its right lane", avg: 20, fmt: v => pct(v), desc:
+      "The same when enemy troops come down its right lane: the share of its troop and building plays that go " +
+      "to that lane. Middle columns left out."},
+    // (mirror training's own: shown while it runs, user 2026-12-13)
+    {key: "mirror_w", col: 2, optional: true, label: "Lane symmetry", avg: 10, fmt: v => pct(v), desc:
+      "Mirror training: how likely it finds each card play mirrored to the other lane, against the play it " +
+      "really made (capped at 100%). 100%: it plays both lanes alike; it was 36% when mirror training began."},
     // (--aux-damage, 2026-12-07: off until asked for - the graph shows once the run logs it)
     // (the win prediction measured the damage prediction's way - user 2026-12-09: both alike)
     {key: "win_r2", optional: true, label: "Win prediction", avg: 10, fmt: v => pct(v), desc:
@@ -1303,12 +1310,12 @@ const METRICS = [
     // (the two as shares, user 2026-12-09; the KL and policy loss graphs go once these are logged)
     // (no line under it: the Gradient size graph folded in 2026-12-11, then its push shares dropped too, user
     // "i dont think i will really need to know that info")
-    {key: "move_change", optional: true, label: "Update size", avg: 10, fmt: v => pct(v), desc:
+    {key: "move_change", col: 2, optional: true, label: "Update size", avg: 10, fmt: v => pct(v), desc:
       "How much one update changed its behavior: how far each move's chance moved on average (10%: " +
       "40% became 36% or 44%). Small on purpose; near 0: it stopped learning."},
     {key: "kl0", gone: "move_change", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
       "How much one update changed its behavior. Kept small on purpose so it can't throw away what it learned. Near 0 would mean it has stopped learning."},
-    {key: "clip0", label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
+    {key: "clip0", col: 2, label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
       "Share of decisions where the update hit PPO's step limit. Up to ~20% is normal; much more means the steps are too big."},
     {key: "pg_right", optional: true, label: "Moves pushed the right way", avg: 10, fmt: v => pct(v), desc:
       "Of the push each update gives (moves that went better than expected made more likely, worse ones " +
@@ -1316,54 +1323,9 @@ const METRICS = [
       "worse it went. 50%: no better than chance."},
     {key: "pg", gone: "pg_right", label: "Policy loss", avg: 10, fmt: v => sgn(v, 4), desc:
       "What each update steers by: moves that went better than expected become more likely, worse ones less. It hovers around 0 and isn't a score; only a huge value would mean trouble."},
+    // (the change-between-snapshots graphs went with the teachers, user 2026-12-13)
   ], "How each learning step goes: how varied its choices are, how far an update moves them, how well it " +
      "predicts who wins, and the pushes that keep it from locking into one habit."],
-  ["Search teacher", [
-    // (left: the tile teacher, right: the wait-or-play teacher, the same kinds of graph side by side;
-    // user 2026-12-10: "make sense categorically", each graph naming its teacher)
-    {key: "teach_pairs", optional: true, sub: true, label: "Tiles: clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
-      "Tile searches: of the tile pairs one clearly told apart (2+ standard errors), how often its own odds " +
-      "already rank them the same way, before learning from them. 50% = random. Should rise if the lessons take."},
-    {key: "teach_c_pairs", col: 2, optional: true, label: "Wait or play: clear pairs it orders like the search", avg: 20, fmt: v => pct(v), desc:
-      "Wait-or-play searches (wait, ability, save up, each card in hand): of the kinds of move one clearly told " +
-      "apart, how often its own odds already rank them the same way, before learning. 50% = random. Should rise."},
-    {key: "teach_graded", optional: true, label: "Tiles: searches that teach", avg: 20, fmt: v => pct(v), desc:
-      "Tile searches: the share with a tile past the noise (2+ standard errors from its own top tile); then every " +
-      "tile tried teaches, by how far. The rest were too close to call."},
-    {key: "teach_c_graded", col: 2, optional: true, label: "Wait or play: searches that teach", avg: 20, fmt: v => pct(v), desc:
-      "Wait-or-play searches: the share that teach. Graded (since its purple line): a kind of move 2+ standard " +
-      "errors from its own pick; then every kind tried teaches, by how far. Before: two kinds 3+ apart."},
-    {key: "teach_done", parts: "teach_done_parts", optional: true, label: "Tiles: share of the nudge made", avg: 20, fmt: v => pct(v), desc:
-      "Tile lessons: of the labels it learned from in earlier updates, how much of the shift each asks for its " +
-      "odds have made so far (0% none, 100% all, below 0 the other way). Rising: the lessons take."},
-    {key: "teach_c_done", parts: "teach_c_done_parts", col: 2, optional: true, label: "Wait or play: share of the nudge made", avg: 20, fmt: v => pct(v), desc:
-      "Wait-or-play lessons: of the labels it learned from in earlier updates, how much of the shift each asks " +
-      "for its odds have made so far (0% none, 100% all, below 0 the other way). Rising: the lessons take."},
-    {key: "teach_ce", optional: true, label: "Tiles: surprise at the search's best", avg: 20, fmt: v => v.toFixed(2), desc:
-      "Tile searches, before it learns from them: how unlikely it found the search's best tile among the card's " +
-      "legal tiles (cross-entropy). Falling: it picks up what the search finds, even before that tile is its top one."},
-    {key: "teach_c_ce", col: 2, optional: true, label: "Wait or play: surprise at the search's best", avg: 20, fmt: v => v.toFixed(2), desc:
-      "Wait-or-play searches, before it learns from them: how unlikely it found the search's best kind of move " +
-      "(cross-entropy of its share of its odds). Falling: it picks up what the search finds."},
-    {key: "teach_outside", optional: true, label: "Tiles: search's best was a random tile", avg: 20, fmt: v => pct(v), desc:
-      "Tile searches that also tried random tiles outside its own top 8: how often one of those did best. Near " +
-      "their share of the tiles tried (2 of ~10 = 20%): as good as its own picks; above it, places it hasn't found yet."},
-    {key: "teach_c_best_play", col: 2, optional: true, sub: true, label: "Wait or play: search's best was a card", avg: 20, fmt: v => pct(v), desc:
-      "Wait-or-play searches: how often playing a card did best (not waiting or saving up). Its own share at " +
-      "those decisions is in the note. Far above it for long: the lessons may make it spend too freely."},
-    {key: "drift_tile", drift: "tile_kl", label: "Tiles: change between snapshots", fmt: v => v.toFixed(2), desc:
-      "How far its tile odds for a card moved since the snapshot before (KL). Without the search teacher: " +
-      "about 0.15-0.30; much higher means something is pulling its tiles around."},
-    {key: "drift_same", drift: "same_top", label: "— same top tile", fmt: v => pct(v), desc:
-      "Part of the graph above: how often both snapshots' likeliest tile for the card is the same tile."},
-    {key: "drift_kind", drift: "choice_kl", driftStates: "choice_states", col: 2, label: "Wait or play: change between snapshots",
-      fmt: v => v.toFixed(3), desc:
-      "How far its odds for each kind of move (wait, ability, save up, each card) moved since the snapshot " +
-      "before (KL), where it has two or more to choose from. Before the wait-or-play lessons: about 0.02-0.06."},
-    {key: "drift_same_kind", drift: "same_kind", driftStates: "choice_states", col: 2, label: "— same top kind of move",
-      fmt: v => pct(v), desc:
-      "Part of the graph above: how often both snapshots' likeliest kind of move is the same one."},
-  ], "Two teachers run beside training on situations from its battles. Left: tile searches (where to place the card it chose). Right: wait-or-play searches (wait, use the ability, save up, or which card). From the search-teacher line."],
   ["Layers", [
     {key: "use_board", optional: true, label: "Board picture", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the board picture: where every unit, building and tower is, as a grid of tiles. Measured by hiding it and seeing how far its move odds shift."},
@@ -1828,7 +1790,7 @@ function buildTrain() {
       html += ms.map(cell).join("");
     html += `</div>`;
     if (group === "Progress") html += `<div id="listSec" hidden>${dyn("Lists", "list")}</div>`;
-    if (group === "Layers") html += dyn("Cards played", "card") + dyn("Champions", "champ");
+    if (group === "Layers") html += dyn("Cards played", "card") + dyn("Abilities", "champ");
   }
   $("train").innerHTML = html;
   for (const c of document.querySelectorAll(".metric canvas")) {
@@ -2140,7 +2102,7 @@ function renderCards(rows, deck, stageStarts, events, deckCards, listCards) {
 
 // how often it presses its champion's ability with the picked deck: per battle with a list that holds
 // that champion (training logs deck_battles[deck].champ {champion: [battles, presses, could press]},
-// from update ~25860; user 2026-12-12), with the moves it could have pressed at by the name
+// from update ~25860; user 2026-12-12). No "could press at" line under each (user 2026-12-13)
 function renderChamps(rows, deck, stageStarts, events, deckCards, listCards, champions) {
   rows_now = rows;
   const champs = new Set(champions || []), fam = (listCards && deck && listCards[deck]) || null;
@@ -2155,11 +2117,8 @@ function renderChamps(rows, deck, stageStarts, events, deckCards, listCards, cha
   const at = (r, c) => { const b = deckB(r, deck); return b && b.champ && b.champ[c]; };
   dynRows("champRows", "h", "champs|" + deck + "|" + list.join("|"), list.map(c => {
     const h = holders(c);
-    const off = pooled(rows, r => (x => x ? [x[2], x[0]] : null)(at(r, c)), 20, MIN_BATTLES, MAX_WINDOW);
-    const o = off.ys.length ? off.ys[off.ys.length - 1] : null;
     return {
       label: nameOf(c), fmt: x => x.toFixed(2), tag: famN > 1 ? `in ${h.length} of ${famN} lists` : "",
-      sub: o === null ? "" : `could press at ${o.toFixed(1)} moves a battle`,
       get: r => (x => x ? [x[1], x[0]] : null)(at(r, c)),
       desc: (n, u) => `How many times per battle it pressed ${nameOf(c)}'s ability with ${dn(deck)}` +
                       (famN > 1 ? ` (${h.map(ln).join(", ")})` : "") +
@@ -2373,9 +2332,10 @@ async function pollStats(cached) {
         const q = statsVer && lastStats ? `?v=${encodeURIComponent(statsVer)}&since=${lastStats.seq ?? ""}&run=${encodeURIComponent(lastStats.token || "")}` : "";
         const r = await fetch("/stats" + q).then(r => r.json());
         if (r.same) {
-          Object.assign(lastStats, {exam_now: r.exam_now, now: r.now, queue: r.queue});
+          const flipped = r.training !== lastStats.training;   // (training stopped or started: redraw now)
+          Object.assign(lastStats, {exam_now: r.exam_now, now: r.now, queue: r.queue, training: r.training});
           renderQueue(r.queue);
-          if (performance.now() - lastRender < 30000) return;
+          if (!flipped && performance.now() - lastRender < 30000) return;
           d = lastStats;
         } else {
           if (r.append && lastStats && lastStats.rows) {
@@ -2839,47 +2799,12 @@ async function pollStats(cached) {
         const cur = lrs[lrs.length - 1];
         note += ` Typical at lr ${lrOf(cur.lr)} (since ${cur.from}): ${val(cur)}.`;
       }
-      // the search teacher's lesson settings now (from its last start)
-      const tn = d.teach_now || {};
-      if (m.key === "teach_graded" && tn.mode === "graded" && tn.shrink != null)
-        note += ` Now: graded${tn.anchor ? " to a fixed target" : ""}, noise cut ${tn.shrink} standard errors.`;
-      if (m.key === "teach_graded" && tn.mode === "rank" && tn.pair_z != null)
-        note += ` Now: ranking, pairs over ${tn.pair_z} standard errors apart.`;
-      if (m.key === "teach_done" && tn.keep != null)
-        note += ` Each label is learned from in the ${tn.keep} updates after it comes in.`;
-      if (m.key === "teach_pairs") {
-        // (--teach-tile-fall: the tile searches at its plays in the 15 s before one of its towers fell,
-        // the moment rebuilt by replay: how many an update, and how often the best tile wasn't its own)
-        const fn = avgOf(rows, "teach_fall_n", 20), fm = avgOf(rows, "teach_fall_moved", 20);
-        if (typeof fn === "number") {
-          subText.push(`${fn.toFixed(1)} an update before a tower fell` + (typeof fm === "number" ? `, ${pct(fm)} found better` : ""));
-          note += ` Of the tile searches, some are at its card plays in the 15 s before one of its towers fell or it ` +
-                  `lost (that moment rebuilt by replay): ${fn.toFixed(1)} an update` +
-                  (typeof fm === "number" ? `, and at ${pct(fm)} of them the search's best tile wasn't the one it played.` : ".");
-        }
-      }
-      if (m.key === "lane_def_right") {          // (the same share for pushes down its left lane)
-        const l = avgOf(rows, "lane_def_left", 20);
-        if (typeof l === "number") subText.push(`its left lane: ${pct(l)}`);
-      }
       // (no line under Ability presses: user 2026-12-12 dropped "could press at / pressed on / floor")
       if (m.key === "aux_next_acc") {
         // (--aux-next: what always guessing the commonest answer gets - in the tooltip, not a dashed
         // line: those are for floors, ceilings and goals, user 2026-12-11)
         const base = avgOf(rows, "aux_next_base", 10);
         if (typeof base === "number") note += ` Always 'no card' gets ${pct(base)}.`;
-      }
-      if (m.key === "teach_c_best_play") {
-        const own = rows.slice(-20).map(r => r.teach_c_picked_play).filter(v => v != null);
-        if (own.length) note += ` Its own pick was a card at ${pct(own.reduce((s, v) => s + v, 0) / own.length)} of them (last 20 updates).`;
-        // (--teach-choice-low: the searches at plays that would leave it 3 elixir or less, where it
-        // played a card every time: how often the search agreed)
-        const low = avgOf(rows, "teach_c_low_best_play", 20);
-        if (typeof low === "number") {
-          subText.push(`${pct(low)} at plays leaving 3 elixir or less`);
-          note += ` Of the searches at its plays that would leave it 3 elixir or less (it played a card at all of ` +
-                  `them), the search's best was a card at ${pct(low)}: below 100%, it spends too soon there.`;
-        }
       }
       // an added layer's own learning rate (training logs it: layer_lr_x and its schedule; before
       // ~11720 only the units on tiles', as tiles_lr_x)

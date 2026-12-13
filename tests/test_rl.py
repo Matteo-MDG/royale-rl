@@ -1007,6 +1007,53 @@ class MoveChoice(unittest.TestCase):
 
 
 class StagePass(unittest.TestCase):
+    def test_no_second_gpu_server_while_training(self):
+        """A move server on the GPU refuses to start while training runs in another process (2026-12-13:
+        a stand-alone exam filled the 4 GB card and an update took 544 s); the CPU is fine, and
+        CR_GPU_SHARE=1 lets it through on purpose."""
+        import os
+        from unittest import mock
+        import rl.infer as inf
+        with mock.patch.object(inf, "training_elsewhere", return_value=4242), \
+                mock.patch.dict(os.environ, {"CR_GPU_SHARE": ""}):
+            with self.assertRaisesRegex(RuntimeError, "process 4242"):
+                inf.PolicyServer(lambda: [], lambda: None, device="cuda")
+            inf.PolicyServer(lambda: [], lambda: None, device="cpu")     # (no check on the CPU)
+        self.assertNotIn(os.getpid(), [inf.training_elsewhere("no-such-script-name.py")])
+
+    def test_stage_start_roll_back(self):
+        """A stage begins from the AI that passed the stage before (user 2026-12-13; stage 8 began at
+        25684 from the network trained on past the winner 25450 and opened at 47.7% against it): the
+        start finds the stage left and its kept winner, and moves that aren't a pass roll nothing back."""
+        import json
+        import tempfile
+        from examples.train_selfplay import stage_left, stage_start_snapshot
+        names = ["6", "7", "8"]
+        # passed in the run just before --stop-on-pass stopped it: the stage already moved on, since = start
+        self.assertEqual(stage_left(None, {"stage": 2, "since": 25684}, 25684, names, {"7": 25683}, 25684), ("7", 0))
+        # ... but a later start of the same stage (updates done since) is no stage start
+        self.assertEqual(stage_left(None, {"stage": 2, "since": 25684}, 25700, names, {"7": 25683}, 25684), (None, 0))
+        # (nor a stage whose start has no fresh pass of the one before: moved there long after)
+        self.assertEqual(stage_left(None, {"stage": 2, "since": 25684}, 25684, names, {"7": 20000}, 25684), (None, 0))
+        # moved on by hand, after a hand pass: the stage left, from the run's time in it
+        self.assertEqual(stage_left(("by hand", "7"), {"stage": 2, "since": 25690}, 25690, names, {}, 21530), ("7", 21530))
+        self.assertEqual(stage_left("7", {"stage": 2, "since": 25690}, 25690, names, {}, 21530), ("7", 21530))
+        self.assertEqual(stage_left(("switch", "7"), {"stage": 2, "since": 25690}, 25690, names, {}, 21530), (None, 0))
+        with tempfile.TemporaryDirectory() as tmp:
+            snaps = Path(tmp) / "snapshots"
+            snaps.mkdir()
+            (snaps / "run3_stage7_passed_snap025450.pt").write_bytes(b"")
+            (snaps / "index.jsonl").write_text(
+                json.dumps({"file": "run3_stage7_passed_snap025450.pt", "run": "run3", "passed": "7"}) + "\n",
+                encoding="utf-8")
+            run = Path(tmp) / "run3"
+            self.assertEqual(stage_start_snapshot(run, "7", 21530).name, "run3_stage7_passed_snap025450.pt")
+            self.assertIsNone(stage_start_snapshot(run, "7", 25500))     # (a pass from before the run came back)
+            self.assertIsNone(stage_start_snapshot(run, "6", 0))         # (moved on without a pass)
+        # the trainer does it unless switched off
+        src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
+        self.assertIn('"--stage-start-roll-back", action=argparse.BooleanOptionalAction, default=True', src)
+
     def test_each_deck_needs_its_mark_in_one_of_the_recent_exams(self):
         sys.path.insert(0, str(ROOT / "examples"))
         import train_selfplay
@@ -1135,6 +1182,46 @@ class LaneDefense(unittest.TestCase):
         self.assertIn('"lane_def": s["env"].lane_defense(me)', src)
         self.assertIn('row["lane_def_right"]', src)
         self.assertIn('key: "lane_def_right"', (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8"))
+
+    def test_every_line_under_a_graph_is_drawn(self):
+        # a graph whose 'm.key === X' block pushes a line under it needs sub: true, or the line never
+        # shows (the lane graph went live without it, 2026-12-12)
+        import re
+
+        def lined(lines):
+            keys = set()
+            for i, l in enumerate(lines):
+                if "subText.push" not in l:
+                    continue
+                for j in range(i, max(i - 26, -1), -1):
+                    m = re.search(r'if \(m\.(?:key === "(\w+)"|\w+)', lines[j])
+                    if m:
+                        if m.group(1):
+                            keys.add(m.group(1))
+                        break
+            return keys
+
+        self.assertEqual(lined(['if (m.key === "x") {', '  subText.push("a");', '}',
+                                'if (m.back) {', '  subText.push("b");', '}']), {"x"})
+        lines = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8").split("\n")
+        for k in lined(lines):
+            row = next(l for l in lines if '{key: "%s",' % k in l)
+            self.assertIn("sub: true", row, k)
+
+    def test_switched_off_feature_has_no_graphs(self):
+        # a feature the start command turns off takes its viewer graphs and section with it (user
+        # 2026-12-12: the Search teacher section stayed after --teach 0). Add new features here.
+        import shlex
+        cmd = ROOT / "plan" / "start_command.txt"
+        if not cmd.exists():
+            self.skipTest("no plan/start_command.txt here")
+        args = shlex.split(cmd.read_text(encoding="utf-8"))
+        html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
+        graphs = {"--teach": ('{key: "teach_', '["Search teacher"')}
+        for flag, marks in graphs.items():
+            if flag in args and args[args.index(flag) + 1] in ("0", "0.0"):
+                for mark in marks:
+                    self.assertNotIn(mark, html, f"{flag} is off but the viewer still has {mark}")
 
 
 class ChampionIn(unittest.TestCase):
@@ -2963,10 +3050,11 @@ class Encoding(unittest.TestCase):
         self.assertIsNone(server.own_stream())                               # (no GPU here: the default stream)
 
     def test_networks_answered_on_their_own_streams(self):
-        """A round asking the playing policy and 4 saved ones: the playing policy and 3 saved ones
-        are answered on their own streams (each saved one in a slot), the 4th left for the one-
-        after-another way; each answer is what its network gives (value, the move's log-chance, a
-        legal move). Asked again, no weights are copied; new weights for one empty its slot."""
+        """A round asking the playing policy and one saved policy more than there are slots: the
+        playing policy and one saved one a slot are answered on their own streams, the last left for
+        the one-after-another way; each answer is what its network gives (value, the move's
+        log-chance, a legal move), in every batch size (a slot's buckets share one memory pool).
+        Asked again, no weights are copied; new weights for one empty its slot."""
         import os
         import tempfile
         import torch
@@ -2985,22 +3073,25 @@ class Encoding(unittest.TestCase):
         server = PolicyServer(lambda: [], make, device="cuda")
         torch.manual_seed(3)
         server.set_net("play", make().state_dict())
-        self.assertEqual(len(server.slots), server.SLOTS)
+        n = len(server.slots)
+        self.assertTrue(server.SLOTS <= n <= server.SLOTS_MAX)
+        self.assertEqual(len(server.slot_mb), n)
+        self.assertTrue(n == server.SLOTS or sum(server.slot_mb) <= server.SLOT_BUDGET_MB)
         b = FakeBattle()
         o, m = enc.observe(b, 0), enc.action_mask(b, 0)
-        views = {k: np.repeat(np.asarray(v)[None, None], 6, axis=1) for k, v in o.items()}
-        views["mask"] = np.repeat(np.asarray(m)[None, None], 6, axis=1)
+        views = {k: np.repeat(np.asarray(v)[None, None], 64, axis=1) for k, v in o.items()}
+        views["mask"] = np.repeat(np.asarray(m)[None, None], 64, axis=1)
         with tempfile.TemporaryDirectory() as tmp:
             keys = []
-            for i in range(4):
+            for i in range(n + 1):
                 torch.manual_seed(30 + i)
                 keys.append(str(Path(tmp) / f"snap{i}.pt"))
                 torch.save({"net": make().state_dict()}, keys[-1])
             groups = {(k, False): [(0, 0, (views, 0, 0, 2 + j))] for j, k in enumerate(["play"] + keys)}
             with server.lock:
                 done, rest = server._answer_streams(groups)
-            self.assertEqual(len(done), 4)
-            self.assertEqual(list(rest), [(keys[3], False)])
+            self.assertEqual(len(done), n + 1)
+            self.assertEqual(list(rest), [(keys[n], False)])
             ob = {k: torch.as_tensor(np.asarray(v)[None], device="cuda") for k, v in o.items()}
             mk = torch.as_tensor(np.asarray(m)[None], device="cuda")
             for (k, _), (a, lp, val) in done.items():
@@ -3014,13 +3105,28 @@ class Encoding(unittest.TestCase):
                 for y in val:
                     self.assertAlmostEqual(y, float(v.reshape(-1)[0]), places=4)
             copies = server.slot_copies
-            self.assertEqual(copies, 3)
+            self.assertEqual(copies, n)
             with server.lock:
-                server._answer_streams({g: groups[g] for g in list(groups)[:4]})
+                server._answer_streams({g: groups[g] for g in list(groups)[:n + 1]})
             self.assertEqual(server.slot_copies, copies)                    # (each still in its slot)
+            # one slot's buckets one after another (8, 64, 8 rows: one memory pool between them):
+            # each answer still its network's
+            for rows in (5, 40, 5):
+                with server.lock:
+                    done, _ = server._answer_streams({(keys[0], False): [(0, 0, (views, 0, 0, rows))]})
+                a, lp, val = done[(keys[0], False)]
+                with torch.inference_mode():
+                    logits, v = server._net(keys[0])(ob, mk)
+                    logp = torch.log_softmax(logits.masked_fill(~mk, -1e9), -1)[0]
+                self.assertEqual(len(a), rows)
+                for x, y in zip(a, lp):
+                    self.assertTrue(bool(m[x]))
+                    self.assertAlmostEqual(y, float(logp[x]), places=4)
+                for y in val:
+                    self.assertAlmostEqual(y, float(v.reshape(-1)[0]), places=4)
             server.set_net(keys[0], make().state_dict())                     # new weights: copied again
             with server.lock:
-                server._answer_streams({g: groups[g] for g in list(groups)[:4]})
+                server._answer_streams({g: groups[g] for g in list(groups)[:n + 1]})
             self.assertEqual(server.slot_copies, copies + 1)
             # moves picked another way (an exam's split0.1, greedy): a saved policy's on its stream
             # too, the pick made from its logits as a plain pass's pick_moves makes it; the playing
@@ -3233,6 +3339,71 @@ class Encoding(unittest.TestCase):
             ea, _ = pick_moves(logits, mk, ("rank", 0, 1))
         self.assertEqual([x for r in res for x in r[0]], ea.tolist())
         self.assertEqual([len(r[0]) for r in res], [40, 50, 60])
+
+    def test_mirror_training_step(self):
+        """--mirror: the update also learns each decision mirrored left-right (rl/mirror.py) as extra
+        rows in the minibatches; its numbers per deck stay on the real decisions; the mirrored rows are
+        logged (how many, their weight in (0, 1]); and --mirror 0 is the update as it was."""
+        import types
+        import torch
+        from rl.engine import MIRROR
+        from rl.env import Vocab
+        from rl.mirror import corner_table
+        from rl.model import ClashNet
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs, mask = enc.observe(b, 0), enc.action_mask(b, 0)
+        acts = np.flatnonzero(mask)
+        acts = np.concatenate([acts[:3], acts[acts >= train_selfplay.PLAY_BASE][::97][:5]]) \
+            if hasattr(train_selfplay, "PLAY_BASE") else acts[:8]
+
+        def seg(decks, rs):
+            n = len(decks)
+            return {"obs": {k: np.stack([obs[k]] * n) for k in obs}, "act": np.resize(acts, n),
+                    "logp": np.full(n, -3.0, np.float32), "val": np.zeros(n, np.float32),
+                    "rew": rs.normal(size=n).astype(np.float32), "done": np.zeros(n, bool),
+                    "mask": np.stack([np.packbits(mask)] * n),
+                    "last_val": 0.0, "t_ms": np.arange(n, dtype=np.int64) * 1000, "t_end": n * 1000, "deck": decks}
+
+        def run(mirror, on="all", rest=0.0):
+            torch.manual_seed(0)
+            np.random.seed(0)
+            net = ClashNet(len(vocab.units), len(vocab.cards))
+            a = types.SimpleNamespace(epochs=2, minibatch=6, clip=0.2, vf=0.5, ent=0.0, ent_floor=None, card_coef=0.0,
+                                      card_floor=0.0, save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0,
+                                      xbow_floor=0.0, xbow_id=None, card_cost=None, big_card_cost=5, gamma=0.996,
+                                      lam=0.98, target_kl=None, mirror=mirror, mirror_on=on, mirror_rest=rest)
+            if mirror:
+                a._mirror_corner, a._mirror_id = corner_table(vocab, CARDS), vocab.card_id.get(MIRROR, 0)
+            rs = np.random.default_rng(3)
+            segs = [seg(["Hog"] * 5 + ["Golem"] * 3, rs), seg(["Golem"] * 4, rs)]
+            opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+            _, n, by_deck = train_selfplay.ppo_update(net, opt, segs, a, N_ACTIONS)
+            return net, a, n, by_deck
+        plain, a0, n0, d0 = run(0.0)
+        again, _, _, _ = run(0.0)
+        for (k, x), (_, y) in zip(plain.state_dict().items(), again.state_dict().items()):
+            self.assertTrue(torch.equal(x, y), k)                              # (0: the update as it was, exactly)
+        self.assertNotIn("mirror_rows", a0._times)
+        mir, a1, n1, d1 = run(1.0)
+        self.assertEqual(n1, n0)                                               # (decisions: the real ones)
+        self.assertEqual((d1["Hog"]["n"], d1["Golem"]["n"]), (5, 7))           # (per deck: the real ones)
+        self.assertEqual(a1._times["mirror_rows"] + a1._times["mirror_dropped"], 12)
+        self.assertGreater(a1._times["mirror_rows"], 0)
+        self.assertTrue(0.0 < a1._times["mirror_w"] <= 1.0)
+        moved = any(not torch.equal(x, y) for x, y in zip(plain.state_dict().values(), mir.state_dict().values()))
+        self.assertTrue(moved, "the mirrored rows taught something")
+        # --mirror-on plays: only the card plays on a tile and ability presses are mirrored; --mirror-rest
+        # a share of the rest (waits, save-ups)
+        from rl.env import ABILITY
+        all_acts = list(np.resize(acts, 8)) + list(np.resize(acts, 4))
+        key = sum(int(x >= train_selfplay.PLAY_BASE or x == ABILITY) for x in all_acts)
+        _, a2, _, _ = run(1.0, "plays")
+        self.assertEqual(a2._times["mirror_rows"] + a2._times["mirror_dropped"], key)
+        _, a3, _, _ = run(1.0, "plays", rest=1.0)
+        self.assertEqual(a3._times["mirror_rows"] + a3._times["mirror_dropped"], 12)
 
     def test_learning_by_deck(self):
         """An update also reports its learning numbers per deck (each decision tagged with its
@@ -4406,6 +4577,117 @@ class Encoding(unittest.TestCase):
         self.assertEqual([e["what"] for e in rs.events], ["Learning rate 0.0003 → 0.0001 (smaller, steadier steps)", "B"])
         self.assertTrue(all(e["it"] == 1 for e in rs.events))
 
+    def test_viewer_exam_eta_early(self):
+        """An exam's finish early on leans on the usual length, not its slow first minutes (a 26-minute
+        exam read ~52 at 56 of 1458 battles, right after a start); near its end, its own pace."""
+        import json
+        import tempfile
+        import time
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "exam.jsonl").write_text("".join(json.dumps({"seconds": 1560}) + "\n" for _ in range(3)), encoding="utf-8")
+            rs = viewer.RunStats(run)
+            now = time.time()
+            for done, ago, lo, hi in ((56, 125, 1500, 1800), (1400, 1500, 1540, 1620)):
+                (run / "exam_now.json").write_text(json.dumps({"player": "snap_026100.pt", "games": 1458, "done": done,
+                                                               "started": now - ago, "time": now}), encoding="utf-8")
+                eta = rs._exam_now()["eta"] - (now - ago)
+                self.assertTrue(lo <= eta <= hi, (done, eta))
+
+    def test_viewer_one_line_per_change(self):
+        """A start that trained no update (it died, the restart fell back) draws no lines: the next
+        start is compared with the one before it (still-boost drew two, 25715 and 25731); and a
+        CHANGES line that says a setting's change hides that setting's own line (--teach 4 -> 0)."""
+        import json
+        import tempfile
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        upd = lambda it: {"it": it, "episodes": 1, "steps": 10, "sps": 10}      # noqa: E731
+        rows = [{"start": 0, "settings": {"name": "x", "teach": 4}, "changes": {}}, upd(0),
+                {"start": 1, "settings": {"name": "x", "teach": 4}, "changes": {"boost": "Boost"}},
+                {"start": 1, "settings": {"name": "x", "teach": 4}, "changes": {}}, upd(1), upd(2),
+                {"start": 3, "settings": {"name": "x", "teach": 0}, "changes": {"boost": "Boost", "teachers-off": "Off"}},
+                upd(3)]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            rs = viewer.RunStats(Path(tmp))
+            rs._read_log()
+        self.assertEqual([(e["it"], e["what"]) for e in rs._events()], [(3, "Boost"), (3, "Off")])
+        # a feature switched off draws one line: its own options' changes are left out (user 2026-12-13:
+        # "--mirror-on plays -> all" and "--mirror-rest 0.1 -> 0" beside "--mirror 1 -> 0")
+        on = {"name": "x", "mirror": 1.0, "mirror_on": "plays", "mirror_rest": 0.1}
+        off = {"name": "x", "mirror": 0.0, "mirror_on": "all", "mirror_rest": 0.0}
+        rows = [{"start": 0, "settings": on, "changes": {}}, upd(0), {"start": 1, "settings": off, "changes": {}}, upd(1)]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            rs = viewer.RunStats(Path(tmp))
+            rs._read_log()
+        self.assertEqual([(e["it"], e["what"]) for e in rs._events()], [(1, "Mirror training off")])
+
+    def test_viewer_training_flag_without_new_rows(self):
+        """The page's "no new rows" answer also says whether training runs: a stopped trainer writes
+        no rows, and without it the page kept the old flag and showed "Next result" through a stop
+        (user 2026-12-13)."""
+        import json
+        import tempfile
+        import threading
+        import types
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        rows = [{"start": 0, "settings": {"name": "x"}, "changes": {}}, {"it": 0, "episodes": 1, "steps": 10, "sps": 10}]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            old = viewer.training_running
+            viewer.training_running = lambda run: False
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), viewer.make_handler(None, types.SimpleNamespace(run=tmp)))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                url = f"http://127.0.0.1:{srv.server_address[1]}/stats"
+                first = json.loads(urllib.request.urlopen(url, timeout=30).read())
+                self.assertIs(first["training"], False)
+                again = json.loads(urllib.request.urlopen(f"{url}?v={first['version']}&since={first['seq']}",
+                                                          timeout=30).read())
+                self.assertTrue(again.get("same"))
+                self.assertIs(again["training"], False)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                viewer.training_running = old
+        page = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
+        same = page[page.index("if (r.same) {"):][:400]
+        self.assertIn("training: r.training", same)                       # (the page takes it)
+
+    def test_restart_timing(self):
+        """--after-exam restarts as soon as the running exam lands, no snapshot wait (user 2026-12-13:
+        changes no longer wait for an x00/x50 snapshot); with no flag it waits for the next snapshot."""
+        import json
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run"
+            run.mkdir()
+            (run / "log.jsonl").write_text("".join(json.dumps({"it": i}) + "\n" for i in (26286, 26287)),
+                                           encoding="utf-8")
+            (run / "exam_now.json").write_text(json.dumps({"waiting": True}), encoding="utf-8")
+            cmd = Path(tmp) / "cmd.txt"
+            cmd.write_text("python -I examples/train_selfplay.py --name run3", encoding="utf-8")
+
+            def said(*extra):
+                r = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "restart_at_snapshot.py"), "--run",
+                                    str(run), "--cmd-file", str(cmd), "--dry-run", *extra],
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.splitlines()[0]
+            self.assertIn("nothing (no exam running)", said("--after-exam"))
+            self.assertIn("nothing (--now)", said("--now"))
+            self.assertIn("snap_026300.pt", said())
+            (run / "exam_now.json").write_text(json.dumps({"done": 5, "games": 1458}), encoding="utf-8")
+            self.assertIn("the running exam to land;", said("--after-exam"))
+
     def test_viewer_mix_lines(self):
         """A battle-mix change shows one line: the per-update mix line is left out when a worded
         --stage-opponents line gives the same shares at the same restart (24531 had both), and kept
@@ -4988,6 +5270,76 @@ class BattleCopies(unittest.TestCase):
                 env.close()
         self.assertGreater(len(set(got[0][1])), 1)          # (the copies' scores differ: a real check)
         self.assertEqual(got[0], got[1])
+
+
+@unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
+class Mirror(unittest.TestCase):
+    def test_mirror_is_the_flipped_view(self):
+        """Mirror training's mirror (rl/mirror.py) of a side's observations, legal moves and moves is
+        exactly what that side gets with its view flipped left-right (Encoder.flip), in real battles
+        with corner cards (Tesla, Goblin Drill), a Mirror, spells, buildings and shots on the board -
+        every input that depends on left-right is covered, or this fails. Both directions (a mirror of
+        the flipped view is the plain one), both sides."""
+        import random
+        import numpy as np
+        import torch
+        from rl.decks import DeckEntry
+        from rl.env import PLAY_BASE, TwoPlayerEnv
+        from rl.mirror import corner_table, mirror_act, mirror_mask, mirror_obs, slot_corner
+        from rl.engine import MIRROR
+        a_deck = DeckEntry(["Tesla", "GoblinDrill", "Mirror", "Fireball", "Arrows", "HogRider", "Musketeer", "IceSpirits"],
+                           "test", "corner")
+        b_deck = DeckEntry(["Mortar", "Miner", "GoblinCage", "Bats", "Fireball", "Arrows", "Musketeer", "Tesla"],
+                           "test", "other")
+        env = TwoPlayerEnv(CARDS)
+        corner = corner_table(env.enc.vocab, CARDS)
+        mid = env.enc.vocab.card_id[MIRROR]
+        rng = random.Random(7)
+        checked = tiles = corners = 0
+        try:
+            for seed in (3, 11):
+                env.reset(seed=seed, decks=(a_deck, b_deck))
+                for step in range(260):
+                    if env.battle is None or getattr(env, "done", False):
+                        break
+                    if step % 9 == 4:
+                        for t in (0, 1):
+                            keep = list(env.enc.flip)
+                            got = {}
+                            for f in (False, True):
+                                env.enc.flip[t] = f
+                                got[f] = (env._obs(t), env._mask(t))
+                            env.enc.flip[:] = keep
+                            for f in (False, True):
+                                ob = {k: torch.as_tensor(v[None]) for k, v in got[f][0].items()}
+                                want = got[not f][0]
+                                mo = mirror_obs(ob)
+                                for k, v in want.items():
+                                    np.testing.assert_allclose(mo[k][0].numpy(), v, atol=2e-6, err_msg=f"{k} (flip {f})")
+                                m = torch.as_tensor(got[f][1][None])
+                                cor = slot_corner(ob["hand"], ob["cycle"], corner, mid)
+                                mm = mirror_mask(m, cor)
+                                self.assertTrue(torch.equal(mm[0], torch.as_tensor(got[not f][1])), f"mask (flip {f})")
+                                legal = torch.nonzero(m[0]).flatten()
+                                for x in legal[legal >= PLAY_BASE].tolist():
+                                    na, ok = mirror_act(torch.tensor([x]), cor)
+                                    self.assertTrue(bool(ok[0]))
+                                    self.assertTrue(bool(mm[0, na[0]]), "a legal tile's mirror is legal")
+                                    tiles += 1
+                                    corners += bool(cor[0, (x - PLAY_BASE) // (len(mm[0]) - PLAY_BASE) * 0 + (x - PLAY_BASE) // ((len(mm[0]) - PLAY_BASE) // 4)])
+                                checked += 1
+                    acts = []
+                    for t in (0, 1):
+                        m = env._mask(t)
+                        legal = np.flatnonzero(m)
+                        plays = legal[legal >= PLAY_BASE]
+                        acts.append(int(rng.choice(plays)) if len(plays) and rng.random() < 0.5 else int(legal[0]))
+                    env.step(acts)
+        finally:
+            env.close()
+        self.assertGreater(checked, 40)
+        self.assertGreater(tiles, 1000)
+        self.assertGreater(corners, 0, "a corner card's tiles were checked")
 
 
 @unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")

@@ -199,6 +199,26 @@ class RemoteAgent:
         return int(self.client.policy(self.key, [obs], [mask], self.greedy)[0][0])
 
 
+def training_elsewhere(match: str = "train_selfplay.py") -> int | None:
+    """The process id of a trainer running outside this process and its parents, or None. A second
+    program's move server on the 4 GB GPU starves it (2026-12-13: a stand-alone exam's server took
+    the card from 2.0 to 3.9 GB used and update 26215 took 544 s instead of ~20)."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    mine = {os.getpid()} | {q.pid for q in psutil.Process().parents()}
+    for q in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            cmd = q.info["cmdline"] or []
+            if (q.info["pid"] not in mine and "python" in (q.info["name"] or "").lower()
+                    and any(match in c for c in cmd) and not any(c.endswith("restart_at_snapshot.py") for c in cmd)):
+                return q.info["pid"]
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return None
+
+
 class PolicyServer(threading.Thread):
     """Answers the workers' PolicyClient requests. connections(): the current list of pipe ends
     (read each round, so a replaced worker's new pipe is picked up). make_net(): a fresh network."""
@@ -208,14 +228,28 @@ class PolicyServer(threading.Thread):
     # the frozen opponent and the AI that was over 24, and one was dropped and loaded again from disk
     CACHE = 48
     # Saved policies kept in networks of their own, each with its graphs and GPU stream (see
-    # _answer_streams): a round answers each network asked on its own stream, all at once.
+    # _answer_streams): a round answers each network asked on its own stream, all at once. At least
+    # SLOTS; more (up to SLOTS_MAX) while the slots' GPU memory stays within SLOT_BUDGET_MB. 3 until
+    # 2026-12-13: a round asked for more saved policies than that (league snapshots, the frozen AI,
+    # the exam's two), the rest went one after another through the spare network, weights copied in
+    # each time (n_copied ~1300-1900 an update, 3-7 s of the server's ~20). A slot took ~220 MB then
+    # (each bucket's graph its own memory pool); the 3 slots' ~660 MB plus ~240 is the budget
+    # (the card had ~550 MB free with training and an exam running)
     SLOTS = 3
+    SLOTS_MAX = 8
+    SLOT_BUDGET_MB = 900
 
     def __init__(self, connections, make_net, device: str = "cpu"):
         super().__init__(daemon=True)
         import torch
         self.torch = torch
         self.connections, self.make_net, self.device = connections, make_net, device
+        if str(device).startswith("cuda") and os.environ.get("CR_GPU_SHARE") != "1":
+            pid = training_elsewhere()
+            if pid is not None:
+                raise RuntimeError(f"training (process {pid}) is using the GPU: a second move server on it starves "
+                                   f"training (2026-12-13: an update took 544 s). Run this on the CPU "
+                                   f"(CUDA_VISIBLE_DEVICES=-1), in a restart gap, or set CR_GPU_SHARE=1 to share anyway")
         self.nets: OrderedDict = OrderedDict()
         # "play" / "spare" -> batch size -> a recorded CUDA graph (see _record_graphs)
         self.graphs: dict = {}
@@ -242,6 +276,7 @@ class PolicyServer(threading.Thread):
         # the saved-policy slots (prepare): each {"net", "graphs", "stream", "key", "holds", "last"};
         # "key"/"holds" the saved policy whose weights it has (as spare_key/spare_holds)
         self.slots: list = []
+        self.slot_mb: list = []     # GPU memory each slot took when made (MB reserved, prepare)
         self.slot_copies = 0        # times a saved policy's weights were copied into a slot
         # Several networks of a round each on its own stream (slots, _answer_streams); CRSTREAMS=0:
         # one after another. Run3 15996-17675 ran side by side with every graph recorded on torch's
@@ -327,14 +362,24 @@ class PolicyServer(threading.Thread):
                 self.graphs.pop("spare", None)
             if self.streams_on and self.stream is not None and "spare" in self.graphs:
                 try:
-                    for _ in range(self.SLOTS):
+                    mb = lambda: self.torch.cuda.memory_reserved(self.device) / 2**20   # noqa: E731
+                    while len(self.slots) < self.SLOTS_MAX:
+                        # (past SLOTS: only while one more slot of the last one's size fits the budget)
+                        if len(self.slots) >= self.SLOTS and sum(self.slot_mb) + self.slot_mb[-1] > self.SLOT_BUDGET_MB:
+                            break
+                        before = mb()
                         net = self.make_net().to(self.device).eval()
                         self._one_block(net)
                         self.slots.append({"net": net, "graphs": self._record_graphs(net), "key": None, "holds": None,
                                            "stream": self.torch.cuda.Stream(device=self.device, priority=-1), "last": -1})
+                        self.torch.cuda.synchronize(self.device)
+                        self.slot_mb.append(round(mb() - before, 1))
                 except Exception as e:              # noqa: BLE001 (one network after another still works)
                     print(f"policy server: no saved-policy slots ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
                     self.slots = []
+                if self.slots:
+                    print(f"policy server: {len(self.slots)} saved-policy slots, {sum(self.slot_mb):.0f} MB "
+                          f"({', '.join(f'{x:.0f}' for x in self.slot_mb)})", flush=True)
             self._settle()
 
     # Batch sizes with a recorded graph of "play": a request batch is padded up to the next one.
@@ -366,6 +411,11 @@ class PolicyServer(threading.Thread):
         # replayed side by side (_answer_streams) they wrote over each other's half-done numbers -
         # the wrong odds of 2026-12-04. A network's own buckets are never replayed at once.
         cap = torch.cuda.Stream(device=self.device)
+        # one memory pool for all of a network's buckets: they are never replayed at once (one
+        # bucket a round, on the network's one stream), so their working memory can be the same
+        # (each bucket's own pool made a slot ~220 MB, 2026-12-13). What a graph hands back (out,
+        # lg) stays held, so a later capture doesn't reuse it
+        pool = None
         for P in self.BUCKETS:
             # every input and the mask in one block of memory, on the GPU and pinned on the host, so a
             # batch goes over in one copy instead of one per part (~20). Each copy is a driver call
@@ -409,8 +459,9 @@ class PolicyServer(threading.Thread):
                         body()
                 torch.cuda.current_stream().wait_stream(cap)
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, stream=cap, capture_error_mode="thread_local"):
+                with torch.cuda.graph(g, pool=pool, stream=cap, capture_error_mode="thread_local"):
                     out = body()
+                pool = g.pool()
             graphs[P] = {"g": g, "in": st, "m": st_m, "u": st_u, "dev_b": dev_b, "host_b": host_b, "host_np": host_np,
                          "out": out[:3], "lg": out[3]}
         return graphs

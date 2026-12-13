@@ -96,6 +96,8 @@ def opp_text(spec: str) -> str:
 CHANGES = {
     "still-boost": "Weights that never moved in stage 7 (champion button, ability inputs, champions' rows) learn at 5x",
     "ability-floor": "Champion ability floor: each champion pressed on at least 2% of the moves it can be (training only)",
+    "mirror": "Mirror training: card plays, ability presses and 1 in 10 waits also learned flipped left-right",
+    "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
     "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
     # (keep these short: one line on the graph, user 2026-12-03)
@@ -2740,7 +2742,79 @@ def ppo_update(net, opt, segs, a, n_actions):
         probe["gap_off"] = str(a._gap_off)      # (in the log every update, and a problem line: never silently off)
     t_probe = lap()
     m_prep = time.time() - t_probe              # (beside_update's marks: this update's batch was on the GPU then)
+    # --mirror: some decisions learned a second time mirrored left-right (rl/mirror.py), as extra rows
+    # in the minibatches of both passes (same minibatch size, more minibatches). Each minibatch holds
+    # its real rows first and its mirrored ones after, split where the CPU already knows (no waits on
+    # the GPU: the first version's per-row masks stalled the GPU it shares with the battles, learning
+    # 15 -> ~40 s, 2026-12-13). A mirrored row's chance before learning is its own on the first pass
+    # (as the real rows' is about the network as it is), and its push is weighted by min(1,
+    # p(mirrored move | mirrored view) / p(real move | real view)) - the mirrored move was never drawn
+    # from the policy, so where it plays the two lanes differently it teaches less (truncated
+    # importance weight). The value learns the same return for both (the game is left-right
+    # symmetric). Measures (per-deck numbers, placements, predictions) stay on the real rows.
+    n_real, mir_on, mir_out = n, False, {}
+    mir = float(getattr(a, "mirror", 0.0) or 0.0)
+    if mir > 0 and getattr(a, "_mirror_corner", None) is not None and n:
+        from rl.mirror import mirror_act, mirror_mask, mirror_obs, slot_corner
+        from rl.env import ABILITY as _ab, PLAY_BASE as _pb   # (local names further down this function)
+        rng_m = np.random.default_rng()
+        act_np = act.long().cpu().numpy()
+
+        def draw(pool_, share):
+            k_ = len(pool_) if share >= 1 else int(round(len(pool_) * share))
+            return rng_m.choice(pool_, k_, replace=False) if k_ < len(pool_) else pool_
+        if getattr(a, "mirror_on", "plays") == "plays":
+            key_ = (act_np >= _pb) | (act_np == _ab)    # (tile plays and ability presses)
+            pick_np = draw(np.flatnonzero(key_), mir)
+            rest_ = float(getattr(a, "mirror_rest", 0.0) or 0.0)
+            if rest_ > 0:
+                pick_np = np.concatenate([pick_np, draw(np.flatnonzero(~key_), rest_)])
+        else:
+            pick_np = draw(np.arange(n), mir)
+        k_m = len(pick_np)
+        mpick = torch.as_tensor(np.sort(pick_np), device=dev)
+        mcor = slot_corner(obs["hand"][mpick], obs["cycle"][mpick], a._mirror_corner.to(dev), a._mirror_id)
+        mact, m_ok = mirror_act(act[mpick], mcor)
+        mmask = mirror_mask(mask[mpick], mcor)
+        m_ok = m_ok & mmask.gather(1, mact[:, None])[:, 0]     # (its mirror must be a legal move there)
+        keep = m_ok.nonzero().flatten()                         # (one wait, here, before the passes)
+        mpick, mact, mmask = mpick[keep], mact[keep], mmask[keep]
+        n_m = len(mpick)
+        if n_m:
+            mir_on = True
+            act = torch.cat([act, mact.to(act.dtype)])
+            mask = torch.cat([mask, mmask])
+            old_logp = torch.cat([old_logp, old_logp.new_zeros(n_m)])   # (filled on the first pass)
+            real_lp = old_logp[mpick]                                   # (the real move's, when played)
+            m_wt = torch.ones(n_m, device=dev)                          # (each mirrored row's weight)
+            adv, ret, did = torch.cat([adv, adv[mpick]]), torch.cat([ret, ret[mpick]]), torch.cat([did, did[mpick]])
+            if dmg_on:
+                dmg = torch.cat([dmg, dmg[mpick]])
+            if nxt_on:
+                nxt = torch.cat([nxt, nxt[mpick]])
+            n = len(act)
+        del mmask, mact
+        mir_out = {"mirror_rows": int(n_m), "mirror_dropped": int(k_m - n_m)}
     per_pass = (n + a.minibatch - 1) // a.minibatch
+
+    def batches():
+        """One pass's minibatches: (index tensor, how many of its rows are real); real rows first."""
+        perm_np = np.random.permutation(n)
+        for i in range(0, n, a.minibatch):
+            ch = perm_np[i:i + a.minibatch]
+            if mir_on:
+                ch = np.concatenate([ch[ch < n_real], ch[ch >= n_real]])
+                yield torch.as_tensor(ch, device=dev), int((ch < n_real).sum())
+            else:
+                yield torch.as_tensor(ch, device=dev), len(ch)
+
+    def gather(idx, n_r):
+        """A minibatch's observations: its rows past n_r are mirrored copies of real rows (--mirror)."""
+        if n_r == len(idx):
+            return {k: obs[k][idx] for k in OBS_KEYS}
+        src = mpick[idx[n_r:] - n_real]
+        mo = mirror_obs({k: obs[k][src] for k in OBS_KEYS})
+        return {k: torch.cat([obs[k][idx[:n_r]], mo[k].to(obs[k].dtype)]) for k in OBS_KEYS}
     # (measured only: each minibatch's gradient size before the clip - [sum, largest, clipped, count,
     # overflowed], first pass and later ones apart, left on the device - and on the first minibatch of
     # every a.measure_every-th update, the size of each part of the loss's gradient and its share of
@@ -2752,13 +2826,12 @@ def ppo_update(net, opt, segs, a, n_actions):
     for epoch in range(a.epochs):
         if too_far:
             break
-        perm = torch.as_tensor(np.random.permutation(n), device=dev)
         t_perm = torch.as_tensor(np.random.permutation(len(learn)), device=dev) if teach_on else None
         c_perm = torch.as_tensor(np.random.permutation(len(c_learn)), device=dev) if c_on else None
-        for i in range(0, n, a.minibatch):
-            idx = perm[i:i + a.minibatch]
+        for i_mb, (idx, n_r) in enumerate(batches()):
+            i = i_mb * a.minibatch
             m_rows = len(idx)
-            ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
+            ob = {k: v.float() if v.dtype == torch.float16 else v for k, v in gather(idx, n_r).items()}
             ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
             # --teach: this minibatch's labels (each label once per pass) go through the network in
             # the same pass, as extra rows after the minibatch's own - a pass of their own for one
@@ -2785,14 +2858,22 @@ def ppo_update(net, opt, segs, a, n_actions):
             logits, v = f_logits[:m_rows].float(), f_v[:m_rows].float()
             d = masked_dist(logits, mask[idx])
             logp = d.log_prob(act[idx])
+            if n_r < m_rows:                    # (--mirror: this minibatch's mirrored rows, see above)
+                mi = idx[n_r:] - n_real
+                if epoch == 0:                  # (their chance before learning: this first pass's)
+                    lm = logp[n_r:].detach()
+                    old_logp[idx[n_r:]] = lm
+                    m_wt[mi] = torch.exp(lm - real_lp[mi]).clamp(max=1.0)
             ratio = torch.exp(logp - old_logp[idx])
             ad = adv[idx]
             pg_each = -torch.min(ratio * ad, ratio.clamp(1 - a.clip, 1 + a.clip) * ad)
+            if n_r < m_rows:
+                pg_each = torch.cat([pg_each[:n_r], pg_each[n_r:] * m_wt[mi]])
             vl_each = 0.5 * (v - ret[idx]).pow(2)
             if epoch == 0:
-                vt = ret[idx]
-                v_sum[0] = v_sum[0] + (v.detach() - vt).pow(2).sum()
-                v_sum[1] += m_rows
+                vt = ret[idx][:n_r]
+                v_sum[0] = v_sum[0] + (v.detach()[:n_r] - vt).pow(2).sum()
+                v_sum[1] += n_r
                 v_sum[2] = v_sum[2] + vt.sum()
                 v_sum[3] = v_sum[3] + vt.pow(2).sum()
             ent_each = d.entropy()                  # over all actions (logged)
@@ -2834,6 +2915,8 @@ def ppo_update(net, opt, segs, a, n_actions):
                 loss = loss + a.aux_damage * d_loss
                 if parts is not None:
                     parts["damage"] = a.aux_damage * d_loss
+                d_ok = d_ok.clone()
+                d_ok[n_r:] = False                  # (measured on the real rows only: --mirror)
                 if epoch == 0 and bool(d_ok.any()):
                     tg = dmg[idx][d_ok]
                     d_sum[0] = d_sum[0] + (pred[d_ok].detach().float() - tg).pow(2).sum()
@@ -2846,6 +2929,8 @@ def ppo_update(net, opt, segs, a, n_actions):
                 loss = loss + a.aux_next * x_loss
                 if parts is not None:
                     parts["next_play"] = a.aux_next * x_loss
+                x_ok = x_ok.clone()
+                x_ok[n_r:] = False                  # (measured on the real rows only: --mirror)
                 if epoch == 0 and bool(x_ok.any()):
                     x_sum[0] = x_sum[0] + x_loss.detach() * int(x_ok.sum())
                     x_sum[1] = x_sum[1] + (g_lg[x_ok].detach().argmax(-1) == nxt[idx][x_ok]).sum()
@@ -2912,27 +2997,36 @@ def ppo_update(net, opt, segs, a, n_actions):
                 kl_each = old_logp[idx] - logp
                 clip_each = ((ratio - 1).abs() > a.clip).float()
                 kl, clipped = kl_each.mean(), clip_each.mean()
-                # the same by deck (added up on the device; read once at the end)
-                one = torch.ones_like(ad)
-                sums_all.index_add_(1, did[idx], torch.stack([ent_each, ch_each, vl_each, pg_each, one]))
+                # the same by deck (added up on the device; read once at the end) - the real rows only
+                # (--mirror: the measures are of the battles as played)
+                if n_r < m_rows:
+                    ri = slice(0, n_r)
+                    pr_, ob_, mk_, dd_ = d.probs[ri], {k: v[ri] for k, v in ob.items()}, mask[idx][ri], did[idx][ri]
+                    e_, c_, v_, p_, k_, cl_, ra_, ad_ = (ent_each[ri], ch_each[ri], vl_each[ri], pg_each[ri], kl_each[ri],
+                                                         clip_each[ri], ratio[ri], ad[ri])
+                else:
+                    pr_, ob_, mk_, dd_ = d.probs, ob, mask[idx], did[idx]
+                    e_, c_, v_, p_, k_, cl_, ra_, ad_ = ent_each, ch_each, vl_each, pg_each, kl_each, clip_each, ratio, ad
+                one = torch.ones_like(ad_)
+                sums_all.index_add_(1, dd_, torch.stack([e_, c_, v_, p_, one]))
                 if epoch == 0:
-                    sums_first.index_add_(1, did[idx], torch.stack([kl_each, clip_each, one]))
-                    sums_more[0].index_add_(0, did[idx], (ratio - 1).abs())
+                    sums_first.index_add_(1, dd_, torch.stack([k_, cl_, one]))
+                    sums_more[0].index_add_(0, dd_, (ra_ - 1).abs())
                     if a.card_floor:
-                        sums_card += card_sums(d.probs, ob["hand"], mask[idx], did[idx], n_ids, (K + 1) * n_ids)
+                        sums_card += card_sums(pr_, ob_["hand"], mk_, dd_, n_ids, (K + 1) * n_ids)
                     # (where it places cards, logged only: the first pass, each decision once)
-                    sums_place += place_sums(d.probs, ob["hand"], mask[idx], a, ob["scalars"], did[idx], K + 1)
-                    sums_calm += calm_tile_sums(d.probs, ob["hand"], mask[idx], ob["units"], net.card_kind)
+                    sums_place += place_sums(pr_, ob_["hand"], mk_, a, ob_["scalars"], dd_, K + 1)
+                    sums_calm += calm_tile_sums(pr_, ob_["hand"], mk_, ob_["units"], net.card_kind)
                     from rl.env import ABILITY
-                    can = mask[idx][:, ABILITY].float()
-                    sums_ab += torch.stack([(d.probs[:, ABILITY].float() * can).sum(), can.sum()])
-                    places = card_chances(d.probs, ob["hand"], mask[idx], a)
+                    can = mk_[:, ABILITY].float()
+                    sums_ab += torch.stack([(pr_[:, ABILITY].float() * can).sum(), can.sum()])
+                    places = card_chances(pr_, ob_["hand"], mk_, a)
                     places.update(aims)
                 else:
                     places = {}
-                    w = ad.abs()
-                    sums_more[1].index_add_(0, did[idx], w * ((ratio - 1) * ad > 0).float())
-                    sums_more[2].index_add_(0, did[idx], w)
+                    w = ad_.abs()
+                    sums_more[1].index_add_(0, dd_, w * ((ra_ - 1) * ad_ > 0).float())
+                    sums_more[2].index_add_(0, dd_, w)
             # (left on the device and read after the passes: reading each number back here made
             # the processor wait for the GPU ~10 times a minibatch, so neither ran while the other
             # did - 2026-12-06. Only the KL is read now, and only when it can stop the passes)
@@ -2942,6 +3036,16 @@ def ppo_update(net, opt, segs, a, n_actions):
                 too_far = True              # the policy has moved far enough from the one that played
                 break
     t_learn = lap()                             # (the learning passes themselves)
+    if mir_on:                                  # (--mirror: the measures below are of the real decisions)
+        wl = m_wt.float()
+        mir_out["mirror_w"] = round(float(wl.mean()), 4)
+        mir_out["mirror_w_full"] = round(float((wl >= 0.999).float().mean()), 4)
+        act, mask, old_logp, adv, ret, did = (x[:n_real] for x in (act, mask, old_logp, adv, ret, did))
+        if dmg_on:
+            dmg = dmg[:n_real]
+        if nxt_on:
+            nxt = nxt[:n_real]
+        n = n_real
     a._upd_marks = (m_prep, time.time())        # (read by the next update's probe: beside_update)
     # the Layers numbers (measured only) every a.measure_every updates: ~2.6 s each time (2026-12-03),
     # and the viewer averages 20 of them anyway
@@ -3025,6 +3129,7 @@ def ppo_update(net, opt, segs, a, n_actions):
         teach_out["win_err"] = round((float(v_sum[0]) / n_) ** 0.5, 4)
         teach_out["win_r2"] = round(1 - float(v_sum[0]) / n_ / var, 4) if var > 0 else None
     a._times.update(teach_out)
+    a._times.update(mir_out)
     a._times.update(getattr(a, "_teach_stat", None) or {})
     a._teach_stat = None
     if getattr(a, "half", 0):
@@ -4032,6 +4137,37 @@ def stage_winner(run: Path, stage: str) -> Path:
     raise SystemExit(f"winner@{stage}: no kept snapshot of {run.name} that passed stage {stage} in {index}")
 
 
+def stage_left(moved_on, cur: dict, start: int, names: list, passed_at: dict, entered: int):
+    """(the stage a start leaves, the first update its pass may be from) for --stage-start-roll-back,
+    or (None, 0) when this start doesn't begin a stage. Moved on by hand (after a hand pass,
+    runs/watch/hand_pass.py) or by a pass found in the log at this start: that stage, since the run
+    entered it (`entered`, trainer.pt's stage_since). Already moved on by a pass just before the run
+    stopped (--stop-on-pass): the stage before, its pass logged at the last update (passed_at)."""
+    if isinstance(moved_on, tuple) and moved_on[0] == "by hand":
+        return moved_on[1], entered
+    if isinstance(moved_on, str):
+        return moved_on, entered
+    if moved_on is None and cur["since"] == start and cur["stage"] > 0:
+        prev = names[cur["stage"] - 1]
+        if passed_at.get(prev, -10) >= start - 2:
+            return prev, 0
+    return None, 0
+
+
+def stage_start_snapshot(run: Path, left: str, entered: int) -> Path | None:
+    """The AI a new stage starts from (--stage-start-roll-back, user 2026-12-13): the kept copy of the
+    snapshot that passed the stage just left (by the trainer or by hand), when that pass is from the
+    run's time in that stage (its update >= `entered`). None when there is none: moved on without a
+    pass, or back to a stage whose earlier pass is history. (Stage 8 began at 25684 from the network
+    as trained on to then, not from the winner 25450: its first exam against 25450 was 47.7%.)"""
+    try:
+        w = stage_winner(run, left)
+    except SystemExit:
+        return None
+    m = re.search(r"snap_?(\d+)", w.name)
+    return w if m and int(m.group(1)) >= entered else None
+
+
 def main(argv=None):
     global torch
     import torch as _torch
@@ -4075,6 +4211,19 @@ def main(argv=None):
     ap.add_argument("--aux-damage", type=float, default=0.0,
                     help="weight of the damage-taken prediction: beside the win prediction it learns how much of its "
                          "own towers' health it loses in the next 30 s (0: off, the network has no such output)")
+    ap.add_argument("--mirror", type=float, default=0.0,
+                    help="mirror training (user 2026-12-13): this share of each update's decisions is also learned "
+                         "as if its side's view were flipped left-right (rl/mirror.py: board, units, shots, plays, "
+                         "towers, legal tiles and the tile played, all mirrored), so a lesson on one lane teaches the "
+                         "other too. Each mirrored decision's push is weighted by how likely the network as it is now "
+                         "finds the mirrored move against the real one (capped at 1: off-policy, as V-trace). 0 = off")
+    ap.add_argument("--mirror-on", default="plays", choices=("all", "plays"),
+                    help="which decisions --mirror draws from: 'all', or 'plays' - only its card plays on a tile, where "
+                         "the lane is chosen, and its champion ability presses (~26 of ~180 decisions a battle: about a "
+                         "seventh of the learning cost; user 2026-12-13)")
+    ap.add_argument("--mirror-rest", type=float, default=0.1,
+                    help="with --mirror-on plays: this share of the other decisions (waits, save-ups) also mirrored - "
+                         "their timing can depend on which lane is pushed (user 2026-12-13). 0 = none")
     ap.add_argument("--aux-next", type=float, default=0.0,
                     help="weight of the opponent's next-play guess: from the decision vector the move picker reads, "
                          "it learns which card the opponent plays in the next 5 s, or none (0: off, the network has "
@@ -4444,6 +4593,11 @@ def main(argv=None):
                          "trainer.pt). Stage 0.5: a random bot playing a random card on 20%% of its decisions, so there "
                          "are wins to learn from (measured: a new AI wins ~60%% against it, 95%% against the 5%% one "
                          "'random', 0%% against the heuristic); stage 1: the heuristic")
+    ap.add_argument("--stage-start-roll-back", action=argparse.BooleanOptionalAction, default=True,
+                    help="when a stage begins (passed, or moved on by hand after a hand pass), the network goes back "
+                         "to the kept snapshot that passed the stage left, with fresh optimizer history: the new stage "
+                         "starts from the AI it plays as its frozen opponent, not from the updates trained after that "
+                         "snapshot (user 2026-12-13)")
     ap.add_argument("--roll-back", default="",
                     help="on resuming, once: load this snapshot's network (fresh optimizer history), keeping the update "
                          "count, stage and logs; trainer.pt keeps which, so later restarts need not repeat it. (run3 "
@@ -4580,6 +4734,10 @@ def main(argv=None):
                 if card in vocab.card_id}
     a.chance_ids = {name: vocab.card_id[card] for name, card in CHANCES.items() if card in vocab.card_id}
     a.card_names = {i: card for card, i in vocab.card_id.items()}     # (for the cards under the floor by deck)
+    if a.mirror > 0:                    # (--mirror: which cards the game places on a tile's corner)
+        from rl.engine import MIRROR
+        from rl.mirror import corner_table
+        a._mirror_corner, a._mirror_id = corner_table(vocab, CardTable()), vocab.card_id.get(MIRROR, 0)
     _champion_in(())                                                  # (fills _CHAMPS: the champions' internal names)
     _cids = [vocab.card_id[c] for c in _CHAMPS if c in vocab.card_id]
     a.champ_lut = torch.full((len(vocab.cards),), -1, dtype=torch.long, device=a.device)   # (the ability floor)
@@ -4657,6 +4815,35 @@ def main(argv=None):
     rolled_back = None
     moved_to = None                     # (the last --move-to done: one is done once, as --roll-back)
     ckpt = run / "trainer.pt"
+
+    def roll_back_to(path, at: int):
+        """The network as a saved snapshot had it, with fresh optimizer history (--roll-back, and a
+        stage's start: --stage-start-roll-back); the update count, stage and logs carry on. The
+        snapshot's update (from its name), or None."""
+        snap = torch.load(path, map_location="cpu", weights_only=False)
+        # through a fresh network: a layer the snapshot is from before then starts switched off,
+        # as when it was first added. Loaded straight into `net` it kept what it had learned
+        # since (trainer.pt's, loaded above), beside a network it never trained with (run3
+        # 2026-12-02: the play history, added at 12390, on the roll back to snap_012250)
+        fresh = _make_net(vocab)
+        fresh.load_state_dict(snap["net"] if isinstance(snap, dict) and "net" in snap else snap)
+        net.load_state_dict(fresh.state_dict())
+        net.added_layers = list(fresh.added_layers)
+        opt.state.clear()
+        # an added layer the snapshot has: its faster-learning stretch carries on from where it
+        # was at the snapshot (the update count is not rolled back, so it would lose the rolled
+        # back updates of it otherwise: card_tile had 444 of its 1000 left at 12250)
+        # (a kept copy is named ..._snapNNNNNN.pt, a run's own snap_NNNNNN.pt)
+        snap_at = re.search(r"snap_?(\d+)", Path(path).name)
+        for n in list(layer_born):
+            if snap_at and n not in net.added_layers:
+                layer_born[n] += max(0, at - int(snap_at.group(1)))
+        for n in net.added_layers:
+            layer_born[n] = at                      # (the snapshot is from before it: in afresh)
+        set_lrs(at)
+        return int(snap_at.group(1)) if snap_at else None
+
+    stage_roll = [None]                 # (--stage-start-roll-back done at this start / due in the run: the snapshot)
     if ckpt.exists() and not a.smoke:
         st = torch.load(ckpt, map_location="cpu", weights_only=False)
         net.load_state_dict(st["net"])          # (adds the save-up rows to a network from before them)
@@ -4707,29 +4894,9 @@ def main(argv=None):
         if a.roll_back and a.roll_back != rolled_back:
             # the network as a saved snapshot had it (once: trainer.pt keeps which), with fresh
             # optimizer history; the update count, stage and logs carry on
-            snap = torch.load(a.roll_back, map_location="cpu", weights_only=False)
-            # through a fresh network: a layer the snapshot is from before then starts switched off,
-            # as when it was first added. Loaded straight into `net` it kept what it had learned
-            # since (trainer.pt's, loaded above), beside a network it never trained with (run3
-            # 2026-12-02: the play history, added at 12390, on the roll back to snap_012250)
-            fresh = _make_net(vocab)
-            fresh.load_state_dict(snap["net"] if isinstance(snap, dict) and "net" in snap else snap)
-            net.load_state_dict(fresh.state_dict())
-            net.added_layers = list(fresh.added_layers)
-            opt.state.clear()
-            # an added layer the snapshot has: its faster-learning stretch carries on from where it
-            # was at the snapshot (the update count is not rolled back, so it would lose the rolled
-            # back updates of it otherwise: card_tile had 444 of its 1000 left at 12250)
-            snap_at = re.search(r"snap_(\d+)", Path(a.roll_back).name)
-            for n in list(layer_born):
-                if snap_at and n not in net.added_layers:
-                    layer_born[n] += max(0, start - int(snap_at.group(1)))
-            for n in net.added_layers:
-                layer_born[n] = start                   # (the snapshot is from before it: in afresh)
-            set_lrs(start)
+            roll_from[0] = roll_back_to(a.roll_back, start)
             rolled_back = a.roll_back
             roll_note[0] = a.roll_back
-            roll_from[0] = int(snap_at.group(1)) if snap_at else None
         cur = {"stage": min(st.get("stage", 0), len(stages) - 1), "since": st.get("stage_since", 0)}
         names = [s[0] for s in stages]
         if st.get("stage_name") in names:           # by name: a stage added before it doesn't shift it
@@ -4753,7 +4920,7 @@ def main(argv=None):
         # a stage the log says was passed while it was the last one (a stage added since): on to the next.
         # Only a pass since the run last entered the stage counts (2026-12-04: a stage gone back to by
         # hand, --move-to, is passed again before the run moves on - its earlier pass is history)
-        passed = set()
+        passed, passed_at = set(), {}
         for ln in log_lines(run / "log.jsonl"):
             if '"passed"' not in ln:
                 continue
@@ -4761,6 +4928,8 @@ def main(argv=None):
                 row = json.loads(ln)
             except ValueError:
                 continue
+            if row.get("passed") is not None and row.get("at_update") is not None:
+                passed_at[row["passed"]] = row["at_update"]     # (the latest pass of each stage)
             if row.get("passed") is not None and (row.get("at_update") is None or row["at_update"] >= cur["since"]):
                 passed.add(row["passed"])
         while stages[cur["stage"]][0] in passed and cur["stage"] + 1 < len(stages):
@@ -4774,6 +4943,19 @@ def main(argv=None):
                 moved_on = ("by hand", names[cur["stage"]])
                 cur = {"stage": names.index(a.move_to), "since": start}
             moved_to = a.move_to
+        # a stage's first start (user 2026-12-13): from the AI that passed the stage left, not from
+        # the updates trained after it. Left by hand (after a hand pass, runs/watch/hand_pass.py) or
+        # passed in the log at this start: that stage's pass from its own time; passed in the run
+        # just before it stopped (--stop-on-pass: the stage was already moved on, starting now)
+        left, entered = stage_left(moved_on, cur, start, names, passed_at, st.get("stage_since", 0))
+        if left is not None and a.stage_start_roll_back and not roll_note[0]:
+            w = stage_start_snapshot(run, left, entered)
+            if w is not None:
+                roll_from[0] = roll_back_to(w, start)
+                stage_roll[0] = str(w)
+            else:
+                print(f"stage start: no kept snapshot passed stage {left} in this run's time in it, so the "
+                      f"network carries on as trained", flush=True)
     league = sorted(str(p) for p in run.glob("snap_*.pt"))[-20:]      # as while running: the last 20
 
     per_stage = dict(part.split("=", 1) for part in a.stage_opponents.split(";") if part.strip())
@@ -4884,6 +5066,12 @@ def main(argv=None):
         note(f"network rolled back to {Path(roll_note[0]).name} by hand (fresh optimizer history); the update "
              f"count and stage carry on", rolled_back=Path(roll_note[0]).name, at_update=start,
              **({"from_update": roll_from[0]} if roll_from[0] is not None else {}))
+    if stage_roll[0]:
+        note(f"stage {stages[cur['stage']][0]} starts from {Path(stage_roll[0]).name}, the AI that passed the stage "
+             f"before (fresh optimizer history); the update count carries on", rolled_back=Path(stage_roll[0]).name,
+             at_update=start, stage_start=True,
+             **({"from_update": roll_from[0]} if roll_from[0] is not None else {}))
+        stage_roll[0] = None
     if moved_on is not None:
         nxt = stages[cur["stage"]]
         why = (f"moved on by hand from stage {moved_on[1]} (not passed)" if isinstance(moved_on, tuple)
@@ -4969,6 +5157,12 @@ def main(argv=None):
             if a.stop_on_pass or (a.stop_after_pass and name == a.stop_after_pass):
                 stop_now[0] = name                  # (--stop-on-pass, on by default since 2026-12-07 (user):
                                                     # the loop ends after this update; --stop-after-pass: only that stage)
+            elif a.stage_start_roll_back and stages[cur["stage"]][0] != name:
+                # (training on into the next stage: it starts from the AI that passed, at the next update;
+                # when stopping, the next start does it)
+                w = stage_start_snapshot(run, name, 0)
+                if w is not None:
+                    stage_roll[0] = str(w)
             # a stage that plays this one's winner ("winner@5") plays the AI that just passed (its newest
             # kept copy), not the one it was looked up as at the start (2026-12-04: stage 5 passed again)
             for k, of in winner_of.items():
@@ -5510,6 +5704,15 @@ def main(argv=None):
         srv_served = 0                          # and the moves it had answered then
         for it in range(start, start + a.iterations):
             t0 = time.time()
+            if stage_roll[0]:                   # (a stage passed while training on: see --stage-start-roll-back)
+                frm = roll_back_to(stage_roll[0], it)
+                note(f"stage {stages[cur['stage']][0]} starts from {Path(stage_roll[0]).name}, the AI that passed the "
+                     f"stage before (fresh optimizer history)", rolled_back=Path(stage_roll[0]).name, at_update=it,
+                     stage_start=True, **({"from_update": frm} if frm is not None else {}))
+                stage_roll[0] = None
+                if pending:                     # (the batch already out was played by the network before: dropped)
+                    pool.gather()
+                    pending = None
             res = batch(pending, it)
             segs = [sg for r in res for sg in r[0]]
             eps = [e for r in res for e in r[1]]

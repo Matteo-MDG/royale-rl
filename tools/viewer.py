@@ -431,6 +431,7 @@ class RunStats:
         self.events: list[dict] = []
         self._set = {}
         self._start_prev = None     # the last training start logged (its settings and changes)
+        self._start_before = None   # the start before that one (for a start that trained no update)
         self._change_text = {}      # each CHANGES id -> its text at the newest start (a line shows that)
         # each stretch of training at one learning rate (from the starts' settings), with its updates'
         # update size (kl0) and clipped share (clip0) added up: [{"from", "to", "lr", "kl", "clip", "n"}]
@@ -490,7 +491,9 @@ class RunStats:
                "stages": lambda a, b: _stages_line(a, b),
                "lr": lambda a, b: f"Learning rate {a:g} → {b:g}" + (" (smaller, steadier steps)" if b < a else " (bigger steps)"),
                "pair_window": lambda a, b: f"Pairing shares and the bot check judged on the last {a} → {b} updates",
-               "stage_opponents": lambda a, b: _mixes_line(a, b)}
+               "stage_opponents": lambda a, b: _mixes_line(a, b),
+               "mirror": lambda a, b: ("Mirror training off" if not b else "Mirror training on" if not a
+                                       else f"Mirror training: {a:.0%} → {b:.0%} of the chosen decisions")}
     # settings added with no CHANGES entry: a line when one first appears turned on (2026-12-11:
     # --snapshot-focus went live at 24451 with no line, user asked why)
     _ADDED_ON = {"snapshot_focus"}
@@ -518,12 +521,28 @@ class RunStats:
     # changes to what is measured only, not to the AI or its training: no line on the graphs either
     # (user 2026-12-07)
     _NOT_AI = {"ends-all"}
+    # CHANGES entries that say a setting's change in words: that setting's own line at the same
+    # start is left out (user 2026-12-12: "--teach 4 -> 0" beside "Both search teachers off")
+    _SAYS_SETTING = {"teachers-off": ("teach", "teach_choice"), "mirror": ("mirror", "mirror_on", "mirror_rest")}
+    # a feature's own options: no line of their own when the feature itself turns on or off at the
+    # same start, or while it stays off (user 2026-12-13: "--mirror-on plays -> all" and "--mirror-rest
+    # 0.1 -> 0" beside "--mirror 1 -> 0" were confusing)
+    _PART_OF = {"mirror_on": "mirror", "mirror_rest": "mirror"}
 
     def _started(self, d: dict):
         """A training start (train_selfplay logs its settings and CHANGES): a line at its first
         update for each setting that differs from the start before, and each change new since
         then. (The first start logged has nothing to compare with.)"""
-        prev, self._start_prev = self._start_prev, d
+        prev = self._start_prev
+        if prev is not None and prev.get("start") == d.get("start"):
+            # the start before trained no update (it died, or the restart tool fell back to the old
+            # command): its lines go and this start is compared with the one before it (user
+            # 2026-12-12: one change drew lines at 25715, the start that died, and 25731)
+            self.events = [e for e in self.events if e["it"] != d["start"]]
+            prev = self._start_before
+        else:
+            self._start_before = prev
+        self._start_prev = d
         self._change_text.update(d.get("changes") or {})    # (a line's text reworded later: the newest)
         lr = (d.get("settings") or {}).get("lr")
         if lr is not None and (not self.lr_periods or self.lr_periods[-1]["lr"] != lr):
@@ -531,8 +550,13 @@ class RunStats:
         if prev is None:
             return
         old, new = prev.get("settings") or {}, d.get("settings") or {}
+        said = {k for cid in (d.get("changes") or {}) if cid not in (prev.get("changes") or {})
+                for k in self._SAYS_SETTING.get(cid, ())}
         for k in sorted(set(old) | set(new)):
-            if k in self._OWN_LINES or k in self._NOT_TRAINING or old.get(k) == new.get(k):
+            if k in self._OWN_LINES or k in self._NOT_TRAINING or old.get(k) == new.get(k) or k in said:
+                continue
+            top = self._PART_OF.get(k)
+            if top and (old.get(top) != new.get(top) or not new.get(top)):
                 continue
             if k in self._ADDED_ON and k not in old and new.get(k):
                 self.events.append({"it": d["start"], "what": self._LABELS[k](None, new[k])})
@@ -851,9 +875,6 @@ class RunStats:
                     "pair_window": ((self._start_prev or {}).get("settings") or {}).get("pair_window"),
                     # how often the RoyaleFish match runs (its last start), for that graph's counter
                     "rf_exam_every": ((self._start_prev or {}).get("settings") or {}).get("rf_exam_every"),
-                    # the search teacher's lesson settings (its last start), for the teacher graphs' notes
-                    "teach_now": {k: ((self._start_prev or {}).get("settings") or {}).get("teach_" + k)
-                                  for k in ("mode", "shrink", "pair_z", "margin", "keep", "anchor")},
                     "started": started, "updated": updated, "now": time.time()}
 
     def kept_numbers(self, idx: dict) -> dict:
@@ -921,7 +942,7 @@ class RunStats:
 
     def _exam_now(self):
         """The exam in progress (rl/exam.py writes exam_now.json), with "eta": when its result
-        should come, from its pace so far (the usual length until it has a few battles). None when
+        should come, from its pace so far blended with the usual length (the usual length alone until it has a few battles). None when
         there is none, or the file is a stopped run's leftover (not written for 3 minutes)."""
         try:
             s = json.loads((self.folder / "exam_now.json").read_text(encoding="utf-8"))
@@ -934,7 +955,11 @@ class RunStats:
             return s
         done, games, t0 = s.get("done", 0), s.get("games", 200), s.get("started", now)
         if done >= 10:
-            s["eta"] = t0 + (now - t0) / done * games
+            # its own pace weighed by how far along it is, the usual length for the rest: the first
+            # minutes after a training start run slow (the trainer and the exam's battles starting
+            # together) - a 26-minute exam read ~52 at 56 of 1458 battles (user 2026-12-13)
+            w = min(1.0, done / max(1, games))
+            s["eta"] = t0 + w * (now - t0) / done * games + (1 - w) * self._usual_exam_s()
         else:
             s["eta"] = t0 + self._usual_exam_s()
         return s
@@ -975,8 +1000,11 @@ def make_handler(rec: Recorder, a):
                 # every update
                 ver = stats.version() if stats else None
                 if stats and q.get("v") == ver:
+                    # (whether training runs too: a stopped trainer writes no rows, so without it the page
+                    # kept the flag from the last new rows and showed "Next result" through a stop)
                     body = json.dumps({"same": True, "exam_now": stats._exam_now(), "now": time.time(),
-                                       "queue": stats._queue()})       # (the queue file changes on its own)
+                                       "queue": stats._queue(),          # (the queue file changes on its own)
+                                       "training": training_running(stats.folder.name)})
                 else:
                     since = int(q["since"]) if q.get("since", "").isdigit() else None
                     body = json.dumps((stats.snapshot(since, q.get("run")) | {"version": ver}) if stats else {"run": None})

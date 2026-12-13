@@ -779,7 +779,11 @@ class Encoder:
             tw = b.towers[3 * side:3 * side + 3]
             mx = b.tower_max[3 * side:3 * side + 3]
             for j in range(3):
-                sc[5 + 3 * k + j] = (max(0, tw[j].hp) / max(1, mx[j])) if j < len(tw) else 0.0
+                # (the princess towers in its view's order, left then right: with its view flipped
+                # left-right the arena's right one is on its left - until 2026-12-13 they stayed in the
+                # arena's order, so in stage 8 half its battles had them the wrong way round)
+                jj = 3 - j if j and self.flip[team] else j
+                sc[5 + 3 * k + j] = (max(0, tw[jj].hp) / max(1, mx[jj])) if jj < len(tw) else 0.0
             sc[11 + k] = b.tower_fraction(side) if b.towers else 0.0
         for s in range(4):
             cost = pl.cost[s] if s < len(pl.cost) else 0
