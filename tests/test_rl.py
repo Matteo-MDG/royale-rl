@@ -151,9 +151,13 @@ class RolePlays(unittest.TestCase):
         unit = lambda team, x, y, **kw: Unit(1, team, "Knight", x, y, 100, 100, **kw)   # noqa: E731
         env = types.SimpleNamespace(_end=None, battle=types.SimpleNamespace(units=[]), play_count=[0, 0],
                                     calm_plays=[0, 0], building_plays=[{}, {}], role_plays=[{}, {}],
-                                    enc=types.SimpleNamespace(view_y=lambda t, y: y if t == 0 else ARENA_H - y),
+                                    enc=types.SimpleNamespace(view_y=lambda t, y: y if t == 0 else ARENA_H - y,
+                                                              view_col=lambda t, c: c),
                                     _slot_card=lambda t, s: "Pekka", BUILDING_CARDS=TwoPlayerEnv.BUILDING_CARDS,
-                                    ROLE_CARDS=TwoPlayerEnv.ROLE_CARDS, ON_ENEMY=TwoPlayerEnv.ON_ENEMY)
+                                    ROLE_CARDS=TwoPlayerEnv.ROLE_CARDS, ON_ENEMY=TwoPlayerEnv.ON_ENEMY,
+                                    cards=CARDS, lane_def=[[0] * 4, [0] * 4])
+        # (_count_play also counts plays by the push's lane since 2026-12-12: _count_lane_def)
+        env._count_lane_def = lambda team, x: TwoPlayerEnv._count_lane_def(env, team, x)    # noqa: E731
         play = lambda team, x, y: TwoPlayerEnv._count_play(env, team, 0, x, y)           # noqa: E731
         play(0, 9000, 2500)                                       # nothing on its half
         env.battle.units = [unit(1, 9000, 20000), unit(1, 3500, 6500, tower=True), unit(0, 9000, 8000)]
@@ -1107,6 +1111,30 @@ class AbilityFloor(unittest.TestCase):
         self.assertEqual(float(T.ability_term(even, mask, a, deck)[0]), 0.0)
         a.ability_floor = 0.0
         self.assertEqual(float(T.ability_term(pr.detach(), mask, a, deck)[0]), 0.0)
+
+
+class LaneDefense(unittest.TestCase):
+    def test_play_counted_by_push_lane_in_its_view(self):
+        """_count_lane_def: a play while enemy troops are on its half counts under the lane holding
+        more of their hit points (as its view shows it, flip included) and as on that lane or not;
+        middle columns and towers are left out; the episode logs lane_defense and the trainer sums it."""
+        import types
+        from rl.env import _Base, Encoder, ARENA_H, TILE
+        U = lambda team, x, y, hp, tower=False: types.SimpleNamespace(team=team, x=x, y=y, hp=hp, tower=tower)
+        for flip in (False, True):
+            enc = types.SimpleNamespace(view_y=Encoder.view_y, flip=[flip, False])
+            enc.view_col = lambda team, col, e=enc: 17 - col if e.flip[team] else col
+            units = [U(1, 15 * TILE, 10 * TILE, 900), U(1, 2 * TILE, 12 * TILE, 200),
+                     U(1, 2 * TILE, 25 * TILE, 5000), U(1, 3 * TILE, 6 * TILE, 3000, tower=True)]
+            env = types.SimpleNamespace(enc=enc, battle=types.SimpleNamespace(units=units), lane_def=[[0] * 4, [0] * 4])
+            for x in (14 * TILE, 3 * TILE, 8 * TILE + 500):        # (push lane, other lane, middle column)
+                _Base._count_lane_def(env, 0, x)
+            # arena right holds the push: its view right unflipped, its view left flipped
+            self.assertEqual(env.lane_def[0], [2, 1, 0, 0] if flip else [0, 0, 2, 1])
+        src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
+        self.assertIn('"lane_def": s["env"].lane_defense(me)', src)
+        self.assertIn('row["lane_def_right"]', src)
+        self.assertIn('key: "lane_def_right"', (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8"))
 
 
 class ChampionIn(unittest.TestCase):

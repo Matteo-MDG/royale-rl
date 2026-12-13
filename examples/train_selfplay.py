@@ -96,6 +96,7 @@ def opp_text(spec: str) -> str:
 CHANGES = {
     "still-boost": "Weights that never moved in stage 7 (champion button, ability inputs, champions' rows) learn at 5x",
     "ability-floor": "Champion ability floor: each champion pressed on at least 2% of the moves it can be (training only)",
+    "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
     # (keep these short: one line on the graph, user 2026-12-03)
     "slots-shared": "Hand slots share one scorer: slot order no longer changes its choices (warm-started from its old choices)",
@@ -1068,6 +1069,7 @@ def _rollout(args):
                                      "buildings": s["env"].building_summary(me),
                                      # its troop and building plays by lane: [left, right, view left, view right]
                                      "lanes": s["env"].lane_summary(me),
+                                     "lane_def": s["env"].lane_defense(me),
                                      # its P.E.K.K.As: plays, with an enemy troop on its half, placed on one
                                      "roles": s["env"].role_summary(me),
                                      "loss_start": s.get("loss_start", False),
@@ -5796,6 +5798,16 @@ def main(argv=None):
                 if ln[0] + ln[1]:
                     row["lane_left"] = round(ln[0] / (ln[0] + ln[1]), 4)
                     row["lane_view_left"] = round(ln[2] / (ln[2] + ln[3]), 4)
+                # its plays while enemy troops were on its half, by the lane the push came down (as its
+                # view showed it): the share that went to that lane (user 2026-12-12: on its less-used
+                # right lane, only ~47% did); summed so the viewer pools them over updates
+                ld = [sum((e.get("lane_def") or [0, 0, 0, 0])[i] for e in eps) for i in range(4)]
+                if ld[0] + ld[2]:
+                    row["lane_def"] = ld
+                    if ld[2]:
+                        row["lane_def_right"] = round(ld[3] / ld[2], 4)
+                    if ld[0]:
+                        row["lane_def_left"] = round(ld[1] / ld[0], 4)
                 # its champion's ability, in its battles with a champion in its list: presses and
                 # the moves it could have pressed at, per battle (user 2026-12-12)
                 from rl.decks import CHAMPIONS, LISTS

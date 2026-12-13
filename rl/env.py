@@ -1308,6 +1308,7 @@ class _Base:
         self.play_count, self.calm_plays = [0, 0], [0, 0]
         self.building_plays = [{}, {}]         # card -> [plays, with an enemy on its half] (building_summary)
         self.role_plays = [{}, {}]             # card -> [plays, enemy troop on its half, placed on one] (role_summary)
+        self.lane_def = [[0, 0, 0, 0], [0, 0, 0, 0]]   # (lane_defense)
         self._held = [0.0, 0.0]
         self._held_tick = self.battle.tick
 
@@ -1454,6 +1455,8 @@ class _Base:
         if not threat:
             self.calm_plays[team] += 1
         card = self._slot_card(team, slot)
+        if threat and x is not None and card and self.cards.kind(card) != "spell":
+            self._count_lane_def(team, x)
         if card in self.BUILDING_CARDS:
             c = self.building_plays[team].setdefault(card, [0, 0])
             c[0] += 1
@@ -1491,6 +1494,35 @@ class _Base:
             out[0 if (col < W // 2) != (team == 1) else 1] += 1
             out[2 if self.enc.view_col(team, col) < W // 2 else 3] += 1
         return out
+
+    def _count_lane_def(self, team, x):
+        """Measured only (user 2026-12-12): a troop or building played while enemy troops are on its
+        half - which lane, as its own view shows the board, the push is down (the side holding more of
+        the enemy's hit points there) and whether the play went to that lane. The middle two columns
+        are left out, as in lane_summary."""
+        col = min(W - 1, max(0, int(x) // TILE))
+        if col in (W // 2 - 1, W // 2):
+            return
+        view = self.enc.view_y
+        hp = [0, 0]                                     # enemy hit points on its half: view left, view right
+        for u in self.battle.units:
+            if u.team != team and not u.tower and u.hp > 0 and view(team, u.y) < ARENA_H // 2:
+                uc = min(W - 1, max(0, int(u.x) // TILE))
+                hp[0 if self.enc.view_col(team, uc) < W // 2 else 1] += u.hp
+        if not any(hp):
+            return
+        push = 0 if hp[0] >= hp[1] else 1
+        played = 0 if self.enc.view_col(team, col) < W // 2 else 1
+        c = self.lane_def[team]
+        c[2 * push] += 1
+        c[2 * push + 1] += int(played == push)
+
+    def lane_defense(self, team) -> list:
+        """[pushes down its view-left lane, plays on that lane, pushes down its view-right lane, plays on
+        that lane]: its troop and building plays made while enemy troops were on its half, by the lane
+        the push came down as its own view showed it, and how many went to that lane (_count_lane_def;
+        until the battle is decided)."""
+        return list(self.lane_def[team])
 
     BUILDING_CARDS = ("Cannon", "Tesla", "InfernoTower", "Bomb Tower", "BombTower", "Tombstone", "GoblinCage")
 
