@@ -89,7 +89,7 @@ CARD_KEYS = CardTable().playable_cards()
 # rl/decks.py whenever that file changes (until 2026-12-02 read once at start, so a viewer left running
 # through a deck change kept the old cards)
 _DECKS_PY = ROOT / "rl" / "decks.py"
-_decks = {"mtime": None, "lists": ARCHETYPES, "changes": DECK_CHANGES, "cards": {}, "family_cards": {}, "family_lists": {}, "family_list_cards": {}, "family_names": {}, "list_names": {}}
+_decks = {"mtime": None, "lists": ARCHETYPES, "changes": DECK_CHANGES, "cards": {}, "family_cards": {}, "family_lists": {}, "family_list_cards": {}, "family_names": {}, "list_names": {}, "champions": []}
 
 
 def decks_now() -> dict:
@@ -119,7 +119,8 @@ def decks_now() -> dict:
                           family_cards={f: list(dict.fromkeys(c for cs in ls.values() for c in cs if c not in main[f]))
                                         for f, ls in fams.items()},
                           family_names=dict(getattr(mod, "FAMILY_NAMES", {})),
-                          list_names=dict(getattr(mod, "LIST_NAMES", {})))
+                          list_names=dict(getattr(mod, "LIST_NAMES", {})),
+                          champions=to_internal(ct, list(getattr(mod, "CHAMPIONS", ()))))
         except Exception as e:                  # (a half-saved file: keep the lists it had)
             print(f"viewer: rl/decks.py not reloaded ({e})", flush=True)
             _decks["mtime"] = m
@@ -837,6 +838,7 @@ class RunStats:
                     "family_cards": decks_now()["family_cards"], "family_lists": decks_now()["family_lists"],
                     "family_list_cards": decks_now()["family_list_cards"],
                     "family_names": decks_now()["family_names"], "list_names": decks_now()["list_names"],
+                    "champions": decks_now()["champions"],
                     "deck_eras": [u for u, _, _ in decks_now()["changes"]],
                     # each learning rate's stretch and the average update size / clipped share it gave
                     "lr_periods": [{"from": p["from"], "to": p["to"], "lr": p["lr"], "n": p["n"],
@@ -1003,6 +1005,10 @@ def main(argv=None):
     ap.add_argument("--run", help="runs/<name>: show the battles that training run plays (train_selfplay.py --watch) "
                                   "instead of playing its own")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="the address it listens on: 127.0.0.1 this PC only (default); 0.0.0.0 also other devices "
+                         "on the network, e.g. a phone on the home Wi-Fi or over Tailscale (the PC's firewall must "
+                         "let the port in; there is no password, so never on a network others share)")
     ap.add_argument("--keep", type=int, default=KEEP, help=f"battles kept in memory (default {KEEP}; ~1-5 MB each)")
     a = ap.parse_args(argv)
     globals()["KEEP"] = max(1, a.keep)
@@ -1016,9 +1022,10 @@ def main(argv=None):
         threading.Thread(target=follow_run, args=(rec, live), daemon=True).start()
     else:
         threading.Thread(target=battle_loop, args=(rec, a), daemon=True).start()
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(rec, a))
+    srv = ThreadingHTTPServer((a.host, a.port), make_handler(rec, a))
     srv.daemon_threads = True
-    print(f"viewer on http://localhost:{a.port}", flush=True)
+    print(f"viewer on http://localhost:{a.port}" + (f" (and this PC's network addresses: --host {a.host})"
+                                                    if a.host != "127.0.0.1" else ""), flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

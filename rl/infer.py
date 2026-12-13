@@ -255,7 +255,8 @@ class PolicyServer(threading.Thread):
         self.round_no = 0
         # (per round answered on several streams: n_streams rounds, b_streams networks in them,
         # s_streams seconds)
-        self.timing.update({"n_streams": 0, "b_streams": 0, "s_streams": 0.0, "n_slot": 0, "n_slot_copied": 0})
+        self.timing.update({"n_streams": 0, "b_streams": 0, "s_streams": 0.0, "n_slot": 0, "n_slot_copied": 0,
+                            "n_merged": 0})   # (n_merged: saved policies answered for several picks in one replay)
 
     def set_net(self, key: str, state_dict):
         """Put (or replace) network `key` with these weights (copied into the same memory, so the
@@ -590,41 +591,60 @@ class PolicyServer(threading.Thread):
         through the one spare network, its weights copied in for nearly every answer as the two
         sides took turns - stage 8's first exam (both sides at split0.1) ran ~14 games a minute
         against stage 7's ~62, and slowed training's own moves ~3x meanwhile.
+        A saved policy asked with several picks in one round is answered by one replay for all of them
+        (n_merged).
         -> ({(key, greedy): flat answers}, the groups left for _answer: the playing policy's
         picked moves (the searches' forced picks), too many rows, more saved policies than slots)."""
         torch = self.torch
         from .model import pick_moves
         done, rest, plan, want = {}, {}, [], []
+        # One pass per network a round, over every pick asked of it: a saved policy asked with several
+        # picks at once - the frozen AI sampled as a training opponent and at split0.1 in the exam -
+        # took a slot (or an answer one after another, its weights copied in) for each until
+        # 2026-12-12. A unit: (key, [(its group, items, parts, rows)]), answered by one replay.
+        by_key: dict = {}
         for (key, greedy), items in groups.items():
             parts = [it[2] for it in items]
             n = sum(p[3] for p in parts)
             picked = not (greedy is False or greedy is None)
             if (picked and key == "play") or n > self.BUCKETS[-1]:
                 rest[(key, greedy)] = items
-            elif key == "play":
-                if "play" in self.graphs and self._fits("play", parts):
-                    plan.append(((key, greedy), parts, n, self.graphs["play"], self.stream, None, None))
-                else:
-                    rest[(key, greedy)] = items
-            elif self._fits(self.slots[0]["graphs"], parts):
-                want.append(((key, greedy), parts, n, self._net(key), items))
             else:
-                rest[(key, greedy)] = items
+                by_key.setdefault(key, []).append(((key, greedy), items, parts, n))
+        units = []
+        for key, subs in by_key.items():
+            if len(subs) > 1 and sum(s[3] for s in subs) <= self.BUCKETS[-1]:
+                units.append((key, subs))
+                self.timing["n_merged"] += 1
+            else:                                   # (too many rows for one replay: each pick on its own)
+                units += [(key, [s]) for s in subs]
+        for key, subs in units:
+            parts = [p for s in subs for p in s[2]]
+            n = sum(s[3] for s in subs)
+            if key == "play":
+                if "play" in self.graphs and self._fits("play", parts):
+                    plan.append(((key, subs), parts, n, self.graphs["play"], self.stream, None, None))
+                else:
+                    rest.update({s[0]: s[1] for s in subs})
+            elif self._fits(self.slots[0]["graphs"], parts):
+                want.append(((key, subs), parts, n, self._net(key)))
+            else:
+                rest.update({s[0]: s[1] for s in subs})
         # saved policies: first those a slot holds already, then the others into the slots left
         # (the one used longest ago first); any beyond the slots go one after another (_answer)
         taken = set()
         for w in sorted(want, key=lambda w: not any(x["holds"] is w[3] and x["key"] == w[0][0] for x in self.slots)):
-            g, parts, n, net, items = w
-            sl = next((x for x in self.slots if x["holds"] is net and x["key"] == g[0] and id(x) not in taken), None)
+            u, parts, n, net = w
+            sl = next((x for x in self.slots if x["holds"] is net and x["key"] == u[0] and id(x) not in taken), None)
             if sl is None:
                 free = [x for x in self.slots if id(x) not in taken
                         and not any(v[3] is x["holds"] and v[0][0] == x["key"] for v in want)]
                 sl = min(free, key=lambda x: x["last"]) if free else None
             if sl is None:
-                rest[g] = items
+                rest.update({s[0]: s[1] for s in u[1]})
                 continue
             taken.add(id(sl))
-            plan.append((g, parts, n, sl["graphs"], sl["stream"], sl, net))
+            plan.append((u, parts, n, sl["graphs"], sl["stream"], sl, net))
         if not plan:
             return done, rest
         t0 = time.perf_counter()
@@ -632,26 +652,32 @@ class PolicyServer(threading.Thread):
         launched = []
         # (no stream waits for the default one, where the learning step runs: weights loaded or
         # set there are waited for in full where they are (_net, set_net: _settle))
-        for g, parts, n, graphs, stream, sl, net in plan:
+        for u, parts, n, graphs, stream, sl, net in plan:
             with torch.cuda.stream(stream):
                 if sl is not None:
                     self.timing["n_slot"] += 1
-                    if not (sl["holds"] is net and sl["key"] == g[0]):
-                        self._to_slot(sl, g[0], net)
+                    if not (sl["holds"] is net and sl["key"] == u[0]):
+                        self._to_slot(sl, u[0], net)
                         self.timing["n_slot_copied"] += 1
                     sl["last"] = self.round_no
                 else:
                     self.timing["n_play"] += 1
-                launched.append((g, stream, self._launch(graphs, parts, n), n))
-        for g, stream, gr, n in launched:
+                launched.append((u, stream, self._launch(graphs, parts, n), n))
+        for u, stream, gr, n in launched:
             with torch.cuda.stream(stream):
-                if g[1] is False or g[1] is None:
-                    done[g] = self._collect(gr, n)
-                else:                               # (a pick made from the graph's logits: _graph_moves)
-                    with torch.inference_mode():
-                        a, lp = pick_moves(gr["lg"][:n], gr["m"][:n], g[1])
-                        done[g] = (a.tolist(), lp.tolist(), gr["out"][2][:n].tolist())
-                    self.timing["n_picked"] += 1
+                flat = None
+                j = 0                               # (each pick's rows, in the order its parts went in)
+                for g, _, _, m in u[1]:
+                    if g[1] is False or g[1] is None:
+                        if flat is None:
+                            flat = self._collect(gr, n)
+                        done[g] = tuple(x[j:j + m] for x in flat)
+                    else:                           # (a pick made from the graph's logits: _graph_moves)
+                        with torch.inference_mode():
+                            a, lp = pick_moves(gr["lg"][j:j + m], gr["m"][j:j + m], g[1])
+                            done[g] = (a.tolist(), lp.tolist(), gr["out"][2][j:j + m].tolist())
+                        self.timing["n_picked"] += 1
+                    j += m
         self.timing["n_streams"] += 1
         self.timing["b_streams"] += len(plan)
         self.timing["s_streams"] += time.perf_counter() - t0

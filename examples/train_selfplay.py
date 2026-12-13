@@ -95,6 +95,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     "still-boost": "Weights that never moved in stage 7 (champion button, ability inputs, champions' rows) learn at 5x",
+    "ability-floor": "Champion ability floor: each champion pressed on at least 2% of the moves it can be (training only)",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
     # (keep these short: one line on the graph, user 2026-12-03)
     "slots-shared": "Hand slots share one scorer: slot order no longer changes its choices (warm-started from its old choices)",
@@ -501,6 +502,18 @@ def _card_counts(deck_cards, played) -> dict:
     for _, c, _ in played:
         out[c] = out.get(c, 0) + 1
     return out
+
+
+_CHAMPS: list = []
+
+
+def _champion_in(cards) -> str | None:
+    """The champion among a deck's cards (internal names), None if it has none."""
+    if not _CHAMPS:
+        from rl.cards import CardTable
+        from rl.decks import CHAMPIONS, to_internal
+        _CHAMPS.extend(to_internal(CardTable(), list(CHAMPIONS)))
+    return next((c for c in cards if c in _CHAMPS), None)
 
 
 def _make_net(vocab):
@@ -1030,6 +1043,8 @@ def _rollout(args):
                                      "start_tick": getattr(s["env"], "started_at", 0),
                                      "saves": s.pop("saves", 0), "waits": s.pop("waits", 0), "big": s.pop("big", 0.0),
                                      "presses": s.pop("presses", 0), "offered": s.pop("offered", 0),
+                                     # (the champion in its list, if any: the presses by champion and family)
+                                     "champ": _champion_in(s["env"].decks[me].cards),
                                      "big_plays": sum(1 for _, _, c in b.played[me] if (c or 0) >= 5),
                                      "deck": s["env"].decks[me].label or s["env"].decks[me].source,
                                      "opp_deck": s["env"].decks[1 - me].label or s["env"].decks[1 - me].source,
@@ -2268,6 +2283,8 @@ def ppo_update(net, opt, segs, a, n_actions):
     from rl.env import CELLS
     sums_calm = torch.zeros(2 + CELLS, device=dev)                                             # calm_tile_sums
     calm_ons = []                                                                              # calm_tile_term pushed
+    ab_lows = []                                                                               # ability_term: decks under its floor
+    sums_ab = torch.zeros(2, device=dev)                                                       # its chance to press, where it could
     # (first pass) each card's chance of being played by deck, on the decisions where it was in hand and
     # playable: [play chance, decisions] x (deck, card id), for the cards under the floor by deck
     n_ids = max(getattr(a, "card_names", None) or {0: None}) + 1
@@ -2786,6 +2803,8 @@ def ppo_update(net, opt, segs, a, n_actions):
             # below a floor (see entropy_term)
             ent_loss, floor_on = entropy_term(ent_choice, a)
             card_loss, cards_low = card_term(d.probs, ob["hand"], mask[idx], a, did[idx])
+            ab_loss, ab_low = ability_term(d.probs, mask[idx], a, ob["deck"])
+            ab_lows.append(ab_low)
             save_loss, save_on = save_term(d.probs, mask[idx], a)
             bigf_loss, big_save_low, big_play_low = big_floor_term(d.probs, ob["hand"], mask[idx], a)
             xb_loss, xb_share = xbow_floor_term(d.probs, ob["hand"], mask[idx], a)
@@ -2802,7 +2821,7 @@ def ppo_update(net, opt, segs, a, n_actions):
             loss = (pg + a.vf * vl + a.ent * ent_loss + a.card_coef * card_loss + a.save_coef * save_loss
                     + a.big_floor_coef * bigf_loss + a.xbow_coef * xb_loss + getattr(a, "spell_aim_coef", 0.0) * aim_loss
                     + getattr(a, "card_save_coef", 0.0) * csave_loss + getattr(a, "place_coef_now", 0.0) * place_loss
-                    + getattr(a, "calm_tile_coef", 0.0) * calm_loss)
+                    + getattr(a, "calm_tile_coef", 0.0) * calm_loss + getattr(a, "ability_coef", 0.0) * ab_loss)
             parts = None
             if grad_parts_now and grad_parts is None and epoch == 0:
                 parts = {"win": pg, "value": a.vf * vl}
@@ -2902,6 +2921,9 @@ def ppo_update(net, opt, segs, a, n_actions):
                     # (where it places cards, logged only: the first pass, each decision once)
                     sums_place += place_sums(d.probs, ob["hand"], mask[idx], a, ob["scalars"], did[idx], K + 1)
                     sums_calm += calm_tile_sums(d.probs, ob["hand"], mask[idx], ob["units"], net.card_kind)
+                    from rl.env import ABILITY
+                    can = mask[idx][:, ABILITY].float()
+                    sums_ab += torch.stack([(d.probs[:, ABILITY].float() * can).sum(), can.sum()])
                     places = card_chances(d.probs, ob["hand"], mask[idx], a)
                     places.update(aims)
                 else:
@@ -3025,6 +3047,13 @@ def ppo_update(net, opt, segs, a, n_actions):
     # (the minibatches' numbers, left on the device during the passes: read now, all done)
     stats = [tuple(float(x) for x in st[:12]) + (st[12],) for st in stats]
     calm_ons = [float(x) for x in calm_ons]
+    # (the champion ability: its average chance of being pressed on the moves it could be, and the
+    # decks under --ability-floor per minibatch; logged, the viewer's line under Ability presses)
+    sab = sums_ab.cpu().numpy()
+    a._ability = {"ability_chance": round(float(sab[0] / sab[1]), 5), "ability_n": int(sab[1])} if sab[1] else {}
+    if a._ability and getattr(a, "ability_floor", 0.0):
+        a._ability.update(ability_floor=a.ability_floor, ability_low=round(float(np.mean([float(x) for x in ab_lows])), 2))
+    a._times.update(a._ability)
     # where it places some cards (PLACES): each averaged over the minibatches that had one
     pl = {}
     for st in stats:
@@ -3069,6 +3098,11 @@ def ppo_update(net, opt, segs, a, n_actions):
         for i, dk in enumerate(decks):
             if sp[j, 1, i] >= 5 and dk in by_deck:
                 by_deck[dk].setdefault("places", {})[name] = round(float(sp[j, 0, i] / sp[j, 1, i]), 4)
+            # (and the sums behind it, [its odds there, the decisions it could play the card at], from 5
+            # decisions down: the viewer adds them up over its window as Cards played does - until
+            # 2026-12-12 it averaged each update's share, an update with 5 decisions as one with 500)
+            if sp[j, 1, i] > 0 and dk in by_deck:
+                by_deck[dk].setdefault("place_n", {})[name] = [round(float(sp[j, 0, i]), 3), round(float(sp[j, 1, i]), 3)]
     # each deck's cards under the card floor: the ones played less often than the floor on the
     # decisions where they were in hand and playable with that deck (20 decisions at least to judge)
     if a.card_floor and getattr(a, "card_names", None):
@@ -3708,6 +3742,35 @@ def card_term(probs, hand, mask, a, did=None):
     return gap.sum(), (gap > 0).sum().float()
 
 
+def ability_term(probs, mask, a, deck):
+    """The champion ability floor as a loss term (multiplied by a.ability_coef), and how many
+    champions were below it - the card floor's way (card_term, by card across decks) for the
+    ability button, which no card floor covers (user 2026-12-12: it pressed on ~0.03% of the moves
+    it could, ~1 press in 10 updates, too few to learn when pressing wins). Per champion (the one
+    in the deck: ob["deck"], a list has at most one), over every deck holding it, its average
+    chance of pressing on the moves where the button could be pressed; under a.ability_floor it
+    is pushed up in log terms until back at the floor, above it wins alone decide. A champion with
+    fewer than a.ability_min such moves in the minibatch isn't judged (3: a minibatch holds ~30
+    pressable moves over ~5 champions; the card floor's 10 left most never judged). The chances
+    are the net's own, not sampled presses, so a few moves are already a fair average. Training
+    only: it is a loss term."""
+    if not getattr(a, "ability_coef", 0.0) or not getattr(a, "ability_floor", 0.0):
+        return probs.new_zeros(()), 0.0
+    import torch
+    from rl.env import ABILITY
+    lut = a.champ_lut                                   # card id -> champion index, -1 for the rest
+    k = int(a.n_champs)
+    ci = lut[deck.long()].max(1).values                 # (the deck's champion, -1 for none)
+    can = mask[:, ABILITY] & (ci >= 0)
+    ci = ci.clamp(min=0)
+    p = probs[:, ABILITY].float() * can
+    tot = p.new_zeros(k).index_add(0, ci, p)
+    cnt = p.new_zeros(k).index_add(0, ci, can.float())
+    judged = cnt >= getattr(a, "ability_min", 3)
+    gap = torch.relu(math.log(a.ability_floor) - torch.log(tot / cnt.clamp(min=1) + 1e-12)) * judged
+    return gap.sum(), (gap > 0).sum().float()
+
+
 def entropy_term(ent_choice, a):
     """The exploration bonus as a loss term (multiplied by a.ent), and whether it pushed (0 or 1).
 
@@ -4029,6 +4092,13 @@ def main(argv=None):
                          "above it wins alone decide. Against cards the AI went off early and stopped trying "
                          "(run3: Fireball 0.1, Cannon 0.4, Golem 0.5 a battle). Off by default (0); 0.01 = 1%%")
     ap.add_argument("--card-coef", type=float, default=0.01, help="strength of the card floor's push")
+    ap.add_argument("--ability-floor", type=float, default=0.0,
+                    help="the smallest average chance, per champion over every deck holding it, of pressing its ability on the moves "
+                         "it can (ability_term); under it pushed back up, above it wins alone decide. Training only. "
+                         "Off by default (0); 0.02 = 2%%")
+    ap.add_argument("--ability-coef", type=float, default=0.01, help="strength of the ability floor's push")
+    ap.add_argument("--ability-min", type=int, default=3,
+                    help="pressable moves a champion needs in a minibatch to be judged by the ability floor")
     ap.add_argument("--calm-tile-cap", type=float, default=0.5,
                     help="troops played on an empty board: the most any one tile may hold of them all, pooled "
                          "over the minibatch's troop cards (calm_shared_tile); above it that tile is pushed down "
@@ -4508,6 +4578,11 @@ def main(argv=None):
                 if card in vocab.card_id}
     a.chance_ids = {name: vocab.card_id[card] for name, card in CHANCES.items() if card in vocab.card_id}
     a.card_names = {i: card for card, i in vocab.card_id.items()}     # (for the cards under the floor by deck)
+    _champion_in(())                                                  # (fills _CHAMPS: the champions' internal names)
+    _cids = [vocab.card_id[c] for c in _CHAMPS if c in vocab.card_id]
+    a.champ_lut = torch.full((len(vocab.cards),), -1, dtype=torch.long, device=a.device)   # (the ability floor)
+    a.champ_lut[torch.tensor(_cids, dtype=torch.long, device=a.device)] = torch.arange(len(_cids), device=a.device)
+    a.n_champs = len(_cids)
     a._half_dump = run / "half_check_fail.pt"                      # (a minibatch that fails --half's check is saved here)
     a.spell_kernels = spell_kernels(vocab, a.device)          # (the spell-aim floor, and its logged shares)
     a.card_save_ids = {vocab.card_id[c]: float(f) for c, f in (kv.split(":") for kv in a.save_floors.split(",") if kv)
@@ -5843,6 +5918,13 @@ def main(argv=None):
                         cs = b.setdefault("cards", {})
                         for c, k in (e.get("cards") or {}).items():
                             cs[c] = cs.get(c, 0) + k
+                        # its champion's ability: {champion: [battles with it in the list, presses,
+                        # moves it could press at]} (the viewer's Champions section; user 2026-12-12)
+                        if e.get("champ"):
+                            ch = b.setdefault("champ", {}).setdefault(e["champ"], [0, 0, 0])
+                            ch[0] += 1
+                            ch[1] += e.get("presses", 0)
+                            ch[2] += e.get("offered", 0)
                         sp = b.setdefault("spells", {})
                         for c, counts in (e.get("spells") or {}).items():
                             to = sp.setdefault(c, {})

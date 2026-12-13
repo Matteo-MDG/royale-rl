@@ -1054,6 +1054,76 @@ class ViewerStages(unittest.TestCase):
                         self.assertIn(stage, only(key), f"viewer.html {key} only: [...]")
 
 
+class ViewerPerDeckSections(unittest.TestCase):
+    def test_per_deck_sections_pool_alike(self):
+        """The per-deck card sections (Cards played, Champions, Spells, Win conditions, Buildings) add
+        up counts over their window, widened until MIN_BATTLES, and show a family's lists that hold a
+        card: until 2026-12-12 the placements averaged each update's share (one with 5 decisions as
+        one with 500) and Spells had no list tag (user: "make sure ... consistent")."""
+        html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
+        self.assertNotIn("pooled(rows, get, n)", html)              # (a window with no widening)
+        for fn in ("renderCards", "renderSpells", "renderChamps"):
+            head = html[html.index(f"function {fn}("):].split("\n", 1)[0]
+            self.assertIn("listCards", head, fn)                     # (the family's lists: "in k of n lists")
+        self.assertIn("place_n", html)                               # (placements pooled by their decisions)
+        src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
+        self.assertIn('setdefault("place_n", {})', src)
+        self.assertIn('setdefault("champ", {})', src)
+
+
+class AbilityFloor(unittest.TestCase):
+    def test_pushes_each_champion_only_below_the_floor(self):
+        """--ability-floor, per champion over every deck holding it (like the card floor): a
+        champion pressed on 0.03% of the moves it could is pushed up (the press logit's gradient
+        negative); a champion with fewer than ability_min pressable moves isn't judged; at 50%,
+        or with the floor off, nothing."""
+        import types
+        import torch
+        import importlib
+        sys.path.insert(0, str(ROOT / "examples"))
+        T = importlib.import_module("train_selfplay")
+        from rl.env import ABILITY, N_ACTIONS
+        B = 40
+        lut = torch.full((20,), -1, dtype=torch.long)
+        lut[7], lut[9] = 0, 1                          # (card ids 7 and 9: two champions)
+        deck = torch.zeros(B, 8, dtype=torch.long)
+        deck[:, :3] = torch.tensor([3, 4, 5])
+        deck[:20, 5] = 7                               # (rows 0-19: champion 7; 20-21: champion 9; rest none)
+        deck[20:22, 5] = 9
+        mask = torch.zeros(B, N_ACTIONS, dtype=torch.bool)
+        mask[:, 0] = True
+        mask[:30, ABILITY] = True                      # (rows 22-29 pressable but no champion: ignored)
+        a = types.SimpleNamespace(ability_floor=0.02, ability_coef=0.01, ability_min=3, champ_lut=lut, n_champs=2)
+        logits = torch.zeros(B, N_ACTIONS, requires_grad=True)
+        low_press = torch.where(torch.arange(N_ACTIONS) == ABILITY, -8.0, 0.0)
+        pr = torch.softmax((logits + low_press).masked_fill(~mask, -1e9), -1)
+        loss, low = T.ability_term(pr, mask, a, deck)
+        loss.backward()
+        self.assertEqual(int(low), 1)                  # (champion 9: 2 moves, under ability_min)
+        self.assertLess(float(logits.grad[0, ABILITY]), 0)
+        self.assertEqual(float(logits.grad[21, ABILITY]), 0.0)
+        self.assertEqual(float(logits.grad[25, ABILITY]), 0.0)
+        even = torch.softmax(torch.zeros(B, N_ACTIONS).masked_fill(~mask, -1e9), -1)
+        self.assertEqual(float(T.ability_term(even, mask, a, deck)[0]), 0.0)
+        a.ability_floor = 0.0
+        self.assertEqual(float(T.ability_term(pr.detach(), mask, a, deck)[0]), 0.0)
+
+
+class ChampionIn(unittest.TestCase):
+    def test_champion_found_by_internal_name(self):
+        """The champion of a deck (internal card names, as a battle's deck holds them): the one
+        the trainer logs ability presses under (deck_battles[deck].champ); None without one."""
+        import importlib
+        sys.path.insert(0, str(ROOT / "examples"))
+        T = importlib.import_module("train_selfplay")
+        from rl.decks import CHAMPIONS, to_internal
+        names = to_internal(CARDS, list(CHAMPIONS))
+        self.assertEqual(len(names), len(CHAMPIONS))
+        for c in names:
+            self.assertEqual(T._champion_in(["Knight", c, "Zap"]), c)
+        self.assertIsNone(T._champion_in(["Knight", "Zap", "HogRider"]))
+
+
 class StillBoost(unittest.TestCase):
     """--still-boost: only the weights equal in both saved networks move k times as far as the
     optimizer moves them; every other weight steps as before."""
@@ -2946,6 +3016,32 @@ class Encoding(unittest.TestCase):
                         self.assertEqual(x, int(want[0][0]))
                     logp = torch.log_softmax(logits.masked_fill(~mk, -1e9), -1)[0]
                     self.assertAlmostEqual(y, float(logp[x]), places=4)
+                for y in val:
+                    self.assertAlmostEqual(y, float(v.reshape(-1)[0]), places=4)
+            # one saved policy asked with three picks in one round (the frozen AI: sampled in training,
+            # split0.1 and greedy in exams) beside two others: one replay, one slot for it - all three
+            # saved policies on their streams, nothing left over - each pick its own rows and kind
+            split, greedy = pick_how("split0.1"), pick_how("greedy")
+            rows = {(keys[0], False): 2, (keys[0], split): 3, (keys[0], greedy): 1, (keys[1], False): 2, (keys[2], split): 1}
+            mixed = {g: [(0, 0, (views, 0, 0, r))] for g, r in rows.items()}
+            merged, slot_n, streams_b = server.timing["n_merged"], server.timing["n_slot"], server.timing["b_streams"]
+            with server.lock:
+                done, rest = server._answer_streams(mixed)
+            self.assertEqual(rest, {})
+            self.assertEqual(set(done), set(rows))
+            self.assertEqual(server.timing["n_merged"], merged + 1)
+            self.assertEqual(server.timing["n_slot"] - slot_n, 3)
+            self.assertEqual(server.timing["b_streams"] - streams_b, 3)
+            for (k, how), (a, lp, val) in done.items():
+                self.assertEqual(len(a), rows[(k, how)])
+                with torch.inference_mode():
+                    logits, v = server._net(k)(ob, mk)
+                logp = torch.log_softmax(logits.masked_fill(~mk, -1e9), -1)[0]
+                for x, y in zip(a, lp):
+                    self.assertTrue(bool(m[x]))
+                    self.assertAlmostEqual(y, float(logp[x]), places=4)
+                    if how is greedy:
+                        self.assertEqual(x, int(logp.argmax()))
                 for y in val:
                     self.assertAlmostEqual(y, float(v.reshape(-1)[0]), places=4)
 
