@@ -4661,6 +4661,36 @@ class Encoding(unittest.TestCase):
                 eta = rs._exam_now()["eta"] - (now - ago)
                 self.assertTrue(lo <= eta <= hi, (done, eta))
 
+    def test_viewer_slide_alarm(self):
+        """The viewer's slide alarm: training wins against the frozen AI, the first 15 updates after
+        the newest change or roll back against the newest 15 (user 2026-12-13): quiet while steady,
+        on noisy single updates or before the windows part; on for a real slide; a new start resets it."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        rng = np.random.default_rng(1)
+        def run(rates, start=100):
+            pts = []
+            for i, p in enumerate(rates):
+                n = 15
+                pts.append((start + i, float(rng.binomial(n, p)), n))
+            return pts
+        steady = run([0.5] * 120)
+        self.assertIsNone(viewer.slide_alarm(steady, [100]))
+        for k in range(30, 120):                                   # (never, at any point of it)
+            self.assertIsNone(viewer.slide_alarm(steady[:k], [100]))
+        slide = run([0.5] * 40 + [0.3] * 30)
+        got = viewer.slide_alarm(slide, [100])
+        self.assertIsNotNone(got)
+        self.assertEqual(got["start"], 100)
+        self.assertEqual(got["ref"], [100, 114])
+        self.assertEqual(got["now"][1] - got["now"][0], 14)
+        self.assertGreater(got["ref_win"] - got["now_win"], 0.08)
+        self.assertIsNone(viewer.slide_alarm(slide[:25], [100]))   # (the windows still overlap)
+        self.assertIsNone(viewer.slide_alarm(slide, [100, 160]))   # (a new line: its own start)
+        back = slide + run([0.5] * 20, start=170)                   # (recovered: it stays on, as it was)
+        self.assertEqual(viewer.slide_alarm(back, [100])["start"], 100)
+        self.assertIsNone(viewer.slide_alarm([], [100]))
+
     def test_viewer_one_line_per_change(self):
         """A start that trained no update (it died, the restart fell back) draws no lines: the next
         start is compared with the one before it (still-boost drew two, 25715 and 25731); and a

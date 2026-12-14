@@ -217,6 +217,7 @@
       <div class="stage" id="trainStage" hidden></div>
       <div class="note" id="trainNote" hidden></div>
       <div class="problem" id="trainProblem" hidden></div>
+      <div class="problem" id="trainSlide" hidden></div>
       <div id="train"></div>
     </div>
   </div>
@@ -1288,10 +1289,6 @@ const METRICS = [
     {key: "lane_def_right", col: 2, optional: true, label: "— defending its right lane", avg: 20, fmt: v => pct(v), desc:
       "The same when enemy troops come down its right lane: the share of its troop and building plays that go " +
       "to that lane. Middle columns left out."},
-    // (mirror training's own: shown while it runs, user 2026-12-13)
-    {key: "mirror_w", col: 2, optional: true, label: "Lane symmetry", avg: 10, fmt: v => pct(v), desc:
-      "Mirror training: how likely it finds each card play mirrored to the other lane, against the play it " +
-      "really made (capped at 100%; card plays only from 26452). 100%: it plays both lanes alike."},
     // (--aux-damage, 2026-12-07: off until asked for - the graph shows once the run logs it)
     // (the win prediction measured the damage prediction's way - user 2026-12-09: both alike)
     {key: "win_r2", optional: true, label: "Win prediction", avg: 10, fmt: v => pct(v), desc:
@@ -2947,6 +2944,15 @@ async function pollStats(cached) {
         ? ` · ${ago.toLocaleString()} updates ago, ` + (stopped ? "training stopped here and was restarted later" : "training carried on")
         : stopped ? " · training stopped" : " · just now";
       box.innerHTML = `<b>Last problem · ${esc(ampm(pr.time))}${esc(after)}</b><span class="msg">${esc(pr.problem)}</span>`;
+    }
+    // training wins against the frozen AI sliding since the last change or roll back (slide_alarm)
+    const sl = d.slide, sbox = $("trainSlide");
+    sbox.hidden = !sl;
+    if (sl) {
+      const pc = x => Math.round(x * 100) + "%";
+      sbox.innerHTML = `<b>Slide alarm · since update ${sl.now[0].toLocaleString()}</b><span class="msg">` +
+        esc(`Wins vs the frozen AI: ${pc(sl.ref_win)} in updates ${sl.ref[0]}-${sl.ref[1]} (${sl.ref_games} games), ` +
+            `${pc(sl.now_win)} in updates ${sl.now[0]}-${sl.now[1]} (${sl.now_games} games). Too big a drop to be chance.`) + `</span>`;
     }
   } catch (e) { /* the server is busy or gone: try again next time */ }
 }
