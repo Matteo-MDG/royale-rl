@@ -3416,7 +3416,7 @@ class Encoding(unittest.TestCase):
                     "mask": np.stack([np.packbits(mask)] * n),
                     "last_val": 0.0, "t_ms": np.arange(n, dtype=np.int64) * 1000, "t_end": n * 1000, "deck": decks}
 
-        def run(mirror, on="all", rest=0.0, weight=1.0, good=False):
+        def run(mirror, on="all", rest=0.0, weight=1.0, good=False, ratio=False):
             torch.manual_seed(0)
             np.random.seed(0)
             net = ClashNet(len(vocab.units), len(vocab.cards))
@@ -3424,7 +3424,7 @@ class Encoding(unittest.TestCase):
                                       card_floor=0.0, save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0,
                                       xbow_floor=0.0, xbow_id=None, card_cost=None, big_card_cost=5, gamma=0.996,
                                       lam=0.98, target_kl=None, mirror=mirror, mirror_on=on, mirror_rest=rest,
-                                      mirror_weight=weight, mirror_good=good)
+                                      mirror_weight=weight, mirror_good=good, mirror_ratio=ratio)
             if mirror:
                 a._mirror_corner, a._mirror_id = corner_table(vocab, CARDS), vocab.card_id.get(MIRROR, 0)
             rs = np.random.default_rng(3)
@@ -3465,6 +3465,10 @@ class Encoding(unittest.TestCase):
         good, a4, _, _ = run(1.0, good=True)
         self.assertTrue(any(not torch.equal(x, y) for x, y in zip(mir.state_dict().values(), good.state_dict().values())))
         self.assertEqual(a4._times["mirror_rows"], a1._times["mirror_rows"])
+        # --mirror-ratio: each mirrored lesson also weighted by how likely the mirrored move is
+        rat, a5, _, _ = run(1.0, ratio=True)
+        self.assertTrue(any(not torch.equal(x, y) for x, y in zip(mir.state_dict().values(), rat.state_dict().values())))
+        self.assertEqual(a5._times["mirror_rows"], a1._times["mirror_rows"])
 
     def test_learning_by_deck(self):
         """An update also reports its learning numbers per deck (each decision tagged with its

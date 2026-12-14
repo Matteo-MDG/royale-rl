@@ -101,6 +101,7 @@ CHANGES = {
     "mirror-good": "Rolled back to 26400: mirrored lessons' loss blew up from 26420 (lanes split); now capped, only moves that went well",
     "mirror-bad": "Mirrored moves that went badly teach again, under the cap (good ones alone spread its plays)",
     "mirror-cap": "Mirrored bad moves capped like good ones (1.2x, was 3x: they outpushed good ones, lanes slid back)",
+    "mirror-ratio": "Rolled back to 26400: mirrored lessons weighted by how likely it makes the move again (full weight slid every time)",
     "mirror-value-back": "Rolled back to 26700: win estimate learns from mirrored moves again (real-only: exam 50% -> 37.5%)",
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
     "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
@@ -2805,6 +2806,7 @@ def ppo_update(net, opt, segs, a, n_actions):
     m_weight = float(getattr(a, "mirror_weight", 1.0))   # (each mirrored lesson's push against a real one's)
     m_good = bool(getattr(a, "mirror_good", False))
     m_bad = float(getattr(a, "mirror_bad", 1.0))         # (how much a mirrored move that went badly counts)
+    m_ratio = bool(getattr(a, "mirror_ratio", False))    # (--mirror-ratio: each also by min(1, p(mirrored) / p(real)))
     m_sum = torch.zeros(3, device=dev)
     m_push = torch.zeros(2, device=dev)
     m_gap = torch.zeros(7, device=dev)
@@ -2928,7 +2930,7 @@ def ppo_update(net, opt, segs, a, n_actions):
             if n_r < m_rows:
                 pg_each = torch.cat([ppo_pg(logp[:n_r], old_logp[idx[:n_r]], ad[:n_r], a.clip),
                                      mirror_pg(logp[n_r:], old_logp[idx[n_r:]], ad[n_r:], a.clip,
-                                               m_weight, m_good, m_bad)])
+                                               m_weight * m_wt[mi] if m_ratio else m_weight, m_good, m_bad)])
             else:
                 pg_each = ppo_pg(logp, old_logp[idx], ad, a.clip)
             if n_r < m_rows:                    # (push from mirrored moves that went well / badly)
@@ -4319,6 +4321,10 @@ def main(argv=None):
                     help="how much each mirrored lesson counts against a real one (user 2026-12-13: full). Until "
                          "then each was weighted by min(1, p(mirrored move) / p(real move)) - ~0.35 on average, so "
                          "the moves it rarely makes on its weaker side, the ones to learn, counted least")
+    ap.add_argument("--mirror-ratio", action=argparse.BooleanOptionalAction, default=False,
+                    help="each mirrored lesson also weighted by min(1, p(mirrored move) / p(real move)), the "
+                         "viewer's Lane symmetry (~5%% for card plays): the weighting of 26340-26393. At full weight "
+                         "training wins fell from ~50%% to 30-40%% within 45-60 updates, five times (2026-12-13)")
     ap.add_argument("--mirror-good", action=argparse.BooleanOptionalAction, default=False,
                     help="mirror only the moves that went better than expected (advantage > 0): a mirrored lesson "
                          "then only ever says 'this worked on one lane, so its mirror works on the other'. At full "
