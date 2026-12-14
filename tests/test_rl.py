@@ -8,6 +8,13 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def viewer_page() -> str:
+    """tools/viewer.html with its graphs (tools/viewer_metrics.js, kept apart since 2026-12-14 so an open
+    page swaps in changed graphs without a refresh)."""
+    return ((ROOT / "tools" / "viewer.html").read_text(encoding="utf-8") + "\n" +
+            (ROOT / "tools" / "viewer_metrics.js").read_text(encoding="utf-8"))
 sys.path.insert(0, str(ROOT))
 
 from rl.cards import CardTable  # noqa: E402
@@ -1082,7 +1089,7 @@ class ViewerStages(unittest.TestCase):
         import re
         sys.path.insert(0, str(ROOT / "examples"))
         import train_selfplay
-        html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
+        html = viewer_page()
         table = lambda name: json.loads(re.search(r"const %s = (\{.*?\});" % name, html).group(1))  # noqa: E731
         stage_exam, foe = table("STAGE_EXAM"), table("FROZEN_FOE")
         text = re.search(r"const STAGE_TEXT = \{(.*?)\n\};", html, re.S).group(1)
@@ -1111,7 +1118,7 @@ class ViewerPerDeckSections(unittest.TestCase):
         up counts over their window, widened until MIN_BATTLES, and show a family's lists that hold a
         card: until 2026-12-12 the placements averaged each update's share (one with 5 decisions as
         one with 500) and Spells had no list tag (user: "make sure ... consistent")."""
-        html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
+        html = viewer_page()
         self.assertNotIn("pooled(rows, get, n)", html)              # (a window with no widening)
         for fn in ("renderCards", "renderSpells", "renderChamps"):
             head = html[html.index(f"function {fn}("):].split("\n", 1)[0]
@@ -1181,7 +1188,7 @@ class LaneDefense(unittest.TestCase):
         src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
         self.assertIn('"lane_def": s["env"].lane_defense(me)', src)
         self.assertIn('row["lane_def_right"]', src)
-        self.assertIn('key: "lane_def_right"', (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8"))
+        self.assertIn('key: "lane_def_right"', viewer_page())
 
     def test_every_line_under_a_graph_is_drawn(self):
         # a graph whose 'm.key === X' block pushes a line under it needs sub: true, or the line never
@@ -1203,7 +1210,7 @@ class LaneDefense(unittest.TestCase):
 
         self.assertEqual(lined(['if (m.key === "x") {', '  subText.push("a");', '}',
                                 'if (m.back) {', '  subText.push("b");', '}']), {"x"})
-        lines = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8").split("\n")
+        lines = viewer_page().split("\n")
         for k in lined(lines):
             row = next(l for l in lines if '{key: "%s",' % k in l)
             self.assertIn("sub: true", row, k)
@@ -1216,7 +1223,7 @@ class LaneDefense(unittest.TestCase):
         if not cmd.exists():
             self.skipTest("no plan/start_command.txt here")
         args = shlex.split(cmd.read_text(encoding="utf-8"))
-        html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
+        html = viewer_page()
         graphs = {"--teach": ('{key: "teach_', '["Search teacher"')}
         for flag, marks in graphs.items():
             if flag in args and args[args.index(flag) + 1] in ("0", "0.0"):
@@ -3741,7 +3748,6 @@ class Encoding(unittest.TestCase):
         train_selfplay.ppo_update(net, opt, [seg], a, N_ACTIONS)            # (not probed)
         self.assertNotIn("gap_fresh", a._times)
         self.assertIn("wait_can", a._times)
-        self.assertTrue(0.0 < a._times["mirror_w"] <= 1.0)              # (Lane symmetry, without mirror training)
         # what ran beside each decision (beside_update): by the workers' clock at the ask
         times, marks = (100.0, 110.0, 112.0), (102.0, 108.0)
         wall = np.array([99.0, 100.0, 101.9, 102.0, 107.0, 108.0, 109.9, 110.0, 111.0, 112.0, 150.0, 99.5])
@@ -3770,7 +3776,6 @@ class Encoding(unittest.TestCase):
         a._gap_n = 1
         train_selfplay.ppo_update(net, opt, [bad], a, N_ACTIONS)
         self.assertEqual(a._times["gap_unexpl"], 1.0, str({k: a._times[k] for k in ("gap_by", "gap_who", "gap_fresh", "gap_old", "gap_age", "gap_unexpl_by")}))
-        self.assertEqual(a._times["mirror_w"], 1.0)                      # (recorded far less likely than now: capped)
         # with the damage-taken prediction on (--aux-damage) the probe keeps working past the first
         # update: its last output, left held by the half-precision audit's pass (every update), stopped
         # the network's copy being made (run3 22088-22350: the probe off from each start's second
@@ -3817,7 +3822,7 @@ class Encoding(unittest.TestCase):
             for p_ in neta.parameters():
                 p_.add_(0.05 * torch.randn_like(p_))
         aa = types.SimpleNamespace(**{k: v for k, v in vars(a).items() if not k.startswith("_")}, aux_next=0.1,
-                                   aux_where=0.1, aux_when=0.1, agree=1.0, agree_share=1.0, _agree_w=1.0)
+                                   aux_where=0.1, aux_when=0.1, agree=1.0, agree_rows=256, _agree_w=1.0)
         train_selfplay.ppo_update(neta, torch.optim.Adam(neta.parameters(), lr=3e-3), [segd], aa, N_ACTIONS)
         self.assertGreater(aa._times["agree_kl"], 0.0)
         self.assertEqual(aa._times["agree_w"], 1.0)
@@ -3846,12 +3851,6 @@ class Encoding(unittest.TestCase):
         self.assertEqual(len(a._past_nets), train_selfplay.GAP_VERSIONS)
         # the network's weights are still the very ones the optimizer holds (the probe works on a copy)
         self.assertEqual([id(p) for p in net.parameters()], ids)
-        # (and with the observations kept in half precision, as training keeps them: run3 27741 logged
-        # none - the full-precision pass refused them)
-        a._times.pop("mirror_w")
-        seg16 = dict(seg, obs={k: v.astype(np.float16) if v.dtype == np.float32 else v for k, v in seg["obs"].items()})
-        train_selfplay.ppo_update(net, opt, [seg16], a, N_ACTIONS)
-        self.assertTrue(0.0 < a._times["mirror_w"] <= 1.0)
         self.assertTrue({id(p) for g in opt.param_groups for p in g["params"]} <= set(ids))
         self.assertEqual(len(train_selfplay.opt_layout(opt, net)), len(opt.param_groups))
         # the Layers numbers by kind of decision: plays and the rest apart, the usual ones their mix
@@ -4882,6 +4881,23 @@ class Encoding(unittest.TestCase):
         self.assertEqual([(e["it"], e["what"]) for e in rs._events()],
                          [(1, "Rolled back to 0: a fix"), (2, "Rolled back to snapshot 1")])
 
+    def test_viewer_metrics_file_reads(self):
+        """tools/viewer_metrics.js is one array literal the page reads as an expression (an open page
+        swaps in a changed copy without a refresh, user 2026-12-14): a copy that doesn't read would
+        leave a fresh page with no graphs."""
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("no node here")
+        js = ("const fs = require('fs'); const pct = v => v;"
+              "const m = new Function('pct', 'return (' + fs.readFileSync(process.argv[1], 'utf8') + '\\n)')(pct);"
+              "if (!Array.isArray(m) || !m.every(g => typeof g[0] === 'string' && Array.isArray(g[1]))) process.exit(3);"
+              "console.log(m.reduce((a, g) => a + g[1].length, 0));")
+        r = subprocess.run([node, "-e", js, str(ROOT / "tools" / "viewer_metrics.js")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertGreater(int(r.stdout.strip()), 50)
+
     def test_viewer_training_flag_without_new_rows(self):
         """The page's "no new rows" answer also says whether training runs: a stopped trainer writes
         no rows, and without it the page kept the old flag and showed "Next result" through a stop
@@ -4899,7 +4915,7 @@ class Encoding(unittest.TestCase):
             (Path(tmp) / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
             old = viewer.training_running
             viewer.training_running = lambda run: False
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), viewer.make_handler(None, types.SimpleNamespace(run=tmp)))
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), viewer.make_handler(None, types.SimpleNamespace(run=tmp, speed=1)))
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
                 url = f"http://127.0.0.1:{srv.server_address[1]}/stats"
@@ -4908,12 +4924,23 @@ class Encoding(unittest.TestCase):
                 again = json.loads(urllib.request.urlopen(f"{url}?v={first['version']}&since={first['seq']}",
                                                           timeout=30).read())
                 self.assertTrue(again.get("same"))
+                # (the graphs: their version on both answers, /metrics serves them, the page has them in)
+                self.assertEqual(first["metrics_ver"], viewer.metrics_ver())
+                self.assertEqual(again["metrics_ver"], viewer.metrics_ver())
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                got = json.loads(urllib.request.urlopen(base + "/metrics", timeout=30).read())
+                self.assertEqual(got["version"], viewer.metrics_ver())
+                self.assertIn('{key: "exam8"', got["js"])
+                page = urllib.request.urlopen(base + "/", timeout=30).read().decode("utf-8")
+                for mark in ("/*METRICS*/[]", "__METRICS_VER__", "__SPEED__"):
+                    self.assertNotIn(mark, page)
+                self.assertIn('{key: "exam8"', page)
                 self.assertIs(again["training"], False)
             finally:
                 srv.shutdown()
                 srv.server_close()
                 viewer.training_running = old
-        page = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
+        page = viewer_page()
         same = page[page.index("if (r.same) {"):][:400]
         self.assertIn("training: r.training", same)                       # (the page takes it)
 

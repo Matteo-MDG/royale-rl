@@ -106,7 +106,9 @@ CHANGES = {
     "core3": "Third attention core layer: starts as a no-op, learns at 5x",
     "where-when": "Also guesses where (lane, depth) and how soon the opponent plays next",
     "where-when-ability": "Where/when guesses also count the opponent's champion ability presses",
-    "agree": "Agreement lesson: a move and its mirror move pulled to the same chance in the flipped view",
+    # (agree, live 27788-27797: every minibatch, the learning step 3x slower - off; agree-epoch below,
+    # 256 decisions a pass once per epoch, live 27801-~27830: still ~2x - off while it is measured)
+    "agree-first": "Agreement lesson back: learned before each epoch's first minibatch, its memory freed first",
     # "sym": "Left-right symmetric network: each move scored with its mirror move in the flipped view",
     # (in when --sym 1 goes live: a line on the graphs only for a change that is in)
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
@@ -2992,33 +2994,6 @@ def ppo_update(net, opt, segs, a, n_actions):
         src = mpick[idx[n_r:] - n_real]
         mo = mirror_obs({k: obs[k][src] for k in OBS_KEYS})
         return {k: torch.cat([obs[k][idx[:n_r]], mo[k].to(obs[k].dtype)]) for k in OBS_KEYS}
-    if not mir_on and n_real:
-        # Lane symmetry, measured only (user 2026-12-14: back without mirror training, to see the lanes
-        # even out): for up to 512 of this update's card plays, the network's chance - as it is before
-        # this update - of the mirror move with the view flipped (rl/mirror.py), against the real move's
-        # chance when it was played, capped at 1; the mean is mirror_w, as mirror training logged it.
-        # 100%: it plays both lanes alike; with --sym fully on it is 100% by construction
-        try:
-            from rl.mirror import mirror_act, mirror_mask, mirror_obs, slot_corner
-            from rl.env import PLAY_BASE as _pb
-            act_np = act[:n_real].long().cpu().numpy()
-            plays_ = np.flatnonzero(act_np >= _pb)
-            if len(plays_):
-                pk = torch.as_tensor(np.sort(np.random.default_rng().choice(plays_, min(512, len(plays_)), replace=False)),
-                                     device=dev)
-                ob_ = {k: obs[k][pk].float() if obs[k].dtype == torch.float16 else obs[k][pk] for k in OBS_KEYS}
-                cor_ = slot_corner(ob_["hand"], ob_["cycle"], net.card_corner.to(dev), net.mirror_card)
-                mact_, ok_ = mirror_act(act[pk], cor_)
-                mm_ = mirror_mask(mask[pk], cor_)
-                with torch.no_grad():
-                    lg_, _ = net(mirror_obs(ob_), mm_)
-                    lm_ = masked_dist(lg_.float(), mm_).log_prob(mact_)
-                ok_ = ok_ & mm_.gather(1, mact_[:, None])[:, 0]
-                if bool(ok_.any()):
-                    w_ = torch.exp(lm_ - old_logp[pk].float()).clamp(max=1.0)
-                    mir_out["mirror_w"] = round(float(w_[ok_].mean()), 4)
-        except Exception as e:                  # noqa: BLE001 (a measure: never stops the update)
-            print(f"lane symmetry measure off this update ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
     # (measured only: each minibatch's gradient size before the clip - [sum, largest, clipped, count,
     # overflowed], first pass and later ones apart, left on the device - and on the first minibatch of
     # every a.measure_every-th update, the size of each part of the loss's gradient and its share of
@@ -3037,6 +3012,38 @@ def ppo_update(net, opt, segs, a, n_actions):
             m_rows = len(idx)
             ob = {k: v.float() if v.dtype == torch.float16 else v for k, v in gather(idx, n_r).items()}
             ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
+            ag_first = False
+            ag_can = mask[idx][:, _ag_pb:].any(1).nonzero()[:, 0] if agree_w > 0 and n_r == m_rows and i_mb == 0 else []
+            if len(ag_can):
+                # --agree, once an epoch: --agree-rows of this minibatch's decisions where a card can be
+                # played, read as they are and mirrored (rl.mirror) in one small pass; both views pulled
+                # toward their mean chances (agree_loss). Learned from here, before the minibatch's own
+                # pass, so its memory is handed back first: the learning step's peak stays the same. (In
+                # the minibatch's pass, 2026-12-14: learning 2-3x slower in training - the 4 GB card at
+                # its edge, the move server beside it, spilled over.) Its gradient adds to the minibatch's
+                ag_sel = ag_can[torch.randperm(len(ag_can), device=dev)[:a.agree_rows]]
+                ob_a = {k: ob[k][ag_sel] for k in OBS_KEYS}
+                ag_cor = _ag_corner(ob_a["hand"], ob_a["cycle"], net.card_corner.to(dev), net.mirror_card)
+                ag_m = mask[idx][ag_sel]
+                ag_mm = _ag_mask(ag_m, ag_cor)
+                mo_a = _ag_obs(ob_a)
+                both_a = {k: torch.cat([ob_a[k], mo_a[k].to(ob_a[k].dtype)]) for k in OBS_KEYS}
+                both_a["grid"] = both_a["grid"].contiguous(memory_format=torch.channels_last)
+                opt.zero_grad()
+                with torch.autocast(dev.type, dtype=torch.float16, enabled=half):
+                    lg_a, _ = net(both_a, torch.cat([ag_m, ag_mm]))
+                for k_ in ("last_dmg", "last_next", "last_where", "last_when"):
+                    if getattr(net, k_, None) is not None:
+                        setattr(net, k_, None)          # (not left on the network)
+                n_ag = len(ag_sel)
+                g_ag = agree_loss(lg_a[:n_ag], ag_m, lg_a[n_ag:], ag_mm, ag_cor)
+                l_ag = agree_w * g_ag.mean()
+                (scaler.scale(l_ag) if half else l_ag).backward()
+                if epoch == 0:
+                    agree_sum[0] = agree_sum[0] + g_ag.detach().sum()
+                    agree_sum[1] += n_ag
+                del lg_a, g_ag, l_ag, both_a, mo_a, ob_a
+                ag_first = True
             # --teach: this minibatch's labels (each label once per pass) go through the network in
             # the same pass, as extra rows after the minibatch's own - a pass of their own for one
             # or two situations cost about as much as a whole minibatch's (2026-12-06: ~2,000
@@ -3051,20 +3058,6 @@ def ppo_update(net, opt, segs, a, n_actions):
             if cpick is not None and len(cpick):
                 cix = c_learn_t[cpick]
                 extra.append((c_float(cix), c_mask[cix]))
-            n_ag = 0
-            if agree_w > 0 and n_r == m_rows:
-                # --agree: --agree-share of the minibatch's decisions where a card can be played, mirrored
-                # (rl.mirror), as the pass's last rows (a pass of their own cost ~70% more a minibatch:
-                # the network's fixed cost per pass, run3 restart gap 2026-12-14)
-                can = mask[idx][:, _ag_pb:].any(1).nonzero()[:, 0]
-                if len(can):
-                    ag_sel = can[torch.randperm(len(can), device=dev)[:max(1, int(round(a.agree_share * m_rows)))]]
-                    ob_a = {k: ob[k][ag_sel] for k in OBS_KEYS}
-                    ag_cor = _ag_corner(ob_a["hand"], ob_a["cycle"], net.card_corner.to(dev), net.mirror_card)
-                    ag_mm = _ag_mask(mask[idx][ag_sel], ag_cor)
-                    mo_a = _ag_obs(ob_a)
-                    extra.append(({k: mo_a[k].to(ob[k].dtype) for k in OBS_KEYS}, ag_mm))
-                    n_ag = len(ag_sel)
             if extra:
                 f_ob = {k: torch.cat([ob[k]] + [e[0][k] for e in extra]) for k in OBS_KEYS}
                 f_ob["grid"] = f_ob["grid"].contiguous(memory_format=torch.channels_last)
@@ -3189,11 +3182,11 @@ def ppo_update(net, opt, segs, a, n_actions):
                     x_sum[2] += int(x_ok.sum())
             if cpick is not None and len(cpick):
                 if c_graded:
-                    c_ce = choice_graded_lesson(f_logits[m_rows + n_tile:len(f_logits) - n_ag], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
+                    c_ce = choice_graded_lesson(f_logits[m_rows + n_tile:], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
                                                 c_tw[2][cpick], getattr(a, "teach_beta", 1.0),
                                                 *((c_anc[0][cpick], c_anc[1][cpick]) if c_anc is not None else ()))
                 else:
-                    c_ce = choice_lesson(f_logits[m_rows + n_tile:len(f_logits) - n_ag], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
+                    c_ce = choice_lesson(f_logits[m_rows + n_tile:], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
                                          c_tw[2][cpick], getattr(a, "teach_margin", 0.5))
                 loss = loss + a.teach_choice_weight * c_ce.sum() / a.minibatch
                 if parts is not None:
@@ -3216,21 +3209,13 @@ def ppo_update(net, opt, segs, a, n_actions):
                     parts["tiles"] = a.teach_weight * t_ce.sum() / a.minibatch
                 teach_sum[0] = teach_sum[0] + t_ce.detach().sum()      # (read once, at the end)
                 teach_sum[1] += len(tix)
-            if n_ag:
-                # --agree: both views pulled toward their mean chances (agree_loss)
-                g_ag = agree_loss(logits[ag_sel], mask[idx][ag_sel], f_logits[len(f_logits) - n_ag:], ag_mm, ag_cor)
-                loss = loss + agree_w * g_ag.mean()
-                if parts is not None:
-                    parts["agree"] = agree_w * g_ag.mean()
-                if epoch == 0:
-                    agree_sum[0] = agree_sum[0] + g_ag.detach().sum()
-                    agree_sum[1] += n_ag
             if parts is not None:
                 try:
                     grad_parts = grad_by_part(net, parts, scaler.get_scale() if half else 1.0)
                 except Exception as e:      # noqa: BLE001 (a measurement must never stop training)
                     grad_parts = {"off": f"{type(e).__name__}: {e}"[:120]}
-            opt.zero_grad()
+            if not ag_first:                    # (--agree went first: its gradient is kept, added to)
+                opt.zero_grad()
             if half:
                 # (the loss scaled up on the way back, so small gradients don't round to 0 in 16
                 # bits, and scaled down again before the clip; a step with a number gone wrong in
@@ -4545,8 +4530,8 @@ def main(argv=None):
                     help="weight of the agreement lesson: decisions where a card can be played also read with the "
                          "view mirrored left-right, both views' chances pulled toward their mean (agree_loss), so a "
                          "lane isn't favored for its own sake; no game outcome is reused (0: off)")
-    ap.add_argument("--agree-share", type=float, default=0.25,
-                    help="--agree: share of each minibatch read again mirrored")
+    ap.add_argument("--agree-rows", type=int, default=256,
+                    help="--agree: decisions read again mirrored, from the first minibatch of each epoch")
     ap.add_argument("--agree-ramp", type=int, default=100,
                     help="--agree: its weight rises from 0 at its first update to the full --agree over this many")
     ap.add_argument("--aux-where", type=float, default=0.0,

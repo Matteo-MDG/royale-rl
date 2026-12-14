@@ -83,6 +83,24 @@ def training_running(run: str) -> bool | None:
     return now
 
 PAGE = Path(__file__).resolve().parent / "viewer.html"
+# the graphs (one array literal), kept apart so an open page swaps in a changed copy without a refresh
+# (user 2026-12-14): its version rides on every /stats answer, the page fetches /metrics when it differs
+METRICS_JS = Path(__file__).resolve().parent / "viewer_metrics.js"
+
+
+def metrics_ver() -> str:
+    st = METRICS_JS.stat()
+    return f"{st.st_mtime_ns}-{st.st_size}"
+
+
+def page_html(speed) -> str:
+    """The page with the graphs put in (and the version they came from)."""
+    ver = metrics_ver()
+    js = METRICS_JS.read_text(encoding="utf-8")
+    html = PAGE.read_text(encoding="utf-8")
+    assert html.count("/*METRICS*/[]") == 1, "viewer.html lost its /*METRICS*/[] mark"
+    return (html.replace("__SPEED__", json.dumps(speed)).replace("__METRICS_VER__", ver)
+                .replace("/*METRICS*/[]", "(\n" + js + "\n)"))
 NAMES = display_names(CardTable())
 CARD_KEYS = CardTable().playable_cards()
 # each archetype's cards as the battles name them (internal names, in the deck's order), so the page's
@@ -997,8 +1015,11 @@ def make_handler(rec: Recorder, a):
             u = urlparse(self.path)
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
             if u.path == "/":
-                html = PAGE.read_text(encoding="utf-8").replace("__SPEED__", json.dumps(a.speed))
-                self._send(html.encode(), "text/html; charset=utf-8")
+                self._send(page_html(a.speed).encode(), "text/html; charset=utf-8")
+            elif u.path == "/metrics":
+                ver = metrics_ver()
+                self._send(json.dumps({"version": ver, "js": METRICS_JS.read_text(encoding="utf-8")}).encode(),
+                           "application/json")
             elif u.path == "/layout":
                 self._send(json.dumps({"off": OFF_BOARD}).encode(), "application/json")
             elif u.path == "/names":
@@ -1018,10 +1039,11 @@ def make_handler(rec: Recorder, a):
                     # kept the flag from the last new rows and showed "Next result" through a stop)
                     body = json.dumps({"same": True, "exam_now": stats._exam_now(), "now": time.time(),
                                        "queue": stats._queue(),          # (the queue file changes on its own)
-                                       "training": training_running(stats.folder.name)})
+                                       "training": training_running(stats.folder.name), "metrics_ver": metrics_ver()})
                 else:
                     since = int(q["since"]) if q.get("since", "").isdigit() else None
-                    body = json.dumps((stats.snapshot(since, q.get("run")) | {"version": ver}) if stats else {"run": None})
+                    body = json.dumps((stats.snapshot(since, q.get("run")) | {"version": ver, "metrics_ver": metrics_ver()})
+                                      if stats else {"run": None})
                 self._send(body.encode(), "application/json")
             elif u.path == "/index":
                 self._send(json.dumps(stats.kept_numbers(rec.index()) if stats else rec.index()).encode(), "application/json")
