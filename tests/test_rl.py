@@ -3465,12 +3465,6 @@ class Encoding(unittest.TestCase):
         good, a4, _, _ = run(1.0, good=True)
         self.assertTrue(any(not torch.equal(x, y) for x, y in zip(mir.state_dict().values(), good.state_dict().values())))
         self.assertEqual(a4._times["mirror_rows"], a1._times["mirror_rows"])
-        # the win estimate learns from the real rows only: a mirrored row's error moves nothing
-        vl = torch.tensor([1.0, 3.0, 50.0, 1e6], requires_grad=True)
-        self.assertAlmostEqual(float(train_selfplay.value_loss(vl, 2)), 2.0)
-        train_selfplay.value_loss(vl, 2).backward()
-        self.assertEqual(vl.grad[2:].abs().sum().item(), 0.0)
-        self.assertAlmostEqual(float(train_selfplay.value_loss(torch.tensor([4.0, 6.0]), 2)), 5.0)
 
     def test_learning_by_deck(self):
         """An update also reports its learning numbers per deck (each decision tagged with its

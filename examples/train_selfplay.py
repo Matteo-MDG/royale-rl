@@ -101,7 +101,7 @@ CHANGES = {
     "mirror-good": "Rolled back to 26400: mirrored lessons' loss blew up from 26420 (lanes split); now capped, only moves that went well",
     "mirror-bad": "Mirrored moves that went badly teach again, under the cap (good ones alone spread its plays)",
     "mirror-cap": "Mirrored bad moves capped like good ones (1.2x, was 3x: they outpushed good ones, lanes slid back)",
-    "mirror-value": "Win estimate learns from real moves only, not mirrored ones (so it can judge its weaker side)",
+    "mirror-value-back": "Rolled back to 26700: win estimate learns from mirrored moves again (real-only: exam 50% -> 37.5%)",
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
     "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
@@ -2237,13 +2237,6 @@ def ppo_pg(logp, old_logp, ad, clip):
     return -torch.min(ratio * ad, ratio.clamp(1 - clip, 1 + clip) * ad)
 
 
-def value_loss(vl_each, n_r):
-    """The win estimate's loss over a minibatch's real rows only: its mirrored copies (rows past n_r,
-    --mirror) teach moves, not the estimate, so it rates each side of the arena on its own games
-    (2026-12-13: learning from them trained it to rate both sides alike, hiding the weaker lane)."""
-    return vl_each[:n_r].mean() if n_r else vl_each.sum() * 0.0
-
-
 def mirror_cap(clip):
     """The most a mirrored move's push can grow to, x |advantage|: 1 + clip, the same for one that went
     badly as PPO's clip gives one that went well. (It was 3 for bad ones, 2026-12-13 14:10-14:40: bad
@@ -2962,7 +2955,9 @@ def ppo_update(net, opt, segs, a, n_actions):
                 v_sum[3] = v_sum[3] + vt.pow(2).sum()
             ent_each = d.entropy()                  # over all actions (logged)
             ch_each = choice_entropy(d.probs)
-            pg, vl, ent, ent_choice = pg_each.mean(), value_loss(vl_each, n_r), ent_each.mean(), ch_each.mean()
+            # (the win estimate learns from the mirrored rows too: real rows only, 2026-12-13 26714-26800,
+            # made it lose ground fast, exam 50% -> 37.5%, training wins vs the frozen AI 48% -> 33%)
+            pg, vl, ent, ent_choice = pg_each.mean(), vl_each.mean(), ent_each.mean(), ch_each.mean()
             # The bonus for varied play counts only the choice (wait / ability / which card), not
             # the tile: over the flat action space a card has hundreds of tiles against 7 waits,
             # so the bonus rewarded playing cards as often as possible on scattered tiles, and with
