@@ -244,8 +244,8 @@ const P = {game: null, info: null, frames: [], done: false, total: 0, head: 0, w
 function addPlays(f) {
   addBursts(f);
   for (const pl of f.plays || []) {
-    const k = pl[0] + "|" + pl[1] + "|" + pl[2];
-    if (!P.playKeys.has(k)) { P.playKeys.add(k); P.allPlays.push(pl); landedBurst(pl); }
+    const k = pl[0] + "|" + pl[1] + "|" + pl[2] + (pl[4] ? "|ab" : "");
+    if (!P.playKeys.has(k)) { P.playKeys.add(k); P.allPlays.push(pl); if (!pl[4]) landedBurst(pl); }
   }
 }
 // spell hits too short for the recording to catch (user 2026-12-05): a Zap's area lasts one game
@@ -991,8 +991,9 @@ function panels(F) {
   // row's divider line may fall outside)
   const log = $("log"), rowH = (log.firstElementChild && log.firstElementChild.getBoundingClientRect().height) || 21.6;
   const fits = Math.max(1, Math.floor((log.clientHeight + 1) / rowH + 0.01));
-  log.innerHTML = P.allPlays.filter(pl => pl[0] <= F.tick).slice(-fits).reverse().map(([tk, t, card, cost]) =>
-    `<div class="t${t}">${(tk * TICK_MS / 1000).toFixed(1)}s · ${t ? "Top" : "Bottom"} · ${esc(nameOf(card))} (${cost})</div>`).join("");
+  // (an ability press: [tick, team, unit, cost, 1], from run3 ~27100)
+  log.innerHTML = P.allPlays.filter(pl => pl[0] <= F.tick).slice(-fits).reverse().map(([tk, t, card, cost, ab]) =>
+    `<div class="t${t}">${(tk * TICK_MS / 1000).toFixed(1)}s · ${t ? "Top" : "Bottom"} · ${esc(nameOf(card))}${ab ? " ability" : ""} (${cost})</div>`).join("");
 }
 
 // ---- the list of recorded battles
@@ -2805,11 +2806,13 @@ async function pollStats(cached) {
       }
       // an added layer's own learning rate (training logs it: layer_lr_x and its schedule; before
       // ~11720 only the units on tiles', as tiles_lr_x)
-      const layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile", use_history: "play_hist",
+      let layerOf = {use_unit_tiles: "unit_tiles", use_card_tile: "card_tile", use_history: "play_hist",
                        use_effects: "unit_fx", use_timers: "unit_state",
                        use_unit_stats: "unit_stat", use_card_stats: "card_stat",
                        use_shots: "shots", use_evo: "card_live", use_tower_troops: "tower_kind", use_own_deck: "own_deck", use_card_levels: "card_level",
                        use_old_plays: "play_long", use_core: "core"}[m.key];
+      // (the core's third layer, core3 from ~27100, is its own added layer: its boost shown here)
+      if (layerOf === "core" && last && last.layer_lr_x && last.layer_lr_x.core3 !== undefined) layerOf = "core3";
       const lx = layerOf && last && (last.layer_lr_x ? last.layer_lr_x[layerOf]
                                      : layerOf === "unit_tiles" ? last.tiles_lr_x : undefined);
       if (lx !== undefined && last.layer_waiting && last.layer_waiting.includes(layerOf)) {

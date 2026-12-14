@@ -149,19 +149,38 @@ def exams_landed(run: Path) -> int:
         return 0
 
 
+CHECK_LOG = ROOT / "runs" / "restart_checks.log"
+
+
 def run_check(check: str) -> bool:
     """--check: the command, run with training stopped and the new files in; a failure is tried
-    once more (one GPU stream test has failed now and then). -> whether it passed."""
-    for attempt in (1, 2):
-        print(f"{time.strftime('%I:%M:%S %p')} check {attempt}: {check}", flush=True)
-        try:
-            r = subprocess.run(shlex.split(check), cwd=ROOT, timeout=900)
-            if r.returncode == 0:
-                print(f"{time.strftime('%I:%M:%S %p')} check passed", flush=True)
-                return True
-            print(f"check failed (exit {r.returncode})", flush=True)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            print(f"check failed ({type(e).__name__}: {e})", flush=True)
+    once more (one GPU stream test has failed now and then). -> whether it passed. Everything it
+    prints also goes to runs/restart_checks.log (2026-12-13: a failed check's reason scrolled out of
+    the terminal tab under the restarted trainer's output and was lost)."""
+    with open(CHECK_LOG, "a", encoding="utf-8") as logf:
+        def say(line):
+            print(line, flush=True)
+            logf.write(line + "\n")
+            logf.flush()
+        for attempt in (1, 2):
+            say(f"{time.strftime('%Y-%m-%d %I:%M:%S %p')} check {attempt}: {check}")
+            try:
+                proc = subprocess.Popen(shlex.split(check), cwd=ROOT, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, errors="replace")
+                end = time.time() + 900
+                for line in proc.stdout:
+                    say(line.rstrip("\n"))
+                    if time.time() > end:
+                        proc.kill()
+                        raise subprocess.TimeoutExpired(check, 900)
+                r = proc.wait()
+                if r == 0:
+                    say(f"{time.strftime('%I:%M:%S %p')} check passed")
+                    return True
+                say(f"check failed (exit {r})")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                say(f"check failed ({type(e).__name__}: {e})")
+    print(f"(the check's whole output: {CHECK_LOG})", flush=True)
     return False
 
 

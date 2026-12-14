@@ -1662,9 +1662,12 @@ class Encoding(unittest.TestCase):
             ClashNet.use_core = False
         self.assertIsNotNone(withc.core)
         withc.load_state_dict(plain.state_dict())                     # a trained network, the core added
-        self.assertEqual(withc.added_layers, ["core"])
+        self.assertEqual(withc.added_layers, ["core", "core3"])        # (its third layer with it)
+        last = list(withc.core.parameters()) + list(withc.core3.parameters())
         n_core = len(list(withc.core.parameters()))
-        self.assertEqual([id(p) for p in list(withc.parameters())[-n_core:]], [id(p) for p in withc.core.parameters()])
+        self.assertEqual([id(p) for p in list(withc.parameters())[-len(last):]][:n_core], [id(p) for p in withc.core.parameters()])
+        self.assertEqual([id(p) for p in list(withc.parameters())[-len(withc.core3.state_dict()):]],
+                         [id(p) for p in withc.core3.parameters()])
         with torch.no_grad():
             la, va = plain(obs, mask)
             lb, vb = withc(obs, mask)
@@ -1682,6 +1685,66 @@ class Encoding(unittest.TestCase):
         with torch.no_grad():
             self.assertTrue(torch.allclose(again(obs, mask)[0], lc, atol=1e-5))
         self.assertTrue(torch.isfinite(masked_dist(lc, mask).probs).all())
+
+    def test_core_third_layer(self):
+        """The core's third layer (ClashNet.core3, 2026-12-13): a network saved with the 2-layer core
+        loads with it added (ADDED_LAYERS: its own 5x boost) and plays exactly as before; once it
+        has learned something it moves the odds, the learning step's trimmed pass still gives the
+        playing pass's numbers, and input_use's use_core leaves all three layers out."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay
+        train_selfplay.torch = torch
+        from rl.env import Vocab
+        from rl.model import ClashNet, to_torch
+        torch.manual_seed(3)
+        enc, vocab = Encoder(CARDS), Vocab(CARDS)
+        bs = [FakeBattle(elixir=e) for e in (3.0, 6.0, 10.0)]
+        obs = to_torch([enc.observe(b, 0) for b in bs])
+        mask = torch.as_tensor(np.stack([enc.action_mask(b, 0) for b in bs]))
+        try:
+            ClashNet.use_core = True
+            old = ClashNet(len(vocab.units), len(vocab.cards))
+            new = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_core = False
+        with torch.no_grad():                                        # (a trained 2-layer core)
+            for lin in (old.core.x_out, old.core.u_out, old.pi_type):
+                lin.weight.normal_(0, 0.5)
+        sd = {k: v for k, v in old.state_dict().items() if not k.startswith("core3.")}
+        new.load_state_dict(sd)
+        self.assertEqual(new.added_layers, ["core3"])
+        with torch.no_grad():
+            la, va = old.eval()(obs, mask)
+            lb, vb = new.eval()(obs, mask)
+            self.assertTrue(torch.allclose(la, lb, atol=1e-5) and torch.allclose(va, vb, atol=1e-5))
+            for lin in (new.core3.proj, new.core3.ff[2]):            # (as if it had learned something)
+                lin.weight.normal_(0, 0.3)
+            lc, vc = new(obs, mask)
+        self.assertFalse(torch.allclose(la, lc, atol=1e-3))
+        lt, vt = new.train()(obs, mask)                              # (grad on: the trimmed pass)
+        self.assertTrue(torch.allclose(lt.detach(), lc, atol=1e-4) and torch.allclose(vt.detach(), vc, atol=1e-4))
+        (lt[mask].sum() + vt.sum()).backward()
+        self.assertGreater(float(new.core3.proj.weight.grad.abs().sum()), 0)
+        new.core_off = True
+        with torch.no_grad():
+            off = new.eval()(obs, mask)[0]
+        new.core_off = False
+        try:
+            ClashNet.use_core = True
+            bare = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_core = False
+        bare.load_state_dict({k: v for k, v in new.state_dict().items()})
+        bare.core_off = True
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(off, bare.eval()(obs, mask)[0], atol=1e-5))
+        self.assertGreater(train_selfplay.input_use(new.eval(), obs, mask)["use_core"], 0)
+        again = ClashNet(len(vocab.units), len(vocab.cards))           # a saved network with all three: built for it
+        again.load_state_dict(new.state_dict())
+        self.assertEqual(again.added_layers, [])
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(again.eval()(obs, mask)[0], lc, atol=1e-5))
 
     def test_core_worked_out_again_on_the_way_back(self):
         """Learning in full precision on the GPU recomputes the attention core on the way back
@@ -1777,7 +1840,10 @@ class Encoding(unittest.TestCase):
             grads[trim] = (logits.detach(), torch.cat([p.grad.reshape(-1) for p in net.parameters() if p.grad is not None]))
         ok = mask.bool()
         self.assertTrue(torch.allclose(grads[True][0][ok], grads[False][0][ok], atol=1e-4))
-        self.assertTrue(torch.allclose(grads[True][1], grads[False][1], atol=1e-4))
+        # (the gradients also within 1e-4 of their size: float32 rounding, which the trimmed and full
+        # passes do in other orders, grows with depth - with the third layer, core3, one weight of
+        # ~1M was 1.3e-4 apart at 2.77 with 4 CPU threads, 2026-12-13)
+        self.assertTrue(torch.allclose(grads[True][1], grads[False][1], atol=1e-4, rtol=1e-4))
         self.assertGreater(float(grads[True][1].abs().sum()), 0)
 
     def test_learning_without_the_empty_unit_and_play_rows(self):
@@ -6560,8 +6626,20 @@ class WithBackend(unittest.TestCase):
             self.assertEqual(float(o["unit_state"][row, I("ability_ready")]), 1.0)
             self.assertTrue(enc.action_mask(b, 0)[ABILITY])
             self.assertFalse(enc.action_mask(b, 1)[ABILITY])
+            # the replay: the press listed under the champion's card, its cost counted off the
+            # bar a player can spend from at once; the game's own elixir drops ~1 s later (here it
+            # stays full: "elixir 1" above keeps it topped up)
+            from types import SimpleNamespace
+            from rl.replay import PlayLog, frame_of
+            log, view = PlayLog(), SimpleNamespace(battle=b)
+            log.update(b)
+            e0, t0 = b.players[0].elixir, b.tick
             self.assertTrue(b.use_ability(0))
             b.advance(1)
+            fr = frame_of(view, log.update(b))
+            self.assertEqual(fr["plays"][-1], [t0, 0, "LittlePrince", 3, 1])
+            self.assertLess(fr["players"][0]["bar"], e0 - 2.5)
+            self.assertGreaterEqual(fr["players"][0]["elixir"], e0)      # (not taken yet)
             self.assertFalse(enc.action_mask(b, 0)[ABILITY])            # on its way
             charges = []
             for _ in range(40):
@@ -6571,6 +6649,9 @@ class WithBackend(unittest.TestCase):
                 self.assertFalse(enc.action_mask(b, 0)[ABILITY])
             self.assertEqual(charges[0], 1)
             self.assertEqual(charges[-1], 0)                            # landed: the charge is used
+            fr = frame_of(view, log.update(b))
+            self.assertAlmostEqual(fr["players"][0]["bar"], fr["players"][0]["elixir"], places=6)
+            self.assertEqual(sum(len(p) == 5 for p in fr["plays"]), 1)  # listed once
             self.assertFalse(b.use_ability(0))
         finally:
             b.close()

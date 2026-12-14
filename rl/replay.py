@@ -11,6 +11,10 @@ import json
 import time
 from pathlib import Path
 
+from rl.decks import CHAMPIONS
+
+_CHAMP_KEYS = {c.replace(" ", "") for c in CHAMPIONS}   # (battle decks name some cards without spaces)
+
 KEEP_FILES = 30
 # the game's battle timeline (battle_timelines "Default"): 1x elixir for the first 120 s, 2x for the
 # next 120 s (the last minute of the 3:00 and the first of overtime), 3x for the last minute.
@@ -69,7 +73,9 @@ def frame_of(env, plays: list) -> dict:
                    for s in range(4)]
         # the bar as a player sees it: the battle takes a card's cost when it lands, ~1 s after it
         # is played, but the game's bar drops at once (the cost is set aside)
-        on_way = sum(p[2] for p in getattr(b, "pending", [[], []])[t])
+        # (an ability press the same: the game takes its cost ABILITY_TICKS after the press)
+        on_way = sum(p[2] for p in getattr(b, "pending", [[], []])[t]) + sum(
+            a[2] for a in getattr(b, "abilities", [[], []])[t] if b.tick - a[0] < getattr(b, "ABILITY_TICKS", 21))
         players.append({"elixir": pl.elixir, "bar": max(0.0, pl.elixir - on_way), "hand": pl.hand[:4],
                         "cost": pl.cost[:4], "next": nxt, "ready": ready, "blocked": blocked, "towers": round(b.tower_fraction(t), 4)})
     w = b.winner() if b.over else None
@@ -86,16 +92,26 @@ def result_of(env) -> dict:
 
 
 class PlayLog:
-    """The cards played so far in a battle, as [tick, team, card, cost] (the frames show the last 12)."""
+    """The cards played so far in a battle, as [tick, team, card, cost], and the ability presses, as
+    [tick, team, unit, cost, 1] (from run3 ~27100), in time order (the frames show the last 12)."""
 
     def __init__(self):
-        self.log, self.seen = [], [0, 0]
+        self.log, self.seen, self.seen_ab = [], [0, 0], [0, 0]
 
     def update(self, b) -> list:
+        new = []
         for t in (0, 1):
             for p in b.played[t][self.seen[t]:]:
-                self.log.append([p[0], t, p[1], p[2]])
+                new.append([p[0], t, p[1], p[2]])
             self.seen[t] = len(b.played[t])
+            ab = getattr(b, "abilities", [[], []])[t]
+            # named by the deck's champion card (a deck holds one; Goblinstein's button is on its
+            # doctor unit), else by the unit
+            champ = next((c for c in b.decks[t] if c.replace(" ", "") in _CHAMP_KEYS), None)
+            for p in ab[self.seen_ab[t]:]:
+                new.append([p[0], t, champ or p[1], p[2], 1])
+            self.seen_ab[t] = len(ab)
+        self.log += sorted(new, key=lambda e: e[0])
         return self.log[-12:]
 
 

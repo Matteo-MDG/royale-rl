@@ -58,7 +58,7 @@ KINDS = ("troop", "building", "spell")    # one tile picker each (by the card da
 # before): a network saved before one loads with this network's own starting one, and training
 # boosts its learning rate for a while (train_selfplay layer_boost). In the order they came
 ADDED_LAYERS = ("unit_attn", "unit_tiles", "card_tile", "play_hist", "unit_fx", "unit_state", "card_stat", "unit_stat",
-                "shots", "card_live", "tower_kind", "own_deck", "card_level", "play_long", "core", "opp_real")
+                "shots", "card_live", "tower_kind", "own_deck", "card_level", "play_long", "core", "opp_real", "core3")
 STATS_FILE = Path(__file__).resolve().parent / "card_stats.json"      # (tools/make_card_stats.py)
 POS_F = 8                                 # learned features per tile: where on the board it is
 
@@ -264,6 +264,14 @@ class CoreBlock(nn.Module):
         t = t + self.proj(Fn.scaled_dot_product_attention(q, k, v, attn_mask=bias).transpose(1, 2).reshape(B, -1, d))
         return t + self.ff(self.n2(t))
 
+    def quiet(self) -> "CoreBlock":
+        """Both added parts' last layers at zero: the layer passes its input through unchanged
+        (a layer added to a trained core: ClashNet.core3) until training moves them."""
+        for lin in (self.proj, self.ff[2]):
+            nn.init.zeros_(lin.weight)
+            nn.init.zeros_(lin.bias)
+        return self
+
 
 class Core(nn.Module):
     """An attention core: the decision itself, every unit, every card (its hand, its next cards, the
@@ -304,7 +312,7 @@ class Core(nn.Module):
 
     GROUPS = 3                              # trimmed: the decisions go through in this many groups, by how many items they hold
 
-    def forward(self, x, u, is_unit, h, card_ids, pc, plays, trim: bool = False, slot_on=None):
+    def forward(self, x, u, is_unit, h, card_ids, pc, plays, trim: bool = False, slot_on=None, extra=None):
         """x [B, width] the decision's vector, u [B, N, 64] the units (is_unit [B, N]), h [B, 16, 16]
         the cards (card_ids [B, 16]: 0 = an empty place), pc [B, P, 16] / plays [B, P, PLAY_F] the
         newest plays (None: no history in the observation) -> (what to add to x, what to add to u).
@@ -317,7 +325,10 @@ class Core(nn.Module):
         own items are moved to the front and the decisions go through in GROUPS groups of like
         size, each cut to its fullest list. The same numbers come out (to rounding) for less than
         half the work; the sizes follow the data, so playing (the move server's recorded
-        fixed-size passes) keeps every row."""
+        fixed-size passes) keeps every row.
+
+        extra: a CoreBlock run after the core's own LAYERS (ClashNet.core3, added 2026-12-13 to the
+        trained 2-layer core as its own layer, so it gets the new-layer boost)."""
         k = self.kind.to(x.dtype)
         place = self.place.to(x.dtype)
         if slot_on is not None:
@@ -331,23 +342,24 @@ class Core(nn.Module):
         t, there = torch.cat(toks, 1), torch.cat(there, 1)
         n = u.shape[1]
         if trim:
-            return self._trimmed(t, there, is_unit)
-        dx, du = self._layers(t, there, 1 + n)
+            return self._trimmed(t, there, is_unit, extra)
+        dx, du = self._layers(t, there, 1 + n, extra)
         return dx, du * is_unit.unsqueeze(-1).to(du.dtype)
 
-    def _layers(self, t, there, keep: int):
+    def _layers(self, t, there, keep: int, extra=None):
         """The list t [B, N, d] (there [B, N]: the rows that hold something) through the layers ->
         (the decision's output [B, width], the output of the rows 1..keep-1 [B, keep-1, 64]: the
         units). The last layer works out only those first `keep` rows: nothing reads the others."""
         # (an added far-below number, as in UnitAttn; the decision's own item is always there, so no
         # row is ever all ruled out)
         bias = (~there).to(t.dtype)[:, None, None, :] * far_below(t.dtype)
-        for blk in self.blocks[:-1]:
+        blocks = list(self.blocks) + ([extra] if extra is not None else [])
+        for blk in blocks[:-1]:
             t = blk(t, bias)
-        t = self.blocks[-1](t, bias, keep)
+        t = blocks[-1](t, bias, keep)
         return self.x_out(self.x_norm(t[:, 0])), self.u_out(self.u_norm(t[:, 1:keep]))
 
-    def _trimmed(self, t, there, is_unit):
+    def _trimmed(self, t, there, is_unit, extra=None):
         """forward's trim: -> the same (dx, du) with the empty rows left out of the work."""
         B, n = is_unit.shape
         count = there.sum(1)                                                 # [B] items each decision holds
@@ -360,7 +372,7 @@ class Core(nn.Module):
             K, ku = int(count[idx].max()), int(n_units[idx].max())
             tg = t[idx].gather(1, front[idx, :K, None].expand(-1, -1, t.shape[-1]))
             here = torch.arange(K, device=t.device)[None] < count[idx, None]
-            dx, du = self._layers(tg, here, 1 + ku)
+            dx, du = self._layers(tg, here, 1 + ku, extra)
             dxs.append(dx)
             dus.append(Fn.pad(du, (0, 0, 0, n - ku)))
         back = torch.argsort(by_size)
@@ -800,6 +812,10 @@ class ClashNet(nn.Module):
         # training with --opp-real, or resuming a run whose network has it); a network from before it
         # gets a fresh one that adds nothing until it learns (ADDED_LAYERS)
         self.opp_real = OppReal(n_cards) if self.use_opp_real else None
+        # the attention core's third layer (2026-12-13): with the core, run after its two (Core.forward's
+        # extra); its own layer so it learns at the new-layer boost, and a network saved before it gets
+        # one that passes everything through unchanged (CoreBlock.quiet): it plays exactly as it did
+        self.core3 = CoreBlock(Core.D, Core.HEADS).quiet() if self.core is not None else None
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         """Also loads a network saved with an older set of save-up actions (run3 before update
@@ -825,6 +841,8 @@ class ClashNet(nn.Module):
                 sd.update({"nxt." + k: v.detach().clone() for k, v in self.nxt.state_dict().items()})
         if self.core is None and any(k.startswith("core.") for k in sd):      # (a network saved with its core: built for it)
             self.core = Core(self.trunk[2].out_features).to(next(self.parameters()).device)
+        if self.core is not None and self.core3 is None:        # (and its third layer: ADDED_LAYERS fills it in below)
+            self.core3 = CoreBlock(Core.D, Core.HEADS).quiet().to(next(self.parameters()).device)
         # the shared slot scorer (SlotScore): built for a network saved with one; a network saved
         # before it gets this one's own with `on` off, so it plays exactly as it did
         # (the opponent's real cards, OppReal: a network built without it - an exam's, a tool's - drops
@@ -1049,9 +1067,10 @@ class ClashNet(nn.Module):
                     and not (x.is_cuda and torch.cuda.is_current_stream_capturing()))
             slot_on = None if self.slots is None else self.slots.on
             if torch.is_grad_enabled() and self.core_checkpoint:
-                dx, du = torch.utils.checkpoint.checkpoint(self.core, *args, trim, slot_on, use_reentrant=False, preserve_rng_state=False)
+                dx, du = torch.utils.checkpoint.checkpoint(self.core, *args, trim, slot_on, self.core3,
+                                                           use_reentrant=False, preserve_rng_state=False)
             else:
-                dx, du = self.core(*args, trim, slot_on)
+                dx, du = self.core(*args, trim, slot_on, self.core3)
             x, u = x + dx, u + du
         return x, f1, u, h
 

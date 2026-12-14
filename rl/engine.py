@@ -409,6 +409,9 @@ class EngineBattle:
         self.deploy_from: dict[int, int] = {}
         # cards that left each hand (were played), as both players see it: (tick, card, cost)
         self.played: list[list[tuple]] = [[], []]
+        # ability presses sent, per team: (tick, unit name, cost) - for the replays only (the game takes
+        # the cost ABILITY_TICKS later; its own spend figure counts it at once)
+        self.abilities: list[list[tuple]] = [[], []]
         # where each hand card may be dropped, by the game's own check (with zones=...): per team
         # and slot a (32, 18) bool array in the player's own view (row 0 = its back row), or None
         self.zones: list[list] | None = [[None] * 4, [None] * 4] if zones is not None else None
@@ -626,6 +629,7 @@ class EngineBattle:
 
     # ------------------------------------------------------------------ actions
     PENDING_TICKS = 25
+    ABILITY_TICKS = 21         # a press's cost leaves the bar this many ticks after it (measured 2026-12-13)
     HOLD_TICKS = 62            # measured: a play's cost stays held back for ~61 ticks (3 s) after it is sent
     FIRST_PLAY_TICK = 90       # plays sent before this tick are dropped by the battle
 
@@ -711,6 +715,7 @@ class EngineBattle:
         u = ready[0]
         name = u.name if unit is not None else "-"
         self.unread[team].append(u.timers[20])
+        self.abilities[team].append((self.tick, u.name, u.timers[20]))
         self._send([f"at {self.tick} ability {team} {name.replace(' ', '+')} 0 0"])
         return True
 
@@ -871,6 +876,7 @@ class EngineBattle:
             # elixir held back for them, where they were sent)
             gone = {p[1] for p in self.pending[hide]}
             self.pending[hide], self.unread[hide] = [], []
+            self.abilities[hide] = [a for a in self.abilities[hide] if self.tick - a[0] >= self.ABILITY_TICKS]
             self.holds[hide] = [h for h in self.holds[hide] if self.tick - h[0] >= self.PENDING_TICKS]
             self.sent[hide] = [e for e in self.sent[hide] if self.tick - e[0] >= self.PENDING_TICKS or e[1] not in gone]
         return self

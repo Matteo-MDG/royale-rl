@@ -103,6 +103,7 @@ CHANGES = {
     "mirror-cap": "Mirrored bad moves capped like good ones (1.2x, was 3x: they outpushed good ones, lanes slid back)",
     "mirror-ratio": "Rolled back to 26400: mirrored lessons weighted by how likely it makes the move again (full weight slid every time)",
     "mirror-value-back": "Rolled back to 26700: win estimate learns from mirrored moves again (real-only: exam 50% -> 37.5%)",
+    "core3": "Third attention core layer: starts as a no-op, learns at 5x",
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
     "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
@@ -4744,7 +4745,7 @@ def main(argv=None):
                          "(win +1, loss -1, draw -0.5), so trading tower HP for a win is never penalised")
     ap.add_argument("--core", action="store_true",
                     help="add the attention core (rl.model.Core: the decision, every unit, every card and the newest plays "
-                         "looking at each other through 2 attention layers), switched off at first like every added layer. "
+                         "looking at each other through 2 attention layers, a third since 2026-12-13: core3), switched off at first like every added layer. "
                          "A run whose saved network has one keeps it without this. Costs GPU time and memory: see Core")
     ap.add_argument("--real-starts", default="",
                     help="a file of recorded battles (tools/real_starts.py) to start battles from; used with --real-start-share")
