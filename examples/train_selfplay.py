@@ -111,6 +111,7 @@ CHANGES = {
     "agree-first": "Agreement lesson back: learned before each epoch's first minibatch, its memory freed first",
     # "sym": "Left-right symmetric network: each move scored with its mirror move in the flipped view",
     # (in when --sym 1 goes live: a line on the graphs only for a change that is in)
+    "canon": "Exact left-right symmetry in one pass; sleeping Kings show no target, Kings centered in the board picture",
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
     "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
@@ -4523,6 +4524,11 @@ def main(argv=None):
                          "left-right and each move's score averaged with its mirror move's (rl.model "
                          "ClashNet.symmetric), so it can't favor a lane for its own sake; about twice the "
                          "network's work per decision")
+    ap.add_argument("--canon", type=int, default=0,
+                    help="1: the one-pass symmetric network - each decision read in one of its two left-right "
+                         "orientations, picked by a fixed rule that always picks the other one for the mirrored "
+                         "decision, and the answer turned back (ClashNet.canonical): exactly symmetric like --sym "
+                         "at about the cost of one pass. On at once; frozen opponents saved before it play as they did")
     ap.add_argument("--sym-ramp", type=int, default=100,
                     help="--sym: over this many updates from its first, its moves blend from the own view's "
                          "to the symmetric ones (at once, run3's network played half as many cards)")
@@ -5085,6 +5091,9 @@ def main(argv=None):
     if a.sym:                           # (--sym: the left-right symmetric network, every network of the move server)
         from rl.model import ClashNet
         ClashNet.symmetric = True
+    if a.canon:                         # (--canon: the one-pass symmetric network, every network of the move server;
+        from rl.model import ClashNet   # each one's canon_on picks its answer: frozen opponents answer as before)
+        ClashNet.canonical = True
     if a.aux_where > 0 or a.aux_when > 0:   # (--aux-where / --aux-when: where and when it comes, the same way)
         from rl.model import ClashNet
         ClashNet.use_where, ClashNet.use_when = a.aux_where > 0, a.aux_when > 0
@@ -5137,6 +5146,8 @@ def main(argv=None):
         """--sym on or off as this start asks, whatever the loaded weights were saved with (their sym_on);
         on, at update `it` the blend sym_on rises from 0 at its first update to 1 after --sym-ramp
         (layer_born["sym"]: kept with the run). Without `it`: the loaded blend kept."""
+        net.canonical = bool(a.canon)       # (--canon: on or off at once, whatever the weights were saved with)
+        net.canon_on.fill_(1.0 if a.canon else 0.0)
         net.symmetric = bool(a.sym)
         if not a.sym:
             net.sym_on.fill_(0.0)

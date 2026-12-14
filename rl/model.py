@@ -38,6 +38,7 @@ Deliberately small so it trains on CPU; swap in something bigger once things wor
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -831,6 +832,22 @@ class ClashNet(nn.Module):
         # network built `symmetric` reads both halves every time and blends by sym_on (the move server's
         # recorded passes then serve every kind); one built without reads only its own view
         self.register_buffer("sym_on", torch.tensor(1.0 if self.symmetric else 0.0))
+        # the one-pass symmetric network (train_selfplay --canon, 2026-12-14): each decision turned to one of
+        # its two left-right orientations by a fixed rule that always picks the opposite one for the
+        # mirrored decision (_canon_score), read once, and the answer turned back, so a move and its mirror
+        # move in the mirrored situation get the same chance at the cost of one pass, not two. A decision
+        # that is its own mirror image (the rule can't pick: the opening's empty board) gets each move's
+        # chance averaged with its mirror move's - from the same pass, as the mirror image reads the same.
+        # canon_on, saved with the weights: 1 for a network that plays this way; 0 (one saved before it, a
+        # frozen opponent) answers from its own view as it did. A network built `canonical` works the
+        # orientation out every time and lets canon_on pick (the move server's recorded passes serve both)
+        self.register_buffer("canon_on", torch.tensor(1.0 if self.canonical else 0.0))
+        g = torch.Generator().manual_seed(20261214)     # (the rule's fixed numbers: the same in every process)
+        self.register_buffer("_cw_grid", torch.randn(GRID_C, H, W, generator=g), persistent=False)
+        self.register_buffer("_cw_unit", torch.randn(UNIT_F, generator=g), persistent=False)
+        self.register_buffer("_cw_shot", torch.randn(SHOT_F, generator=g), persistent=False)
+        self.register_buffer("_cw_play", torch.randn(PLAY_F, generator=g), persistent=False)
+        self.register_buffer("_cw_scal", torch.randn(N_SCALARS, generator=g), persistent=False)
         corner, self.mirror_card = card_corners(n_cards)
         self.register_buffer("card_corner", corner, persistent=False)
 
@@ -917,6 +934,11 @@ class ClashNet(nn.Module):
             sd["sym_on"] = torch.zeros_like(self.sym_on)
         if float(sd["sym_on"]) > 0 and not self.symmetric:
             self.symmetric = True               # (a symmetric one loaded where none was asked for: reads both halves)
+        if "canon_on" not in sd:                # (saved before the one-pass symmetric network: plays as it did)
+            sd = dict(sd)
+            sd["canon_on"] = torch.zeros_like(self.canon_on)
+        if float(sd["canon_on"]) > 0 and not self.canonical:
+            self.canonical = True               # (a one-pass symmetric one loaded into a plain network)
         return super().load_state_dict(sd, strict, assign)
 
     # build the attention core (rl.model.Core) into new networks: train_selfplay --core
@@ -930,6 +952,9 @@ class ClashNet(nn.Module):
     # read every decision both ways (the symmetric network): train_selfplay --sym, and every network of a
     # move server that serves a symmetric one (rl/exam.py; sym_on picks which answer each one gives)
     symmetric = False
+    # turn every decision to one orientation (the one-pass symmetric network): train_selfplay --canon, and
+    # every network of a move server that serves one (rl/exam.py; canon_on picks which answer each gives)
+    canonical = False
     # build the shared slot scorer (SlotScore) into new networks: a run whose saved network has one,
     # and every network of its move server (an older one then loads with it off: the same moves)
     use_slots = False
@@ -965,7 +990,73 @@ class ClashNet(nn.Module):
         """-> (flat logits [B, N_ACTIONS], value [B]). mask: [B, N_ACTIONS] bool legal actions."""
         if self.symmetric:
             return self._sym_forward(obs, mask)
+        if self.canonical:
+            return self._canon_forward(obs, mask)
         return self._one_view(obs, mask)
+
+    def _canon_q(self, obs: dict) -> tuple:
+        """-> ([B] the board picture's part, [B] the rest's) of a fixed number from what the left-right
+        mirror changes (the board picture; the units', shots' and plays' rows; the scalars), the same
+        whatever order the units and shots are listed in: the rule's half (_canon_score). In full precision."""
+        from .mirror import SHOT_ON, UNIT_ON
+        f = torch.float32
+        mark = lambda ids: torch.sin(ids.to(f) * 12.9898 + 0.5)              # noqa: E731 (a fixed number per id)
+        g = (obs["grid"].to(f) * self._cw_grid).flatten(1).sum(1)
+        u = obs["units"].to(f)
+        q = (torch.tanh(u @ self._cw_unit + mark(obs["unit_ids"])) * (u[..., UNIT_ON] > 0)).sum(1)
+        if "shots" in obs:
+            s, sid = obs["shots"].to(f), obs.get("shot_ids")
+            q = q + (torch.tanh(s @ self._cw_shot + (0 if sid is None else mark(sid))) * (s[..., SHOT_ON] > 0)).sum(1)
+        if "plays" in obs:                      # (the history keeps its order: each place its own number)
+            p, pid = obs["plays"].to(f), obs.get("play_ids")
+            k = torch.arange(p.shape[1], device=p.device, dtype=f)
+            t = p @ self._cw_play + torch.sin(k * 0.731) + (0 if pid is None else mark(pid))
+            q = q + (torch.tanh(t) * (p[..., 0] > 0)).sum(1)
+        return g, q + obs["scalars"].to(f) @ self._cw_scal
+
+    def _canon_score(self, obs: dict, mo: dict) -> tuple:
+        """-> (flip [B]: read this decision mirrored, tie [B]: it is its own mirror image). The score
+        q(decision) - q(its mirror) is exactly minus itself for the mirrored decision, so of a decision
+        and its mirror image exactly one is read mirrored. Its own mirror image (a tie): judged without
+        the board picture, which puts a unit on the middle line (the King Towers) in the column right of
+        it, in either view - so the opening's two views differ there, and the picture still picks which
+        of them is read (both then get the same answer)."""
+        (ga, qa), (gb, qb) = self._canon_q(obs), self._canon_q(mo)
+        d = (ga + qa) - (gb + qb)
+        tie = (qa - qb).abs() <= self.CANON_TIE * (1 + qa.abs() + qb.abs())
+        return d > 0, tie
+
+    CANON_TIE = 1e-6                       # (rounding is ~1e-7 of the numbers added up)
+
+    def _canon_forward(self, obs: dict, mask):
+        """forward for the one-pass symmetric network (canon_on 1; 0: the own view's answer, as
+        _one_view): each decision read in the orientation _canon_score picks, its move scores turned back
+        (a move with no mirror move - a corner card at column 0 - ruled out when read mirrored); a tie
+        gets each move's chance the mean of its own and its mirror move's. The win estimate is the
+        orientation's own; the where-guess (last_where) turned back too."""
+        from .mirror import mirror_mask, mirror_obs, slot_corner
+        on = self.canon_on > 0.5
+        cor = slot_corner(obs["hand"], obs["cycle"], self.card_corner, self.mirror_card)
+        mo = mirror_obs(obs)
+        flip, tie = self._canon_score(obs, mo)
+        flip, tie = flip & on, tie & on
+        pick = lambda a, b: torch.where(flip.view(-1, *[1] * (a.dim() - 1)), b, a)     # noqa: E731
+        view = {k: pick(v, mo[k]) if torch.is_tensor(v) and mo[k] is not v else v for k, v in obs.items()}
+        vmask = None if mask is None else pick(mask, mirror_mask(mask, cor))
+        lg, v = self._one_view(view, vmask)
+        lg = lg.float()
+        idx, ok = mirror_index(cor)
+        out = torch.where(flip[:, None], torch.where(ok, lg.gather(1, idx), -1e9), lg)
+        if self.last_where is not None and self.last_where.shape[0] == len(flip):
+            w = self.last_where                 # (6 areas, 3 * lane + depth: the lanes swap; a tie: the mean)
+            sw = torch.cat([w[:, 3:], w[:, :3]], 1)
+            self.last_where = torch.where(tie[:, None], 0.5 * (w + sw), torch.where(flip[:, None], sw, w))
+        if mask is not None:
+            out = out.masked_fill(~mask, -1e9)
+        lp = torch.log_softmax(out, -1)
+        lm = torch.where(ok, lp.gather(1, idx), -1e9)
+        mean = torch.logaddexp(lp, lm) - math.log(2.0)
+        return torch.where(tie[:, None], mean, out), v
 
     def _sym_forward(self, obs: dict, mask):
         """forward for the symmetric network: the decisions and their mirror images (rl.mirror) in one

@@ -75,17 +75,14 @@
     // flips that view left-right at random, so the game's own left lane is ~50% by itself: not shown)
     {key: "lane_view_left", col: 2, optional: true, label: "Plays on its left lane", avg: 20, fmt: v => pct(v), desc:
       "Of its troop and building plays, the share on its left lane as it saw the board (stage 8 flips its view " +
-      "at random). 50%: no favorite lane; it was ~97% before the flips."},
+      "at random). 50%: no favorite lane; it was ~97% before the flips. Exactly symmetric from ~28045, " +
+      "so 50% by design from then on."},
     {key: "lane_def_left", col: 2, optional: true, label: "— defending its left lane", avg: 20, fmt: v => pct(v), desc:
       "When enemy troops come down its left lane (as it sees the board): the share of its troop and building " +
       "plays that go to that lane. Middle columns left out."},
     {key: "lane_def_right", col: 2, optional: true, label: "— defending its right lane", avg: 20, fmt: v => pct(v), desc:
       "The same when enemy troops come down its right lane: the share of its troop and building plays that go " +
       "to that lane. Middle columns left out."},
-    // (--agree, 2026-12-14: the agreement lesson's own measure)
-    {key: "agree_kl", col: 2, optional: true, label: "Views disagree", avg: 10, fmt: v => v.toFixed(2), desc:
-      "How differently it plays the two lanes: its chances for a card play against the mirror move's with " +
-      "the view flipped, which the agreement lesson pulls together. 0: both lanes alike. 12-14: about 5-8."},
     // (--aux-damage, 2026-12-07: off until asked for - the graph shows once the run logs it)
     // (the win prediction measured the damage prediction's way - user 2026-12-09: both alike)
     {key: "win_r2", optional: true, label: "Win prediction", avg: 10, fmt: v => pct(v), desc:

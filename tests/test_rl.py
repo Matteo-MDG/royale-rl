@@ -3831,6 +3831,18 @@ class Encoding(unittest.TestCase):
         aa._agree_w = 0.0                                              # (off: not logged)
         train_selfplay.ppo_update(neta, torch.optim.Adam(neta.parameters(), lr=3e-3), [segd], aa, N_ACTIONS)
         self.assertNotIn("agree_kl", aa._times)
+        # --canon (the one-pass symmetric network) learns with the guesses on: they still log
+        try:
+            ClashNet.use_next = ClashNet.use_where = ClashNet.use_when = ClashNet.canonical = True
+            netc = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_next = ClashNet.use_where = ClashNet.use_when = ClashNet.canonical = False
+        self.assertEqual(float(netc.canon_on), 1.0)
+        ac = types.SimpleNamespace(**{k: v for k, v in vars(a).items() if not k.startswith("_")}, aux_next=0.1,
+                                   aux_where=0.1, aux_when=0.1)
+        train_selfplay.ppo_update(netc, torch.optim.Adam(netc.parameters(), lr=3e-3), [segd], ac, N_ACTIONS)
+        self.assertIsNotNone(ac._times.get("aux_where_acc"))
+        self.assertTrue(all(torch.isfinite(q).all() for q in netc.parameters()))
         # a probe that fails says so in every row from then on
         real = train_selfplay.gap_probe
         try:
@@ -5701,6 +5713,130 @@ class Mirror(unittest.TestCase):
         finally:
             ClashNet.symmetric, ClashNet.use_core, ClashNet.use_slots = flags
 
+    def test_one_pass_symmetric_network(self):
+        """The one-pass symmetric network (ClashNet.canonical, train_selfplay --canon): in real battles with
+        corner cards and a Mirror, a side's chance of each legal move is exactly its chance of the mirror
+        move with its view flipped, its win estimate the same and its where-guess's lanes swapped - with one
+        pass per decision; the opening's empty board (its own mirror image) splits each move's chance evenly
+        with its mirror move. canon_on 0 answers as a plain network; a network saved before it loads with
+        canon_on 0, and a one-pass symmetric one loaded into a plain network plays that way."""
+        import random
+        import torch
+        from rl.decks import DeckEntry
+        from rl.env import TwoPlayerEnv
+        from rl.model import ClashNet, mirror_index, masked_dist, to_torch
+        from rl.mirror import mirror_obs, slot_corner
+        a_deck = DeckEntry(["Tesla", "GoblinDrill", "Mirror", "Fireball", "Arrows", "HogRider", "Musketeer", "IceSpirits"],
+                           "test", "corner")
+        b_deck = DeckEntry(["Mortar", "Miner", "GoblinCage", "Bats", "Fireball", "Arrows", "Musketeer", "Tesla"],
+                           "test", "other")
+        env = TwoPlayerEnv(CARDS)
+        rng = random.Random(5)
+        pairs = []
+        try:
+            for seed in (4, 12):
+                env.reset(seed=seed, decks=(a_deck, b_deck))
+                for step in range(240):
+                    if env.battle is None or getattr(env, "done", False):
+                        break
+                    if step % 12 == 6 or step == 0:
+                        for t in (0, 1):
+                            keep = list(env.enc.flip)
+                            got = []
+                            for f in (False, True):
+                                env.enc.flip[t] = f
+                                got.append((env._obs(t), env._mask(t)))
+                            env.enc.flip[:] = keep
+                            pairs.append(got)
+                    masks = env.action_masks()
+                    acts = []
+                    for t in (0, 1):
+                        legal = [i for i, ok in enumerate(masks[t]) if ok]
+                        acts.append(rng.choice(legal) if legal and rng.random() < 0.3 else 0)
+                    _, _, done, _ = env.step(tuple(acts))
+                    if done:
+                        break
+        finally:
+            env.close() if hasattr(env, "close") else None
+        self.assertGreater(len(pairs), 20)
+        flags = (ClashNet.canonical, ClashNet.use_core, ClashNet.use_slots, ClashNet.use_where)
+        try:
+            ClashNet.canonical = ClashNet.use_core = ClashNet.use_slots = ClashNet.use_where = True
+            torch.manual_seed(3)
+            net = ClashNet(len(env.enc.vocab.units), len(env.enc.vocab.cards)).eval()
+            with torch.no_grad():                   # (weights that play favorites: no symmetry built in)
+                for p_ in net.parameters():
+                    p_.add_(0.05 * torch.randn_like(p_))
+            self.assertEqual(float(net.canon_on), 1.0)
+            ob = [to_torch([g[f][0] for g in pairs]) for f in (0, 1)]
+            mk = [torch.as_tensor(np.stack([g[f][1] for g in pairs])) for f in (0, 1)]
+            # (the rule: of a decision and its mirror image exactly one read mirrored; ties alike)
+            fa, ta = net._canon_score(ob[0], mirror_obs(ob[0]))
+            fb, tb = net._canon_score(ob[1], mirror_obs(ob[1]))
+            self.assertTrue(torch.equal(ta, tb))
+            self.assertTrue(bool((fa ^ fb)[~ta].all()))  # (exactly one of the two read mirrored; a tie reads alike)
+            # (the openings are their own mirror image - since 2026-12-14 a sleeping King shows no target and
+            # the Kings sit half in each middle column of the board picture - the rest of a battle isn't)
+            self.assertTrue(bool(ta.any()) and bool((~ta).sum() > 10))
+            with torch.enable_grad():               # (the guesses are kept only while learning)
+                (la, va), wa = net(ob[0], mk[0]), net.last_where.detach()
+                (lb, vb), wb = net(ob[1], mk[1]), net.last_where.detach()
+            pa, pb = masked_dist(la.detach(), mk[0]).logits, masked_dist(lb.detach(), mk[1]).logits
+            cor = slot_corner(ob[0]["hand"], ob[0]["cycle"], net.card_corner, net.mirror_card)
+            idx, ok = mirror_index(cor)
+            legal = mk[0] & ok
+            self.assertTrue(torch.equal(mk[1].gather(1, idx) & ok, legal))
+            self.assertLess(float((pa - pb.gather(1, idx))[legal].abs().max()), 1e-4)
+            self.assertLess(float((va - vb).detach().abs().max()), 1e-5)
+            self.assertLess(float((wa - torch.cat([wb[:, 3:], wb[:, :3]], 1)).abs().max()), 1e-5)
+            # (a decision that is its own mirror image - the opening with the King Towers' aim taken out -
+            # read either way: each move's chance the same as its mirror move's)
+            one = {k: v[:1].clone() for k, v in ob[0].items()}
+            mid = (one["units"][..., 0] == 0.5) & (one["units"][..., 9] > 0)
+            one["units"][..., 17] = torch.where(mid, 0.0, one["units"][..., 17])
+            two = mirror_obs(one)
+            self.assertTrue(bool(net._canon_score(one, two)[1].all()) and bool(net._canon_score(two, one)[1].all()))
+            with torch.no_grad():
+                for o in (one, two):
+                    lo = masked_dist(net(o, mk[0][:1])[0], mk[0][:1]).logits
+                    self.assertLess(float((lo - lo.gather(1, idx[:1]))[legal[:1]].abs().max()), 1e-4)
+                l_one = masked_dist(net(one, mk[0][:1])[0], mk[0][:1]).logits
+                l_two = masked_dist(net(two, mk[0][:1])[0], mk[0][:1]).logits
+                self.assertLess(float((l_one - l_two)[legal[:1]].abs().max()), 1e-4)
+            with torch.no_grad():
+                # (and the plain network isn't symmetric: the weights do play favorites)
+                plain_a, plain_b = net._one_view(ob[0], mk[0])[0], net._one_view(ob[1], mk[1])[0]
+                pda = masked_dist(plain_a, mk[0]).logits - masked_dist(plain_b, mk[1]).logits.gather(1, idx)
+                self.assertGreater(float(pda[legal].abs().max()), 1e-2)
+                net.canon_on.zero_()                # (canon_on 0: its own view's answer)
+                lz, vz = net(ob[0], mk[0])
+                l1, v1 = net._one_view(ob[0], mk[0])
+                self.assertLess(float((lz - l1)[mk[0]].abs().max()), 1e-4, "own view's answer")
+                self.assertLess(float((vz - v1).abs().max()), 1e-5)
+                net.canon_on.fill_(1.0)
+                if torch.cuda.is_available() and __import__("os").environ.get("CUDA_VISIBLE_DEVICES", "") != "-1":
+                    g = net.cuda()
+                    obg = [{k: v.cuda() for k, v in o.items()} for o in ob]
+                    with torch.autocast("cuda", dtype=torch.float16):
+                        ga, gb_ = g(obg[0], mk[0].cuda()), g(obg[1], mk[1].cuda())
+                    qa = masked_dist(ga[0].float(), mk[0].cuda()).probs
+                    qb = masked_dist(gb_[0].float(), mk[1].cuda()).probs.gather(1, idx.cuda())
+                    self.assertLess(float((qa - qb)[legal.cuda()].abs().max()), 2e-3)
+                    net = g.cpu()
+            sd = net.state_dict()
+            ClashNet.canonical = False
+            old = {k: v for k, v in sd.items() if k != "canon_on"}    # (saved before it)
+            n2 = ClashNet(len(env.enc.vocab.units), len(env.enc.vocab.cards))
+            n2.load_state_dict(old)
+            self.assertEqual((float(n2.canon_on), n2.canonical), (0.0, False))
+            n2.load_state_dict(sd)                  # (a one-pass symmetric one into a plain network)
+            self.assertEqual((float(n2.canon_on), n2.canonical), (1.0, True))
+            with torch.no_grad():
+                d2 = (masked_dist(n2.eval()(ob[0], mk[0])[0], mk[0]).logits - pa)[mk[0]].abs().max()
+                self.assertLess(float(d2), 1e-4)
+        finally:
+            ClashNet.canonical, ClashNet.use_core, ClashNet.use_slots, ClashNet.use_where = flags
+
     def test_mirror_is_the_flipped_view(self):
         """Mirror training's mirror (rl/mirror.py) of a side's observations, legal moves and moves is
         exactly what that side gets with its view flipped left-right (Encoder.flip), in real battles
@@ -6264,6 +6400,11 @@ class WithBackend(unittest.TestCase):
         stage = DeckStage.parse(spec, cards)
         champion = {n for n in LISTS if set(LISTS[n]) & set(CHAMPIONS)}
         self.assertEqual(len(champion), 19)
+        # the game's special slots (user 2026-12-14): 3 per deck, 2 evolutions + 1 hero/champion or
+        # 2 heroes/champions + 1 evolution - so never more than 2 champions in a list (evolution and
+        # hero marks, once lists get them, must fit one of the two splits too)
+        for n, cs in LISTS.items():
+            self.assertLessEqual(len(set(cs) & set(CHAMPIONS)), 2, n)
         mine, theirs, sides = {}, {}, set()
         for g in range(1458):
             d = draw_decks(stage, g, g % 2, balanced=True, frozen=is_frozen(snap))

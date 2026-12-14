@@ -662,12 +662,20 @@ class Encoder:
         # (with the death bombs on their fuse: no HP, their fuse is their deploy timer - from run3 ~14300)
         for u in b.units + getattr(b, "bombs", []):
             vy = self.view_y(team, u.y)
-            col, row = self.view_col(team, min(W - 1, max(0, u.x // TILE))), min(H - 1, max(0, vy // TILE))
+            row = min(H - 1, max(0, vy // TILE))
+            # (a unit whose middle is exactly on the line between two columns - the King Towers, 4 tiles
+            # wide on the arena's middle line - half in each: until 2026-12-14 it went in the right-hand
+            # one, so the picture of a left-right symmetric board wasn't symmetric)
+            cx = int(u.x // TILE)
+            cols = (cx - 1, cx) if u.x == cx * TILE and 0 < cx < W else (min(W - 1, max(0, cx)),)
+            share = 1.0 / len(cols)
             own = u.team == team
             cat = 3 if u.tower else 2 if u.building else 1 if u.air else 0
-            if (own or u.state != UNDERGROUND) and u.hp > 0:     # an enemy underground: no HP shown
-                grid[(0 if own else 4) + cat, row, col] += u.hp / 1000.0
-            grid[8 if own else 9, row, col] += 1.0
+            for c in cols:
+                col = self.view_col(team, c)
+                if (own or u.state != UNDERGROUND) and u.hp > 0:     # an enemy underground: no HP shown
+                    grid[(0 if own else 4) + cat, row, col] += share * u.hp / 1000.0
+                grid[8 if own else 9, row, col] += share
             rows.append((0 if own else 1, abs(vy - king_y), u, vy, own))
         # spells on their way (from the king tower) and spell areas on the board: where they are and
         # how they move, never where they are going (a player reads that from the flight path)
@@ -705,7 +713,11 @@ class Encoder:
             # it by a bridge, so many targets share the same path), not its target or its HP
             under = u.state == UNDERGROUND
             hidden = under and not own
-            tg = None if hidden else by_id.get(u.target)
+            # (a King Tower asleep - inactive, or waiting to switch on - has the enemy's right-hand princess
+            # tower as its target in the engine, though it shoots nothing: not shown, 2026-12-14, as it told
+            # the AI which side is its right)
+            asleep = "i" in u.flags or (len(u.timers) > 8 and u.timers[8] == 1)
+            tg = None if hidden or asleep else by_id.get(u.target)
             tdx = sx * (tg.x - u.x) / ARENA_W if tg else 0.0
             tdy = sgn * (tg.y - u.y) / ARENA_H if tg else 0.0
             dig = getattr(b, "dig_target", {}).get(u.id) if hidden else None
