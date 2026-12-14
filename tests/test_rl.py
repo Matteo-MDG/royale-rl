@@ -1569,6 +1569,20 @@ class Encoding(unittest.TestCase):
         w3, n3, wt = [-1], [-1], [(0, 2000, 2)]
         t.settle_where_when(wt, w3, n3, played, sent, 2050, view, final=True)
         self.assertEqual((w3, n3, wt), ([-1], [-1], []))
+        # a champion's ability press counts as a play: its area where its unit stood (here the
+        # Archer Queen on the left, their back); the first of a card play and a press answers
+        presses = [(100 + sec, "ArcherQueen", 1, L, 28000)]
+        w4, n4 = [-1, -1], [-1, -1]
+        wt = [(0, 100, 0, 0), (1, 100 + 2 * sec, 0, 1)]                # (the 2nd from after the press)
+        t.settle_where_when(wt, w4, n4, played[:1], sent[:1], 100 + 4 * sec, view, presses=presses)
+        self.assertEqual((w4, n4), ([0, 1], [1, 0]))   # (the press 1 s after: 1-2 s, left back; then the Knight)
+        # no card play known yet: the press answers unless a card was sent between the decision and it
+        w5, n5, wt = [-1], [-1], [(0, 100, 0, 0)]
+        t.settle_where_when(wt, w5, n5, [], [], 100 + 2 * sec, view, presses=presses)
+        self.assertEqual((w5, n5, wt), ([0], [1], []))
+        w6, n6, wt = [-1], [-1], [(0, 100, 0, 0)]
+        t.settle_where_when(wt, w6, n6, [], [(100 + 10, "Knight", L, 20000, False)], 100 + 2 * sec, view, presses=presses)
+        self.assertEqual((w6, n6, len(wt)), ([-1], [-1], 1))           # (the Knight on its way: wait for it)
 
     def test_damage_taken_prediction(self):
         """--aux-damage: the damage-taken output is built only when asked for (ClashNet.use_dmg),
@@ -3727,6 +3741,7 @@ class Encoding(unittest.TestCase):
         train_selfplay.ppo_update(net, opt, [seg], a, N_ACTIONS)            # (not probed)
         self.assertNotIn("gap_fresh", a._times)
         self.assertIn("wait_can", a._times)
+        self.assertTrue(0.0 < a._times["mirror_w"] <= 1.0)              # (Lane symmetry, without mirror training)
         # what ran beside each decision (beside_update): by the workers' clock at the ask
         times, marks = (100.0, 110.0, 112.0), (102.0, 108.0)
         wall = np.array([99.0, 100.0, 101.9, 102.0, 107.0, 108.0, 109.9, 110.0, 111.0, 112.0, 150.0, 99.5])
@@ -3755,14 +3770,18 @@ class Encoding(unittest.TestCase):
         a._gap_n = 1
         train_selfplay.ppo_update(net, opt, [bad], a, N_ACTIONS)
         self.assertEqual(a._times["gap_unexpl"], 1.0, str({k: a._times[k] for k in ("gap_by", "gap_who", "gap_fresh", "gap_old", "gap_age", "gap_unexpl_by")}))
+        self.assertEqual(a._times["mirror_w"], 1.0)                      # (recorded far less likely than now: capped)
         # with the damage-taken prediction on (--aux-damage) the probe keeps working past the first
         # update: its last output, left held by the half-precision audit's pass (every update), stopped
         # the network's copy being made (run3 22088-22350: the probe off from each start's second
         # update, unseen)
         # (and with the opponent's next-play guess on too, --aux-next: the same)
+        # (the network here the symmetric one, --sym: its learning step, other outputs and probe)
         try:
             ClashNet.use_dmg = ClashNet.use_next = ClashNet.use_where = ClashNet.use_when = True
             netd = ClashNet(len(vocab.units), len(vocab.cards))
+            netd.symmetric = True
+            netd.sym_on.fill_(1.0)
         finally:
             ClashNet.use_dmg = ClashNet.use_next = ClashNet.use_where = ClashNet.use_when = False
         ad = types.SimpleNamespace(**{k: v for k, v in vars(a).items() if not k.startswith("_")}, aux_damage=1.0,
@@ -3787,6 +3806,26 @@ class Encoding(unittest.TestCase):
             self.assertIsNotNone(ad._times.get("aux_where_acc"))      # (--aux-where / --aux-when: the same)
             self.assertAlmostEqual(ad._times["aux_where_base"], 2 / 3, places=1)
             self.assertAlmostEqual(ad._times["aux_when_n"], 1.0, places=2)
+        # --agree beside the guesses: they still learn and log (its mirrored pass, after them, overwrites
+        # their outputs), and it logs how far the two views disagreed
+        try:
+            ClashNet.use_next = ClashNet.use_where = ClashNet.use_when = True
+            neta = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_next = ClashNet.use_where = ClashNet.use_when = False
+        with torch.no_grad():                   # (a fresh network scores the tiles alike: its views agree)
+            for p_ in neta.parameters():
+                p_.add_(0.05 * torch.randn_like(p_))
+        aa = types.SimpleNamespace(**{k: v for k, v in vars(a).items() if not k.startswith("_")}, aux_next=0.1,
+                                   aux_where=0.1, aux_when=0.1, agree=1.0, agree_share=1.0, _agree_w=1.0)
+        train_selfplay.ppo_update(neta, torch.optim.Adam(neta.parameters(), lr=3e-3), [segd], aa, N_ACTIONS)
+        self.assertGreater(aa._times["agree_kl"], 0.0)
+        self.assertEqual(aa._times["agree_w"], 1.0)
+        self.assertIsNotNone(aa._times.get("aux_where_acc"))
+        self.assertIsNone(neta.last_next)
+        aa._agree_w = 0.0                                              # (off: not logged)
+        train_selfplay.ppo_update(neta, torch.optim.Adam(neta.parameters(), lr=3e-3), [segd], aa, N_ACTIONS)
+        self.assertNotIn("agree_kl", aa._times)
         # a probe that fails says so in every row from then on
         real = train_selfplay.gap_probe
         try:
@@ -3807,6 +3846,12 @@ class Encoding(unittest.TestCase):
         self.assertEqual(len(a._past_nets), train_selfplay.GAP_VERSIONS)
         # the network's weights are still the very ones the optimizer holds (the probe works on a copy)
         self.assertEqual([id(p) for p in net.parameters()], ids)
+        # (and with the observations kept in half precision, as training keeps them: run3 27741 logged
+        # none - the full-precision pass refused them)
+        a._times.pop("mirror_w")
+        seg16 = dict(seg, obs={k: v.astype(np.float16) if v.dtype == np.float32 else v for k, v in seg["obs"].items()})
+        train_selfplay.ppo_update(net, opt, [seg16], a, N_ACTIONS)
+        self.assertTrue(0.0 < a._times["mirror_w"] <= 1.0)
         self.assertTrue({id(p) for g in opt.param_groups for p in g["params"]} <= set(ids))
         self.assertEqual(len(train_selfplay.opt_layout(opt, net)), len(opt.param_groups))
         # the Layers numbers by kind of decision: plays and the rest apart, the usual ones their mix
@@ -4796,36 +4841,6 @@ class Encoding(unittest.TestCase):
                 eta = rs._exam_now()["eta"] - (now - ago)
                 self.assertTrue(lo <= eta <= hi, (done, eta))
 
-    def test_viewer_slide_alarm(self):
-        """The viewer's slide alarm: training wins against the frozen AI, the first 15 updates after
-        the newest change or roll back against the newest 15 (user 2026-12-13): quiet while steady,
-        on noisy single updates or before the windows part; on for a real slide; a new start resets it."""
-        sys.path.insert(0, str(ROOT / "tools"))
-        import viewer
-        rng = np.random.default_rng(1)
-        def run(rates, start=100):
-            pts = []
-            for i, p in enumerate(rates):
-                n = 15
-                pts.append((start + i, float(rng.binomial(n, p)), n))
-            return pts
-        steady = run([0.5] * 120)
-        self.assertIsNone(viewer.slide_alarm(steady, [100]))
-        for k in range(30, 120):                                   # (never, at any point of it)
-            self.assertIsNone(viewer.slide_alarm(steady[:k], [100]))
-        slide = run([0.5] * 40 + [0.3] * 30)
-        got = viewer.slide_alarm(slide, [100])
-        self.assertIsNotNone(got)
-        self.assertEqual(got["start"], 100)
-        self.assertEqual(got["ref"], [100, 114])
-        self.assertEqual(got["now"][1] - got["now"][0], 14)
-        self.assertGreater(got["ref_win"] - got["now_win"], 0.08)
-        self.assertIsNone(viewer.slide_alarm(slide[:25], [100]))   # (the windows still overlap)
-        self.assertIsNone(viewer.slide_alarm(slide, [100, 160]))   # (a new line: its own start)
-        back = slide + run([0.5] * 20, start=170)                   # (recovered: it stays on, as it was)
-        self.assertEqual(viewer.slide_alarm(back, [100])["start"], 100)
-        self.assertIsNone(viewer.slide_alarm([], [100]))
-
     def test_viewer_one_line_per_change(self):
         """A start that trained no update (it died, the restart fell back) draws no lines: the next
         start is compared with the one before it (still-boost drew two, 25715 and 25731); and a
@@ -5515,6 +5530,150 @@ class BattleCopies(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
 class Mirror(unittest.TestCase):
+    def test_agreement_lesson(self):
+        """--agree (train_selfplay.agree_loss): 0 when a decision's mirrored view gives each mirror move the
+        same chance; otherwise above 0, and learning from it alone draws the two views together while the
+        chance of playing a card stays between the two views' (averaging the chances, not the scores: the
+        symmetric network's scores halved the cards played)."""
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        from rl.env import PLAY_BASE
+        from rl.model import mirror_index
+        torch.manual_seed(1)
+        B = 4
+        corner = torch.zeros(B, 4, dtype=torch.bool)
+        corner[1, 2] = True                         # (a corner card: its column 0 has no mirror tile)
+        idx, ok = mirror_index(corner)
+        mask = torch.rand(B, N_ACTIONS) < 0.3
+        mask[:, 0] = True                           # (a wait: its own mirror)
+        mask = mask | mask.gather(1, idx) & ok      # (legal moves' mirror moves legal too, as in a battle)
+        mb = torch.zeros_like(mask).scatter(1, torch.where(ok, idx, 0), mask & ok) | mask & ~ok
+        la = torch.randn(B, N_ACTIONS)
+        lb = torch.full((B, N_ACTIONS), -5.0).scatter(1, torch.where(ok, idx, 0), torch.where(ok, la, -5.0))
+        self.assertLess(float(train_selfplay.agree_loss(la, mask, lb, mb, corner).abs().max()), 1e-4)
+        # two views that disagree: one leans left and waits, the other plays more
+        la = torch.randn(B, N_ACTIONS, requires_grad=True)
+        lb = (torch.randn(B, N_ACTIONS) + 1.0).requires_grad_()
+        def plays(l, m):
+            return torch.softmax(torch.where(m, l, torch.tensor(float("-inf"))), -1)[:, PLAY_BASE:].sum(-1)
+        with torch.no_grad():
+            pa0, pb0 = plays(la, mask), plays(lb, mb)
+            g0 = train_selfplay.agree_loss(la, mask, lb, mb, corner)
+        self.assertTrue(bool((g0 > 0).all()))
+        opt = torch.optim.Adam([la, lb], lr=0.05)
+        for _ in range(300):
+            opt.zero_grad()
+            train_selfplay.agree_loss(la, mask, lb, mb, corner).mean().backward()
+            opt.step()
+        with torch.no_grad():
+            g1 = train_selfplay.agree_loss(la, mask, lb, mb, corner)
+            pa1 = plays(la, mask)
+        self.assertLess(float(g1.max()), 0.05 * float(g0.min()))
+        lo, hi = torch.minimum(pa0, pb0), torch.maximum(pa0, pb0)
+        self.assertTrue(bool(((pa1 >= lo - 0.02) & (pa1 <= hi + 0.02)).all()), (pa0, pb0, pa1))
+
+    def test_symmetric_network(self):
+        """The left-right symmetric network (ClashNet.symmetric, train_selfplay --sym): in real battles
+        with corner cards and a Mirror, a side's chance of each legal move is exactly its chance of the
+        mirror move with its view flipped, and its win estimate the same - with the attention core and
+        the slot scorer on, in half precision too. With sym_on 0 it answers as a network without it;
+        a network saved before it loads with sym_on 0, and a symmetric one loaded into a plain network
+        makes it read both halves."""
+        import random
+        import torch
+        from rl.decks import DeckEntry
+        from rl.env import TwoPlayerEnv
+        from rl.model import ClashNet, mirror_index, masked_dist, to_torch
+        from rl.mirror import slot_corner
+        a_deck = DeckEntry(["Tesla", "GoblinDrill", "Mirror", "Fireball", "Arrows", "HogRider", "Musketeer", "IceSpirits"],
+                           "test", "corner")
+        b_deck = DeckEntry(["Mortar", "Miner", "GoblinCage", "Bats", "Fireball", "Arrows", "Musketeer", "Tesla"],
+                           "test", "other")
+        env = TwoPlayerEnv(CARDS)
+        rng = random.Random(5)
+        pairs = []
+        try:
+            for seed in (4, 12):
+                env.reset(seed=seed, decks=(a_deck, b_deck))
+                for step in range(240):
+                    if env.battle is None or getattr(env, "done", False):
+                        break
+                    if step % 12 == 6:
+                        for t in (0, 1):
+                            keep = list(env.enc.flip)
+                            got = []
+                            for f in (False, True):
+                                env.enc.flip[t] = f
+                                got.append((env._obs(t), env._mask(t)))
+                            env.enc.flip[:] = keep
+                            pairs.append(got)
+                    masks = env.action_masks()
+                    acts = []
+                    for t in (0, 1):
+                        legal = [i for i, ok in enumerate(masks[t]) if ok]
+                        acts.append(rng.choice(legal) if legal and rng.random() < 0.3 else 0)
+                    _, _, done, _ = env.step(tuple(acts))
+                    if done:
+                        break
+        finally:
+            env.close() if hasattr(env, "close") else None
+        self.assertGreater(len(pairs), 20)
+        flags = (ClashNet.symmetric, ClashNet.use_core, ClashNet.use_slots)
+        try:
+            ClashNet.symmetric = ClashNet.use_core = ClashNet.use_slots = True
+            torch.manual_seed(3)
+            net = ClashNet(len(env.enc.vocab.units), len(env.enc.vocab.cards)).eval()
+            with torch.no_grad():                   # (weights that play favorites: no symmetry built in)
+                for p_ in net.parameters():
+                    p_.add_(0.05 * torch.randn_like(p_))
+            self.assertEqual(float(net.sym_on), 1.0)
+            ob = [to_torch([g[f][0] for g in pairs]) for f in (0, 1)]
+            mk = [torch.as_tensor(np.stack([g[f][1] for g in pairs])) for f in (0, 1)]
+            with torch.no_grad():
+                (la, va), (lb, vb) = net(ob[0], mk[0]), net(ob[1], mk[1])
+                pa, pb = masked_dist(la, mk[0]).logits, masked_dist(lb, mk[1]).logits
+                cor = slot_corner(ob[0]["hand"], ob[0]["cycle"], net.card_corner, net.mirror_card)
+                idx, ok = mirror_index(cor)
+                legal = mk[0] & ok
+                self.assertTrue(torch.equal(mk[1].gather(1, idx) & ok, legal))   # (the mirror moves are the legal ones)
+                diff = (pa - pb.gather(1, idx))[legal].abs().max()
+                self.assertLess(float(diff), 1e-4)
+                self.assertLess(float((va - vb).abs().max()), 1e-5)
+                # (and the plain network isn't: the weights do play favorites)
+                plain_a, plain_b = net._one_view(ob[0], mk[0])[0], net._one_view(ob[1], mk[1])[0]
+                pda = masked_dist(plain_a, mk[0]).logits - masked_dist(plain_b, mk[1]).logits.gather(1, idx)
+                self.assertGreater(float(pda[legal].abs().max()), 1e-2)
+                net.sym_on.zero_()                  # (sym_on 0: its own view's answer)
+                lz, vz = net(ob[0], mk[0])
+                l1, v1 = net._one_view(ob[0], mk[0])
+                self.assertLess(float((lz - l1)[mk[0]].abs().max()), 1e-4, "own view's answer")
+                self.assertLess(float((vz - v1).abs().max()), 1e-5)
+                net.sym_on.fill_(1.0)
+                if torch.cuda.is_available() and __import__("os").environ.get("CUDA_VISIBLE_DEVICES", "") != "-1":
+                    g = net.cuda()
+                    obg = [{k: v.cuda() for k, v in o.items()} for o in ob]
+                    with torch.autocast("cuda", dtype=torch.float16):
+                        ga, gb_ = g(obg[0], mk[0].cuda()), g(obg[1], mk[1].cuda())
+                    qa = masked_dist(ga[0].float(), mk[0].cuda()).probs
+                    qb = masked_dist(gb_[0].float(), mk[1].cuda()).probs.gather(1, idx.cuda())
+                    self.assertLess(float((qa - qb)[legal.cuda()].abs().max()), 2e-3)
+                    net = g.cpu()
+            sd = net.state_dict()
+            ClashNet.symmetric = False
+            old = {k: v for k, v in sd.items() if k != "sym_on"}    # (saved before it)
+            n2 = ClashNet(len(env.enc.vocab.units), len(env.enc.vocab.cards))
+            n2.load_state_dict(old)
+            self.assertEqual((float(n2.sym_on), n2.symmetric), (0.0, False))
+            n2.load_state_dict(sd)                  # (a symmetric one into a plain network: reads both halves)
+            self.assertEqual((float(n2.sym_on), n2.symmetric), (1.0, True))
+            with torch.no_grad():
+                d2 = (n2.eval()(ob[0], mk[0])[0] - la)[mk[0]].abs().max()          # (as the symmetric one's answer)
+                self.assertLess(float(d2), 1e-4)
+        finally:
+            ClashNet.symmetric, ClashNet.use_core, ClashNet.use_slots = flags
+
     def test_mirror_is_the_flipped_view(self):
         """Mirror training's mirror (rl/mirror.py) of a side's observations, legal moves and moves is
         exactly what that side gets with its view flipped left-right (Encoder.flip), in real battles

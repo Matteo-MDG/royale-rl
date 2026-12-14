@@ -49,27 +49,42 @@ def mirror_obs(obs: dict) -> dict:
     """The observations as the same side would see them with its view flipped left-right."""
     out = dict(obs)
     out["grid"] = torch.flip(obs["grid"], dims=[-1])
-    u = obs["units"].clone()
-    on = u[..., UNIT_ON] > 0
-    u[..., UNIT_X] = torch.where(on, 1 - u[..., UNIT_X], u[..., UNIT_X])
-    for k in UNIT_DX:
-        u[..., k] = -u[..., k]
-    out["units"] = u
-    s = obs["shots"].clone()
-    on = s[..., SHOT_ON] > 0
-    s[..., SHOT_X] = torch.where(on, 1 - s[..., SHOT_X], s[..., SHOT_X])
-    for k in SHOT_DX:
-        s[..., k] = -s[..., k]
-    out["shots"] = s
-    p = obs["plays"].clone()
-    on = p[..., PLAY_WHERE] > 0
-    p[..., PLAY_X] = torch.where(on, 1 - p[..., PLAY_X], p[..., PLAY_X])
-    out["plays"] = p
+    if "units" in obs:                          # (each part only where the observation has it)
+        out["units"] = _units(obs["units"])
+    if "shots" in obs:
+        out["shots"] = _shots(obs["shots"])
+    if "plays" in obs:
+        out["plays"] = _plays(obs["plays"])
     sc = obs["scalars"].clone()
     for a, b in TOWERS:
         sc[..., a], sc[..., b] = obs["scalars"][..., b], obs["scalars"][..., a]
     out["scalars"] = sc
     return out
+
+
+def _units(units):
+    u = units.clone()
+    on = u[..., UNIT_ON] > 0
+    u[..., UNIT_X] = torch.where(on, 1 - u[..., UNIT_X], u[..., UNIT_X])
+    for k in UNIT_DX:
+        u[..., k] = -u[..., k]
+    return u
+
+
+def _shots(shots):
+    s = shots.clone()
+    on = s[..., SHOT_ON] > 0
+    s[..., SHOT_X] = torch.where(on, 1 - s[..., SHOT_X], s[..., SHOT_X])
+    for k in SHOT_DX:
+        s[..., k] = -s[..., k]
+    return s
+
+
+def _plays(plays):
+    p = plays.clone()
+    on = p[..., PLAY_WHERE] > 0
+    p[..., PLAY_X] = torch.where(on, 1 - p[..., PLAY_X], p[..., PLAY_X])
+    return p
 
 
 def _cells(x, corner):

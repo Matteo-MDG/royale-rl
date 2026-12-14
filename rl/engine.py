@@ -715,7 +715,7 @@ class EngineBattle:
         u = ready[0]
         name = u.name if unit is not None else "-"
         self.unread[team].append(u.timers[20])
-        self.abilities[team].append((self.tick, u.name, u.timers[20]))
+        self.abilities[team].append((self.tick, u.name, u.timers[20], u.x, u.y))   # (where its unit stood)
         self._send([f"at {self.tick} ability {team} {name.replace(' ', '+')} 0 0"])
         return True
 

@@ -105,6 +105,10 @@ CHANGES = {
     "mirror-value-back": "Rolled back to 26700: win estimate learns from mirrored moves again (real-only: exam 50% -> 37.5%)",
     "core3": "Third attention core layer: starts as a no-op, learns at 5x",
     "where-when": "Also guesses where (lane, depth) and how soon the opponent plays next",
+    "where-when-ability": "Where/when guesses also count the opponent's champion ability presses",
+    "agree": "Agreement lesson: a move and its mirror move pulled to the same chance in the flipped view",
+    # "sym": "Left-right symmetric network: each move scored with its mirror move in the flipped view",
+    # (in when --sym 1 goes live: a line on the graphs only for a change that is in)
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
     "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
@@ -706,7 +710,8 @@ def settle_next(wait: list, out: list, played_op: list, now_tick: int, card_id, 
 
 
 # --aux-where / --aux-when (2026-12-13, beside --aux-next's card): where the opponent's next play goes and
-# how soon. WHERE: its lane in the deciding player's own view (left, right) times how deep: the
+# how soon - a card play or a champion's ability press, whichever comes first (presses since 2026-12-14,
+# user: the press's area is where its champion stands). WHERE: its lane in the deciding player's own view (left, right) times how deep: the
 # opponent's back (from its princess towers back), its front up to the river, or across it onto the
 # deciding player's side - 6 areas. WHEN: the time from the decision to that play being sent, in the
 # bins WHEN_EDGES_MS make - under 1 s, 1-2, 2-5, 5-10, 10 s or more. Both -1 where it can't be told; a
@@ -724,31 +729,65 @@ def where_class(vx: float, vy: float) -> int:
 
 
 def settle_where_when(wait: list, where: list, when: list, played_op: list, sent_op: list, now_tick: int,
-                      view, final: bool = False) -> None:
+                      view, final: bool = False, presses: list = ()) -> None:
     """--aux-where / --aux-when: the decisions in `wait` [(index, battle tick, the opponent's plays then)]
     get where[index] / when[index] once the opponent's first play after it is in `played_op` (the
     battle's [(tick, card, cost)]): its time from the place it was sent (`sent_op`, the battle's
     [(tick, card, x, y, mirror)]: the latest sending of that card up to 60 ticks before it left the
     hand; when none is kept, the time it left the hand and no area), and its area by `view(x, y)`;
     or when = the last bin once 10 s have gone by with none. On the battle's end (`final`) the
-    rest drop out at -1."""
+    rest drop out at -1. An ability press counts as a play too: `presses` the battle's [(tick, unit,
+    cost, x, y)], a wait entry's 4th number how many it had then; the press answers when it came
+    before the card play (or no card play is known yet and none was sent between the decision and
+    it), its area where its unit stood."""
     import bisect
     from rl.env import TICK_MS
     horizon = WHEN_EDGES_MS[-1] // TICK_MS
     keep = []
-    for i, t0, n0 in wait:
+    for e_ in wait:
+        i, t0, n0 = e_[:3]
+        ev = None                               # (the next play: its tick and where, or None for no area)
         if len(played_op) > n0:
             tk, card, _ = played_op[n0]
             sent = [e for e in sent_op if e[0] <= tk and tk - e[0] <= 60 and (e[1] == card or e[4])]
-            ts = sent[-1][0] if sent else tk
-            ms = max(0, ts - t0) * TICK_MS
+            ev = (sent[-1][0], sent[-1][2:4]) if sent else (tk, None)
+        if len(e_) > 3 and len(presses) > e_[3]:
+            pr = presses[e_[3]]
+            at = (pr[3], pr[4]) if len(pr) >= 5 else None
+            if ev is not None:
+                if pr[0] < ev[0]:
+                    ev = (pr[0], at)
+            elif not any(t0 <= e[0] <= pr[0] for e in sent_op):     # (no card on its way before it)
+                ev = (pr[0], at)
+        if ev is not None:
+            ms = max(0, ev[0] - t0) * TICK_MS
             when[i] = bisect.bisect_right(WHEN_EDGES_MS, ms)
-            where[i] = view(sent[-1][2], sent[-1][3]) if sent and ms < WHEN_EDGES_MS[-1] else -1
+            where[i] = view(*ev[1]) if ev[1] is not None and ms < WHEN_EDGES_MS[-1] else -1
         elif now_tick - t0 >= horizon:
             when[i] = WHEN_N - 1
         elif not final:
-            keep.append((i, t0, n0))
+            keep.append(e_)
     wait[:] = keep
+
+
+def agree_loss(la, ma, lb, mb, corner):
+    """--agree: how far a decision's two views disagree. la/ma: the moves' scores and legal moves in the
+    decision's own view; lb/mb: in its left-right mirrored view (rl.mirror); corner: rl.mirror.slot_corner.
+    Each view's chances are pulled toward the mean of the two views' chances (held fixed), on the moves
+    both views have: a card the two views agree to play keeps its total chance, only its lane evens out
+    (averaging the scores instead halved the cards played: run3 2026-12-13). -> [B] KL to the mean, summed
+    over both views; 0 for a decision whose views already agree."""
+    from rl.model import mirror_index
+    idx, ok = mirror_index(corner)
+    neg = torch.tensor(float("-inf"), device=la.device)
+    lpa = torch.log_softmax(torch.where(ma, la.float(), neg), -1)
+    lpb = torch.log_softmax(torch.where(mb, lb.float(), neg), -1).gather(1, idx)
+    both = ok & ma & mb.gather(1, idx)
+    lpa, lpb = torch.where(both, lpa, torch.zeros_like(lpa)), torch.where(both, lpb, torch.zeros_like(lpb))
+    with torch.no_grad():
+        t = torch.where(both, 0.5 * (lpa.exp() + lpb.exp()), torch.zeros_like(lpa))
+        lt = torch.where(t > 0, t.clamp(min=1e-30).log(), torch.zeros_like(t))
+    return (t * (2 * lt - lpa - lpb)).sum(-1)
 
 
 def aux_next_loss(logits, tgt):
@@ -1023,6 +1062,7 @@ def _rollout(args):
             t_c = time.perf_counter()
             b_ = s["env"].battle
             pre = (b_.tick, len(b_.played[op]))     # (--aux-next: the battle as this decision saw it)
+            n_ab = len(getattr(b_, "abilities", [[], []])[op])   # (and its ability presses: --aux-where / --aux-when)
             nobs, r, done, ninfo = s["env"].step(tuple(moves))
             s["big"] = s.get("big", 0.0) + s["env"].last_big[me]       # (logged)
             if "loss" in _W and "fell" not in s and s["env"].battle.crowns()[op]:
@@ -1062,7 +1102,7 @@ def _rollout(args):
                 tr["nxt"].append(-1)            # (recorded whether --aux-next is on or not: a few list steps)
                 s["nxt_wait"].append((len(tr["nxt"]) - 1, *pre))
                 tr["nwhere"].append(-1); tr["nwhen"].append(-1)     # (recorded either way, as nxt)
-                s["ww_wait"].append((len(tr["nwhen"]) - 1, *pre))
+                s["ww_wait"].append((len(tr["nwhen"]) - 1, *pre, n_ab))
             elif tr["rew"]:
                 # while the learner waits, what comes in belongs to its last decision
                 tr["rew"][-1] += r[me]
@@ -1091,7 +1131,8 @@ def _rollout(args):
                 else:
                     enc_ = s["env"].enc
                     settle_where_when(s["ww_wait"], tr["nwhere"], tr["nwhen"], b_.played[op], b_.sent[op], b_.tick,
-                                      lambda x, y: where_class(enc_.view_x(me, x), enc_.view_y(me, y)), final=done)
+                                      lambda x, y: where_class(enc_.view_x(me, x), enc_.view_y(me, y)), final=done,
+                                      presses=getattr(b_, "abilities", [[], []])[op])
             if done:
                 b = s["env"].battle
                 if b.crashed:
@@ -2879,6 +2920,11 @@ def ppo_update(net, opt, segs, a, n_actions):
     m_ratio = bool(getattr(a, "mirror_ratio", False))    # (--mirror-ratio: each also by min(1, p(mirrored) / p(real)))
     m_sum = torch.zeros(3, device=dev)
     m_push = torch.zeros(2, device=dev)
+    agree_w = float(getattr(a, "_agree_w", 0.0) or 0.0)       # (--agree, as ramped this update)
+    agree_sum = [torch.zeros((), device=dev), 0]
+    if agree_w > 0:
+        from rl.mirror import mirror_mask as _ag_mask, mirror_obs as _ag_obs, slot_corner as _ag_corner
+        from rl.env import PLAY_BASE as _ag_pb       # (own names: an import makes a name local to the whole function)
     m_gap = torch.zeros(7, device=dev)
     mir = float(getattr(a, "mirror", 0.0) or 0.0)
     if mir > 0 and getattr(a, "_mirror_corner", None) is not None and n:
@@ -2946,6 +2992,33 @@ def ppo_update(net, opt, segs, a, n_actions):
         src = mpick[idx[n_r:] - n_real]
         mo = mirror_obs({k: obs[k][src] for k in OBS_KEYS})
         return {k: torch.cat([obs[k][idx[:n_r]], mo[k].to(obs[k].dtype)]) for k in OBS_KEYS}
+    if not mir_on and n_real:
+        # Lane symmetry, measured only (user 2026-12-14: back without mirror training, to see the lanes
+        # even out): for up to 512 of this update's card plays, the network's chance - as it is before
+        # this update - of the mirror move with the view flipped (rl/mirror.py), against the real move's
+        # chance when it was played, capped at 1; the mean is mirror_w, as mirror training logged it.
+        # 100%: it plays both lanes alike; with --sym fully on it is 100% by construction
+        try:
+            from rl.mirror import mirror_act, mirror_mask, mirror_obs, slot_corner
+            from rl.env import PLAY_BASE as _pb
+            act_np = act[:n_real].long().cpu().numpy()
+            plays_ = np.flatnonzero(act_np >= _pb)
+            if len(plays_):
+                pk = torch.as_tensor(np.sort(np.random.default_rng().choice(plays_, min(512, len(plays_)), replace=False)),
+                                     device=dev)
+                ob_ = {k: obs[k][pk].float() if obs[k].dtype == torch.float16 else obs[k][pk] for k in OBS_KEYS}
+                cor_ = slot_corner(ob_["hand"], ob_["cycle"], net.card_corner.to(dev), net.mirror_card)
+                mact_, ok_ = mirror_act(act[pk], cor_)
+                mm_ = mirror_mask(mask[pk], cor_)
+                with torch.no_grad():
+                    lg_, _ = net(mirror_obs(ob_), mm_)
+                    lm_ = masked_dist(lg_.float(), mm_).log_prob(mact_)
+                ok_ = ok_ & mm_.gather(1, mact_[:, None])[:, 0]
+                if bool(ok_.any()):
+                    w_ = torch.exp(lm_ - old_logp[pk].float()).clamp(max=1.0)
+                    mir_out["mirror_w"] = round(float(w_[ok_].mean()), 4)
+        except Exception as e:                  # noqa: BLE001 (a measure: never stops the update)
+            print(f"lane symmetry measure off this update ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
     # (measured only: each minibatch's gradient size before the clip - [sum, largest, clipped, count,
     # overflowed], first pass and later ones apart, left on the device - and on the first minibatch of
     # every a.measure_every-th update, the size of each part of the loss's gradient and its share of
@@ -2978,6 +3051,20 @@ def ppo_update(net, opt, segs, a, n_actions):
             if cpick is not None and len(cpick):
                 cix = c_learn_t[cpick]
                 extra.append((c_float(cix), c_mask[cix]))
+            n_ag = 0
+            if agree_w > 0 and n_r == m_rows:
+                # --agree: --agree-share of the minibatch's decisions where a card can be played, mirrored
+                # (rl.mirror), as the pass's last rows (a pass of their own cost ~70% more a minibatch:
+                # the network's fixed cost per pass, run3 restart gap 2026-12-14)
+                can = mask[idx][:, _ag_pb:].any(1).nonzero()[:, 0]
+                if len(can):
+                    ag_sel = can[torch.randperm(len(can), device=dev)[:max(1, int(round(a.agree_share * m_rows)))]]
+                    ob_a = {k: ob[k][ag_sel] for k in OBS_KEYS}
+                    ag_cor = _ag_corner(ob_a["hand"], ob_a["cycle"], net.card_corner.to(dev), net.mirror_card)
+                    ag_mm = _ag_mask(mask[idx][ag_sel], ag_cor)
+                    mo_a = _ag_obs(ob_a)
+                    extra.append(({k: mo_a[k].to(ob[k].dtype) for k in OBS_KEYS}, ag_mm))
+                    n_ag = len(ag_sel)
             if extra:
                 f_ob = {k: torch.cat([ob[k]] + [e[0][k] for e in extra]) for k in OBS_KEYS}
                 f_ob["grid"] = f_ob["grid"].contiguous(memory_format=torch.channels_last)
@@ -3102,11 +3189,11 @@ def ppo_update(net, opt, segs, a, n_actions):
                     x_sum[2] += int(x_ok.sum())
             if cpick is not None and len(cpick):
                 if c_graded:
-                    c_ce = choice_graded_lesson(f_logits[m_rows + n_tile:], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
+                    c_ce = choice_graded_lesson(f_logits[m_rows + n_tile:len(f_logits) - n_ag], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
                                                 c_tw[2][cpick], getattr(a, "teach_beta", 1.0),
                                                 *((c_anc[0][cpick], c_anc[1][cpick]) if c_anc is not None else ()))
                 else:
-                    c_ce = choice_lesson(f_logits[m_rows + n_tile:], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
+                    c_ce = choice_lesson(f_logits[m_rows + n_tile:len(f_logits) - n_ag], c_mask[cix], c_tw[0][cpick], c_tw[1][cpick],
                                          c_tw[2][cpick], getattr(a, "teach_margin", 0.5))
                 loss = loss + a.teach_choice_weight * c_ce.sum() / a.minibatch
                 if parts is not None:
@@ -3129,6 +3216,15 @@ def ppo_update(net, opt, segs, a, n_actions):
                     parts["tiles"] = a.teach_weight * t_ce.sum() / a.minibatch
                 teach_sum[0] = teach_sum[0] + t_ce.detach().sum()      # (read once, at the end)
                 teach_sum[1] += len(tix)
+            if n_ag:
+                # --agree: both views pulled toward their mean chances (agree_loss)
+                g_ag = agree_loss(logits[ag_sel], mask[idx][ag_sel], f_logits[len(f_logits) - n_ag:], ag_mm, ag_cor)
+                loss = loss + agree_w * g_ag.mean()
+                if parts is not None:
+                    parts["agree"] = agree_w * g_ag.mean()
+                if epoch == 0:
+                    agree_sum[0] = agree_sum[0] + g_ag.detach().sum()
+                    agree_sum[1] += n_ag
             if parts is not None:
                 try:
                     grad_parts = grad_by_part(net, parts, scaler.get_scale() if half else 1.0)
@@ -3318,6 +3414,9 @@ def ppo_update(net, opt, segs, a, n_actions):
         teach_out["win_err"] = round((float(v_sum[0]) / n_) ** 0.5, 4)
         teach_out["win_r2"] = round(1 - float(v_sum[0]) / n_ / var, 4) if var > 0 else None
     a._times.update(teach_out)
+    if agree_sum[1]:
+        mir_out["agree_w"] = round(agree_w, 4)
+        mir_out["agree_kl"] = round(float(agree_sum[0]) / agree_sum[1], 4)     # (first pass, before learning)
     a._times.update(mir_out)
     a._times.update(getattr(a, "_teach_stat", None) or {})
     a._teach_stat = None
@@ -4434,6 +4533,22 @@ def main(argv=None):
                     help="weight of the opponent's next-play guess: from the decision vector the move picker reads, "
                          "it learns which card the opponent plays in the next 5 s, or none (0: off, the network has "
                          "no such output; the answers are recorded either way)")
+    ap.add_argument("--sym", type=int, default=0,
+                    help="1: the left-right symmetric network - each decision also read with its view flipped "
+                         "left-right and each move's score averaged with its mirror move's (rl.model "
+                         "ClashNet.symmetric), so it can't favor a lane for its own sake; about twice the "
+                         "network's work per decision")
+    ap.add_argument("--sym-ramp", type=int, default=100,
+                    help="--sym: over this many updates from its first, its moves blend from the own view's "
+                         "to the symmetric ones (at once, run3's network played half as many cards)")
+    ap.add_argument("--agree", type=float, default=0.0,
+                    help="weight of the agreement lesson: decisions where a card can be played also read with the "
+                         "view mirrored left-right, both views' chances pulled toward their mean (agree_loss), so a "
+                         "lane isn't favored for its own sake; no game outcome is reused (0: off)")
+    ap.add_argument("--agree-share", type=float, default=0.25,
+                    help="--agree: share of each minibatch read again mirrored")
+    ap.add_argument("--agree-ramp", type=int, default=100,
+                    help="--agree: its weight rises from 0 at its first update to the full --agree over this many")
     ap.add_argument("--aux-where", type=float, default=0.0,
                     help="weight of the guess where the opponent's next play goes (lane and depth: WHERE_N areas, "
                          "settle_where_when), from the same decision vector (0: off, no such output)")
@@ -4982,6 +5097,9 @@ def main(argv=None):
     if a.aux_next > 0:                  # (--aux-next: the opponent's next-play guess, the same way)
         from rl.model import ClashNet
         ClashNet.use_next = True
+    if a.sym:                           # (--sym: the left-right symmetric network, every network of the move server)
+        from rl.model import ClashNet
+        ClashNet.symmetric = True
     if a.aux_where > 0 or a.aux_when > 0:   # (--aux-where / --aux-when: where and when it comes, the same way)
         from rl.model import ClashNet
         ClashNet.use_where, ClashNet.use_when = a.aux_where > 0, a.aux_when > 0
@@ -5030,6 +5148,17 @@ def main(argv=None):
     moved_to = None                     # (the last --move-to done: one is done once, as --roll-back)
     ckpt = run / "trainer.pt"
 
+    def sym_as_asked(it=None):
+        """--sym on or off as this start asks, whatever the loaded weights were saved with (their sym_on);
+        on, at update `it` the blend sym_on rises from 0 at its first update to 1 after --sym-ramp
+        (layer_born["sym"]: kept with the run). Without `it`: the loaded blend kept."""
+        net.symmetric = bool(a.sym)
+        if not a.sym:
+            net.sym_on.fill_(0.0)
+        elif it is not None:
+            born = layer_born.setdefault("sym", it)
+            net.sym_on.fill_(min(1.0, max(0.0, (it - born + 1) / max(1, a.sym_ramp))))
+
     def roll_back_to(path, at: int):
         """The network as a saved snapshot had it, with fresh optimizer history (--roll-back, and a
         stage's start: --stage-start-roll-back); the update count, stage and logs carry on. The
@@ -5055,6 +5184,7 @@ def main(argv=None):
         for n in net.added_layers:
             layer_born[n] = at                      # (the snapshot is from before it: in afresh)
         set_lrs(at)
+        sym_as_asked(at)
         return int(snap_at.group(1)) if snap_at else None
 
     stage_roll = [None]                 # (--stage-start-roll-back done at this start / due in the run: the snapshot)
@@ -5419,6 +5549,7 @@ def main(argv=None):
                    rf=rf_on)
     exam_pipes: list = []               # the exam's workers' pipes, served alongside the training workers'
     teachers: list = []                 # --teach: {"proc", "out" (its labels), "iconn" (its move requests)}
+    sym_as_asked()                      # (after every load above)
     server = PolicyServer(lambda: pool.infer_connections() + exam_pipes + [t["iconn"] for t in teachers],
                           lambda: _make_net(vocab), device=a.device)
     server.start()
@@ -5949,6 +6080,12 @@ def main(argv=None):
             wait_for_input(layer_born, it, {n: any(bool(np.any(sg["obs"][k])) for sg in segs if k in sg["obs"])
                                             for n, k in WAITING_LAYERS.items() if layer_born.get(n, -1) >= it})
             set_lrs(it)                             # (the added layers' boosts, tapering: layer_boost)
+            sym_as_asked(it)                        # (--sym: the blend, rising over --sym-ramp)
+            if a.agree > 0:                         # (--agree: its weight, rising over --agree-ramp)
+                born = layer_born.setdefault("agree", it)
+                a._agree_w = a.agree * min(1.0, max(0.0, (it - born + 1) / max(1, a.agree_ramp)))
+            else:
+                a._agree_w = 0.0
             _STILL["x"] = (layer_boost(it, still[0]["born"], a.new_layer_boost, a.new_layer_boost_for, a.new_layer_taper)
                            if still[0] else 1.0)        # (--still-boost)
             if teachers:

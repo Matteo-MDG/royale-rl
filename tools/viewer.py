@@ -58,42 +58,6 @@ from rl.replay import PlayLog, display_names, frame_of, result_of  # noqa: E402
 _TRAINING_SEEN = {}
 
 
-def slide_alarm(pts: list, starts: list, win: int = 15, drop: float = 0.08, z: float = 2.5) -> dict | None:
-    """Training wins against the frozen AI sliding since the AI last changed (user 2026-12-13: five
-    times that day a change held for ~40 updates, then slid from ~50% to 30-40%, while the first exam
-    after it looked fine). pts: [(update, score, games)] against the frozen AI, oldest first; starts:
-    the updates where a line on the graphs begins (a change or a roll back). The games of the first
-    `win` updates after the newest start against the newest `win` updates' (each ~15 games an update,
-    so ~220 a window): the alarm when the newest are `drop` or more lower and `z` standard errors
-    apart. Checked once the two windows no longer overlap. Once on it stays on until a new line
-    starts (a slide's windows hover near the bar, so it would blink), showing the newest window that
-    was over it. On stage 8's history: every slide of 12-13 caught 35-65 updates into its line, none
-    in the ~700 steady updates before them."""
-    if not pts:
-        return None
-    last = pts[-1][0]
-    s = max([x for x in starts if x <= last] or [pts[0][0]])
-    line = [p for p in pts if p[0] >= s]
-    ref = [p for p in line if p[0] < s + win]
-    rn = sum(p[2] for p in ref)
-    if len(ref) < 0.75 * win or not rn:
-        return None
-    a = sum(p[1] for p in ref) / rn
-    out = None
-    for i in range(len(line)):
-        end = line[i][0]
-        now = [p for p in line[:i + 1] if p[0] > end - win]
-        nn = sum(p[2] for p in now)
-        if now[0][0] < s + win or not nn:
-            continue
-        b = sum(p[1] for p in now) / nn
-        se = math.sqrt(max(a * (1 - a), 1e-6) / rn + max(b * (1 - b), 1e-6) / nn)
-        if a - b >= drop and (a - b) / se >= z:
-            out = {"start": s, "ref": [ref[0][0], ref[-1][0]], "ref_win": round(a, 3), "ref_games": int(rn),
-                   "now": [now[0][0], end], "now_win": round(b, 3), "now_games": int(nn)}
-    return out
-
-
 def training_running(run: str) -> bool | None:
     """Whether a trainer for this run (examples/train_selfplay.py --name <run>) is running now, looked
     up at most every 10 s; None if it can't be told. While it isn't, the page shows no "Next result"
@@ -447,7 +411,6 @@ class RunStats:
         self.count = 0
         self.token = f"{time.time():.3f}"
         self.problems: list[dict] = []
-        self.frozen_pts: list = []          # [(update, score, games)] against the frozen AI (slide_alarm)
         self.notes: list[dict] = []
         self.totals = {"updates": 0, "battles": 0, "decisions": 0, "seconds": 0.0, "refused": 0, "crashed": 0}
         # each roll back's update and the battles it dropped from the count (for the battle list's numbers)
@@ -698,10 +661,6 @@ class RunStats:
                 p["to"] = d["it"]
             t = self.totals
             t["updates"] += 1
-            lf = d.get("list_frozen")
-            if lf:
-                self.frozen_pts.append((d["it"], sum(v[0] for v in lf.values()), sum(v[1] for v in lf.values())))
-                del self.frozen_pts[:-400]
             t["battles"] += d.get("episodes", 0) or 0
             t["decisions"] += d.get("steps", 0) or 0
             t["seconds"] += (d.get("steps", 0) or 0) / max(1, d.get("sps", 1) or 1)
@@ -924,8 +883,6 @@ class RunStats:
                                     "kl": p["kl"] / p["n"] if p["n"] else None,
                                     "clip": p["clip"] / p["n"] if p["n"] else None} for p in self.lr_periods],
                     "exam_now": self._exam_now(), "problems": self.problems, "notes": self.notes,
-                    "slide": slide_alarm(self.frozen_pts, sorted({e["it"] for e in self._events()}
-                                                                 | {s["it"] for s in self.stage_starts})),
                     "queue": self._queue(),
                     "pair_marks": self._pair_marks(),
                     # the updates training scores each pairing over (its --pair-window, from its last start)

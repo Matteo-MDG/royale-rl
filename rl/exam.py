@@ -534,6 +534,8 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
                     ClashNet.use_core = True
                 if any(k.startswith("slots.") for k in keys):      # (the shared slot scorer: likewise, off for one without)
                     ClashNet.use_slots = True
+                if "sym_on" in keys and float(keys["sym_on"]) > 0:   # (the symmetric network: every network
+                    ClashNet.symmetric = True                          # reads both halves, sym_on picks the answer)
         server = PolicyServer(lambda: iconns, lambda: ClashNet(len(vocab.units), len(vocab.cards)),
                               device="cuda" if torch.cuda.is_available() else "cpu")
         server.prepare()                        # the saved policy's moves through a recorded graph

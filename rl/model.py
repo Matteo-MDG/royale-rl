@@ -821,6 +821,18 @@ class ClashNet(nn.Module):
         # extra); its own layer so it learns at the new-layer boost, and a network saved before it gets
         # one that passes everything through unchanged (CoreBlock.quiet): it plays exactly as it did
         self.core3 = CoreBlock(Core.D, Core.HEADS).quiet() if self.core is not None else None
+        # the left-right symmetric network (train_selfplay --sym, 2026-12-13): each decision also read
+        # with its view flipped left-right, the two answers' move scores averaged (each move with its
+        # mirror image's) and their win estimates too, so a move and its mirror move in the mirrored
+        # situation always get the same chance. sym_on, saved with the weights: 1 for a network that
+        # plays this way (one saved before it: 0, plays as it did); between, that far from its own view's
+        # answer to the averaged one (train_selfplay --sym-ramp: switching it on at once halved how often
+        # run3's network played a card - a move the two views disagree on loses in the average). A
+        # network built `symmetric` reads both halves every time and blends by sym_on (the move server's
+        # recorded passes then serve every kind); one built without reads only its own view
+        self.register_buffer("sym_on", torch.tensor(1.0 if self.symmetric else 0.0))
+        corner, self.mirror_card = card_corners(n_cards)
+        self.register_buffer("card_corner", corner, persistent=False)
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         """Also loads a network saved with an older set of save-up actions (run3 before update
@@ -900,6 +912,11 @@ class ClashNet(nn.Module):
         if "card_kind" not in sd:
             sd = dict(sd)
             sd["card_kind"] = self.card_kind.detach().clone()
+        if "sym_on" not in sd:                  # (saved before the symmetric network: plays as it did)
+            sd = dict(sd)
+            sd["sym_on"] = torch.zeros_like(self.sym_on)
+        if float(sd["sym_on"]) > 0 and not self.symmetric:
+            self.symmetric = True               # (a symmetric one loaded where none was asked for: reads both halves)
         return super().load_state_dict(sd, strict, assign)
 
     # build the attention core (rl.model.Core) into new networks: train_selfplay --core
@@ -910,6 +927,9 @@ class ClashNet(nn.Module):
     use_next = False
     # build the guesses where and when the opponent plays next: train_selfplay --aux-where / --aux-when
     use_where = use_when = False
+    # read every decision both ways (the symmetric network): train_selfplay --sym, and every network of a
+    # move server that serves a symmetric one (rl/exam.py; sym_on picks which answer each one gives)
+    symmetric = False
     # build the shared slot scorer (SlotScore) into new networks: a run whose saved network has one,
     # and every network of its move server (an older one then loads with it off: the same moves)
     use_slots = False
@@ -943,6 +963,38 @@ class ClashNet(nn.Module):
 
     def forward(self, obs: dict, mask: torch.Tensor | None = None):
         """-> (flat logits [B, N_ACTIONS], value [B]). mask: [B, N_ACTIONS] bool legal actions."""
+        if self.symmetric:
+            return self._sym_forward(obs, mask)
+        return self._one_view(obs, mask)
+
+    def _sym_forward(self, obs: dict, mask):
+        """forward for the symmetric network: the decisions and their mirror images (rl.mirror) in one
+        pass; each move's score the mean of its own and its mirror move's in the mirrored view (a corner
+        card at column 0 has none: its own), the win estimate the mean of the two. sym_on (0 to 1) blends
+        from the decision's own view's answer (0: exactly it) to that. The learning step's other outputs
+        (last_*): own view."""
+        from .mirror import mirror_mask, mirror_obs, slot_corner
+        B = obs["grid"].shape[0]
+        cor = slot_corner(obs["hand"], obs["cycle"], self.card_corner, self.mirror_card)
+        mo = mirror_obs(obs)
+        both = {k: torch.cat([v, mo[k]]) if torch.is_tensor(v) and v.dim() and v.shape[0] == B else v
+                for k, v in obs.items()}
+        lg, v = self._one_view(both, None if mask is None else torch.cat([mask, mirror_mask(mask, cor)]))
+        la, lb = lg[:B], lg[B:]
+        idx, ok = mirror_index(cor)
+        avg = torch.where(ok, 0.5 * (la + lb.gather(1, idx)), la)
+        al = self.sym_on.float()
+        for k in ("last_dmg", "last_next", "last_where", "last_when"):
+            t = getattr(self, k, None)
+            if t is not None:
+                setattr(self, k, t[:B])
+        d = avg.float() - la.float()
+        d = torch.where(torch.isfinite(d), d, torch.zeros_like(d))     # (masked moves: as they are)
+        va = v[:B].float()
+        return la.float() + al * d, va + al * (0.5 * (v[B:].float() - va))
+
+    def _one_view(self, obs: dict, mask):
+        """forward's answer from the decision's own view only."""
         gb = self._graphed
         if (gb is not None and torch.is_grad_enabled() and torch.is_autocast_enabled(obs["grid"].device.type)
                 and obs["grid"].shape[0] == gb.rows):
@@ -1274,6 +1326,41 @@ def graph_body(net, obs: dict) -> GraphedBody:
 
 
 OLD_SAVES = 3                              # the 6 / 8 / 10 elixir save-ups (run3 updates ~1625-1940)
+
+
+def card_corners(n_cards: int) -> tuple:
+    """-> ([n_cards + 1] bool: each card id the game places on a tile's corner (rl.mirror.corner_table),
+    the Mirror card's id or 0): for the symmetric network's mirror moves. All False when the card list
+    doesn't match."""
+    out, mirror = torch.zeros(n_cards + 1, dtype=torch.bool), 0
+    try:
+        from .cards import CardTable
+        from .engine import MIRROR
+        from .env import Vocab
+        table = CardTable()
+        vocab = Vocab(table)
+        if len(vocab.cards) == n_cards + 1 or len(vocab.cards) == n_cards:
+            for name, i in vocab.card_id.items():
+                if i <= n_cards:
+                    out[i] = table.anchor(name) == "corner"
+            mirror = vocab.card_id.get(MIRROR, 0)
+    except Exception:                           # noqa: BLE001 (no card data: every card on its tile's centre)
+        pass
+    return out, mirror
+
+
+def mirror_index(corner: torch.Tensor) -> tuple:
+    """corner [B, N_SLOTS] (rl.mirror.slot_corner) -> (idx [B, N_ACTIONS]: each move's mirror move, as
+    rl.mirror.mirror_act; ok [B, N_ACTIONS]: False where it has none - a corner card at column 0)."""
+    a = torch.arange(N_ACTIONS, device=corner.device)
+    tile = a >= PLAY_BASE
+    rel = (a - PLAY_BASE).clamp(min=0)
+    slot, cell = (rel // CELLS).clamp(max=N_SLOTS - 1), rel % CELLS
+    row, col = cell // W, cell % W
+    c = corner[:, slot]                                             # [B, N_ACTIONS]
+    ncol = torch.where(c, W - col, W - 1 - col)
+    new = torch.where(tile, PLAY_BASE + slot * CELLS + row * W + ncol.clamp(max=W - 1), a)
+    return new, ~tile | (ncol < W)
 
 
 def card_kinds(n_cards: int) -> torch.Tensor:

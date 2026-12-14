@@ -217,7 +217,6 @@
       <div class="stage" id="trainStage" hidden></div>
       <div class="note" id="trainNote" hidden></div>
       <div class="problem" id="trainProblem" hidden></div>
-      <div class="problem" id="trainSlide" hidden></div>
       <div id="train"></div>
     </div>
   </div>
@@ -1290,6 +1289,14 @@ const METRICS = [
     {key: "lane_def_right", col: 2, optional: true, label: "— defending its right lane", avg: 20, fmt: v => pct(v), desc:
       "The same when enemy troops come down its right lane: the share of its troop and building plays that go " +
       "to that lane. Middle columns left out."},
+    // (measured each update from ~27740, user 2026-12-14: mirror training's measure, back without it)
+    {key: "mirror_w", col: 2, optional: true, label: "Lane symmetry", avg: 10, fmt: v => pct(v), desc:
+      "How likely it finds each card play mirrored to the other lane, against the play it really made " +
+      "(capped at 100%). 100%: it plays both lanes alike. Under mirror training on 12-13: 1.5-6%."},
+    // (--agree, 2026-12-14: the agreement lesson's own measure)
+    {key: "agree_kl", col: 2, optional: true, label: "— Views disagree", avg: 10, fmt: v => v.toFixed(2), desc:
+      "How far its chances for a card play differ from the mirror move's with the view flipped, which the " +
+      "agreement lesson pulls together. 0: both lanes alike. Before the lesson, 12-14: about 8.5."},
     // (--aux-damage, 2026-12-07: off until asked for - the graph shows once the run logs it)
     // (the win prediction measured the damage prediction's way - user 2026-12-09: both alike)
     {key: "win_r2", optional: true, label: "Win prediction", avg: 10, fmt: v => pct(v), desc:
@@ -1306,10 +1313,11 @@ const METRICS = [
     // (--aux-where / --aux-when, from ~27420: the same guess's where and when, each beside always guessing
     // the commonest answer - in the tooltip)
     {key: "aux_where_acc", optional: true, label: "— where it plays next", avg: 10, fmt: v => pct(v), desc:
-      "How often it guesses right where the opponent's next play lands: which lane, and their back, their " +
-      "side of the bridge or across on its side. Only plays within 10 s."},
+      "How often it guesses right where the opponent's next play lands (a card, or a champion's ability: " +
+      "where it stands): which lane, and their back, their side of the bridge or across. Plays within 10 s."},
     {key: "aux_when_acc", optional: true, label: "— when it plays next", avg: 10, fmt: v => pct(v), desc:
-      "How often it guesses right how soon the opponent plays next: under 1 s, 1-2, 2-5, 5-10 or over 10 s."},
+      "How often it guesses right how soon the opponent plays next, a card or a champion's ability: under 1 s, " +
+      "1-2, 2-5, 5-10 or over 10 s."},
     // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions
     // whose top move it changes, tracks it within a point and is logged only)
     // (the two as shares, user 2026-12-09; the KL and policy loss graphs go once these are logged)
@@ -2958,15 +2966,6 @@ async function pollStats(cached) {
         ? ` · ${ago.toLocaleString()} updates ago, ` + (stopped ? "training stopped here and was restarted later" : "training carried on")
         : stopped ? " · training stopped" : " · just now";
       box.innerHTML = `<b>Last problem · ${esc(ampm(pr.time))}${esc(after)}</b><span class="msg">${esc(pr.problem)}</span>`;
-    }
-    // training wins against the frozen AI sliding since the last change or roll back (slide_alarm)
-    const sl = d.slide, sbox = $("trainSlide");
-    sbox.hidden = !sl;
-    if (sl) {
-      const pc = x => Math.round(x * 100) + "%";
-      sbox.innerHTML = `<b>Slide alarm · since update ${sl.now[0].toLocaleString()}</b><span class="msg">` +
-        esc(`Wins vs the frozen AI: ${pc(sl.ref_win)} in updates ${sl.ref[0]}-${sl.ref[1]} (${sl.ref_games} games), ` +
-            `${pc(sl.now_win)} in updates ${sl.now[0]}-${sl.now[1]} (${sl.now_games} games). Too big a drop to be chance.`) + `</span>`;
     }
   } catch (e) { /* the server is busy or gone: try again next time */ }
 }
