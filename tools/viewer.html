@@ -1303,6 +1303,13 @@ const METRICS = [
     {key: "aux_next_acc", optional: true, label: "Opponent's next card guessed", avg: 10, fmt: v => pct(v), desc:
       "How often it guesses right which card the opponent plays in the next 5 s, or none. " +
       "Beating always guessing 'no card': it reads the opponent's cycle."},
+    // (--aux-where / --aux-when, from ~27420: the same guess's where and when, each beside always guessing
+    // the commonest answer - in the tooltip)
+    {key: "aux_where_acc", optional: true, label: "— where it plays next", avg: 10, fmt: v => pct(v), desc:
+      "How often it guesses right where the opponent's next play lands: which lane, and their back, their " +
+      "side of the bridge or across on its side. Only plays within 10 s."},
+    {key: "aux_when_acc", optional: true, label: "— when it plays next", avg: 10, fmt: v => pct(v), desc:
+      "How often it guesses right how soon the opponent plays next: under 1 s, 1-2, 2-5, 5-10 or over 10 s."},
     // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions
     // whose top move it changes, tracks it within a point and is logged only)
     // (the two as shares, user 2026-12-09; the KL and policy loss graphs go once these are logged)
@@ -2803,6 +2810,10 @@ async function pollStats(cached) {
         // line: those are for floors, ceilings and goals, user 2026-12-11)
         const base = avgOf(rows, "aux_next_base", 10);
         if (typeof base === "number") note += ` Always 'no card' gets ${pct(base)}.`;
+      }
+      if (m.key === "aux_where_acc" || m.key === "aux_when_acc") {
+        const base = avgOf(rows, m.key.replace("_acc", "_base"), 10);
+        if (typeof base === "number") note += ` Always guessing the commonest answer gets ${pct(base)}.`;
       }
       // an added layer's own learning rate (training logs it: layer_lr_x and its schedule; before
       // ~11720 only the units on tiles', as tiles_lr_x)

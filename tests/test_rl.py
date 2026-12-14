@@ -1506,6 +1506,70 @@ class Encoding(unittest.TestCase):
         self.assertAlmostEqual(float(loss), want, places=6)
         self.assertEqual(float(t.aux_next_loss(lg, torch.tensor([-1, -1, -1]))[0]), 0.0)
 
+    def test_where_and_when_guess(self):
+        """--aux-where / --aux-when: the two outputs are built only when asked for, change no move and no
+        value, are read only while learning, load from a network without them and are dropped by one
+        without them. Answers: the area of the opponent's next play in the deciding player's own view
+        (lane x depth) from where it was sent, and the time bin from the decision to that sending; none
+        in 10 s: the last bin and no area; the battle over first: -1."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay as t
+        from rl.engine import ARENA_W, ARENA_H
+        from rl.env import Vocab, TICK_MS
+        from rl.model import ClashNet, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs = to_torch([enc.observe(b, 0)] * 3)
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None].repeat(3, 1)
+        torch.manual_seed(4)
+        plain = ClashNet(len(vocab.units), len(vocab.cards))
+        self.assertIsNone(plain.nxt_where)
+        try:
+            ClashNet.use_where = ClashNet.use_when = True
+            withw = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_where = ClashNet.use_when = False
+        withw.load_state_dict(plain.state_dict())                     # (none saved: keeps its own)
+        with torch.no_grad():
+            la, va = plain(obs, mask)
+            lb, vb = withw(obs, mask)
+        self.assertTrue(torch.allclose(la, lb, atol=1e-6) and torch.allclose(va, vb, atol=1e-6))
+        self.assertIsNone(withw.last_where)                            # (not read when playing)
+        withw(obs, mask)
+        self.assertEqual((tuple(withw.last_where.shape), tuple(withw.last_when.shape)), ((3, t.WHERE_N), (3, t.WHEN_N)))
+        (withw.last_where.sum() + withw.last_when.sum()).backward()
+        self.assertGreater(float(withw.trunk[0].weight.grad.abs().sum()), 0)     # (they shape the decision vector)
+        plain.load_state_dict(withw.state_dict())                      # (a network without them ignores them)
+        self.assertFalse(any(k.startswith("nxt_") for k in plain.state_dict()))
+        # areas in the deciding player's view: lane by x, depth by y (its own back row at y 0)
+        L, R = ARENA_W * 0.25, ARENA_W * 0.75
+        self.assertEqual([t.where_class(L, 28000), t.where_class(L, 20000), t.where_class(L, 8000),
+                          t.where_class(R, 28000), t.where_class(R, 20000), t.where_class(R, 8000)], [0, 1, 2, 3, 4, 5])
+        # the top player's view of a bottom-side point: y turned round (and x when its view is flipped)
+        enc.flip = [False, True]
+        self.assertEqual(t.where_class(enc.view_x(1, L), enc.view_y(1, 8000)), 3)      # (its right, its back)
+        # answers
+        sec = 1000 // TICK_MS
+        view = lambda x, y: t.where_class(x, y)                        # noqa: E731
+        where, when = [-1] * 5, [-1] * 5
+        wait = [(0, 100, 0), (1, 95, 0), (2, 300, 1), (3, 300, 1), (4, 300 + 2 * sec, 1)]
+        played = [(100 + 3 * sec, "Knight", 3), (300 + 12 * sec, "Fireball", 4)]
+        sent = [(100 + 3 * sec - 20, "Knight", L, 20000, False), (300 + 12 * sec - 20, "Fireball", R, 8000, False)]
+        t.settle_where_when(wait, where, when, played[:1], sent[:1], 300 + 10 * sec, view)   # (the Fireball not yet)
+        # (0: sent 2 s after - bin 2-5 s, left front; 1: from tick 95 - the same; 2 and 3: none in 10 s;
+        # 4 waits)
+        self.assertEqual(when[:4], [2, 2, 4, 4])
+        self.assertEqual(where[:4], [1, 1, -1, -1])
+        self.assertEqual([w[0] for w in wait], [4])
+        t.settle_where_when(wait, where, when, played, sent, 300 + 12 * sec, view)
+        self.assertEqual((where[4], when[4]), (5, 3))                  # (sent ~9 s after it: 5-10 s, right, its side)
+        w2, n2 = [-1], [-1]
+        t.settle_where_when([(0, 300 + 12 * sec - 30, 1)], w2, n2, played, sent, 300 + 12 * sec, view)
+        self.assertEqual((w2, n2), ([5], [0]))                         # (sent 10 ticks after: under 1 s, right, its side)
+        w3, n3, wt = [-1], [-1], [(0, 2000, 2)]
+        t.settle_where_when(wt, w3, n3, played, sent, 2050, view, final=True)
+        self.assertEqual((w3, n3, wt), ([-1], [-1], []))
+
     def test_damage_taken_prediction(self):
         """--aux-damage: the damage-taken output is built only when asked for (ClashNet.use_dmg),
         changes no move and no value, is read only while learning, loads from a network without it
@@ -3697,15 +3761,17 @@ class Encoding(unittest.TestCase):
         # update, unseen)
         # (and with the opponent's next-play guess on too, --aux-next: the same)
         try:
-            ClashNet.use_dmg = ClashNet.use_next = True
+            ClashNet.use_dmg = ClashNet.use_next = ClashNet.use_where = ClashNet.use_when = True
             netd = ClashNet(len(vocab.units), len(vocab.cards))
         finally:
-            ClashNet.use_dmg = ClashNet.use_next = False
+            ClashNet.use_dmg = ClashNet.use_next = ClashNet.use_where = ClashNet.use_when = False
         ad = types.SimpleNamespace(**{k: v for k, v in vars(a).items() if not k.startswith("_")}, aux_damage=1.0,
-                                   aux_next=0.1)
+                                   aux_next=0.1, aux_where=0.1, aux_when=0.1)
         optd = torch.optim.Adam(netd.parameters(), lr=3e-3)
         segd = dict(seg, dmg=np.linspace(0.0, 0.3, n).astype(np.float32),
-                    nxt=np.array([(-1, 0, 3)[i % 3] for i in range(n)], np.int16))
+                    nxt=np.array([(-1, 0, 3)[i % 3] for i in range(n)], np.int16),
+                    nwhere=np.array([(-1, 1, 4, 4)[i % 4] for i in range(n)], np.int8),
+                    nwhen=np.array([(4, 0, 2)[i % 3] for i in range(n)], np.int8))
         for want in (0, 1, 2):
             netd(t, mk)                         # (a pass that can learn, as the half-precision audit's: leaves the output held)
             self.assertIsNotNone(netd.last_dmg)
@@ -3718,6 +3784,9 @@ class Encoding(unittest.TestCase):
             self.assertIsNotNone(ad._times.get("aux_next_acc"))
             self.assertAlmostEqual(ad._times["aux_next_base"], 0.5, places=1)   # (0 and 3 half each)
             self.assertAlmostEqual(ad._times["aux_next_play"], 0.5, places=1)
+            self.assertIsNotNone(ad._times.get("aux_where_acc"))      # (--aux-where / --aux-when: the same)
+            self.assertAlmostEqual(ad._times["aux_where_base"], 2 / 3, places=1)
+            self.assertAlmostEqual(ad._times["aux_when_n"], 1.0, places=2)
         # a probe that fails says so in every row from then on
         real = train_selfplay.gap_probe
         try:

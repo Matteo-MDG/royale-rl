@@ -104,6 +104,7 @@ CHANGES = {
     "mirror-ratio": "Rolled back to 26400: mirrored lessons weighted by how likely it makes the move again (full weight slid every time)",
     "mirror-value-back": "Rolled back to 26700: win estimate learns from mirrored moves again (real-only: exam 50% -> 37.5%)",
     "core3": "Third attention core layer: starts as a no-op, learns at 5x",
+    "where-when": "Also guesses where (lane, depth) and how soon the opponent plays next",
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
     "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
@@ -704,6 +705,52 @@ def settle_next(wait: list, out: list, played_op: list, now_tick: int, card_id, 
     wait[:] = keep
 
 
+# --aux-where / --aux-when (2026-12-13, beside --aux-next's card): where the opponent's next play goes and
+# how soon. WHERE: its lane in the deciding player's own view (left, right) times how deep: the
+# opponent's back (from its princess towers back), its front up to the river, or across it onto the
+# deciding player's side - 6 areas. WHEN: the time from the decision to that play being sent, in the
+# bins WHEN_EDGES_MS make - under 1 s, 1-2, 2-5, 5-10, 10 s or more. Both -1 where it can't be told; a
+# play 10 s or more away has no area (too far ahead to guess).
+WHEN_EDGES_MS = (1000, 2000, 5000, 10000)
+WHERE_N, WHEN_N = 6, len(WHEN_EDGES_MS) + 1
+WHERE_BACK_Y, RIVER_Y = 24000, 16000            # (in the deciding player's view: its own back row is y 0)
+
+
+def where_class(vx: float, vy: float) -> int:
+    """An arena point in the deciding player's own view -> its WHERE area (3 * lane + depth)."""
+    from rl.engine import ARENA_W
+    depth = 0 if vy >= WHERE_BACK_Y else 1 if vy >= RIVER_Y else 2
+    return 3 * int(vx >= ARENA_W / 2) + depth
+
+
+def settle_where_when(wait: list, where: list, when: list, played_op: list, sent_op: list, now_tick: int,
+                      view, final: bool = False) -> None:
+    """--aux-where / --aux-when: the decisions in `wait` [(index, battle tick, the opponent's plays then)]
+    get where[index] / when[index] once the opponent's first play after it is in `played_op` (the
+    battle's [(tick, card, cost)]): its time from the place it was sent (`sent_op`, the battle's
+    [(tick, card, x, y, mirror)]: the latest sending of that card up to 60 ticks before it left the
+    hand; when none is kept, the time it left the hand and no area), and its area by `view(x, y)`;
+    or when = the last bin once 10 s have gone by with none. On the battle's end (`final`) the
+    rest drop out at -1."""
+    import bisect
+    from rl.env import TICK_MS
+    horizon = WHEN_EDGES_MS[-1] // TICK_MS
+    keep = []
+    for i, t0, n0 in wait:
+        if len(played_op) > n0:
+            tk, card, _ = played_op[n0]
+            sent = [e for e in sent_op if e[0] <= tk and tk - e[0] <= 60 and (e[1] == card or e[4])]
+            ts = sent[-1][0] if sent else tk
+            ms = max(0, ts - t0) * TICK_MS
+            when[i] = bisect.bisect_right(WHEN_EDGES_MS, ms)
+            where[i] = view(sent[-1][2], sent[-1][3]) if sent and ms < WHEN_EDGES_MS[-1] else -1
+        elif now_tick - t0 >= horizon:
+            when[i] = WHEN_N - 1
+        elif not final:
+            keep.append((i, t0, n0))
+    wait[:] = keep
+
+
 def aux_next_loss(logits, tgt):
     """--aux-next: the next-play guess's cross-entropy over the decisions that have an answer
     (tgt >= 0) -> (mean loss, the mask of those)."""
@@ -881,9 +928,11 @@ def _rollout(args):
         if s["obs"] is None:
             _new_episode(s, league, mix)
         s["buf"] = {k: [] for k in OBS_KEYS}
-        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck", "wall", "dmg", "nxt")}
+        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck", "wall", "dmg", "nxt",
+                                     "nwhere", "nwhen")}
         s["dmg_wait"] = []                      # (--aux-damage: this segment's decisions waiting for their target)
         s["nxt_wait"] = []                      # (--aux-next: and for the opponent's next play)
+        s["ww_wait"] = []                       # (--aux-where / --aux-when: and for where and when it comes)
     finished, crashed = [], 0
     client = _W["client"]
     t_ask, t_all = [0.0], time.perf_counter()
@@ -1012,6 +1061,8 @@ def _rollout(args):
                 s["dmg_wait"].append((len(tr["dmg"]) - 1, s["info"][me]["t_ms"], float(s["obs"][me]["scalars"][11])))
                 tr["nxt"].append(-1)            # (recorded whether --aux-next is on or not: a few list steps)
                 s["nxt_wait"].append((len(tr["nxt"]) - 1, *pre))
+                tr["nwhere"].append(-1); tr["nwhen"].append(-1)     # (recorded either way, as nxt)
+                s["ww_wait"].append((len(tr["nwhen"]) - 1, *pre))
             elif tr["rew"]:
                 # while the learner waits, what comes in belongs to its last decision
                 tr["rew"][-1] += r[me]
@@ -1033,6 +1084,14 @@ def _rollout(args):
                 else:
                     cid = s["env"].enc.vocab.card_id
                     settle_next(s["nxt_wait"], tr["nxt"], b_.played[op], b_.tick, lambda c: cid.get(c, -1), final=done)
+            if s["ww_wait"]:                    # (--aux-where / --aux-when: the same)
+                b_ = s["env"].battle
+                if done and b_.crashed:
+                    s["ww_wait"] = []
+                else:
+                    enc_ = s["env"].enc
+                    settle_where_when(s["ww_wait"], tr["nwhere"], tr["nwhen"], b_.played[op], b_.sent[op], b_.tick,
+                                      lambda x, y: where_class(enc_.view_x(me, x), enc_.view_y(me, y)), final=done)
             if done:
                 b = s["env"].battle
                 if b.crashed:
@@ -1133,7 +1192,8 @@ def _rollout(args):
                      "mask": np.stack(tr["mask"]), "last_val": float(lv),
                      "t_ms": np.array(tr["t_ms"], np.int64), "t_end": int(s["info"][s["side"]]["t_ms"]),
                      "deck": tr["deck"], "wall": np.array(tr["wall"], np.float64),
-                     "dmg": np.array(tr["dmg"], np.float32), "nxt": np.array(tr["nxt"], np.int16)})
+                     "dmg": np.array(tr["dmg"], np.float32), "nxt": np.array(tr["nxt"], np.int16),
+                     "nwhere": np.array(tr["nwhere"], np.int8), "nwhen": np.array(tr["nwhen"], np.int8)})
     # where this worker's time went (WORKER_PARTS; seconds): the steps' battle-program, reading and
     # observation time, less what starting new battles took of them
     eng, par, ob = (x - b - n for x, b, n in zip(spent(), base, t_x["new_in"]))
@@ -2319,6 +2379,14 @@ def ppo_update(net, opt, segs, a, n_actions):
         nxt = torch.as_tensor(np.concatenate([s.get("nxt", np.full(len(s["act"]), -1, np.int16)) for s in segs]).astype(np.int64),
                               device=dev)
         x_sum = [0.0, 0.0, 0]
+    # (--aux-where / --aux-when: each decision's answers, -1 where none, and their first-pass numbers
+    # [cross-entropy sum, right, n] - learned and measured on the real rows only: a mirrored row's lane
+    # would be the other one)
+    ww = {}
+    for key, out, w_ in (("where", "nwhere", getattr(a, "aux_where", 0.0)), ("when", "nwhen", getattr(a, "aux_when", 0.0))):
+        if w_ > 0 and getattr(net, "nxt_" + key, None) is not None:
+            ww[key] = (w_, torch.as_tensor(np.concatenate([s.get(out, np.full(len(s["act"]), -1, np.int8)) for s in segs])
+                                           .astype(np.int64), device=dev), [0.0, 0.0, 0])
     # (the win prediction's first-pass error and its targets' spread, logged the same way as the
     # damage prediction's: [sq error, n, sum, sum sq])
     v_sum = [0.0, 0, 0.0, 0.0]
@@ -2771,8 +2839,9 @@ def ppo_update(net, opt, segs, a, n_actions):
                 # probe off from each start's second update, 22088-22350 - nothing reads it here)
                 if getattr(net, "last_dmg", None) is not None:
                     net.last_dmg = None
-                if getattr(net, "last_next", None) is not None:      # (--aux-next: the same)
-                    net.last_next = None
+                for k_ in ("last_next", "last_where", "last_when"):    # (--aux-next, -where, -when: the same)
+                    if getattr(net, k_, None) is not None:
+                        setattr(net, k_, None)
                 a._gap_net = copy.deepcopy(net)         # (its own weights: see gap_probe)
             when = None
             if all("wall" in s for s in segs):
@@ -3005,6 +3074,20 @@ def ppo_update(net, opt, segs, a, n_actions):
                     d_sum[1] += int(d_ok.sum())
                     d_sum[2] = d_sum[2] + tg.sum()
                     d_sum[3] = d_sum[3] + tg.pow(2).sum()
+            for key, (w_, tg_all, sm) in ww.items():
+                lg = getattr(net, "last_" + key)
+                setattr(net, "last_" + key, None)               # (not left on the network, as last_next)
+                if lg is None:
+                    continue
+                lg, tg = lg[:n_r], tg_all[idx[:n_r]]
+                w_loss, w_ok = aux_next_loss(lg, tg)
+                loss = loss + w_ * w_loss
+                if parts is not None:
+                    parts["next_" + key] = w_ * w_loss
+                if epoch == 0 and bool(w_ok.any()):
+                    sm[0] = sm[0] + w_loss.detach() * int(w_ok.sum())
+                    sm[1] = sm[1] + (lg[w_ok].detach().argmax(-1) == tg[w_ok]).sum()
+                    sm[2] += int(w_ok.sum())
             if nxt_on and net.last_next is not None:
                 g_lg, net.last_next = net.last_next[:m_rows], None  # (not left on the network: it can't be copied with it)
                 x_loss, x_ok = aux_next_loss(g_lg, nxt[idx])
@@ -3218,6 +3301,15 @@ def ppo_update(net, opt, segs, a, n_actions):
         teach_out["aux_next_base"] = round(float(torch.bincount(have).max()) / max(1, len(have)), 4)
         teach_out["aux_next_n"] = round(len(have) / n, 4)
         teach_out["aux_next_play"] = round(float((have > 0).float().mean()), 4)
+    for key, (_, tg_all, sm) in ww.items():
+        if sm[2]:
+            # (--aux-where / --aux-when, first pass: as aux_next's - its cross-entropy, how often its likeliest
+            # guess was right, and always guessing the commonest answer, to beat; the share with an answer)
+            have = tg_all[tg_all >= 0]
+            teach_out[f"aux_{key}_ce"] = round(float(sm[0]) / sm[2], 4)
+            teach_out[f"aux_{key}_acc"] = round(float(sm[1]) / sm[2], 4)
+            teach_out[f"aux_{key}_base"] = round(float(torch.bincount(have).max()) / max(1, len(have)), 4)
+            teach_out[f"aux_{key}_n"] = round(len(have) / n, 4)
     if v_sum[1]:
         # (the win prediction, the same two numbers: its typical miss of the return it learns toward,
         # and the share of the returns' spread it explains - the damage prediction's way, user 2026-12-09)
@@ -4342,6 +4434,11 @@ def main(argv=None):
                     help="weight of the opponent's next-play guess: from the decision vector the move picker reads, "
                          "it learns which card the opponent plays in the next 5 s, or none (0: off, the network has "
                          "no such output; the answers are recorded either way)")
+    ap.add_argument("--aux-where", type=float, default=0.0,
+                    help="weight of the guess where the opponent's next play goes (lane and depth: WHERE_N areas, "
+                         "settle_where_when), from the same decision vector (0: off, no such output)")
+    ap.add_argument("--aux-when", type=float, default=0.0,
+                    help="weight of the guess how soon the opponent plays next (WHEN_EDGES_MS bins), the same way")
     ap.add_argument("--ent", type=float, default=0.01,
                     help="strength of the bonus for varied choices (wait / which card, not the tile), which only "
                          "pushes below --ent-floor (see entropy_term). 0 = off")
@@ -4885,6 +4982,9 @@ def main(argv=None):
     if a.aux_next > 0:                  # (--aux-next: the opponent's next-play guess, the same way)
         from rl.model import ClashNet
         ClashNet.use_next = True
+    if a.aux_where > 0 or a.aux_when > 0:   # (--aux-where / --aux-when: where and when it comes, the same way)
+        from rl.model import ClashNet
+        ClashNet.use_where, ClashNet.use_when = a.aux_where > 0, a.aux_when > 0
     net = _make_net(vocab).to(a.device)
     # parameter groups: the network, then each layer that can be added switched off (ADDED_LAYERS),
     # which learns faster for a while after it goes in (layer_boost)

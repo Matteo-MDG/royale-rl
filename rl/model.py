@@ -803,6 +803,11 @@ class ClashNet(nn.Module):
         # asked for (use_next)
         self.nxt = nn.Linear(width, n_cards) if self.use_next else None
         self.last_next = None
+        # where the opponent's next play goes and how soon (train_selfplay --aux-where / --aux-when: 6 areas,
+        # 5 time bins; the same way as nxt, from the same vector): only when asked for (use_where, use_when)
+        self.nxt_where = nn.Linear(width, 6) if self.use_where else None
+        self.nxt_when = nn.Linear(width, 5) if self.use_when else None
+        self.last_where = self.last_when = None
         # each card id's kind (KINDS index; the padding id 0 and unknown cards: troop)
         self.register_buffer("card_kind", card_kinds(n_cards))
         # the shared scorer for the hand's slots (SlotScore): only when asked for (use_slots) or when a
@@ -834,11 +839,13 @@ class ClashNet(nn.Module):
             sd = {k: v for k, v in sd.items() if not k.startswith("dmg.")}
             if self.dmg is not None:
                 sd.update({"dmg." + k: v.detach().clone() for k, v in self.dmg.state_dict().items()})
-        # (the opponent's next-play guess: the same way)
-        if any(k.startswith("nxt.") for k in sd) != (self.nxt is not None):
-            sd = {k: v for k, v in sd.items() if not k.startswith("nxt.")}
-            if self.nxt is not None:
-                sd.update({"nxt." + k: v.detach().clone() for k, v in self.nxt.state_dict().items()})
+        # (the opponent's next-play guess, and where and when it comes: the same way)
+        for name in ("nxt", "nxt_where", "nxt_when"):
+            mod = getattr(self, name)
+            if any(k.startswith(name + ".") for k in sd) != (mod is not None):
+                sd = {k: v for k, v in sd.items() if not k.startswith(name + ".")}
+                if mod is not None:
+                    sd.update({name + "." + k: v.detach().clone() for k, v in mod.state_dict().items()})
         if self.core is None and any(k.startswith("core.") for k in sd):      # (a network saved with its core: built for it)
             self.core = Core(self.trunk[2].out_features).to(next(self.parameters()).device)
         if self.core is not None and self.core3 is None:        # (and its third layer: ADDED_LAYERS fills it in below)
@@ -901,6 +908,8 @@ class ClashNet(nn.Module):
     use_dmg = False
     # build the opponent's next-play guess into new networks: train_selfplay --aux-next
     use_next = False
+    # build the guesses where and when the opponent plays next: train_selfplay --aux-where / --aux-when
+    use_where = use_when = False
     # build the shared slot scorer (SlotScore) into new networks: a run whose saved network has one,
     # and every network of its move server (an older one then loads with it off: the same moves)
     use_slots = False
@@ -1163,6 +1172,10 @@ class ClashNet(nn.Module):
                 self.last_dmg = self.dmg(vin).squeeze(-1)       # (read by the learning step: --aux-damage)
             if self.nxt is not None and torch.is_grad_enabled():
                 self.last_next = self.nxt(x)                    # (read by the learning step: --aux-next)
+            if self.nxt_where is not None and torch.is_grad_enabled():
+                self.last_where = self.nxt_where(x)             # (--aux-where)
+            if self.nxt_when is not None and torch.is_grad_enabled():
+                self.last_when = self.nxt_when(x)               # (--aux-when)
             v = self.v(vin).squeeze(-1)
             real = obs.get("opp_real")
             if real is not None and self.opp_real is not None:
