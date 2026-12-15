@@ -2379,6 +2379,34 @@ def mirror_pg(logp, old_logp, ad, clip, weight=1.0, good=False, bad=1.0):
     return pg * weight
 
 
+def save_atomic_text(path, text: str) -> None:
+    """Write a small text file whole: a reader never sees half of it."""
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class HostRows:
+    """One observation part of a learning batch kept in normal memory (--batch-on-host): rows[idx]
+    gives those rows on the device, so only a minibatch at a time sits on the GPU. (2026-12-14: twice
+    the battles per update - --steps 3072 - would have put ~570 MB of observations on the 4 GB card,
+    which had ~330 MB free beside the move server; spilled over, an update took ~4x as long.)"""
+
+    def __init__(self, t, dev):
+        self.t, self.dev = t, dev
+
+    dtype = property(lambda self: self.t.dtype)
+    shape = property(lambda self: self.t.shape)
+
+    def __len__(self):
+        return len(self.t)
+
+    def __getitem__(self, idx):
+        if torch.is_tensor(idx):
+            idx = idx.cpu()
+        return self.t[idx].to(self.dev)
+
+
 def ppo_update(net, opt, segs, a, n_actions):
     """PPO epochs on the device the net is on (the whole batch is copied there once)."""
     from rl.model import masked_dist
@@ -2395,7 +2423,13 @@ def ppo_update(net, opt, segs, a, n_actions):
     # channels-last conv layout: about a quarter faster per minibatch on this CPU, same maths
     net.to(memory_format=torch.channels_last)
     fuse_opt(opt)                       # (a fused Adam's state laid out as the weights now are)
-    obs = {k: torch.as_tensor(np.concatenate([s["obs"][k] for s in segs]), device=dev) for k in OBS_KEYS}
+    # (--batch-on-host: the observations stay in normal memory, each minibatch copied over as it's
+    # used - HostRows; 2 forces it off the GPU too, for the tests)
+    host = int(getattr(a, "batch_on_host", 0) or 0)
+    if host > 1 or (host and dev.type == "cuda"):
+        obs = {k: HostRows(torch.as_tensor(np.concatenate([s["obs"][k] for s in segs])), dev) for k in OBS_KEYS}
+    else:
+        obs = {k: torch.as_tensor(np.concatenate([s["obs"][k] for s in segs]), device=dev) for k in OBS_KEYS}
     act = torch.as_tensor(np.concatenate([s["act"] for s in segs]), device=dev)
     old_logp = torch.as_tensor(np.concatenate([s["logp"] for s in segs]), device=dev).float()
     mask = torch.as_tensor(np.unpackbits(np.concatenate([s["mask"] for s in segs]), axis=1)[:, :n_actions].astype(bool),
@@ -2965,19 +2999,53 @@ def ppo_update(net, opt, segs, a, n_actions):
         mir_out = {"mirror_rows": int(n_m), "mirror_dropped": int(k_m - n_m)}
     per_pass = (n + a.minibatch - 1) // a.minibatch
 
+    host_on = isinstance(obs[OBS_KEYS[0]], HostRows)
+    ahead = [None]                          # (--batch-on-host: the minibatch being handed out, gathered ahead)
+
     def batches():
-        """One pass's minibatches: (index tensor, how many of its rows are real); real rows first."""
+        """One pass's minibatches: (index tensor, how many of its rows are real); real rows first.
+        --batch-on-host: each minibatch's real rows are gathered in normal memory by a helper thread
+        two minibatches ahead, while the GPU learns from the current one (gathering each when it was
+        needed made the learning step ~50% slower, 2026-12-14 restart check: 4.3-4.7 s for 2.2-2.9)."""
         perm_np = np.random.permutation(n)
+        chunks = []
         for i in range(0, n, a.minibatch):
             ch = perm_np[i:i + a.minibatch]
             if mir_on:
                 ch = np.concatenate([ch[ch < n_real], ch[ch >= n_real]])
-                yield torch.as_tensor(ch, device=dev), int((ch < n_real).sum())
+                chunks.append((ch, int((ch < n_real).sum())))
             else:
-                yield torch.as_tensor(ch, device=dev), len(ch)
+                chunks.append((ch, len(ch)))
+        if not host_on:
+            for ch, n_r in chunks:
+                yield torch.as_tensor(ch, device=dev), n_r
+            return
+        from concurrent.futures import ThreadPoolExecutor
+        pin = dev.type == "cuda"
+
+        def take(ch):
+            ix = torch.from_numpy(np.ascontiguousarray(ch).astype(np.int64))
+            out = {k: obs[k].t.index_select(0, ix) for k in OBS_KEYS}
+            return {k: v.pin_memory() for k, v in out.items()} if pin else out
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            futs = [ex.submit(take, ch[:n_r]) for ch, n_r in chunks[:2]]
+            for j, (ch, n_r) in enumerate(chunks):
+                if j + 2 < len(chunks):
+                    futs.append(ex.submit(take, chunks[j + 2][0][:chunks[j + 2][1]]))
+                ahead[0] = futs[j]
+                yield torch.as_tensor(ch, device=dev), n_r
+                futs[j] = None
+            ahead[0] = None
 
     def gather(idx, n_r):
         """A minibatch's observations: its rows past n_r are mirrored copies of real rows (--mirror)."""
+        if host_on and ahead[0] is not None:
+            real = {k: v.to(dev, non_blocking=True) for k, v in ahead[0].result().items()}
+            if n_r == len(idx):
+                return real
+            src = mpick[idx[n_r:] - n_real]
+            mo = mirror_obs({k: obs[k][src] for k in OBS_KEYS})
+            return {k: torch.cat([real[k], mo[k].to(real[k].dtype)]) for k in OBS_KEYS}
         if n_r == len(idx):
             return {k: obs[k][idx] for k in OBS_KEYS}
         src = mpick[idx[n_r:] - n_real]
@@ -4435,6 +4503,10 @@ def main(argv=None):
                     help="decision rounds per worker per iteration, over all its battles (1024 x 14 workers gives "
                          "~9,000 decisions and a few dozen finished battles per update: with only the result "
                          "rewarded, a small batch holds too few results to learn from)")
+    ap.add_argument("--batch-on-host", type=int, default=1,
+                    help="keep each update's observations in normal memory and copy one minibatch at a time to "
+                         "the GPU (1, the default; 0: the whole batch on the GPU, as until 2026-12-14 - it no longer "
+                         "fits beside the move server once --steps is doubled)")
     ap.add_argument("--envs-per-worker", type=int, default=2,
                     help="battles each worker plays side by side (each is one backend process)")
     ap.add_argument("--max-engines", type=int, default=36,
@@ -4707,7 +4779,7 @@ def main(argv=None):
     ap.add_argument("--spell-aim-floor", type=float, default=0.8,
                     help="for each spell, the smallest share of its chance of being cast that goes to tiles where it "
                          "reaches an enemy unit or tower (see spell_aim_term). 0 = off. (Started at 0.5 at run3 "
-                         "update ~4780: only Rocket was below it; The Log sat at ~51% and still reached nothing "
+                         "update ~4780: only Rocket was below it; The Log sat at ~51%% and still reached nothing "
                          "on half its casts. A tower is always reachable from somewhere, so the floor covers "
                          "every decision a spell can be cast)")
     ap.add_argument("--spell-aim-coef", type=float, default=0.0,
@@ -4848,7 +4920,7 @@ def main(argv=None):
                     help="a hard cap on the GPU memory PyTorch may hold (0 = none: a cap too low stops training - "
                          "3072 did at the 23782 start, the move server's recorded graphs hold ~1 GB more than "
                          "gpu_peak_mb shows). Always on the GPU: blocks over 128 MB never split, and spare blocks "
-                         "handed back once 80% of the card is held - its spare blocks grew past ~3.4 GB of the "
+                         "handed back once 80%% of the card is held - its spare blocks grew past ~3.4 GB of the "
                          "4 GB card in long runs and spilled into system memory: updates ~2x slower until a restart "
                          "(21700, 22400, 23700)")
     ap.add_argument("--snapshot-every", type=int, default=50,
@@ -5352,6 +5424,9 @@ def main(argv=None):
     # this start's settings and CHANGES, before its first update (the viewer marks what differs
     # from the start before)
     log.write(json.dumps({"start": start, "settings": settings, "changes": CHANGES}) + "\n")
+    # (and on their own, for tools that need one setting without reading the whole log: how many
+    # updates between snapshots, for the next exam's time - tools/restart_at_snapshot.py, the viewer)
+    save_atomic_text(run / "settings_now.json", json.dumps({"start": start, **settings}, default=str))
     log.flush()
     n_actions = N_ACTIONS
 

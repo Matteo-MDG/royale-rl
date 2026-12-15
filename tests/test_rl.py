@@ -3510,6 +3510,38 @@ class Encoding(unittest.TestCase):
         self.assertIn("exit 1 (a Python error", lines[0])
         self.assertIn("Ctrl-C", lines[1])
 
+    def test_trainer_help_prints(self):
+        """--help lists every option: a bare % in an option's help text broke it (2026-12-14, found when
+        checking --batch-on-host; argparse reads % as a format code - write %%)."""
+        import os
+        import subprocess
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "examples" / "train_selfplay.py"), "--help"],
+                           capture_output=True, text=True, timeout=300, cwd=str(ROOT),
+                           env={**os.environ, "CUDA_VISIBLE_DEVICES": "-1"})
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        self.assertIn("--batch-on-host", r.stdout)
+
+    def test_snapshot_spacing_read(self):
+        """The next exam's time follows the trainer's own --snapshot-every (2026-12-14: 25 with twice the
+        battles per update), never an assumed 50: the trainer saves its settings at each start, the
+        restart tool and the viewer read the spacing from there."""
+        import json
+        import tempfile
+        sys.path.insert(0, str(ROOT / "tools"))
+        from restart_at_snapshot import snapshot_every
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            self.assertEqual(snapshot_every(run), 50)                    # (a start from before: 50)
+            (run / "settings_now.json").write_text(json.dumps({"snapshot_every": 25}), encoding="utf-8")
+            self.assertEqual(snapshot_every(run), 25)
+        src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
+        self.assertIn('"settings_now.json"', src)
+        tool = (ROOT / "tools" / "restart_at_snapshot.py").read_text(encoding="utf-8")
+        self.assertNotIn("it // 50", tool)
+        html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
+        self.assertIn("d.snapshot_every", html)
+        self.assertIn('"snapshot_every"', (ROOT / "tools" / "viewer.py").read_text(encoding="utf-8"))
+
     def test_old_logs_gathered(self):
         """Logs a trainer or restart tool from before 2026-12-14 still writes loose in runs/ are moved
         into runs/logs/: lines added to the end, a newer crash report replacing the old one."""
@@ -3592,7 +3624,7 @@ class Encoding(unittest.TestCase):
                     "mask": np.stack([np.packbits(mask)] * n),
                     "last_val": 0.0, "t_ms": np.arange(n, dtype=np.int64) * 1000, "t_end": n * 1000, "deck": decks}
 
-        def run(mirror, on="all", rest=0.0, weight=1.0, good=False, ratio=False):
+        def run(mirror, on="all", rest=0.0, weight=1.0, good=False, ratio=False, host=0):
             torch.manual_seed(0)
             np.random.seed(0)
             net = ClashNet(len(vocab.units), len(vocab.cards))
@@ -3600,7 +3632,8 @@ class Encoding(unittest.TestCase):
                                       card_floor=0.0, save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0,
                                       xbow_floor=0.0, xbow_id=None, card_cost=None, big_card_cost=5, gamma=0.996,
                                       lam=0.98, target_kl=None, mirror=mirror, mirror_on=on, mirror_rest=rest,
-                                      mirror_weight=weight, mirror_good=good, mirror_ratio=ratio)
+                                      mirror_weight=weight, mirror_good=good, mirror_ratio=ratio,
+                                      batch_on_host=host)
             if mirror:
                 a._mirror_corner, a._mirror_id = corner_table(vocab, CARDS), vocab.card_id.get(MIRROR, 0)
             rs = np.random.default_rng(3)
@@ -3614,6 +3647,12 @@ class Encoding(unittest.TestCase):
             self.assertTrue(torch.equal(x, y), k)                              # (0: the update as it was, exactly)
         self.assertNotIn("mirror_rows", a0._times)
         mir, a1, n1, d1 = run(1.0)
+        # (--batch-on-host: the observations kept in normal memory, each minibatch copied over -
+        # the same update exactly, with and without mirrored rows; 2026-12-14)
+        for m_, want in ((0.0, plain), (1.0, mir)):
+            got = run(m_, host=2)[0]
+            for (k, x), (_, y) in zip(want.state_dict().items(), got.state_dict().items()):
+                self.assertTrue(torch.equal(x, y), (m_, k))
         self.assertEqual(n1, n0)                                               # (decisions: the real ones)
         self.assertEqual((d1["Hog"]["n"], d1["Golem"]["n"]), (5, 7))           # (per deck: the real ones)
         self.assertEqual(a1._times["mirror_rows"] + a1._times["mirror_dropped"], 12)

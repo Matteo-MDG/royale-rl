@@ -157,6 +157,15 @@ def trainer_running() -> bool:
     return False
 
 
+def snapshot_every(run: Path) -> int:
+    """Updates between the run's snapshots (each one examined): from the settings its trainer saved at
+    its last start (runs/<run>/settings_now.json, since 2026-12-14), else 50 - every start before."""
+    try:
+        return max(1, int(json.loads((run / "settings_now.json").read_text(encoding="utf-8"))["snapshot_every"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return 50
+
+
 def last_update(run: Path) -> int:
     with open(run / "log.jsonl", "rb") as f:
         f.seek(0, 2)
@@ -271,7 +280,8 @@ def main() -> int:
     elif a.after_exam:
         what = "the running exam to land" if exam_running(run) else "nothing (no exam running)"
     else:
-        nxt = (it // 50 + 1) * 50
+        every = snapshot_every(run)
+        nxt = (it // every + 1) * every
         snap = run / f"snap_{nxt:06d}.pt"
         what = f"{snap.name} (now at update {it})"
     print(f"waiting for {what}; then stop, copy {len(a.files)} file(s), " + (f"check ({a.check}), " if a.check else "") +

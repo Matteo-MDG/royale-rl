@@ -57,7 +57,7 @@
       "these battles close. The progress: that share falling."},
     {key: "ep_return", label: "Reward per battle", avg: 20, fmt: v => sgn(v, 2), desc:
       "Its average result: +1 a win, −1 a loss, −0.5 a draw. This is all it is trained on."},
-  ], "How well it plays: the stage's exam (a snapshot every 50 updates plays a fixed set of battles beside " +
+  ], "How well it plays: the stage's exam (each saved snapshot plays a fixed set of battles beside " +
      "training), the checks a stage pass needs, and its wins in training against each kind of opponent."],
   ["Learning", [
     {key: "ent_choice", label: "Choice entropy", avg: 10, fmt: v => v.toFixed(2), desc:

@@ -2077,11 +2077,11 @@ async function pollStats(cached) {
     const stage = last && last.stage;
     const clock = s => new Date(s * 1000).toLocaleTimeString("en-US", {hour: "numeric", minute: "2-digit", hour12: true});
     // when the next exam result should come: the exam in progress at its pace so far (rl/exam.py
-    // writes how far it is), else (no exam running: waiting for the next snapshot, saved every 50
-    // updates) that snapshot plus an exam's usual ~20 min
+    // writes how far it is), else (no exam running: waiting for the next snapshot, saved every
+    // --snapshot-every updates, from the trainer's last start) that snapshot plus an exam's usual ~20 min
     // an exam's length: the median of the last few that recorded theirs, else 20 min
     const took = d.exam.map(e => e.seconds).filter(s => s > 0).slice(-5).sort((p, q) => p - q);
-    const EXAM_S = took.length ? took[Math.floor(took.length / 2)] : 1200, SNAP_EVERY = 50;
+    const EXAM_S = took.length ? took[Math.floor(took.length / 2)] : 1200, SNAP_EVERY = d.snapshot_every || 50;
     const examMin = `about ${Math.max(1, Math.round(EXAM_S / 60))} minutes`;
     const nextResult = m => {
       // (training stopped: no next result to wait for, so none shown - user 2026-12-11)
