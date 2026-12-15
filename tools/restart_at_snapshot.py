@@ -57,17 +57,49 @@ def is_restart_tool(cmdline) -> bool:
     return any(x.endswith("restart_at_snapshot.py") for x in cmdline)
 
 
-EXIT_MEANING = {0: "ended cleanly: finished, or stopped with Ctrl-C / the stop tool", 1: "a Python error or a stop with a reason (runs/last_crash.txt)",
+# (the training program's own logs, in runs/logs/ since 2026-12-14 - they were loose in runs/)
+LOG_DIR = ROOT / "runs" / "logs"
+EXITS_LOG, CHECK_LOG, CRASH_LOG = LOG_DIR / "trainer_exits.log", LOG_DIR / "restart_checks.log", LOG_DIR / "last_crash.txt"
+
+
+def gather_old_logs(root=ROOT) -> list:
+    """Logs still written to their old place in runs/ - by a trainer or a copy of this tool started
+    before 2026-12-14 - moved into runs/logs/: the two logs' lines added to the end of the new ones,
+    a crash report that is newer replacing the one there. -> the names moved."""
+    old_dir, new_dir, moved = root / "runs", root / "runs" / "logs", []
+    new_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("trainer_exits.log", "restart_checks.log", "last_crash.txt"):
+        old, new = old_dir / name, new_dir / name
+        if not old.is_file():
+            continue
+        try:
+            if name.endswith(".log"):
+                with open(new, "a", encoding="utf-8") as f:
+                    f.write(old.read_text(encoding="utf-8", errors="replace"))
+                old.unlink()
+            elif not new.exists() or old.stat().st_mtime >= new.stat().st_mtime:
+                old.replace(new)
+            else:
+                old.unlink()
+            moved.append(name)
+        except OSError:
+            pass
+    return moved
+
+
+EXIT_MEANING = {0: "ended cleanly: finished, or stopped with Ctrl-C / the stop tool", 1: "a Python error or a stop with a reason (runs/logs/last_crash.txt)",
                 130: "Ctrl-C", -2: "Ctrl-C", 3221225786: "Ctrl-C / its window closed",
                 3221225477: "crashed in native code (access violation)",
                 3221226505: "crashed in native code (fast fail)"}
 
 
 def record_exit(code, secs, log=None):
-    """Every trainer exit, one line in runs/trainer_exits.log: when, its exit code and what it means,
+    """Every trainer exit, one line in runs/logs/trainer_exits.log: when, its exit code and what it means,
     how long it ran, the last update logged. (2026-12-13: training stopped at 12:57 and nothing said
     why - the tab it ran in was cleared by the next restart.)"""
-    log = Path(log) if log else ROOT / "runs" / "trainer_exits.log"
+    if not log:
+        gather_old_logs()                               # (a crash report the trainer left in runs/)
+    log = Path(log) if log else EXITS_LOG
     try:
         last = last_update(ROOT / "runs" / RUN_NAME[0])
     except (OSError, SystemExit):
@@ -104,7 +136,7 @@ def run_trainer(cmd) -> int:
     record_exit(code, time.time() - t0)
     if code not in (0, 130, -2, 3221225786) and time.time() - t0 < FALL_BACK_S:
         print(f"{time.strftime('%I:%M:%S %p')} the new start exited with {code} after {time.time() - t0:.0f} s "
-              f"(its error: runs/last_crash.txt)", flush=True)
+              f"(its error: runs/logs/last_crash.txt)", flush=True)
         return None
     return code
 
@@ -149,14 +181,12 @@ def exams_landed(run: Path) -> int:
         return 0
 
 
-CHECK_LOG = ROOT / "runs" / "restart_checks.log"
-
-
 def run_check(check: str) -> bool:
     """--check: the command, run with training stopped and the new files in; a failure is tried
     once more (one GPU stream test has failed now and then). -> whether it passed. Everything it
-    prints also goes to runs/restart_checks.log (2026-12-13: a failed check's reason scrolled out of
+    prints also goes to runs/logs/restart_checks.log (2026-12-13: a failed check's reason scrolled out of
     the terminal tab under the restarted trainer's output and was lost)."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
     with open(CHECK_LOG, "a", encoding="utf-8") as logf:
         def say(line):
             print(line, flush=True)
@@ -208,6 +238,7 @@ def exam_running(run: Path) -> bool:
 
 
 def main() -> int:
+    gather_old_logs()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--run", default="run3")
     ap.add_argument("--cmd-file", required=True, help="a file holding the start command (one line)")

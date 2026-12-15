@@ -2022,7 +2022,9 @@ async function pollStats(cached) {
       fetching = true;
       try {
         const q = statsVer && lastStats ? `?v=${encodeURIComponent(statsVer)}&since=${lastStats.seq ?? ""}&run=${encodeURIComponent(lastStats.token || "")}` : "";
-        const r = await fetch("/stats" + q).then(r => r.json());
+        // (a request that never answers - the PC asleep, a dropped connection - gives up after 60 s,
+        // so the page polls again instead of waiting on it for good: 2026-12-14 a page froze)
+        const r = await fetch("/stats" + q, {signal: AbortSignal.timeout(60000)}).then(r => r.json());
         const swapped = !!r.metrics_ver && r.metrics_ver !== METRICS_VER && await swapMetrics();
         if (r.same) {
           const flipped = r.training !== lastStats.training;   // (training stopped or started: redraw now)
@@ -2058,7 +2060,10 @@ async function pollStats(cached) {
     if (!trainBuilt) buildTrain();
     $("trainName").textContent = "· " + d.run;
     // (wt_moves: the share of the workers' time spent waiting for their moves, from worker_time)
+    // (lane_answer: [plays to the push's lane, plays while pushed] from lane_def's four counts, pooled
+    // over the window by the graph - user 2026-12-14)
     const rows = d.rows.map(r => ({...r, wt_moves: r.worker_time ? r.worker_time.moves : undefined,
+                                   lane_answer: Array.isArray(r.lane_def) ? [r.lane_def[1] + r.lane_def[3], r.lane_def[0] + r.lane_def[2]] : undefined,
                                    bph: r.episodes && r.sps ? r.episodes / (r.steps / r.sps) * 3600 : undefined}));
     const t = d.totals, last = rows[rows.length - 1];
     const ago = d.updated ? d.now - d.updated : null;
@@ -2455,7 +2460,7 @@ async function pollStats(cached) {
           if (den > 0) { ys.push(buf.reduce((a, b) => a + b[0], 0) / den); xs.push(r); }
         }
         ser = {ys, xs}; v = ys.length ? ys[ys.length - 1] : null;
-        note = ` Each point adds up the last ${n} updates' nudges and what was made of them, then divides.`;
+        note = ` Each point adds up the last ${n} updates' counts, then divides.`;
       } else if (m.sum) {
         v = t[m.key] || 0;
         const s = seriesOf(rows, m.key, 1);

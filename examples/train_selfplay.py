@@ -112,6 +112,7 @@ CHANGES = {
     # "sym": "Left-right symmetric network: each move scored with its mirror move in the flipped view",
     # (in when --sym 1 goes live: a line on the graphs only for a change that is in)
     "canon": "Exact left-right symmetry in one pass; sleeping Kings show no target, Kings centered in the board picture",
+    "canon-steady": "Reading direction picked by tower health, then recent plays' lanes: flips ~6x a battle, not ~48",
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
     "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
     "champions": "Champions in the decks: 19 lists hold one (118 lists); the frozen stage 7 AI plays every list",
@@ -1861,10 +1862,9 @@ HALF_COS, HALF_AUDIT_ROWS = 0.90, 256
 # run3's checks landed within +-0.003 of that, 8 of them tripping by under 0.003 - rounding, not a
 # real difference. User 2026-12-11)
 KINK_MARGIN = 0.01
-# after a failed check the learning step runs in full precision and the check goes on; this many
-# clean ones in a row (plainly at or over HALF_COS) and half precision is back (user 2026-12-09:
-# the 22447 audit missed by 0.0002 and cost the rest of that start at half speed)
-HALF_REARM = 10
+# (a failed check: that one update learns in full precision and the next is back in half, checked
+# again before it learns - user 2026-12-14; it was 10 clean checks in a row in full precision first,
+# which on the 4 GB card beside an exam cost 80-230 s an update, ~15 minutes at 28192)
 
 
 def ppo_live(ratio, adv, clip):
@@ -2469,10 +2469,11 @@ def ppo_update(net, opt, segs, a, n_actions):
     #   everywhere: about 1 start in 50 met one (2 of run3's 95), the cause not found yet
     # - at every --half-audit'th update after it on HALF_AUDIT_ROWS rows drawn at random, once each
     #   way (logged as half_audit: the two signals' cosine)
-    # After a failed check every update learns in full precision and is still compared the same
-    # way; HALF_REARM clean comparisons in a row (logged as half_clean; one under HALF_COS, a kink
-    # too, starts the count again) and half precision is back from the next update (half_back).
-    # A pass that is really off keeps failing and never comes back.
+    # A failed check: that update learns in full precision (nothing is learned from the half-precision
+    # signal), and the next is back in half precision and checked the same way before it learns
+    # (user 2026-12-14). A pass that is really off fails every check, so every update runs in full.
+    # With --half-audit 0 nothing would check the next ones: a failed first check keeps full
+    # precision for the session then.
     # Only the rows compared are known to match: checking every minibatch would cost what full
     # precision costs. --half 0 is the setting with nothing to check.
     half = (bool(getattr(a, "half", 0)) and (dev.type == "cuda" or a.half == 2)      # (2: off the GPU too, for the tests)
@@ -2531,7 +2532,8 @@ def ppo_update(net, opt, segs, a, n_actions):
         if not ok:
             keep(chk, ob, idx, first_rows=True)
             chk["again"] = [compare(torch.randperm(n, device=dev)[:a.minibatch], 3)[1] for _ in range(2)]
-            a._half_off, half, a._half_clean = True, False, 0
+            half = False
+            a._half_off = int(getattr(a, "half_audit", 1) or 0) <= 0
         opt.zero_grad()
         a._half_check = chk
         print(f"half precision check: {chk}" + ("" if half else " -> staying in full precision"), flush=True)
@@ -2551,23 +2553,9 @@ def ppo_update(net, opt, segs, a, n_actions):
             if not ok:
                 keep(chk, ob, idx, audit=True)
                 chk["audit"] = True
-                a._half_off, half, a._half_check, a._half_clean = True, False, chk, 0
-                print(f"half precision audit: {chk} -> full precision from here", flush=True)
-    elif (getattr(a, "_half_off", False) and scaler is not None and getattr(a, "half", 0)
-          and (dev.type == "cuda" or a.half == 2)):
-        # (full precision after a failed check: this update learns in full precision whatever the
-        # comparison says, and HALF_REARM clean ones in a row bring half precision back)
-        a._half_updates = getattr(a, "_half_updates", 0) + 1
-        every = int(getattr(a, "half_audit", 1) or 0)
-        if every > 0 and a._half_updates % every == 0:
-            ok, chk, _ = compare(torch.randperm(n, device=dev)[:min(a.minibatch, HALF_AUDIT_ROWS)], 1)
-            opt.zero_grad()
-            a._half_audit = chk.get("grad_cos")
-            a._half_clean = getattr(a, "_half_clean", 0) + 1 if ok and not chk.get("kink") else 0
-            if a._half_clean >= HALF_REARM:
-                a._half_off, a._half_back = False, True
-                print(f"half precision: {HALF_REARM} clean checks in a row in full precision -> "
-                      "half precision again from the next update", flush=True)
+                half, a._half_check = False, chk
+                print(f"half precision audit: {chk} -> this update in full precision, half again from the next",
+                      flush=True)
     # Learning in full precision on the GPU (after a failed half-precision check, or --half 0): the
     # attention core's in-between results are worked out again on the way back instead of kept
     # (ClashNet.core_checkpoint: the same numbers). Full precision keeps twice the bytes, and on
@@ -3410,12 +3398,6 @@ def ppo_update(net, opt, segs, a, n_actions):
         # (logged: half precision in use this update, and the scale its gradients are worked out at -
         # it falls each time a step is skipped for a number gone wrong)
         a._times["half_on"] = int(half)
-        if getattr(a, "_half_off", False) or getattr(a, "_half_back", False):
-            # (off after a failed check: the clean comparisons in a row so far, of HALF_REARM;
-            # half_back: the last of them was this update's, half precision from the next)
-            a._times["half_clean"] = getattr(a, "_half_clean", 0)
-            if getattr(a, "_half_back", False):
-                a._times["half_back"], a._half_back, a._half_clean = 1, False, 0
         if half:
             a._times["half_scale"] = scaler.get_scale()
         if getattr(a, "_half_check", None):
@@ -4856,8 +4838,9 @@ def main(argv=None):
     ap.add_argument("--half-audit", type=int, default=1,
                     help="--half: every this many updates, rows drawn at random go through the network in full and "
                          "in half precision before anything is learned (logged as half_audit, the cosine between "
-                         "the two learning signals); one that differs ends half precision for the session. 0 = "
-                         "only the check at the first update")
+                         "the two learning signals); one that differs: that update learns in full precision, the next "
+                         "in half again. 0 = only the check at the first update (one that fails: full precision for "
+                         "the session)")
     ap.add_argument("--free-gpu-cache", action=argparse.BooleanOptionalAction, default=True,
                     help="hand PyTorch's spare GPU memory back after each update (logged as gpu_cache_mb): on Windows "
                          "the driver reserves system memory for GPU memory, so a full cache grew pagefile.sys")
@@ -6206,8 +6189,9 @@ def main(argv=None):
                 # (--half refused, at this start's check or at a later update's audit)
                 # (logged with the update as half_check; not a problem box: user 2026-12-07)
                 print(f"half precision {'audit' if row['half_check'].get('audit') else 'check'} failed "
-                      f"({row['half_check']}): the learning step runs in full precision until the next start "
-                      "(slower, more GPU memory)", flush=True)
+                      f"({row['half_check']}): this update learned in full precision"
+                      + (" (and every update until the next start: --half-audit 0)" if getattr(a, "_half_off", False)
+                         else ", half precision again from the next"), flush=True)
             row["after_s"] = round(t0 - t_prev, 2)
             if worker_time:
                 row["worker_time"] = worker_time
@@ -6607,14 +6591,15 @@ if __name__ == "__main__":
     try:
         main()
     except (Exception, SystemExit) as e:
-        # (the error also into runs/last_crash.txt: a start that dies in a terminal tab full of the
+        # (the error also into runs/logs/last_crash.txt: a start that dies in a terminal tab full of the
         # trainer's own output lost its traceback on 2026-12-12, and restart_at_snapshot.py points here;
         # a stop with a reason - SystemExit("stopped at ...: a non-number") - too, since 2026-12-13)
         if isinstance(e, SystemExit) and e.code in (None, 0):
             raise
         import traceback
         try:
-            with open(ROOT / "runs" / "last_crash.txt", "w", encoding="utf-8") as f:
+            (ROOT / "runs" / "logs").mkdir(parents=True, exist_ok=True)
+            with open(ROOT / "runs" / "logs" / "last_crash.txt", "w", encoding="utf-8") as f:
                 f.write(f"{time.strftime('%Y-%m-%d %I:%M:%S %p')}  {' '.join(sys.argv)}\n\n{traceback.format_exc()}")
         except OSError:
             pass

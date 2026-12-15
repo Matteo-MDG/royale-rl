@@ -65,24 +65,19 @@
     {key: "entropy", col: 2, label: "Entropy (all moves)", avg: 10, fmt: v => v.toFixed(2), desc:
       "The same over every possible move, tiles included (0 = always the same move, up to ~7.7). Not " +
       "rewarded any more: rewarding this one made run2 spam cheap cards on scattered tiles."},
-    {key: "cards_low", optional: true, label: "Cards under the floor", avg: 10, fmt: v => v.toFixed(1), desc:
-      "How many of its cards it plays less often than the card floor. Those are pushed back up so it keeps trying them; above it, wins alone decide. Falling toward 0 is good."},
     {key: "calm_one_tile", col: 2, optional: true, label: "Empty-board troops on one tile", avg: 20, fmt: v => pct(v), desc:
       "On an empty board (mostly a battle's first play), how much of a troop card's placement goes to its likeliest tile: 100% = always one tile. Measured only; the push is on the next graph. Snapshot checks: 82% beside the King Tower at 11550, 92% at 14350."},
+    {key: "cards_low", col: 2, optional: true, label: "Cards under the floor", avg: 10, fmt: v => v.toFixed(1), desc:
+      "How many of its cards it plays less often than the card floor. Those are pushed back up so it keeps trying them; above it, wins alone decide. Falling toward 0 is good."},
     {key: "calm_shared_tile", optional: true, line: 0.5, lineName: "Pushed down above", label: "Empty-board troops on the busiest tile", avg: 20, fmt: v => pct(v), desc:
       "On an empty board, the share of all troop placement on the single busiest tile. Above the dashed line training pushes that tile down (the tile only, not whether or what to play); each card can keep its own spot."},
-    // (the lane habit, user 2026-12-12: here, not in Battles. As its own view showed the board - stage 8
-    // flips that view left-right at random, so the game's own left lane is ~50% by itself: not shown)
-    {key: "lane_view_left", col: 2, optional: true, label: "Plays on its left lane", avg: 20, fmt: v => pct(v), desc:
-      "Of its troop and building plays, the share on its left lane as it saw the board (stage 8 flips its view " +
-      "at random). 50%: no favorite lane; it was ~97% before the flips. Exactly symmetric from ~28045, " +
-      "so 50% by design from then on."},
-    {key: "lane_def_left", col: 2, optional: true, label: "— defending its left lane", avg: 20, fmt: v => pct(v), desc:
-      "When enemy troops come down its left lane (as it sees the board): the share of its troop and building " +
-      "plays that go to that lane. Middle columns left out."},
-    {key: "lane_def_right", col: 2, optional: true, label: "— defending its right lane", avg: 20, fmt: v => pct(v), desc:
-      "The same when enemy troops come down its right lane: the share of its troop and building plays that go " +
-      "to that lane. Middle columns left out."},
+    // (lane defense, both lanes pooled - user 2026-12-14: the network is exactly left-right symmetric
+    // from 28048, so "Plays on its left lane" sat at 50% by design and the left/right defense graphs
+    // matched; they were 95% left / 53% right before, from its old left-lane habit)
+    {key: "lane_answer", parts: "lane_answer", col: 2, optional: true, label: "Answers a push in its lane", avg: 20,
+      fmt: v => pct(v), desc:
+      "While enemy troops are on its half: the share of its troop and building plays that go to the lane the " +
+      "push comes down. Middle columns left out. Both lanes ~80% since 28048."},
     // (--aux-damage, 2026-12-07: off until asked for - the graph shows once the run logs it)
     // (the win prediction measured the damage prediction's way - user 2026-12-09: both alike)
     {key: "win_r2", optional: true, label: "Win prediction", avg: 10, fmt: v => pct(v), desc:
@@ -116,7 +111,7 @@
       "How much one update changed its behavior. Kept small on purpose so it can't throw away what it learned. Near 0 would mean it has stopped learning."},
     {key: "clip0", col: 2, label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
       "Share of decisions where the update hit PPO's step limit. Up to ~20% is normal; much more means the steps are too big."},
-    {key: "pg_right", optional: true, label: "Moves pushed the right way", avg: 10, fmt: v => pct(v), desc:
+    {key: "pg_right", col: 2, optional: true, label: "Moves pushed the right way", avg: 10, fmt: v => pct(v), desc:
       "Of the push each update gives (moves that went better than expected made more likely, worse ones " +
       "less), the share that moved the chances the right way, each move counted by how much better or " +
       "worse it went. 50%: no better than chance."},

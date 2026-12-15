@@ -1188,7 +1188,10 @@ class LaneDefense(unittest.TestCase):
         src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
         self.assertIn('"lane_def": s["env"].lane_defense(me)', src)
         self.assertIn('row["lane_def_right"]', src)
-        self.assertIn('key: "lane_def_right"', viewer_page())
+        page = viewer_page()                    # (the viewer pools both lanes: lane_answer, user 2026-12-14)
+        self.assertIn('key: "lane_answer", parts: "lane_answer"', page)
+        self.assertIn("lane_answer: Array.isArray(r.lane_def) ? [r.lane_def[1] + r.lane_def[3], r.lane_def[0] + r.lane_def[2]]", page)
+        self.assertNotIn('key: "lane_view_left"', page)
 
     def test_every_line_under_a_graph_is_drawn(self):
         # a graph whose 'm.key === X' block pushes a line under it needs sub: true, or the line never
@@ -3507,6 +3510,28 @@ class Encoding(unittest.TestCase):
         self.assertIn("exit 1 (a Python error", lines[0])
         self.assertIn("Ctrl-C", lines[1])
 
+    def test_old_logs_gathered(self):
+        """Logs a trainer or restart tool from before 2026-12-14 still writes loose in runs/ are moved
+        into runs/logs/: lines added to the end, a newer crash report replacing the old one."""
+        import importlib.util, os, tempfile
+        spec = importlib.util.spec_from_file_location("rs_logs", ROOT / "tools" / "restart_at_snapshot.py")
+        rs = importlib.util.module_from_spec(spec); spec.loader.exec_module(rs)
+        self.assertEqual(rs.CHECK_LOG.parent, ROOT / "runs" / "logs")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); (root / "runs" / "logs").mkdir(parents=True)
+            (root / "runs" / "logs" / "trainer_exits.log").write_text("a\n", encoding="utf-8")
+            (root / "runs" / "trainer_exits.log").write_text("b\n", encoding="utf-8")
+            (root / "runs" / "logs" / "last_crash.txt").write_text("old", encoding="utf-8")
+            os.utime(root / "runs" / "logs" / "last_crash.txt", (1, 1))
+            (root / "runs" / "last_crash.txt").write_text("new", encoding="utf-8")
+            self.assertEqual(sorted(rs.gather_old_logs(root)), ["last_crash.txt", "trainer_exits.log"])
+            self.assertEqual((root / "runs" / "logs" / "trainer_exits.log").read_text(encoding="utf-8"), "a\nb\n")
+            self.assertEqual((root / "runs" / "logs" / "last_crash.txt").read_text(encoding="utf-8"), "new")
+            self.assertFalse((root / "runs" / "trainer_exits.log").exists())
+            self.assertFalse((root / "runs" / "last_crash.txt").exists())
+        # (the trainer writes its crash report there too)
+        self.assertIn('"runs" / "logs" / "last_crash.txt"', (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8"))
+
     def test_mirror_loss_bounded(self):
         """A mirrored move the AI found very unlikely whose chance then grows many times over: its
         loss stays finite and bounded (3 x |advantage| when it went badly), its gradient finite, and
@@ -3955,8 +3980,9 @@ class Encoding(unittest.TestCase):
         self.assertNotIn("half_check", a._times)                            # (the whole check: once)
         self.assertGreater(a._times["half_audit"], 0.98)                    # (then a few rows every update)
         self.assertEqual(a._times["half_on"], 1)
-        # a check that fails: the update runs in full precision, now and after; two more
-        # minibatches are compared for the record and the one that failed is saved with the network
+        # a check that fails: that update runs in full precision, the next in half again (checked
+        # first, user 2026-12-14); two more minibatches are compared for the record and the one that
+        # failed is saved with the network
         import tempfile
         real = train_selfplay.half_check
         for answers in ([0.5, 0.5, 0.5], [0.5, 1.0, 0.99]):                 # (one odd minibatch is enough)
@@ -3971,7 +3997,7 @@ class Encoding(unittest.TestCase):
             finally:
                 train_selfplay.half_check = real
             self.assertEqual(a._times["half_on"], 0)
-            self.assertTrue(a._half_off)
+            self.assertFalse(getattr(a, "_half_off", False))
             self.assertEqual([c["grad_cos"] for c in a._times["half_check"]["again"]], answers[1:])
             self.assertEqual(kept["check"]["grad_cos"], 0.5)
         # a later update's audit under HALF_COS: compared with full precision against itself one
@@ -4011,40 +4037,35 @@ class Encoding(unittest.TestCase):
         self.assertTrue(a._times["half_check"]["audit"])
         self.assertNotIn("kink", a._times["half_check"])
         self.assertEqual(a._times["half_audit"], 0.85)
+        # (the next update: half precision again, checked before it learns - user 2026-12-14; it used
+        # to stay in full precision until 10 checks in a row came out clean)
         train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
-        self.assertEqual(a._times["half_on"], 0)                            # (and it stays there...)
-        self.assertEqual(a._times["half_clean"], 1)
-        # ...until HALF_REARM comparisons in a row come out clean, each update still learned in
-        # full precision: one under HALF_COS (a kink too) starts the count again, and after the
-        # last clean one half precision is back from the next update
-        rearm, train_selfplay.HALF_REARM = train_selfplay.HALF_REARM, 3
+        self.assertEqual(a._times["half_on"], 1)
+        self.assertNotIn("half_check", a._times)
+        self.assertGreater(a._times["half_audit"], 0.98)
+        self.assertNotIn("half_clean", a._times)
+        # a pass that is really off fails every check: every update in full precision
+        train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.5}
+        train_selfplay.step_nudge_cos = lambda *args, **kw: [0.99, 0.95]
         try:
-            def step(cos=None, ref=None):
-                if cos is not None:
-                    train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": cos}
-                    train_selfplay.step_nudge_cos = lambda *args, **kw: ref
-                try:
-                    train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
-                finally:
-                    train_selfplay.half_check, train_selfplay.step_nudge_cos = real, nudge
-                return a._times["half_on"], a._times.get("half_clean"), a._times.get("half_back")
-            self.assertEqual(step(), (0, 2, None))
-            self.assertEqual(step(0.85, [0.99, 0.85]), (0, 0, None))         # (a kink: not clean)
-            self.assertNotIn("half_check", a._times)                        # (no second failure logged)
-            self.assertEqual(step(0.5, [0.99, 0.95]), (0, 0, None))
-            self.assertEqual([step(), step()], [(0, 1, None), (0, 2, None)])
-            self.assertTrue(a._half_off)
-            self.assertEqual(step(), (0, 3, 1))                             # (the last clean one: still full)
-            self.assertFalse(a._half_off)
-            self.assertEqual(step(), (1, None, None))                       # (half precision again)
-            self.assertGreater(a._times["half_audit"], 0.98)
-            self.assertEqual(step(0.85, [0.99, 0.95]), (0, 0, None))         # (and it can go off again)
-            self.assertTrue(a._times["half_check"]["audit"])
-            a.half_audit = 0                                                # (--half-audit 0: nothing compared,
-            self.assertEqual(step(), (0, 0, None))                          # so it never comes back)
-            self.assertNotIn("half_audit", a._times)
+            for _ in range(2):
+                train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+                self.assertEqual(a._times["half_on"], 0)
+                self.assertEqual(a._times["half_audit"], 0.5)
         finally:
-            train_selfplay.HALF_REARM = rearm
+            train_selfplay.half_check, train_selfplay.step_nudge_cos = real, nudge
+        # --half-audit 0: nothing would check later updates, so a failed first check keeps full
+        # precision for the session
+        train_selfplay.half_check = lambda *args: {"finite": True, "grad_cos": 0.5}
+        try:
+            a = opts()
+            a.half_audit = 0
+            for _ in range(2):
+                train_selfplay.ppo_update(net, torch.optim.Adam(net.parameters(), lr=1e-4), segs, a, N_ACTIONS)
+                self.assertEqual(a._times["half_on"], 0)
+        finally:
+            train_selfplay.half_check = real
+        self.assertTrue(a._half_off)
         a = opts()
         a.half_audit = 0                                                    # (--half-audit 0: the first check only)
         for _ in range(2):
@@ -4892,6 +4913,15 @@ class Encoding(unittest.TestCase):
             rs._read_log()
         self.assertEqual([(e["it"], e["what"]) for e in rs._events()],
                          [(1, "Rolled back to 0: a fix"), (2, "Rolled back to snapshot 1")])
+
+    def test_viewer_requests_time_out(self):
+        # (2026-12-14: a page stopped updating; a /stats request that never answers must not hold
+        # the page's polling for good)
+        import re
+        page = viewer_page()
+        for call in re.findall(r'fetch\("/stats"[^;]*;', page):
+            self.assertIn("AbortSignal.timeout(", call)
+        self.assertTrue(re.search(r'fetch\("/stats"', page))
 
     def test_viewer_metrics_file_reads(self):
         """tools/viewer_metrics.js is one array literal the page reads as an expression (an open page
@@ -5773,6 +5803,12 @@ class Mirror(unittest.TestCase):
             # (the rule: of a decision and its mirror image exactly one read mirrored; ties alike)
             fa, ta = net._canon_score(ob[0], mirror_obs(ob[0]))
             fb, tb = net._canon_score(ob[1], mirror_obs(ob[1]))
+            # (the steady parts - towers' health, the newest plays' lanes - exactly minus themselves
+            # for the mirror image, user 2026-12-14)
+            for x, y in zip(net._canon_steady(ob[1]), net._canon_steady(mirror_obs(ob[1]))):
+                self.assertTrue(torch.equal(x, -y))
+            tw_, ln_ = net._canon_steady(ob[1])     # (and they decide some of these: not all zero)
+            self.assertTrue(bool(((tw_ != 0) | (ln_ != 0)).any()))
             self.assertTrue(torch.equal(ta, tb))
             self.assertTrue(bool((fa ^ fb)[~ta].all()))  # (exactly one of the two read mirrored; a tie reads alike)
             # (the openings are their own mirror image - since 2026-12-14 a sleeping King shows no target and

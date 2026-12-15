@@ -1024,9 +1024,37 @@ class ClashNet(nn.Module):
         (ga, qa), (gb, qb) = self._canon_q(obs), self._canon_q(mo)
         d = (ga + qa) - (gb + qb)
         tie = (qa - qb).abs() <= self.CANON_TIE * (1 + qa.abs() + qb.abs())
-        return d > 0, tie
+        # (steadier, user 2026-12-14: the whole-board score above crosses 0 whenever troops move - the
+        # reading direction flipped 16-72 times a battle - so it only breaks ties now; first the towers'
+        # health left against right, then the lanes of the newest plays. Each is exactly minus itself
+        # for the mirror image, so the rule stays exact)
+        tw, ln = self._canon_steady(obs)
+        flip = torch.where(tw != 0, tw > 0, torch.where(ln != 0, ln > 0, d > 0))
+        return flip, tie & (tw == 0) & (ln == 0)
 
     CANON_TIE = 1e-6                       # (rounding is ~1e-7 of the numbers added up)
+    CANON_PLAYS = 8                        # (the newest this many plays' lanes: _canon_steady)
+
+    def _canon_steady(self, obs: dict) -> tuple:
+        """-> ([B] the towers' health on the left minus the right - its own, and the enemy's counted
+        1.37 times so equal damage to its left and their right doesn't cancel out; [B] of the newest
+        CANON_PLAYS plays whose place it knows, those on the left minus those on the right, the middle
+        line not counted). Both exactly minus themselves for the mirror image: each left tile's number
+        less its mirror tile's, added up in the same order either way; the plays' sides are whole numbers."""
+        # (plain slicing and Python numbers only: the move server replays this pass from a CUDA-graph
+        # recording, where a tensor made from a list would be a copy to the card mid-recording)
+        f = torch.float32
+        g = obs["grid"].to(f)
+        half = g.shape[-1] // 2
+        diff = g[..., :half] - g[..., half:].flip(-1)                   # (each column less its mirror column)
+        tw = diff[:, 3].flatten(1).sum(1) + 1.37 * diff[:, 7].flatten(1).sum(1)    # (towers' health: own, enemy's)
+        if "plays" not in obs:
+            return tw, torch.zeros_like(tw)
+        from .mirror import PLAY_WHERE, PLAY_X
+        p = obs["plays"][:, :self.CANON_PLAYS].to(f)
+        x, known = p[..., PLAY_X], (p[..., 0] > 0) & (p[..., PLAY_WHERE] > 0)
+        side = (x < 0.5 - 1e-4).to(f) - (x > 0.5 + 1e-4).to(f)       # (left +1, right -1; positions are 1/18000 apart)
+        return tw, (side * known).sum(1)
 
     def _canon_forward(self, obs: dict, mask):
         """forward for the one-pass symmetric network (canon_on 1; 0: the own view's answer, as
