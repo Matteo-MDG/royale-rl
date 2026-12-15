@@ -239,11 +239,34 @@ class PolicyServer(threading.Thread):
     SLOTS_MAX = 8
     SLOT_BUDGET_MB = 900
 
-    def __init__(self, connections, make_net, device: str = "cpu"):
+    # saved policies kept on the CPU for --saved-on-cpu (~7 MB each in normal memory)
+    CPU_CACHE = 32
+
+    def __init__(self, connections, make_net, device: str = "cpu", cpu_saved: int = 0):
         super().__init__(daemon=True)
         import torch
         self.torch = torch
         self.connections, self.make_net, self.device = connections, make_net, device
+        # --saved-on-cpu: saved policies asked for sampled moves (training's snapshot and frozen
+        # opponents; an exam's picks stay on the GPU) answered by this many CPU threads in this
+        # process, beside the GPU's work and not in its rounds: a request waiting on one is sent
+        # when it is done, each worker's answers still in the order asked. The GPU was ~98% busy
+        # and heat-throttled (2026-12-14); a CPU pass took ~15-30 ms for 1-4 positions on 2
+        # threads and slowed a Python loop beside it only to ~96% (one process of its own would
+        # set aside ~1.4 GB for PyTorch, and the PC had ~2 GB left)
+        self.cpu_saved = int(cpu_saved or 0)
+        self.cpu_nets: OrderedDict = OrderedDict()
+        self.cpu_lock = threading.Lock()
+        self.cpu_pool = None
+        self.cpu_done: deque = deque()          # (finished job, its items), filled by the CPU threads
+        self.outq: dict = {}                    # pipe -> its requests not answered yet, in order
+        self._wake = None                       # (a pipe the CPU threads ping when a job is done)
+        if self.cpu_saved > 0:
+            import multiprocessing as _mp
+            from concurrent.futures import ThreadPoolExecutor
+            self.cpu_pool = ThreadPoolExecutor(self.cpu_saved, thread_name_prefix="saved-on-cpu")
+            self._wake = _mp.Pipe(duplex=False)
+            self._wake_lock = threading.Lock()
         if str(device).startswith("cuda") and os.environ.get("CR_GPU_SHARE") != "1":
             pid = training_elsewhere()
             if pid is not None:
@@ -271,7 +294,8 @@ class PolicyServer(threading.Thread):
         # putting the inputs together, "obs" the observations answered, "rows" with the padding)
         self.timing = {"rounds": 0, "requests": 0, "groups": 0, "read": 0.0, "answer": 0.0, "send": 0.0,
                        "n_play": 0, "s_play": 0.0, "n_spare": 0, "s_spare": 0.0, "n_copied": 0, "s_copied": 0.0,
-                       "n_plain": 0, "s_plain": 0.0, "fill": 0.0, "obs": 0, "rows": 0, "n_picked": 0, "n_pieces": 0}
+                       "n_plain": 0, "s_plain": 0.0, "fill": 0.0, "obs": 0, "rows": 0, "n_picked": 0, "n_pieces": 0,
+                       "n_cpu": 0, "s_cpu": 0.0, "obs_cpu": 0}      # (--saved-on-cpu: passes, their seconds, observations)
         self.timing_print = bool(os.environ.get("CRTIMING"))
         # the saved-policy slots (prepare): each {"net", "graphs", "stream", "key", "holds", "last"};
         # "key"/"holds" the saved policy whose weights it has (as spare_key/spare_holds)
@@ -301,6 +325,8 @@ class PolicyServer(threading.Thread):
             if net is None:
                 net = self.nets[key] = self.make_net().to(self.device).eval()
             net.load_state_dict(state_dict)
+            with self.cpu_lock:
+                self.cpu_nets.pop(key, None)                    # (a CPU copy would have the old weights)
             if net is self.spare_holds:
                 self.spare_key = self.spare_holds = None        # (the spare has its old weights)
             for sl in self.slots:
@@ -599,8 +625,104 @@ class PolicyServer(threading.Thread):
 
     def stop(self):
         self.stopping = True
+        if self.cpu_pool is not None:
+            self.cpu_pool.shutdown(wait=False, cancel_futures=True)
+
+    def _on_cpu(self, key, greedy) -> bool:
+        """Is this group answered on the CPU (--saved-on-cpu)? A saved policy's sampled moves from
+        a file; never "play" or a pick made another way (an exam's)."""
+        return (self.cpu_pool is not None and key != "play" and (greedy is False or greedy is None)
+                and isinstance(key, str) and os.path.isfile(key))
+
+    def _cpu_net(self, key):
+        with self.cpu_lock:
+            net = self.cpu_nets.get(key)
+            if net is not None:
+                self.cpu_nets.move_to_end(key)
+                return net
+        st = self.torch.load(key, map_location="cpu", weights_only=False)
+        net = self.make_net()
+        net.load_state_dict(st["net"] if isinstance(st, dict) and "net" in st else st)
+        net = net.to("cpu").eval()
+        with self.cpu_lock:
+            net = self.cpu_nets.setdefault(key, net)
+            while len(self.cpu_nets) > self.CPU_CACHE:
+                self.cpu_nets.popitem(last=False)
+        return net
+
+    def _cpu_answer(self, key, greedy, ob, m, dr):
+        """One CPU pass for a saved policy (in a CPU thread) -> (acts, logps, vals) as lists."""
+        torch = self.torch
+        from .model import pick_moves
+        t0 = time.perf_counter()
+        net = self._cpu_net(key)
+        with torch.inference_mode():
+            o = {k: torch.as_tensor(v) for k, v in ob.items()}
+            for k in OBS_KEYS:
+                if o[k].dtype == torch.float16:
+                    o[k] = o[k].float()
+            mt = torch.as_tensor(m)
+            logits, val = net(o, mt)
+            a, lp = pick_moves(logits, mt, greedy, draw=dr if (dr >= 0).any() else None)
+            out = a.tolist(), lp.tolist(), val.reshape(-1).tolist()
+        t = self.timing
+        t["n_cpu"] += 1
+        t["s_cpu"] += time.perf_counter() - t0
+        t["obs_cpu"] += len(out[0])
+        return out
+
+    def _cpu_submit(self, key, greedy, items, entries):
+        """Hand a saved policy's group to the CPU threads (copies of its rows: the worker writes
+        its block again only after its answer)."""
+        parts = [it[2] for it in items]
+        ob = {k: np.concatenate([v[k][s, i:i + n] for v, s, i, n in parts]) for k in OBS_KEYS}
+        m = np.concatenate([v["mask"][s, i:i + n] for v, s, i, n in parts])
+        dr = np.concatenate([_draws(v, s, i, n) for v, s, i, n in parts])
+        fut = self.cpu_pool.submit(self._cpu_answer, key, greedy, ob, m, dr)
+        job = (key, [(entries[r], j, it[3]) for r, j, it in items])
+
+        def done(f, job=job):
+            self.cpu_done.append((f, job))
+            with self._wake_lock:
+                try:
+                    self._wake[1].send(None)
+                except (OSError, ValueError):
+                    pass
+        fut.add_done_callback(done)
+
+    def _cpu_collect(self):
+        """The CPU threads' finished answers into their requests."""
+        while self.cpu_done:
+            f, (key, places) = self.cpu_done.popleft()
+            try:
+                a, lp, val = f.result()
+                err = None
+            except Exception as e:                  # noqa: BLE001 (that request gets an error, not a hang)
+                err = f"{key}: {type(e).__name__}: {e}"
+            j0 = 0
+            for entry, j, n in places:
+                if err is None:
+                    entry["ans"][j] = (a[j0:j0 + n], lp[j0:j0 + n], val[j0:j0 + n])
+                    self.served += n
+                else:
+                    entry["err"] = entry["err"] or err
+                j0 += n
+                entry["left"] -= 1
+
+    def _flush(self):
+        """Send every request whose answers are all in, each pipe's in the order asked."""
+        for c, q in list(self.outq.items()):
+            while q and q[0]["left"] <= 0:
+                e = q.popleft()
+                try:
+                    c.send(("error", e["err"]) if e["err"] else e["ans"])
+                except (OSError, ValueError):
+                    pass
+            if not q:
+                self.outq.pop(c, None)
 
     def _forget(self, c):
+        self.outq.pop(c, None)
         sh = self.shared.pop(c, None)
         if sh is not None:
             try:
@@ -813,9 +935,16 @@ class PolicyServer(threading.Thread):
                 threading.Event().wait(0.05)
                 continue
             try:
-                ready = wait(conns, timeout=0.1)
+                ready = wait(conns + ([self._wake[0]] if self._wake else []), timeout=0.1)
             except (OSError, ValueError):           # a pipe closed while waiting (a worker replaced)
                 continue
+            if self._wake and self._wake[0] in ready:
+                ready = [c for c in ready if c is not self._wake[0]]
+                while self._wake[0].poll():
+                    self._wake[0].recv()
+            if self.cpu_pool is not None:
+                self._cpu_collect()
+                self._flush()
             t_round = time.perf_counter()
             # every request waiting on a ready pipe (a worker may have sent more than one)
             reqs = []
@@ -847,6 +976,20 @@ class PolicyServer(threading.Thread):
                         groups.setdefault((key, greedy), []).append((r, j, (views, slot, start, n)))
             answers = [[None] * len(msg) for _, msg in reqs]
             failed: dict = {}                       # request -> why one of its networks failed
+            entries = None
+            if self.cpu_pool is not None:
+                # (each request waits in its pipe's queue until its CPU answers are in too)
+                entries = [{"ans": answers[r], "left": 0, "err": None} for r in range(len(reqs))]
+                for g in [g for g in groups if self._on_cpu(*g)]:
+                    items = groups.pop(g)
+                    for r, _, _ in items:
+                        entries[r]["left"] += 1
+                    try:
+                        self._cpu_submit(g[0], g[1], items, entries)
+                    except Exception as e:          # noqa: BLE001
+                        for r, _, _ in items:
+                            failed[r] = f"{g[0]}: {type(e).__name__}: {e}"
+                            entries[r]["left"] -= 1
             if self.slots and self.stream is not None:
                 try:
                     with self.lock:
@@ -875,11 +1018,19 @@ class PolicyServer(threading.Thread):
                     answers[r][j] = x
                     self.served += len(x[0])
             t_answer = time.perf_counter()
-            for r, (c, _) in enumerate(reqs):
-                try:
-                    c.send(("error", failed[r]) if r in failed else answers[r])
-                except (OSError, ValueError):
-                    pass
+            if entries is not None:
+                for r, (c, _) in enumerate(reqs):
+                    if r in failed:
+                        entries[r]["err"] = entries[r]["err"] or failed[r]
+                    self.outq.setdefault(c, deque()).append(entries[r])
+                self._cpu_collect()
+                self._flush()
+            else:
+                for r, (c, _) in enumerate(reqs):
+                    try:
+                        c.send(("error", failed[r]) if r in failed else answers[r])
+                    except (OSError, ValueError):
+                        pass
             if self.timing is not None:
                 t = self.timing
                 t["rounds"] += 1

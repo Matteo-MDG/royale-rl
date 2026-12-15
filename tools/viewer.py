@@ -524,8 +524,11 @@ class RunStats:
                      "roll_back",     # (a roll back: its CHANGES entry marks it, once)
                      "real_starts",   # (the records' file: real_start_share's line marks it)
                      "graph_learn",   # (the recorded learning pass: same maths, speed only)
-                     "envs_per_worker"}   # (battles per worker: the same decisions per update, --steps,
+                     "envs_per_worker",   # (battles per worker: the same decisions per update, --steps,
                                           # split over more battles at once; 2 -> 4 moved them +2%)
+                     "batch_on_host",     # (where the learning batch waits: same maths, speed only)
+                     "saved_on_cpu"}      # (saved opponents answered on the CPU: speed only - a line
+                                          # for its 2 -> 0 drew on 2026-12-14 and the user asked why)
     # CHANGES entries that only made training faster (same moves, same learning): no line (user
     # 2026-12-05: lines are for changes to what the AI sees, does or learns)
     # CHANGES entries for an option that is off unless a setting turns it on: their line waits for a
@@ -909,6 +912,7 @@ class RunStats:
                     "snapshot_every": ((self._start_prev or {}).get("settings") or {}).get("snapshot_every"),
                     # how often the RoyaleFish match runs (its last start), for that graph's counter
                     "rf_exam_every": ((self._start_prev or {}).get("settings") or {}).get("rf_exam_every"),
+                    "newest_snap": self.newest_snap(),
                     "started": started, "updated": updated, "now": time.time()}
 
     def kept_numbers(self, idx: dict) -> dict:
@@ -942,6 +946,13 @@ class RunStats:
                 for x in decks for y in decks}
 
     EXAM_S = 1200                  # an exam's usual length when the run has none yet (200 battles on 2 battle programs)
+
+    def newest_snap(self) -> int:
+        """The update number of the newest snapshot saved in the run folder (snap_N.pt), 0 if none: a
+        saved one the exams haven't reached yet is the next result (the exam program looks for it every
+        30 s; the page counted to the snapshot after it, 28 min late - user 2026-12-14)."""
+        nums = [int(m.group(1)) for f in self.folder.glob("snap_*.pt") if (m := re.match(r"snap_0*(\d+)\.pt$", f.name))]
+        return max(nums, default=0)
 
     def _usual_exam_s(self) -> float:
         """How long this run's exams take now: the middle of its last 5 (exam.jsonl "seconds"), else
@@ -1040,6 +1051,7 @@ def make_handler(rec: Recorder, a):
                     # (whether training runs too: a stopped trainer writes no rows, so without it the page
                     # kept the flag from the last new rows and showed "Next result" through a stop)
                     body = json.dumps({"same": True, "exam_now": stats._exam_now(), "now": time.time(),
+                                       "newest_snap": stats.newest_snap(),
                                        "queue": stats._queue(),          # (the queue file changes on its own)
                                        "training": training_running(stats.folder.name), "metrics_ver": metrics_ver()})
                 else:

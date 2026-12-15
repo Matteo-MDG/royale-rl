@@ -191,15 +191,18 @@ FX_RESERVED = 8
 #     the Ice Wizard hero's cube, evolutions' pulses...) - time to the next run (/10 s) and the
 #     share of its interval left
 #   "timed_left" / "timed_share": its longest timed effect (WithDuration: a king waking up, a hero
-#     ability's run, the bar timers heroes show) - time left (/10 s) and share left
+#     ability's run, the bar timers heroes show; Goblinstein's tether, the Mega Minion hero's
+#     return, being pulled down by Vines / the Hunter evo) - time left (/10 s) and share left
 #   "quest" / "quest_stage": a quest bar (the Mini P.E.K.K.A hero's, TimerQuest) - how full this
 #     stage is, and the stage reached out of all
-#   "waiting": 1 while it waits for a condition to switch on (a king tower asleep...)
+#   "waiting": 1 while it waits for a condition to switch on (a king tower asleep, a Goblin Hut
+#     with no enemy near...)
 #   "ability_cd" / "ability_charges" / "ability_ready": a champion's or hero's ability - share of
 #     its cooldown left, charges (/3), and 1 when the game would take a press of its button now
 #     (the ABILITY action; the elixir it costs is in `scalars` as the player's elixir)
 #   "cd_left" / "cd_share": its soonest card-specific cooldown (the Hunter evo's net, the Rune
-#     Giant's buff, the Dagger Duchess's next dagger) - time left (/10 s) and share left
+#     Giant's buff, the Dagger Duchess's next dagger, Ronin's parry, the Goblin Machine's next
+#     rocket) - time left (/10 s) and share left
 #   "charges": charges left out of its most (the Dagger Duchess's daggers, the Musketeer evo's ammo)
 #   "uses_made": one-time uses made out of all (the Goblin Drill evo's resurfacings)
 #   "build_up": a bar filling to an effect (the Royal Chef's cooking)
@@ -355,6 +358,9 @@ UNIT_VARS = {
     "Tombstone_Destroy_Sequence_Started": ("flag", 0), "Tombstone_Champion_Inactive": ("flag", 0),
     "ElectroGiant_EV1_Charge_Reset": ("flag", 0), "MiniPekkaHero_ability_played": ("flag", 0),
     "giant_evo_started_rage": ("flag", 0),
+    # (not the game's own: our battle program reports the Dart Goblin evo's darts on a unit, from
+    # its poison controller on that unit, under this name; the poison is strongest from 7)
+    "BlowdartEvo_Hits": ("count", 7),
 }
 VAR_KIND = {_java_hash(n): k for n, k in UNIT_VARS.items()}
 

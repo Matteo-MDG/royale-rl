@@ -2028,7 +2028,8 @@ async function pollStats(cached) {
         const swapped = !!r.metrics_ver && r.metrics_ver !== METRICS_VER && await swapMetrics();
         if (r.same) {
           const flipped = r.training !== lastStats.training;   // (training stopped or started: redraw now)
-          Object.assign(lastStats, {exam_now: r.exam_now, now: r.now, queue: r.queue, training: r.training});
+          Object.assign(lastStats, {exam_now: r.exam_now, now: r.now, queue: r.queue, training: r.training,
+                                    newest_snap: r.newest_snap});
           renderQueue(r.queue);
           if (!flipped && !swapped && performance.now() - lastRender < 30000) return;
           d = lastStats;
@@ -2091,6 +2092,13 @@ async function pollStats(cached) {
         return {at: x.eta, why: `the exam of the snapshot saved at update ${+((x.player.match(/snap_0*(\d+)/) || [])[1] || 0)} ` +
                                 `is ${x.done}/${x.games} battles in`};
       if (STAGE_EXAM[stage] !== m.key || !last || !perUpdate) return null;
+      // a snapshot saved but not examined yet (the exam program looks for one every 30 s): its result
+      // comes an exam's length from now, not after the snapshot after it (read 28 min late, user 2026-12-14)
+      const stageFrom = Math.max(0, ...(d.stage_starts || []).map(s => s.it));
+      const examined = Math.max(0, ...d.exam.filter(e => examOf(m, e.opponent, e.decks)).map(snapOf));
+      if (x && x.waiting && d.newest_snap > examined && d.newest_snap - 1 >= stageFrom)
+        return {at: d.now + 15 + EXAM_S, why: `the snapshot saved at update ${d.newest_snap} is about to start its exam, ` +
+                                              `which takes ${examMin}`};
       const lastRes = Math.max(0, ...d.exam.map(e => e.time ? Date.parse(e.time.replace(" ", "T")) / 1000 : 0));
       if (!x && lastRes + EXAM_S > d.now)        // (a run from before exam_now.json: assume one is running)
         return {at: lastRes + EXAM_S, why: `an exam takes ${examMin}`};

@@ -149,6 +149,25 @@ class UnitIds(unittest.TestCase):
         self.assertIn("NotACard7", UNIT_UNLISTED)
         self.assertNotIn("Cannon", UNIT_UNLISTED)
 
+    def test_every_game_object_is_listed(self):
+        """Every unit, building, area, projectile and hero/evolution form in the game data
+        (decoded/csv_logic, kept in the main checkout only) is in rl/unit_ids.json. The table once
+        missed the [EXT.x] blocks: 117 hero forms, evolution areas and event objects shared the
+        "unknown" id or an unlisted hash id (found 2026-12-15)."""
+        import re
+        data = ROOT / "decoded" / "csv_logic"
+        if not data.is_dir():
+            self.skipTest("no decoded game data here")
+        from rl.env import UNIT_IDS
+        listed = set(UNIT_IDS["names"])
+        missing = set()
+        for f in data.rglob("*.toml"):
+            for ln in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                m = re.match(r"\s*\[(AEO|BUILDING|CHARACTER|EXT|PROJECTILE)\.(\w+)\]\s*$", ln)
+                if m and m.group(2) not in listed:
+                    missing.add(m.group(2))
+        self.assertEqual(sorted(missing), [], "add these to rl/unit_ids.json (new ids only, old ones never move)")
+
 
 class RolePlays(unittest.TestCase):
     def test_pekka_plays_counted_by_what_was_on_its_half(self):
@@ -1381,6 +1400,59 @@ class Encoding(unittest.TestCase):
                 PolicyClient(mine).policy("no_such_file.pt", [obs], [mask])
         finally:
             server.stop()
+
+    def test_saved_on_cpu(self):
+        """--saved-on-cpu: a saved policy's sampled moves come from the CPU threads, the same as the
+        server's own pass gives with the same draws; "play" and picks made another way (an exam's)
+        stay with the server; a worker's answers still come back in the order it asked."""
+        import multiprocessing as mp
+        import tempfile
+        import torch
+        from rl.env import Vocab
+        from rl.infer import PolicyClient, PolicyServer
+        from rl.model import ClashNet
+        enc, b = Encoder(CARDS), FakeBattle(elixir=10.0)
+        vocab = Vocab(CARDS)
+        make = lambda: ClashNet(len(vocab.units), len(vocab.cards))     # noqa: E731
+        torch.manual_seed(3)
+        saved = make()
+        with torch.no_grad():
+            for prm in saved.parameters():
+                prm.normal_(0, 0.05)
+        play_sd = make().state_dict()                       # (one "play" network for both servers)
+        obs, m = enc.observe(b, 0), enc.action_mask(b, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            key = str(Path(tmp) / "snap_000100.pt")
+            torch.save({"net": saved.state_dict()}, key)
+            got = {}
+            for cpu in (0, 2):
+                mine, theirs = mp.Pipe()
+                server = PolicyServer(lambda: [theirs], make, device="cpu", cpu_saved=cpu)
+                server.set_net("play", play_sd)
+                if cpu:                                     # (the CPU answer comes last: the later requests are ready first)
+                    import time as _t
+                    slow = server._cpu_answer
+                    server._cpu_answer = lambda *x: (_t.sleep(0.4), slow(*x))[1]
+                server.start()
+                try:
+                    c = PolicyClient(mine, slots=3)
+                    # three requests before any answer: the first waits on the CPU, the later ones
+                    # must not overtake it
+                    c.send([("play", [obs], [m], False, [5]), (key, [obs, obs], [m, m], False, [1, 2])], slot=0)
+                    c.send([("play", [obs, obs, obs], [m, m, m], False, [7, 8, 9])], slot=1)
+                    c.send([(key, [obs], [m], True, None)], slot=2)       # (a greedy pick: not sampled)
+                    got[cpu] = [c.recv(), c.recv(), c.recv()]
+                    self.assertEqual(server.timing["obs_cpu"], 2 if cpu else 0)   # (the greedy pick: not on the CPU)
+                finally:
+                    server.stop()
+                self.assertEqual([len(x) for x in got[cpu]], [2, 1, 1])
+                self.assertEqual([len(x[0][0]) for x in got[cpu]], [1, 3, 1])
+                self.assertEqual(len(got[cpu][0][1][0]), 2)
+            for x, y in zip(got[0], got[2]):
+                for px, py in zip(x, y):
+                    self.assertEqual(px[0], py[0])                  # the same moves
+                    for a1, a2 in zip(px[1] + px[2], py[1] + py[2]):
+                        self.assertAlmostEqual(a1, a2, places=5)    # (odds and value: the same pass on the CPU)
 
     def test_shared_move_draws(self):
         """Shared move draws (paired search copies, rl.model.draw_table): rows with the same draw pick
@@ -2690,6 +2762,31 @@ class Encoding(unittest.TestCase):
         o = Encoder(CARDS).observe(b, 0)
         self.assertEqual(int((o["unit_state"][:, I("var_count")] == 1.0).sum()), 1)
 
+    def test_custom_timers_reach_inputs(self):
+        """The timers the game keeps in card-specific actions (2026-12-15) reach inputs the AI has:
+        the Dart Goblin evo's darts on a unit as a counter (top 7) under the name the battle
+        program reports, and - once tools/parity/host/scen.c reports them - the Goblin Hut,
+        Ronin, Goblin Machine, Goblinstein, Mega Minion hero and grounding timers, with timed
+        effects of a minute or more skipped there as rl/env.py skips them (TIMED_MAX_MS: kept,
+        they hid a shorter real one)."""
+        from rl.env import TIMED_MAX_MS, UNIT_STATE, US_F, UNIT_VARS, _java_hash, unit_vars
+        I = UNIT_STATE.index
+        self.assertEqual(UNIT_VARS["BlowdartEvo_Hits"], ("count", 7))
+        h = _java_hash("BlowdartEvo_Hits")
+        out = np.zeros(US_F, np.float32)
+        unit_vars(out, ((h, 7),))
+        self.assertEqual(float(out[I("var_count")]), 1.0)
+        unit_vars(out, ((h, 3),))
+        self.assertAlmostEqual(float(out[I("var_count")]), 3 / 7, places=5)
+        scen = ROOT / "tools" / "parity" / "host" / "scen.c"
+        if not scen.exists():
+            self.skipTest("no battle program source here (tools/parity is kept local)")
+        src = scen.read_text(encoding="utf-8")
+        self.assertIn(f" {h}:%d", src)                          # the same name hash
+        self.assertIn(f"full < {TIMED_MAX_MS}", src)            # the same "for good" cutoff
+        for vt in ("0x1c19ac8", "0x1c18b10", "0x1c1b8f0", "0x1c19bd0", "0x1c177c0", "0x1c1a518", "0x1c17ce8"):
+            self.assertIn(vt, src)                              # Hut, Ronin, Machine, tether, grounding, hero, dart
+
     def test_card_and_unit_numbers(self):
         """The game's numbers for cards and units (rl/card_stats.json): the tables line up with the
         ids the AI is given; a network saved before them loads with both layers switched off and
@@ -3541,6 +3638,37 @@ class Encoding(unittest.TestCase):
         html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
         self.assertIn("d.snapshot_every", html)
         self.assertIn('"snapshot_every"', (ROOT / "tools" / "viewer.py").read_text(encoding="utf-8"))
+
+    def test_speed_settings_draw_no_line(self):
+        """Settings that only change speed (where the batch waits, the CPU answering saved opponents,
+        battles per worker...) draw no line on the graphs: lines are for what the AI sees, does or
+        learns (2026-12-14: "--saved-on-cpu 2 -> 0" drew one and the user asked why)."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        speed_only = {"batch_on_host", "saved_on_cpu", "envs_per_worker", "max_engines", "free_gpu_cache",
+                      "graph_learn", "exam_workers", "device"}
+        self.assertFalse(speed_only - viewer.RunStats._NOT_TRAINING, "add them to tools/viewer.py _NOT_TRAINING")
+
+    def test_saved_snapshot_is_next_result(self):
+        """A snapshot saved but not examined yet (the exam program looks every 30 s) is the next result:
+        the page counted to the snapshot after it and read 11:43 PM for an 11:15 result (user 2026-12-14).
+        The viewer sends the newest snapshot on both answers; the page checks it before counting on."""
+        import tempfile
+        import types
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            s = types.SimpleNamespace(folder=run)
+            self.assertEqual(viewer.RunStats.newest_snap(s), 0)
+            for n in ("snap_028650.pt", "snap_028675.pt", "snap_028675.pt.tmp", "rollback_snap_029000.pt"):
+                (run / n).write_bytes(b"")
+            self.assertEqual(viewer.RunStats.newest_snap(s), 28675)
+        src = (ROOT / "tools" / "viewer.py").read_text(encoding="utf-8")
+        self.assertEqual(src.count('"newest_snap": '), 2)               # (full answer and unchanged answer)
+        html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
+        self.assertIn("newest_snap: r.newest_snap", html)
+        self.assertLess(html.index("d.newest_snap > examined"), html.index("const snapAt = "))
 
     def test_old_logs_gathered(self):
         """Logs a trainer or restart tool from before 2026-12-14 still writes loose in runs/ are moved

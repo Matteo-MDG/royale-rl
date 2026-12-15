@@ -94,6 +94,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "card-timers": "Card timers the AI couldn't see: Goblin Hut spawns and sleep, Ronin's parry, Goblin Machine's rocket, Goblinstein's tether; hero/evo pieces get ids of their own",
     "still-boost": "Weights that never moved in stage 7 (champion button, ability inputs, champions' rows) learn at 5x",
     "ability-floor": "Champion ability floor: each champion pressed on at least 2% of the moves it can be (training only)",
     "mirror": "Mirror training: card plays, ability presses and 1 in 10 waits also learned flipped left-right",
@@ -4507,6 +4508,10 @@ def main(argv=None):
                     help="keep each update's observations in normal memory and copy one minibatch at a time to "
                          "the GPU (1, the default; 0: the whole batch on the GPU, as until 2026-12-14 - it no longer "
                          "fits beside the move server once --steps is doubled)")
+    ap.add_argument("--saved-on-cpu", type=int, default=0,
+                    help="answer the training opponents that are saved AIs (snapshots, the frozen one) with this "
+                         "many CPU threads instead of the GPU, which is the limit (0, the default: on the GPU; "
+                         "exams always on the GPU)")
     ap.add_argument("--envs-per-worker", type=int, default=2,
                     help="battles each worker plays side by side (each is one backend process)")
     ap.add_argument("--max-engines", type=int, default=36,
@@ -5604,8 +5609,12 @@ def main(argv=None):
     exam_pipes: list = []               # the exam's workers' pipes, served alongside the training workers'
     teachers: list = []                 # --teach: {"proc", "out" (its labels), "iconn" (its move requests)}
     sym_as_asked()                      # (after every load above)
+    if a.saved_on_cpu > 0:
+        # (each CPU pass on 2 threads: torch's default, every core, from each of the CPU threads at once
+        # would crowd the battles and the learning step's own thread)
+        torch.set_num_threads(2)
     server = PolicyServer(lambda: pool.infer_connections() + exam_pipes + [t["iconn"] for t in teachers],
-                          lambda: _make_net(vocab), device=a.device)
+                          lambda: _make_net(vocab), device=a.device, cpu_saved=a.saved_on_cpu)
     server.start()
     rf_server, rf_served, rf_half_said = None, [0], [False]
     # (--real-start-rf: RoyaleFish's handicap [share of its plays waited out, the update it last
