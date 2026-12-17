@@ -117,15 +117,19 @@ class HeuristicAgent(_Bot):
         return WAIT
 
 
-def play_match(agent0, agent1, env: TwoPlayerEnv | None = None, decks=None, seed=None):
-    """One full battle. Returns (winner or None, info)."""
+def play_match(agent0, agent1, env: TwoPlayerEnv | None = None, decks=None, seed=None, start=None, on_step=None):
+    """One full battle. Returns (winner or None, info). start: a recorded battle's plays to replay
+    before the agents take over (TwoPlayerEnv.reset; env.start_matched says whether it replayed).
+    on_step: called with the env at every step, before the agents decide (rl/ahead.py)."""
     env = env or TwoPlayerEnv(seed=seed)
-    obs, info = env.reset(seed=seed, decks=decks)
+    obs, info = env.reset(seed=seed, decks=decks, start=start)
     for a in (agent0, agent1):
         if hasattr(a, "_next_ms"):
             a._next_ms = 0
     done = False
     while not done:
+        if on_step is not None:
+            on_step(env)
         masks = env.action_masks()
         a = tuple(ag(obs[t], masks[t], info[t]) if info[t]["acting"] else 0
                   for t, ag in enumerate((agent0, agent1)))

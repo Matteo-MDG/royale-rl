@@ -1638,10 +1638,28 @@ def pick_moves(logits: torch.Tensor, mask: torch.Tensor, how=False, draw=None):
         a = torch.where(best.values > -1e8, best.indices + int(lo), lg.argmax(-1))
     elif isinstance(how, (tuple, list)):
         a = d.sample()
+        on, dr = None, None
+        if draw is not None:
+            # (paired search copies, user 2026-12-16: the kind of move from the row's shared draw as a
+            # sampled move takes it, the card and tile from another fixed row of the table - the same
+            # row gives the same pick)
+            dr = torch.as_tensor(draw, device=lg.device, dtype=torch.long)
+            on = dr >= 0
+            if bool(on.any()):
+                tab = draw_table(lg.device)
+                a = torch.where(on, (lg - torch.log(-torch.log(tab[dr.clamp_min(0)]))).argmax(-1), a)
+            else:
+                on = None
         play = a >= PLAY_BASE
         if bool(play.any()):
             a = a.clone()
-            a[play] = _sharp(lg[play, PLAY_BASE:], float(how[1])) + PLAY_BASE
+            sub, t = lg[play, PLAY_BASE:], float(how[1])
+            pick = _sharp(sub, t)
+            if on is not None and bool(on[play].any()):
+                rows = (dr[play].clamp_min(0) * 7919 + 1) % tab.shape[0]
+                g = sub.argmax(-1) if t <= 0 else (sub / t - torch.log(-torch.log(tab[rows][:, PLAY_BASE:]))).argmax(-1)
+                pick = torch.where(on[play], g, pick)
+            a[play] = pick + PLAY_BASE
     else:
         a = _sharp(lg, 0.0 if how is True else float(how))
     return a, d.log_prob(a)

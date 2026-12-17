@@ -337,14 +337,10 @@ workers and iterations (`--help`). Each environment keeps one backend process.
 
 ## Watching battles
 
-`python -I tools/viewer.py` plays battles on the backend and shows them at
-http://localhost:8765: board, units with HP and targets, projectiles and spell areas, elixir,
-hands and the cards played, under the names players know. Battles are recorded tick by tick as
-fast as the backend goes and played back smoothly at the speed you pick (0.25x to 32x), with a
-timeline, pause / step, and a list of the last 30 battles. `--p0` / `--p1` take `heuristic`,
-`random` or a saved policy (`runs/<name>/latest.pt`, reloaded every battle); `--deck0` /
-`--deck1` pick archetypes.
-
 `python -I tools/viewer.py --run runs/<name>` shows the battles a training run is playing (one
-worker saves its battles to `runs/<name>/live/` unless `--no-watch`), by default at "training
-pace": as fast as training played them.
+worker saves its battles to `runs/<name>/live/` unless `--no-watch`) at http://localhost:8765:
+board, units with HP and targets, projectiles and spell areas, elixir, hands and the cards played,
+under the names players know. They play back smoothly at the speed you pick (0.25x to 32x; by
+default as fast as training played them), with a timeline, pause / step, and a list of the last
+30 battles. A match recorded with `tools/search_test.py --record` is shown the same way:
+`--run <out>/viewer/<arm> --port 8766`.

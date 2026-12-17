@@ -316,6 +316,7 @@ class Player:
 # worker's time goes): "engine" waiting for a program's first line of output after a command (the
 # battle running), "parse" reading the rest and turning it into the battle's state here
 TIMES = {"engine": 0.0, "parse": 0.0}
+_ATTACH_POOL = None                 # (EngineBattle.fork_many's threads, made on first use)
 
 
 class EngineBattle:
@@ -621,8 +622,9 @@ class EngineBattle:
             for u in self.units:
                 if u.id in before:
                     u.dx, u.dy = (u.x - before[u.id][0]) / dt, (u.y - before[u.id][1]) / dt
+            tower_ids = {tw.id for tw in self.towers}
             for u in self.units:
-                u.tower = u.id in {tw.id for tw in self.towers}
+                u.tower = u.id in tower_ids
             self.deploy_from = {u.id: self.deploy_from.get(u.id, self.tick) for u in self.units + self.bombs if u.state == 4}
         if self.tick >= self.max_ticks:
             self.over = True
@@ -820,34 +822,50 @@ class EngineBattle:
     def fork_port(self, seed: int = 0, hide: int = -1) -> int:
         """fork's first half: the engine makes the copy and says the port it waits on (for one
         connection, 30 s: attach). For a copy picked up by another process (rl/teach.py)."""
+        return self.fork_ports([(seed, hide)])[0]
+
+    def fork_ports(self, specs) -> list[int]:
+        """fork_port for many copies, asked for in one message: [(seed, hide), ...] -> their ports,
+        in order. The host makes them one after another, each as fork_port's (a copy drops what the
+        connection sent after its own "fork": scen.c)."""
+        specs = list(specs)
         # (the host's address: known to a process that connected to it, else carried by a copy: attach)
         addr = _TCP_HOST[1] if _TCP_HOST is not None else getattr(self, "copy_addr", None)
         if addr is None or not isinstance(self.proc, _SockProc):
             raise RuntimeError("a battle copy needs the TCP engine host")
-        self._send([f"fork {int(seed)} {int(hide)}"])
-        port = None
+        self._send([f"fork {int(s)} {int(h)}" for s, h in specs])
+        ports = []
         # (a host built without "fork" never answers: give up after 30 s instead of hanging; the
         # battle's connection can't be trusted after that)
         self.proc.sock.settimeout(30)
         try:
-            while port is None:
+            while len(ports) < len(specs):
                 line = self.proc._r.readline()
                 if not line:
                     self.over = self.crashed = True
                     raise RuntimeError("the battle's engine ended while making a copy")
                 if line.startswith("# fork"):
-                    port = int(line.split()[2])
+                    ports.append(int(line.split()[2]))
         except OSError as e:
             self.over = self.crashed = True
             raise RuntimeError("the engine host made no copy in 30 s: is it built with \"fork\"?") from e
         finally:
             if not self.crashed:
                 self.proc.sock.settimeout(None)
-        if port < 0:
-            raise RuntimeError("the engine made no copy")
+        if any(p < 0 for p in ports):
+            raise RuntimeError("the engine made no copy")      # (the copies made end alone in 30 s)
         self.proc_tower_named = getattr(self.proc, "tower_named", False)    # (for attach)
         self.copy_addr = addr                  # (for attach: another process may not have met the host yet)
-        return port
+        return ports
+
+    def fork_many(self, specs) -> list["EngineBattle"]:
+        """fork for many copies at once: [(seed, hide), ...] -> their battles, in order, each as fork
+        makes it. The host is asked for all in one message and the copies are connected to at the
+        same time, instead of one round trip after another (2026-12-15: a tile search's 40 copies
+        made one by one took 30% of its time). RuntimeError if any copy fails (none is kept)."""
+        specs = list(specs)
+        ports = self.fork_ports(specs)
+        return attach_many([self.state_copy() for _ in ports], ports, [h for _, h in specs])
 
     def state_copy(self) -> "EngineBattle":
         """This battle's state with no engine behind it (attach gives it one)."""
@@ -923,6 +941,27 @@ class EngineBattle:
             self.close()
         except Exception:
             pass
+
+
+def attach_many(copies, ports, hides) -> list:
+    """EngineBattle.attach for many state copies at the same time (their own ports and hidden
+    teams): -> the copies, connected. RuntimeError if any fails (none stays connected)."""
+    global _ATTACH_POOL
+    if _ATTACH_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _ATTACH_POOL = ThreadPoolExecutor(16, thread_name_prefix="attach")
+    futs = [_ATTACH_POOL.submit(c.attach, p, h) for c, p, h in zip(copies, ports, hides)]
+    out, err = [], None
+    for f in futs:
+        try:
+            out.append(f.result())
+        except Exception as e:                  # (OSError, a copy saying the wrong thing...)
+            err = err or e
+    if err is not None:
+        for c in out:
+            c.close()
+        raise RuntimeError(f"a battle copy could not be connected: {err}") from err
+    return out
 
 
 def _end(proc):

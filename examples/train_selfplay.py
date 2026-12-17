@@ -38,6 +38,10 @@ import threading
 import time
 from pathlib import Path
 
+# training plays and learns in full precision: half-precision move serving (rl/infer.py, on by default
+# for real play since 2026-12-16) is off here and in every process this starts, exams included
+os.environ.setdefault("ROYALE_SERVE_HALF", "0")
+
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2344,6 +2348,28 @@ def ppo_pg(logp, old_logp, ad, clip):
     return -torch.min(ratio * ad, ratio.clamp(1 - clip, 1 + clip) * ad)
 
 
+def win_split_parts(logp, old_logp, ad, act, probs, clip, n_rows: int) -> tuple[dict, dict]:
+    """Measured only (2026-12-15, is the card play drowned out?): the win part of the loss (ppo_pg's
+    mean over n_rows) cut into three whose gradients add up to its own: "waits" (waits, save-ups, the
+    ability), and each card play's push cut into "card" (which card: its chance summed over its tiles)
+    and "tile" (where, given that card). A clipped row pushes nothing, as in ppo_pg. -> (the parts, for
+    grad_by_part; {"play_rows": share of rows that are plays, "play_adv": their share of |advantage|})"""
+    from rl.env import CELLS, N_SLOTS, PLAY_BASE
+    ratio = torch.exp(logp - old_logp)
+    active = (ratio * ad <= ratio.clamp(1 - clip, 1 + clip) * ad).detach()
+    w = (-ad * ratio).detach() * active / n_rows
+    play = act >= PLAY_BASE
+    slot = ((act - PLAY_BASE).clamp_min(0) // CELLS).clamp(max=N_SLOTS - 1)
+    p_card = probs[:, PLAY_BASE:].reshape(-1, N_SLOTS, CELLS).sum(-1).gather(1, slot[:, None])[:, 0]
+    lp_card = torch.log(p_card.clamp_min(1e-12))
+    parts = {"waits": (w * logp)[~play].sum(), "card": (w * lp_card)[play].sum(),
+             "tile": (w * (logp - lp_card))[play].sum()}
+    a_abs = ad.abs()
+    info = {"play_rows": round(float(play.float().mean()), 4),
+            "play_adv": round(float(a_abs[play].sum() / a_abs.sum().clamp_min(1e-12)), 4)}
+    return parts, info
+
+
 def mirror_cap(clip):
     """The most a mirrored move's push can grow to, x |advantage|: 1 + clip, the same for one that went
     badly as PPO's clip gives one that went well. (It was 3 for bad ones, 2026-12-13 14:10-14:40: bad
@@ -3059,7 +3085,7 @@ def ppo_update(net, opt, segs, a, n_actions):
     g_sums = torch.zeros(2, 5, device=dev)
     every_g = max(1, getattr(a, "measure_every", 1))
     grad_parts_now = (getattr(a, "_measure_n", -1) + 1) % every_g == 0
-    grad_parts = None
+    grad_parts = win_split = None
     for epoch in range(a.epochs):
         if too_far:
             break
@@ -3272,6 +3298,12 @@ def ppo_update(net, opt, segs, a, n_actions):
                     grad_parts = grad_by_part(net, parts, scaler.get_scale() if half else 1.0)
                 except Exception as e:      # noqa: BLE001 (a measurement must never stop training)
                     grad_parts = {"off": f"{type(e).__name__}: {e}"[:120]}
+                try:                        # (the win part cut by decision: waits / which card / which tile)
+                    w_parts, win_split = win_split_parts(logp[:n_r], old_logp[idx[:n_r]], ad[:n_r], act[idx][:n_r],
+                                                         d.probs[:n_r], a.clip, m_rows)
+                    win_split.update(grad_by_part(net, w_parts, scaler.get_scale() if half else 1.0))
+                except Exception as e:      # noqa: BLE001
+                    win_split = {"off": f"{type(e).__name__}: {e}"[:120]}
             if not ag_first:                    # (--agree went first: its gradient is kept, added to)
                 opt.zero_grad()
             if half:
@@ -3418,6 +3450,8 @@ def ppo_update(net, opt, segs, a, n_actions):
             a._times[nm + "_overflow"] = int(gl[j][4])
     if grad_parts:
         a._times["grad_parts"] = grad_parts
+    if win_split:
+        a._times["win_split"] = win_split
     if teach_on:
         teach_out["teach_loss"] = round(float(teach_sum[0]) / max(1, teach_sum[1]), 4)       # (all passes, mean per label)
     if c_on and c_sum[1]:

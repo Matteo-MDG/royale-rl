@@ -76,8 +76,7 @@ refuses more than `--max-engines` (36) so they fit in memory.
 
 ## Watching
 
-* `python -I tools/viewer.py` plays battles and shows them at http://localhost:8765: the board,
-  units, projectiles and spell areas, elixir, hands and the cards played, with a timeline and
-  a list of recent battles.
-* `python -I tools/viewer.py --run runs/run1` shows the battles a training run is playing, as
-  fast as training plays them.
+* `python -I tools/viewer.py --run runs/run1` shows the battles a training run is playing at
+  http://localhost:8765: the board, units, projectiles and spell areas, elixir, hands and the
+  cards played, with a timeline and a list of recent battles. A match recorded with
+  `tools/search_test.py --record` is shown the same way (`--run <out>/viewer/<arm>`).

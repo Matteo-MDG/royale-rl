@@ -615,6 +615,7 @@ class Encoder:
         self.cards, self.vocab = cards, Vocab(cards)
         self.fx = Effects.shared()
         self.flip = [False, False]              # each side's view flipped left-right (FLIP: set per battle by the env)
+        self._names, self._rarity_base = None, {}   # (remembered look-ups: _card_names, unified_level)
 
     def view_x(self, team, x):
         """An arena x in `team`'s view (the left-right flip is its own inverse)."""
@@ -699,7 +700,15 @@ class Encoder:
         by_id = {u.id: u for u in b.units}
         sgn = 1.0 if team == 0 else -1.0
         sx = -1.0 if self.flip[team] else 1.0           # (x the same way: its left-right flip)
-        vx = lambda x: self.view_x(team, x) / ARENA_W
+        # (2026-12-15, speed only: the rows are gathered as lists and written in one go at the end,
+        # x in its view worked out in place - the same numbers)
+        flipped = self.flip[team]
+        urows = []
+        fx, unit_id = self.fx, self.vocab.unit
+        fx_born, dig_target = getattr(b, "fx_born", {}), getattr(b, "dig_target", {})
+        deploy_from, level_first = getattr(b, "deploy_from", {}), getattr(b, "level_first", {})
+        us_idle_prog, us_idle_left, us_charge, us_level = _US["idle_prog"], _US["idle_left"], _US["charge"], _US["level"]
+        us_up, us_down, us_gain, us_loss = _US["level_up"], _US["level_down"], _US["level_gain"], _US["level_loss"]
         for i, (_, _, u, vy, own) in enumerate(rows[:MAX_UNITS]):
             if isinstance(u, tuple):                      # a spell in flight (kind 4) or an area (3)
                 kind, name, ex, ey, edx, edy = u[1], u[3], u[4], u[5], u[6], u[7]
@@ -707,13 +716,13 @@ class Encoder:
                 land = u[8] if len(u) > 8 else None
                 tdx = sx * (land[0] - ex) / ARENA_W if land else 0.0
                 tdy = sgn * (land[1] - ey) / ARENA_H if land else 0.0
-                units[i] = ([vx(ex), vy / ARENA_H] + [0.0] * 2 + [float(own)] + [0.0] * 4 + [1.0]
-                            + [0.0] * 6 + [float(land is not None), tdx, tdy, 0.0]
-                            + [sx * edx / 100.0, sgn * edy / 100.0, float(kind == 4), float(kind == 3), 0.0])
-                ids[i] = self.vocab.unit(name)
+                urows.append([(ARENA_W - ex if flipped else ex) / ARENA_W, vy / ARENA_H] + [0.0] * 2 + [float(own)]
+                             + [0.0] * 4 + [1.0] + [0.0] * 6 + [float(land is not None), tdx, tdy, 0.0]
+                             + [sx * edx / 100.0, sgn * edy / 100.0, float(kind == 4), float(kind == 3), 0.0])
+                ids[i] = unit_id(name)
                 if kind == 3:                     # an area: how long it has been down, how long it has left
-                    born = getattr(b, "fx_born", {}).get(u[0], b.tick)
-                    self.fx.area(unit_fx[i], name, (b.tick - born) * TICK_MS)
+                    born = fx_born.get(u[0], b.tick)
+                    fx.area(unit_fx[i], name, (b.tick - born) * TICK_MS)
                 continue
             # an enemy travelling underground (Miner, Goblin Drill): its trail shows (the engine routes
             # it by a bridge, so many targets share the same path), not its target or its HP
@@ -726,48 +735,51 @@ class Encoder:
             tg = None if hidden or asleep else by_id.get(u.target)
             tdx = sx * (tg.x - u.x) / ARENA_W if tg else 0.0
             tdy = sgn * (tg.y - u.y) / ARENA_H if tg else 0.0
-            dig = getattr(b, "dig_target", {}).get(u.id) if hidden else None
+            dig = dig_target.get(u.id) if hidden else None
             if dig:                               # a mirrored digger: its effect shows where it comes up
                 tdx, tdy = sx * (dig[0] - u.x) / ARENA_W, sgn * (dig[1] - u.y) / ARENA_H
             hp, mhp = (0, 0) if hidden or u.hp < 0 else (u.hp, u.max_hp)     # (a bomb: no HP)
-            units[i] = [vx(u.x), vy / ARENA_H, hp / max(1, mhp), hp / 1000.0, float(own),
-                        float(u.air), float(u.building), float(u.tower), mhp / 1000.0, 1.0,
-                        float(u.state == 1), float(u.state == 2), float(u.state == 4),
-                        float(u.state not in (0, 1, 2, 4)),
-                        max(0, u.clock) / 2000.0, max(0, u.load) / 2000.0,
-                        float(tg is not None or bool(dig)), tdx, tdy, float(bool(tg and tg.tower)),
-                        sx * u.dx / 100.0, sgn * u.dy / 100.0, 0.0, 0.0, float(under)]
-            ids[i] = self.vocab.unit(u.name)
+            urows.append([(ARENA_W - u.x if flipped else u.x) / ARENA_W, vy / ARENA_H, hp / max(1, mhp), hp / 1000.0,
+                          float(own), float(u.air), float(u.building), float(u.tower), mhp / 1000.0, 1.0,
+                          float(u.state == 1), float(u.state == 2), float(u.state == 4),
+                          float(u.state not in (0, 1, 2, 4)),
+                          max(0, u.clock) / 2000.0, max(0, u.load) / 2000.0,
+                          float(tg is not None or bool(dig)), tdx, tdy, float(bool(tg and tg.tower)),
+                          sx * u.dx / 100.0, sgn * u.dy / 100.0, 0.0, 0.0, float(under)])
+            ids[i] = unit_id(u.name)
             # the effects on it: its game tags, its state, what its buffs do, its shield (an enemy
             # underground: only that it is underground)
             unit_bits[i, 1] = min(max(int(u.state), 0), N_STATES - 1)
             if not hidden:
                 unit_bits[i, 0] = u.tags
                 if u.buffs or u.shield_max > 0:
-                    self.fx.unit(unit_fx[i], u)
+                    fx.unit(unit_fx[i], u)
                 if (u.state == 4 or u.spawn >= 0 or u.incoming_ms > 0 or u.enchant >= 0
-                        or u.name in self.fx.ramp):
-                    since = getattr(b, "deploy_from", {}).get(u.id) if u.state == 4 else None
-                    self.fx.timers(unit_fx[i], u, None if since is None else (b.tick - since) * TICK_MS)
+                        or u.name in fx.ramp):
+                    since = deploy_from.get(u.id) if u.state == 4 else None
+                    fx.timers(unit_fx[i], u, None if since is None else (b.tick - since) * TICK_MS)
                 if u.timers:
                     unit_timers(unit_state[i], u.timers)
                 if u.variables:
                     unit_vars(unit_state[i], u.variables)
                 if getattr(u, "idle_full", -1) > 0:       # (a FakeBattle's unit has none of these)
                     waiting = u.idle if u.state != 2 else u.idle_full       # (attacking: the wait starts after)
-                    unit_state[i, _US["idle_prog"]] = min(1.0, max(0.0, 1.0 - waiting / u.idle_full))
-                    unit_state[i, _US["idle_left"]] = min(1.0, max(0, waiting) / 5000.0)
+                    unit_state[i, us_idle_prog] = min(1.0, max(0.0, 1.0 - waiting / u.idle_full))
+                    unit_state[i, us_idle_left] = min(1.0, max(0, waiting) / 5000.0)
                 if getattr(u, "charge", -1) >= 0:
-                    unit_state[i, _US["charge"]] = min(1.0, u.charge / 10000.0)
+                    unit_state[i, us_charge] = min(1.0, u.charge / 10000.0)
                 lv = getattr(u, "level", -1)
                 if lv >= 0:
-                    unit_state[i, _US["level"]] = min(1.0, (lv + 1) / 16.0)
+                    unit_state[i, us_level] = min(1.0, (lv + 1) / 16.0)
                     if mean_lv is not None:
-                        unit_state[i, _US["level_up"]] = min(1.0, max(0.0, lv - mean_lv) / 3.0)
-                        unit_state[i, _US["level_down"]] = min(1.0, max(0.0, mean_lv - lv) / 3.0)
-                    first = getattr(b, "level_first", {}).get(u.id, lv)
-                    unit_state[i, _US["level_gain"]] = min(1.0, max(0, lv - first) / 3.0)
-                    unit_state[i, _US["level_loss"]] = min(1.0, max(0, first - lv) / 3.0)
+                        unit_state[i, us_up] = min(1.0, max(0.0, lv - mean_lv) / 3.0)
+                        unit_state[i, us_down] = min(1.0, max(0.0, mean_lv - lv) / 3.0)
+                    first = level_first.get(u.id, lv)
+                    unit_state[i, us_gain] = min(1.0, max(0, lv - first) / 3.0)
+                    unit_state[i, us_loss] = min(1.0, max(0, first - lv) / 3.0)
+        if urows:
+            units[:len(urows)] = urows
+        vx = lambda x: (ARENA_W - x if flipped else x) / ARENA_W
         sgn_ = 1.0 if team == 0 else -1.0
         shots = np.zeros((MAX_SHOTS, SHOT_F), np.float32)
         shot_ids = np.zeros(MAX_SHOTS, np.int64)
@@ -831,14 +843,20 @@ class Encoder:
         plays = np.zeros((MAX_PLAYS, PLAY_F), np.float32)
         play_ids = np.zeros(MAX_PLAYS, np.int64)
         if history is not None:
-            for i, (mine, card, x, y, age, on_way, mirrored) in enumerate(history.seen_by(team, b.tick)[:MAX_PLAYS]):
+            prows, pids = [], []
+            a0, a1, a2 = PLAY_AGES[0], PLAY_AGES[1], PLAY_AGES[2]
+            card_id = self.vocab.card_id
+            for mine, card, x, y, age, on_way, mirrored in history.seen_by(team, b.tick)[:MAX_PLAYS]:
                 where = x is not None
-                plays[i] = [1.0, float(mine), vx(x) if where else 0.0,
-                            self.view_y(team, y) / ARENA_H if where else 0.0, float(where),
-                            min(1.0, age / PLAY_AGES[0]), min(1.0, age / PLAY_AGES[1]), float(on_way),
-                            min(1.0, age / PLAY_AGES[2]),       # (the 5-minute scale: added later)
-                            float(mirrored)]                    # (played through a Mirror: added last)
-                play_ids[i] = self.vocab.card_id.get(card, 0)
+                prows.append([1.0, float(mine), (ARENA_W - x if flipped else x) / ARENA_W if where else 0.0,
+                              (y if team == 0 else ARENA_H - y) / ARENA_H if where else 0.0, float(where),
+                              min(1.0, age / a0), min(1.0, age / a1), float(on_way),
+                              min(1.0, age / a2),               # (the 5-minute scale: added later)
+                              float(mirrored)])                 # (played through a Mirror: added last)
+                pids.append(card_id.get(card, 0))
+            if prows:
+                plays[:len(prows)] = prows
+                play_ids[:len(pids)] = pids
         return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "cycle": cycle, "opp": opp,
                 "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32), "opp_real": self.real_cards(b, 1 - team),
                 "plays": plays, "play_ids": play_ids, "unit_fx": unit_fx, "unit_bits": unit_bits,
@@ -855,8 +873,19 @@ class Encoder:
 
     def unified_level(self, card: str, idx: int) -> int:
         """A card's own level index (within its rarity) on the units' one scale (10 = level 11)."""
-        r = (self.cards.cards.get(card) or {}).get("Rarity")
-        return idx + RARITY_BASE.get(r, 0)
+        base = self._rarity_base.get(card)
+        if base is None:                        # (remembered per card: asked for every card at every observation)
+            r = (self.cards.cards.get(card) or {}).get("Rarity")
+            base = self._rarity_base[card] = RARITY_BASE.get(r, 0)
+        return idx + base
+
+    def _card_names(self) -> dict:
+        """{card id: name} (the vocabulary's card ids the other way round), made once and again if
+        the vocabulary grew (it was made anew at every observation: 12% of one, 2026-12-15)."""
+        ids = self.vocab.card_id
+        if self._names is None or self._names[0] != len(ids):
+            self._names = (len(ids), {i: c for c, i in ids.items()})
+        return self._names[1]
 
     def known_levels(self, b, team: int):
         """-> (its own cards' levels {card: level index on the units' scale}, the opponent's played
@@ -877,9 +906,10 @@ class Encoder:
         out = np.zeros((CARD_SLOTS, CLV_F), np.float32)
         if mean_lv is None:
             return out
-        name = {i: c for c, i in self.vocab.card_id.items()}
+        name = self._card_names()
         pl = b.players[team]
         rows = [(int(i), own_lv, team) for i in hand] + [(int(i), own_lv, team) for i in cycle]             + [(int(i), opp_lv, 1 - team) for i in opp]
+        got, vals = [], []
         for k, (cid, known, side) in enumerate(rows[:CARD_SLOTS]):
             card = name.get(cid)
             lv = known.get(card)
@@ -895,7 +925,10 @@ class Encoder:
                 lv = (base if base is not None else lv if lv is not None else mean_lv) + 1
             if lv is None:
                 continue
-            out[k] = [min(1.0, max(0.0, lv - mean_lv) / 3.0), min(1.0, max(0.0, mean_lv - lv) / 3.0)]
+            got.append(k)
+            vals.append([min(1.0, max(0.0, lv - mean_lv) / 3.0), min(1.0, max(0.0, mean_lv - lv) / 3.0)])
+        if got:
+            out[got] = vals                     # (written in one go: the same numbers)
         return out
 
     def own_deck(self, b, team: int) -> np.ndarray:
@@ -967,7 +1000,7 @@ class Encoder:
         on = getattr(b, "evo_cards", None)        # (cards whose evolution is on in this battle)
         if not on:
             return out
-        name = {i: c for c, i in self.vocab.card_id.items()}
+        name = self._card_names()
         n_played = [{}, {}]
         for t in (0, 1):
             for _, c, _ in b.played[t]:

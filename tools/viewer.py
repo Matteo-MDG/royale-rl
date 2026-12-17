@@ -1,28 +1,17 @@
-"""Watch battles on the battle backend in a browser.
+"""Watch recorded battles in a browser.
 
-    python -I tools/viewer.py                          heuristic vs heuristic
-    python -I tools/viewer.py --p0 runs/run1/latest.pt --p1 heuristic
-    python -I tools/viewer.py --deck0 "Hog 2.6 Cycle" --deck1 "Golem Beatdown" --speed 1   (real time)
+    python -I tools/viewer.py --run runs/run3                              a training run's battles
+    python -I tools/viewer.py --run runs/search_rf_1216/viewer/final --port 8766   a recorded match's
 
-Then open http://localhost:8765. Battles run in this process as fast as the backend goes (one
-backend program, as configured for rl/engine.py) and every tick is recorded. The page plays
-the recording back smoothly at the speed you pick (default --speed 4), with a timeline to
-scrub and a list of battles to switch between; at the end of a battle it goes on to the next
-one (or, with "Jump to newest" ticked, to the newest recorded). The server keeps the last 30
-battles and pauses while it is more than two battles ahead of the page.
+Then open http://localhost:8765 (or the --port). It follows <run>/live/: the battles a training run
+saves as it plays (one worker, unless --no-watch), or a match recorded with tools/search_test.py
+--record (or rl/exam.py's EXAM_RECORD). The page plays them back smoothly at the speed you pick
+(default: as fast as they were played), with a timeline to scrub and a list of battles to switch
+between; at the end of a battle it goes on to the next one (or, with "Jump to newest" ticked, to
+the newest recorded). The server keeps the last 30 battles (--keep).
 
-These are the viewer's own battles, not the training run's: to watch the current policy, pass
---p0 runs/<name>/latest.pt (it is reloaded at the start of every battle, so it follows a run).
-
-Players: "heuristic", "random", or the path of a saved policy (.pt state dict, as the trainer
-writes: latest.pt, snap_*.pt). The bottom player's policy picks its moves at PLAY_PICK (split 0.1:
-the card and tile sharper, when to act as trained - 2026-12-12 on snap 25450 over the stage 7
-exam's 1080 games it tied t0.3 exactly, both ~2.4 points over sampling as trained, and its timing
-can't freeze: two t0.3 AIs sat out whole games without a play; used wherever the AI plays for real;
-training samples as trained) unless its path ends
-in its own "@<pick>" ("@t1": as in training). The top player, its opponent, plays as given -
-except a saved policy against a saved policy (two snapshots compared): the top one without its
-own "@<pick>" takes the bottom one's, so neither side has the sharper pick's edge.
+(Until 2026-12-16 it could also play battles of its own, --p0 / --p1: removed, user - not needed
+next to the recorded matches.)
 """
 from __future__ import annotations
 
@@ -31,7 +20,6 @@ import collections
 import json
 import math
 import os
-import random
 import re
 import sys
 import threading
@@ -48,11 +36,9 @@ sys.path.insert(0, str(ROOT))
 # threads (a policy played on the CPU) are left alone.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-from rl.agents import HeuristicAgent, RandomAgent  # noqa: E402
-from rl.decks import ARCHETYPES, DECK_CHANGES, DeckEntry, to_internal, validate  # noqa: E402
-from rl.env import TICK_MS, TwoPlayerEnv, Vocab  # noqa: E402
+from rl.decks import ARCHETYPES, DECK_CHANGES, to_internal, validate  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
-from rl.replay import PlayLog, display_names, frame_of, result_of  # noqa: E402
+from rl.replay import display_names  # noqa: E402
 
 
 _TRAINING_SEEN = {}
@@ -171,42 +157,7 @@ def off_board() -> list:
 
 OFF_BOARD = off_board()
 # how the AI's (bottom player's) moves are picked when it plays for real: see the top
-PLAY_PICK = "split0.1"       # (t0.3 for 2026-12-12 0:20-2:40 AM; back to split, user: "switch everything to split 0.1")
 KEEP = 30           # battles kept in memory (~5 MB each)
-AHEAD = 2           # finished battles the server may be ahead of the page
-
-
-def play_spec(spec: str) -> str:
-    """The AI's spec as it plays for real: a saved policy without its own "@<pick>" gets PLAY_PICK."""
-    if spec.endswith(".pt"):
-        return f"{spec}@{PLAY_PICK}"
-    return spec
-
-
-def play_specs(p0: str, p1: str) -> tuple[str, str]:
-    """Both players' specs (see the top): the bottom one's as play_spec; a saved policy on top
-    against a saved policy below takes the bottom one's pick unless it has its own."""
-    p0 = play_spec(p0)
-    if p1.endswith(".pt") and ".pt@" in p0:
-        p1 = f"{p1}@{p0.rsplit('@', 1)[1]}"
-    return p0, p1
-
-
-def make_agent(spec: str, env: TwoPlayerEnv, seed: int):
-    if spec == "heuristic":
-        return HeuristicAgent(seed=seed)
-    if spec == "random":
-        return RandomAgent(seed=seed)
-    import torch
-    from rl.exam import policy_spec
-    from rl.model import ClashNet, TorchAgent
-    spec, how = policy_spec(spec)                   # ("<path>@t0.3": moves picked sharper, rl.model.pick_how)
-    vocab = Vocab(env.cards)
-    net = ClashNet(len(vocab.units), len(vocab.cards))
-    st = torch.load(spec, map_location="cpu", weights_only=False)
-    net.load_state_dict(st["net"] if isinstance(st, dict) and "net" in st else st)
-    net.eval()
-    return TorchAgent(net, greedy=how)
 
 
 class Recorder:
@@ -240,12 +191,6 @@ class Recorder:
             self.games[gid]["info"]["result"] = result
             self.lock.notify_all()
 
-    def wait_for_viewer(self, gid: int):
-        """Don't run far ahead of what is being watched."""
-        with self.lock:
-            while gid - self.watching > AHEAD:
-                self.lock.wait(0.5)
-
     def index(self) -> dict:
         with self.lock:
             return {"games": [{"id": g, "done": v["done"], "frames": len(v["frames"]), **v["info"]}
@@ -262,49 +207,6 @@ class Recorder:
             chunk = g["frames"][start:start + max(1, min(count, 2000))]
             return '{"done":%s,"total":%d,"frames":[%s]}' % ("true" if g["done"] else "false", len(g["frames"]),
                                                              ",".join(chunk))
-
-
-def battle_loop(rec: Recorder, a):
-    rng = random.Random(a.seed)
-    cards = None
-    gid = 0
-    names = [Path(p).stem if p.endswith(".pt") else p for p in (a.p0, a.p1)]
-    while True:
-        rec.wait_for_viewer(gid)
-        env = TwoPlayerEnv(cards, seed=rng.randrange(2 ** 31), fast_wake=False)
-        env.flip_mode = "turn"                 # (each side as it sees the game: red turned 180 degrees, rl.env FLIP)
-        cards = env.cards
-        decks = None
-        if a.deck0 or a.deck1:
-            pick = lambda lbl: (DeckEntry(validate(cards, to_internal(cards, decks_now()["lists"][lbl])), "archetype", lbl)
-                                if lbl else env.pool.sample(env.rng))
-            decks = (pick(a.deck0), pick(a.deck1))
-        agents = [make_agent(s, env, rng.randrange(2 ** 31)) for s in play_specs(a.p0, a.p1)]
-        obs, info = env.reset(seed=rng.randrange(2 ** 31), decks=decks)
-        for ag in agents:
-            if hasattr(ag, "_next_ms"):
-                ag._next_ms = 0
-        b = env.battle
-        rec.start(gid, {"names": names, "decks": [env.decks[t].label or env.decks[t].source for t in (0, 1)]})
-        plays = PlayLog()
-
-        def tick_hook(orig=b.advance):
-            # the env runs the battle one tick at a time; record each tick
-            def advance(ticks):
-                orig(ticks)
-                rec.add(gid, frame_of(env, plays.update(b)))
-            return advance
-
-        b.advance = tick_hook()
-        rec.add(gid, frame_of(env, plays.update(b)))
-        done = False
-        while not done:
-            masks = env.action_masks()
-            acts = tuple(ag(obs[t], masks[t], info[t]) if info[t]["acting"] else 0 for t, ag in enumerate(agents))
-            obs, _, done, info = env.step(acts)
-        rec.finish(gid, result_of(env))
-        env.close()
-        gid += 1
 
 
 def follow_run(rec: Recorder, folder: Path):
@@ -543,6 +445,9 @@ class RunStats:
     # changes to what is measured only, not to the AI or its training: no line on the graphs either
     # (user 2026-12-07)
     _NOT_AI = {"ends-all"}
+    # CHANGES entries that only repeat a setting's own line (user 2026-12-15: "bot-5pct" said the same as
+    # the battle-mix line drawn from --stage-opponents): no line of their own
+    _SETTING_ONLY = {"bot-5pct"}
     # CHANGES entries that say a setting's change in words: that setting's own line at the same
     # start is left out (user 2026-12-12: "--teach 4 -> 0" beside "Both search teachers off")
     _SAYS_SETTING = {"teachers-off": ("teach", "teach_choice"), "mirror": ("mirror", "mirror_on", "mirror_rest"),
@@ -607,7 +512,7 @@ class RunStats:
                 ev["added"] = _stages_added(old.get(k), new.get(k))
             self.events.append(ev)
         for cid, what in (d.get("changes") or {}).items():
-            if cid in fresh and cid not in self._SPEED_ONLY and cid not in self._NOT_AI:
+            if cid in fresh and cid not in self._SPEED_ONLY and cid not in self._NOT_AI and cid not in self._SETTING_ONLY:
                 if cid in self._OPTION_OF and not new.get(self._OPTION_OF[cid]):
                     continue                # (an option left off: nothing changed in training)
                 self.events.append({"it": d["start"], "what": what, "cid": cid})
@@ -1071,17 +976,12 @@ def make_handler(rec: Recorder, a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--p0", default="heuristic", help="bottom player: heuristic | random | path to a .pt policy, its moves picked at split 0.1 "
-                    "(PLAY_PICK) unless it ends in its own @t1 / @t0.3 / @greedy / @split0.3")
-    ap.add_argument("--p1", default="heuristic", help="top player (a .pt policy against a .pt policy: the same pick as the bottom one's)")
-    ap.add_argument("--deck0", choices=sorted(ARCHETYPES), help="archetype for the bottom player (default: from the deck pool)")
-    ap.add_argument("--deck1", choices=sorted(ARCHETYPES))
     ap.add_argument("--speed", default=None,
                     help="playback speed the page starts at: 1 = real time, 'pace' = as fast as training played it "
-                         "(default: 4, or 'pace' with --run)")
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--run", help="runs/<name>: show the battles that training run plays (train_selfplay.py --watch) "
-                                  "instead of playing its own")
+                         "(default: pace)")
+    ap.add_argument("--run", required=True,
+                    help="runs/<name>: show the battles saved in its live/ folder - a training run's "
+                         "(train_selfplay.py --watch) or a recorded match's (tools/search_test.py --record)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1",
                     help="the address it listens on: 127.0.0.1 this PC only (default); 0.0.0.0 also other devices "
@@ -1090,16 +990,12 @@ def main(argv=None):
     ap.add_argument("--keep", type=int, default=KEEP, help=f"battles kept in memory (default {KEEP}; ~1-5 MB each)")
     a = ap.parse_args(argv)
     globals()["KEEP"] = max(1, a.keep)
-    a.speed = a.speed or ("pace" if a.run else "4")
+    a.speed = a.speed or "pace"
     a.speed = "pace" if a.speed == "pace" else float(a.speed)
     rec = Recorder()
-    if a.run:
-        live = Path(a.run) / "live"
-        live.mkdir(parents=True, exist_ok=True)
-        rec.watching = 10 ** 9              # nothing to hold back: training decides the pace
-        threading.Thread(target=follow_run, args=(rec, live), daemon=True).start()
-    else:
-        threading.Thread(target=battle_loop, args=(rec, a), daemon=True).start()
+    live = Path(a.run) / "live"
+    live.mkdir(parents=True, exist_ok=True)
+    threading.Thread(target=follow_run, args=(rec, live), daemon=True).start()
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(rec, a))
     srv.daemon_threads = True
     print(f"viewer on http://localhost:{a.port}" + (f" (and this PC's network addresses: --host {a.host})"

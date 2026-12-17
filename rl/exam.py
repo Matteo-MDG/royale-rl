@@ -11,7 +11,9 @@ the single most likely one). A policy's path may end in "@<pick>" to pick its mo
 for a measurement (rl.model.pick_how: "@t0.3" sharper, "@greedy", "@split0.3" the card and tile
 sharper but not the timing); stage exams always sample. "+search" after that (with settings:
 "+search:k8,c4,h180,p0.25") tries its plays' best tiles in copies of the battle first (rl/search.py,
-off unless asked; needs the TCP engine host).
+off unless asked; needs the TCP engine host). "+choice" (with settings, "+choice:c4,h300,z1") searches
+which kind of move to make (wait, save up, the ability, each card in hand: rl/search.py ChoiceSearch) at
+decisions where a card or the ability can be used, before the tile search places a card it plays.
 
 A balanced exam (balanced=True, where each side draws its own deck: "archetypes:...") gives every
 pairing the same games instead of drawing the decks: game g plays pairing (g // 2) mod n*n, the
@@ -38,6 +40,7 @@ from collections import defaultdict
 
 BASE_SEED = 1_000_003
 _X = {}
+_CLOCKS: dict = {}          # ("+live:...,r1") a worker's thinking-time guesses, kept across its games
 
 
 def load_agent(spec: str, cards, seed: int, client=None):
@@ -53,18 +56,103 @@ def load_agent(spec: str, cards, seed: int, client=None):
             _X["rf_tables"] = (build_tables(rf_dir_of(spec.partition(":")[2])), stun_buffs())
         return RoyaleFishAgent(_X["rf_conn"], Inputs(*_X["rf_tables"]), random.Random(seed))
     from .infer import RemoteAgent
-    spec, _, search = spec.partition("+search")
+    spec, parts = search_parts(spec)
     path, how = policy_spec(spec)
     agent = RemoteAgent(client, path, greedy=how)
-    if _:
+    if "search" in parts:
         from .search import SearchConfig, TileSearch
-        agent.search = TileSearch(client, path, SearchConfig.parse(search.lstrip(":")))
+        agent.search = TileSearch(client, path, SearchConfig.parse(parts["search"]))
+    if "choice" in parts:
+        from .search import ChoiceSearch, SearchConfig
+        agent.choice = ChoiceSearch(client, path, SearchConfig.parse(parts["choice"]))
+    if "ahead" in parts:
+        agent.ahead_lead = int(parts["ahead"].lstrip("Ll") or 55)   # (rl/ahead.py: its searches start that many ticks early)
+    if "live" in parts:
+        # (live timing, user 2026-12-15: the battle goes on while a search runs - "+live:c18,t32" =
+        # ticks a wait-vs-play search and a tile search take, from solo timing - and the searched
+        # move lands when it is done; the player does nothing meanwhile. ",a1" (user 2026-12-15): the
+        # searches look ahead from where the battle will be when their move lands - each copy plays
+        # the thinking time on first: rl/search.py TileSearch.__init__, think / lead / follow). ",w1"
+        # (user 2026-12-16): a searched wait counts from when its search began - the thinking time is
+        # taken off it (over already: the player decides again), rl/search.py trimmed_wait). ",e1"
+        # (user 2026-12-16): the opponent playing a card while a search thinks throws it away - the
+        # player decides anew on what it sees then (its usual searches included)). ",s1" (user
+        # 2026-12-16): the network's own pick a wait shorter than a wait-vs-play search's thinking
+        # time - no search, the wait played and the player deciding again after it (short_wait).
+        # ",bN" (2026-12-16): ticks a batch of both searches takes, "+together:" - measured, not the longer of c / t)
+        agent.live = {k[0]: int(k[1:]) for k in parts["live"].split(",") if k}
+    if "together" in parts:
+        # (rl/search.choose_together: both searches in one batch; "+together:mix" (user 2026-12-16): only
+        # when the network's own move is a card - batch_now)
+        agent.together = "mix" if parts["together"] == "mix" else True
+    if "procs" in parts:
+        # (rl/search_pool.py, user 2026-12-15: "+procs:N" - N helper processes per game share the
+        # searches' copies; _run_games starts them)
+        agent.procs = int(parts["procs"] or 1)
+    if "audit" in parts:
+        # (tools/mistake_study.py: the searches judge every decision but the network's own move is
+        # played; each judged decision is kept in the row's "audit")
+        agent.audit = int(parts["audit"].lstrip("c") or 8)   # (copies for each check of a flagged mistake)
+        for k in ("search", "choice"):
+            if getattr(agent, k, None) is not None:
+                getattr(agent, k).cfg.keep_rows = True
     return agent
+
+
+def together_mode(agent, choice, search):
+    """The agent's one-batch setting - True ("+together:"), "mix" ("+together:mix") or False - when it has both
+    searches, else False. (12-16 bug: `"mix" and a and b` gave True, so the mixed mode never ran.)"""
+    return getattr(agent, "together", False) or False if choice is not None and search is not None else False
+
+
+def batch_now(together, move: int) -> bool:
+    """Both searches in one batch at this decision? "+together:" always; "+together:mix" (user 2026-12-16)
+    only when the network's own move is a card - a wait (or the ability button) gets the wait-vs-play
+    search alone, and a tile search only if that picks a card (as back to back): a batch costs more
+    than the wait-vs-play search, and a wait needs no tile."""
+    from .env import PLAY_BASE
+    return bool(together) and (together != "mix" or move >= PLAY_BASE)
+
+
+def batch_charge(live: dict, ran_choice: bool, ran_tile: bool):
+    """One batch's thinking time (user 2026-12-16): -> (kind, ticks) for the searches it ran - both: "b" (its
+    own measured time, else the longer of c / t); only wait vs play: "c"; only the tile search: "t" (the other
+    skipped as sure, or no tile to search); none: (None, 0)."""
+    if not (ran_choice or ran_tile):
+        return None, 0
+    k = "b" if ran_choice and ran_tile else "c" if ran_choice else "t"
+    return k, {"b": live.get("b") or max(live.get("c", 0), live.get("t", 0)), "c": live.get("c", 0), "t": live.get("t", 0)}[k]
+
+
+def short_wait(live: dict, move: int, together: bool = False) -> bool:
+    """Live timing "s1" (user 2026-12-16): the network's own move is a wait shorter than the thinking
+    time its search would take ("c" ticks; "b" with both searches in one batch, when given) - the
+    searches are skipped and the wait played, the player deciding again when it is over (a search
+    would only finish after that wait)."""
+    from .env import ABILITY, WAITS
+    think = live["b"] if together and live.get("b") else live.get("c", 0)
+    return bool(live.get("s")) and move < ABILITY and WAITS[move] < think
+
+
+def search_parts(spec: str) -> tuple[str, dict]:
+    """A player spec -> (the spec without its searches, {"search" / "choice" / "ahead": its settings
+    text}): "path.pt@split0.1+choice:c4,h300+search:k8,c4" -> ("path.pt@split0.1", {"choice":
+    "c4,h300", "search": "k8,c4"}). "+ahead:L55": the searches run ahead of the moments a card
+    becomes affordable, as in a live game (rl/ahead.py), instead of at every decision."""
+    base, *rest = spec.split("+")
+    parts = {}
+    for r in rest:
+        name, _, settings = r.partition(":")
+        if name not in ("search", "choice", "ahead", "audit", "together", "live", "procs"):
+            raise ValueError(f"unknown search {name!r} in {spec!r}: +search, +choice, +ahead, +audit, +together, +live "
+                             "or +procs")
+        parts[name] = settings
+    return base, parts
 
 
 def policy_spec(spec: str):
     """A saved policy's spec -> (its path, how its moves are picked: rl.model.pick_how)."""
-    spec = spec.partition("+search")[0]
+    spec = search_parts(spec)[0]
     if "@" in spec and not spec.rsplit("@", 1)[1].endswith(".pt"):
         path, pick = spec.rsplit("@", 1)
         from .pick import pick_how             # (not rl.model: the battle programs never load torch)
@@ -175,8 +263,23 @@ def _init(player, opponent, decks, infer_conn=None, balanced=False, rf_conn=None
     cards = CardTable()
     _X.update(cards=cards, env=TwoPlayerEnv(cards), stage=DeckStage.parse(decks, cards),
               player=player, opponent=opponent, agents={}, balanced=balanced, rf_conn=rf_conn,
+              windows=_search_windows(),
               # (a tile search sends its battle copies' moves in many requests at once: rl/search.py)
-              client=PolicyClient(infer_conn, slots=32 if "+search" in player else 1) if infer_conn is not None else None)
+              client=PolicyClient(infer_conn, slots=32 if ("+search" in player or "+choice" in player) else 1) if infer_conn is not None else None)
+
+
+def _search_windows() -> dict | None:
+    """The hindsight study's windows (tools/hindsight_study.py; EXAM_SEARCH_WINDOWS: a JSON file
+    {game: {"from": tick, "to": tick, "plays": a recorded play_log}}): such a game is the recorded
+    battle replayed up to "from", the agents taking over there; the examined player's searches run
+    only before "to", and every move a search changed is kept in the row ("changed"). None: whole
+    games, searches all game (the default)."""
+    path = os.environ.get("EXAM_SEARCH_WINDOWS")
+    if not path:
+        return None
+    import json
+    with open(path, encoding="utf-8") as f:
+        return {int(g): w for g, w in json.load(f).items()}
 
 
 def _agent(spec, seed, role):
@@ -184,16 +287,80 @@ def _agent(spec, seed, role):
     a = _X["agents"].get((spec, role))
     if a is None:
         a = _X["agents"][(spec, role)] = load_agent(spec, _X["cards"], seed, _X["client"])
-        if getattr(a, "search", None) is not None:
-            # the opponent's unseen cards are guessed from the exam's decks (rl/search.py)
-            st = _X["stage"]
-            a.search.decks = [list(d.cards) for d in list(st.decks) + list(st.theirs)]
-            a.search.cards = _X["cards"].playable_cards()
+        for s in (getattr(a, "search", None), getattr(a, "choice", None)):
+            if s is not None:
+                # the opponent's unseen cards are guessed from the exam's decks (rl/search.py)
+                st = _X["stage"]
+                s.decks = [list(d.cards) for d in list(st.decks) + list(st.theirs)]
+                s.cards = _X["cards"].playable_cards()
     if hasattr(a, "seed"):
         a.seed(seed)
     if getattr(a, "search", None) is not None:
         a.search.seed(seed)
+    if getattr(a, "choice", None) is not None:
+        a.choice.seed(seed + 1)
     return a
+
+
+def _verdict(s, net: int, env=None, team: int = 0, confirm: int = 0):
+    """The newest kept search row of s (popped) -> [its best move, its score minus the network's
+    move's, that gap in standard errors of their paired difference], or None (no search ran).
+    With `confirm` copies, a best move more than 2 standard errors ahead is checked again: the two
+    moves alone, on fresh dice - the best of many noisy candidates is lucky by choice (12-15 smoke
+    test: 30% of a won game's decisions flagged), a second look at just the two isn't. Its gap
+    and standard errors are added: [..., gap again, standard errors again]."""
+    if s is None or not s.rows:
+        return None
+    r = s.rows.pop()
+    s.rows.clear()
+    cands, sc = r["cands"], r["scores"]
+    if net not in cands:
+        return None
+    i, b = cands.index(net), max(range(len(cands)), key=lambda k: sc[k])
+    gap = sc[b] - sc[i]
+    dse = r["dse"][b][i] if r.get("dse") else None
+    z = gap / dse if dse and dse > 0 and dse != float("inf") else (0.0 if gap == 0 else None)
+    out = [int(cands[b]), round(gap, 4), None if z is None else round(z, 2)]
+    if confirm and z is not None and z > 2 and b != i:
+        keep = s.cfg.copies
+        s.cfg.copies = confirm
+        try:
+            sc2 = s._score(env, team, [cands[b], net])
+        finally:
+            s.cfg.copies = keep
+        if sc2 is not None:
+            g2 = sc2[0] - sc2[1]
+            d2 = s.last_dse[0][1] if s.last_dse else None
+            out += [round(g2, 4), round(g2 / d2, 2) if d2 and d2 != float("inf") else None]
+    return out
+
+
+def _judge(env, team: int, obs, mask, a: int, choice, search, confirm: int = 8) -> dict | None:
+    """The searches' verdict on a decision whose move stays the network's own (+audit): the
+    wait-vs-play search where a card can be played, the tile search where it plays one; with
+    where it stood (tools/mistake_study.py sorts the mistakes by these)."""
+    from .ahead import free_now
+    from .env import PLAY_BASE
+    from .search import choice_worth_searching
+    out = {}
+    if choice is not None and choice_worth_searching(mask):
+        choice.choose(env, team, obs, mask, a)
+        out["c"] = _verdict(choice, a, env, team, confirm)
+    if search is not None and a >= PLAY_BASE:
+        search.choose(env, team, obs, mask, a)
+        out["t"] = _verdict(search, a, env, team, confirm)
+    if not any(out.values()):
+        return None
+    b = env.battle
+    mine = b.towers[3 * team].y if len(b.towers) == 6 else 0
+    mid = (b.towers[0].y + b.towers[3].y) / 2 if len(b.towers) == 6 else 0
+    ours = lambda u: (u.y - mid) * (mine - mid) > 0             # noqa: E731  (on this team's half)
+    units = [u for u in b.units if not u.tower]
+    return out | {"tick": b.tick, "elixir": round(free_now(b, team), 1), "net": int(a),
+                  "hand": list(b.players[team].hand),
+                  "enemies_here": sum(1 for u in units if u.team != team and ours(u)),
+                  "mine_there": sum(1 for u in units if u.team == team and not ours(u)),
+                  "crowns": b.crowns()[team], "lost": b.crowns()[1 - team]}
 
 
 def _game(g: int) -> dict:
@@ -210,14 +377,207 @@ def _game(g: int) -> dict:
                 op.reset(env.history)
             return op(obs, mask, info)
     side = g % 2
+    if getattr(op, "search", None) is not None or getattr(op, "choice", None) is not None:
+        # (an opponent given searches too - "+choice" / "+search" in its spec - runs them as the
+        # examined player's run: two searching AIs, 12-15 freeze check)
+        from .search import choice_worth_searching as _worth
+
+        def opp(obs, mask, info):
+            a = op(obs, mask, info)
+            if getattr(op, "choice", None) is not None and _worth(mask):
+                a = op.choice.choose(env, 1 - side, obs, mask, a)
+            if getattr(op, "search", None) is not None:
+                a = op.search.choose(env, 1 - side, obs, mask, a)
+            return a
     # the examined player's moves counted: plays (cards), waits (a sharper pick can get stuck waiting)
     count = {"plays": 0, "waits": 0, "ability": 0}
     search = getattr(me, "search", None)        # tile search (rl/search.py, "+search" in the spec)
+    choice = getattr(me, "choice", None)        # move-choice search ("+choice"), before the tile search
+    if choice is not None:
+        from .search import choice_worth_searching
+    # search helper processes ("+procs:N", rl/search_pool.py): the searches share their copies with them
+    helpers = list(_X.get("helpers") or [])
+    for s_ in (search, choice):
+        if s_ is not None:
+            s_.helpers = helpers
+    win = (_X.get("windows") or {}).get(g)     # (hindsight study: a recorded battle taken over at win["from"])
+    ahead = None
+    if getattr(me, "ahead_lead", None):
+        from .ahead import Ahead
+        ahead = Ahead(me.ahead_lead, me, choice, search, seed + 2)
+    fell, changed = [None], []                  # (the tick the examined player's first tower was seen down)
+
+    audit, judged = getattr(me, "audit", False), []
+    together = together_mode(me, choice, search)
+    mix = together == "mix"                      # ("+together:mix": a batch only for a card - batch_now)
+    live = getattr(me, "live", None)
+    pending = [None]                             # (live: [ready tick, searched move] while it "thinks")
+    lstat = {"searches": 0, "think_ticks": 0, "late_illegal": 0, "wait_over": 0, "dropped": 0, "short": 0,
+             "early": 0, "late": 0, "card_to_wait": 0, "wait_to_card": 0, "mix_batch": 0}
+
+    from .search import thinking_wait, trimmed_wait
+    trim = bool(live and live.get("w"))          # (a searched wait counts from when its search began)
+    drop = bool(live and live.get("e"))          # (the opponent playing a card throws a running search away)
+    for s_ in (choice, search):
+        if s_ is not None:
+            s_.cfg.trim_waits, s_.cfg.drop_on_play = trim, drop
+    # (searching from where the battle will be, "+live:...,a1"; set each game: a search is used again)
+    aim = bool(live and live.get("a"))
+    if choice is not None:
+        choice.think = live.get("c", 0) if aim else 0
+        choice.follow = live.get("t", 0) if aim and search is not None and (not together or mix) else 0
+        choice.lead = 0
+    if search is not None:
+        search.think = live.get("t", 0) if aim else 0
+        search.lead = 0
+        # (one batch with its measured time "bN": its copies look ahead by that, as the delay charged)
+        search.batch_think = live.get("b", 0) if aim and together else 0
+    if together:
+        from .search import choose_together
+    # (user 2026-12-16) "v1": each search's thinking time drawn from measured ones (rl/think_clock.py,
+    # ROYALE_THINK_TIMES), as a real game's vary; "r1": look-ahead aims at a rolling guess of it
+    # (ThinkClock: the time 85% of the last 100 of that kind took; ROYALE_THINK_CLOCK keeps it between
+    # sessions) instead of the fixed c / t / b; a search done before the time aimed at is held to it
+    from .think_clock import ThinkClock, think_ticks, think_times
+    vary = bool(live and live.get("v"))
+    times = think_times() if vary else None
+    vrng = random.Random(seed + 7)
+    clock = None
+    if live and live.get("r"):
+        base = {"c": live.get("c", 0), "t": live.get("t", 0), "b": live.get("b") or max(live.get("c", 0), live.get("t", 0))}
+        key = tuple(sorted(base.items()))
+        if key not in _CLOCKS:
+            _CLOCKS[key] = ThinkClock(base, path=os.environ.get("ROYALE_THINK_CLOCK"))
+        clock = _CLOCKS[key]
+    tms = {"c": [], "t": [], "b": []}           # (each search's own time, ms: the row's "think_ms")
+
+    # ("m1", user 2026-12-16: real play) each search lets the battle run on for as long as it really took
+    real = bool(live and live.get("m"))
+    took = {"c": [], "t": [], "b": []}
+
+    def draw(kind, fixed):
+        if real and took.get(kind):
+            return think_ticks(took[kind].pop(0))
+        return think_ticks(vrng.choice(times[kind])) if vary and times.get(kind) else fixed
 
     def counted(obs, mask, info):
+        b = env.battle
+        if live is not None and pending[0] is not None:
+            ready, move, began, seen = pending[0]
+            if drop and len(b.played[1 - side]) > seen:
+                lstat["dropped"] += 1            # (the opponent played a card meanwhile: a new decision)
+                move = None
+            elif b.tick < ready:
+                return thinking_wait(mask, ready - b.tick)    # (still thinking: the battle goes on)
+            pending[0] = None
+            if move is not None and trim and move < ABILITY:
+                move = trimmed_wait(mask, move, b.tick - began)
+                if move is None:                 # (the wait is over already: a new decision)
+                    lstat["wait_over"] += 1
+            if move is not None and mask[move]:
+                if move >= PLAY_BASE:
+                    count["plays"] += 1
+                elif move < ABILITY:
+                    count["waits"] += 1
+                elif move == ABILITY:
+                    count["ability"] += 1
+                return move
+            lstat["late_illegal"] += move is not None    # (no longer legal when ready: a new decision)
         a = me(obs, mask, info)
+        if True:                                 # (also paused: each search's time goes in the row)
+            n0 = (choice.stats["searched"] if choice is not None else 0,
+                  search.stats["searched"] if search is not None else 0, search.stats.get("extra", 0) if search is not None else 0)
+        if audit:
+            judged.append(_judge(env, side, obs, mask, a, choice, search, audit))
+        if fell[0] is None and b.crowns()[1 - side] > 0:
+            fell[0] = b.tick
+        on = (win is None or b.tick < win["to"]) and ahead is None and not audit
+        if ahead is not None:
+            a = ahead.decide(env, side, mask, a)
+        a0 = a
+        tog = batch_now(together, a)             # (this decision: one batch, or the searches in turn)
+        if on and live is not None and short_wait(live, a, tog):
+            on = False                           # ("s1": a wait shorter than the thinking time - no search)
+            lstat["short"] += 1
+        gc = gt = gb = 0
+        if on and clock is not None and aim:      # ("r1": look ahead by the rolling guesses)
+            gc, gt, gb = clock.guess("c"), clock.guess("t"), clock.guess("b")
+            if choice is not None:
+                choice.think = gc
+                choice.follow = gt if search is not None and not tog else 0
+            if search is not None:
+                search.think = gt
+                search.batch_think = gb if tog else 0
+        tc0 = time.perf_counter()
+        n_ms = {k_: len(v_) for k_, v_ in tms.items()}
+        x0 = search.stats.get("extra_s", 0.0) if search is not None else 0.0
         if search is not None:
+            search.batch_parts = (False, False)  # (set by choose_together: which searches its batch ran)
+        if on and tog:
+            a = choose_together(choice, search, env, side, obs, mask, a)
+            lstat["mix_batch"] += mix
+        elif on and choice is not None and choice_worth_searching(mask):
+            a = choice.choose(env, side, obs, mask, a)
+        a1 = a
+        tc1 = tt1 = time.perf_counter()
+        if on and search is not None and not tog:
+            if aim:                              # (its thinking starts when the move-choice search's is over)
+                search.lead = (choice.think if choice is not None else 0) * ((choice.stats["searched"] if choice is not None else 0) - n0[0])
             a = search.choose(env, side, obs, mask, a)
+            tt1 = time.perf_counter()
+        dc = (choice.stats["searched"] if choice is not None else 0) - n0[0]
+        dt = (search.stats["searched"] if search is not None else 0) - n0[1]
+        nx = (search.stats.get("extra", 0) if search is not None else 0) - n0[2]
+        if on and a != a0:                       # (what the searches turned the network's move into)
+            lstat["card_to_wait"] += a0 >= PLAY_BASE and a < PLAY_BASE      # (a wait, save-up or the ability)
+            lstat["wait_to_card"] += a0 < PLAY_BASE and a >= PLAY_BASE
+        if tog:
+            bk_, _ = batch_charge({}, *search.batch_parts)
+            if bk_:
+                xs = (search.stats.get("extra_s", 0.0) - x0) if nx else 0.0
+                tms[bk_].append(round((tc1 - tc0 - xs) * 1000))
+                if nx:
+                    tms["t"].append(round(xs * 1000 / nx))
+        else:
+            if dc:
+                tms["c"].append(round((tc1 - tc0) * 1000))
+            if dt:
+                tms["t"].append(round((tt1 - tc1) * 1000))
+        if win is not None and a != a0:
+            changed.append([b.tick, int(a0), int(a1), int(a), list(b.players[side].hand)])
+        if real:                                 # ("m1": this decision's own search times)
+            for k_ in took:
+                took[k_] = list(tms[k_][n_ms[k_]:])
+        if live is not None:
+            r_ = clock is not None and aim       # (aimed at the rolling guesses: the plan is theirs)
+            if tog:                         # (one batch: the longer of the two, plus any extra tile search;
+                # "bN" (2026-12-16): a batch's own measured time - it does more work than either search alone)
+                # (12-16: charged for the searches the batch ran - batch_charge)
+                bk, fb = batch_charge(live, *search.batch_parts)
+                act_b = draw(bk, fb) if fb else 0
+                act_x = [draw("t", live.get("t", 0)) for _ in range(nx)]
+                plan = (({"b": gb, "c": gc, "t": gt}[bk] if r_ else fb) if fb else 0) + nx * (gt if r_ else live.get("t", 0))
+                act = act_b + sum(act_x)
+                seen_k = ([(bk, act_b)] if fb else []) + [("t", x) for x in act_x]
+            else:
+                act_c = [draw("c", live.get("c", 0)) for _ in range(dc)]
+                act_t = [draw("t", live.get("t", 0)) for _ in range(dt)]
+                plan = dc * (gc if r_ else live.get("c", 0)) + dt * (gt if r_ else live.get("t", 0))
+                act = sum(act_c) + sum(act_t)
+                seen_k = [("c", x) for x in act_c] + [("t", x) for x in act_t]
+            if clock is not None:
+                for k_, x_ in seen_k:
+                    clock.add(k_, x_)
+            # (looking ahead, a search done early holds its move to the moment it aimed at; late: it lands late)
+            d = max(act, plan) if aim else act
+            if aim and act:
+                lstat["early"] += act < plan
+                lstat["late"] += act > plan
+            if d > 0:
+                lstat["searches"] += 1
+                lstat["think_ticks"] += d
+                pending[0] = (b.tick + d, int(a), b.tick, len(b.played[1 - side]))
+                return thinking_wait(mask, d)
         if a >= PLAY_BASE:
             count["plays"] += 1
         elif a < ABILITY:
@@ -226,18 +586,43 @@ def _game(g: int) -> dict:
             count["ability"] += 1               # (a champion's or hero's button pressed)
         return a
 
+    rec = _recorder(g, side)                     # (EXAM_RECORD: the battle written for the viewer)
     decks = draw_decks(_X["stage"], g, side, _X["balanced"], is_frozen(_X["opponent"]))     # (the examined player's deck at `side`)
     env = _X["env"]
     for attempt in range(3):                    # a battle whose backend died is played again
         count.update(plays=0, waits=0, ability=0)
+        fell[0] = None
+        changed.clear()
+        judged.clear()
+        pending[0] = None
+        for s_ in (search, choice):
+            if s_ is not None:
+                s_.log = []                      # ("L1": this game's searches, the row's "slog")
+        lstat.update(searches=0, think_ticks=0, late_illegal=0, wait_over=0, dropped=0, short=0, early=0, late=0,
+                     card_to_wait=0, wait_to_card=0, mix_batch=0)
+        for v_ in tms.values():
+            v_.clear()
         before = dict(search.stats) if search is not None else None
+        before_c = dict(choice.stats) if choice is not None else None
+        before_s = {k: dict(getattr(s_, "sure", {})) for k, s_ in (("search_sure", search), ("choice_sure", choice)) if s_ is not None}
+        # (an opponent's own searches, when its spec has them: how many it ran this game)
+        before_o = {k: getattr(op, k).stats["searched"] for k in ("search", "choice") if getattr(op, k, None) is not None}
         if hasattr(me, "_next_ms"):
             me._next_ms = 0                     # (play_match does this for the agents it is given)
-        w, _ = play_match(*((counted, opp) if side == 0 else (opp, counted)), env=env, decks=decks, seed=seed)
+        start = {"plays": [tuple(p) for p in win["plays"]], "until": win["from"]} if win else None
+        if ahead is not None:
+            ahead.plan = None
+            ahead.stats = dict.fromkeys(ahead.stats, 0)
+        w, _ = play_match(*((counted, opp) if side == 0 else (opp, counted)), env=env, decks=decks, seed=seed,
+                          start=start, on_step=_steps(ahead, side, rec))
         if not env.battle.crashed:
             break
     else:
         raise RuntimeError(f"exam game {g}: the battle backend died 3 times")
+    if rec is not None:
+        rec.done(env)
+    if clock is not None and clock.path:
+        clock.save()                            # (the guesses carry over to the next session)
     labels = [d.label or d.source for d in env.decks]
     # measured only: the elixir each side held on average and wasted at a full bar (own, opponent's),
     # how the battle ended and its length in seconds
@@ -246,13 +631,27 @@ def _game(g: int) -> dict:
             "deck": labels[side], "opp_deck": labels[1 - side], "crowns": env.battle.crowns() if env.battle else None,
             # (a "families" exam: the list played inside the deck's family)
             **({"list": env.decks[side].name} if getattr(env.decks[side], "name", "") else {}),
-            "plays": count["plays"], "waits": count["waits"], "ability": count["ability"],
+            "plays": count["plays"], "waits": count["waits"], "ability": count["ability"], "fell": fell[0],
+            **({"changed": changed, "start_matched": env.start_matched} if win is not None else {}),
+            **({"ahead": dict(ahead.stats)} if ahead is not None else {}),
+            **({"audit": [j for j in judged if j is not None]} if audit else {}),
+            **({"live": dict(lstat)} if live is not None else {}),
+            **({"slog": {k: s_.log for k, s_ in (("tile", search), ("choice", choice)) if s_ is not None and s_.log}}
+               if any(s_ is not None and getattr(s_, "log", None) for s_ in (search, choice)) else {}),
+            **({"think_ms": {k: list(v) for k, v in tms.items()}} if any(tms.values()) else {}),
+            # (EXAM_KEEP_PLAYS: the battle's plays, for replaying it: None when it can't be replayed)
+            **({"play_log": env.play_log if env.play_log_whole else None} if os.environ.get("EXAM_KEEP_PLAYS") else {}),
             **({"held": end["held"], "leak": end["leak"], "how": end["how"],
                 "secs": round(env.battle.tick * TICK_MS / 1000, 1),
                 # crown-tower health left (own, opponent's) and the examined player's plays by card
                 "tower_hp": [round(env.battle.tower_fraction(t), 3) for t in (side, 1 - side)],
                 "cards": dict(Counter(c for _, c, _ in env.battle.played[side]))} if end else {})} | (
-        {"search": {k: round(v - before[k], 2) for k, v in search.stats.items()}} if search is not None else {})
+        {"search": {k: round(v - before.get(k, 0), 2) for k, v in search.stats.items()}} if search is not None else {}) | (
+        {"choice": {k: round(v - before_c.get(k, 0), 2) for k, v in choice.stats.items()}} if choice is not None else {}) | (
+        # (how sure the network was at the searches, rl/search.py TileSearch.sure)
+        {k: {kk: v - before_s[k].get(kk, 0) for kk, v in getattr(s_, "sure", {}).items()}
+         for k, s_ in (("search_sure", search), ("choice_sure", choice)) if s_ is not None and getattr(s_, "sure", None)}) | (
+        {"opp_searched": {k: getattr(op, k).stats["searched"] - v for k, v in before_o.items()}} if before_o else {})
 
 
 def wilson(k: float, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -265,14 +664,16 @@ def wilson(k: float, n: int, z: float = 1.96) -> tuple[float, float]:
     return max(0.0, c - h), min(1.0, c + h)
 
 
-def _worker(conn, infer_conn, player, opponent, decks, games, balanced=False, rf_conn=None):
-    """An exam worker: play its share of the games, sending each result as it is done."""
+def _worker(conn, infer_conn, player, opponent, decks, games, balanced=False, rf_conn=None, helpers=()):
+    """An exam worker: play its share of the games, sending each result as it is done. helpers: the
+    work pipes of its search helper processes ("+procs:N", rl/search_pool.py)."""
     import signal
     # Ctrl+C reaches every process in the window: the exam (or the training run it belongs to)
     # stops its workers itself, so one dying on its own isn't taken for a failed exam
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         _init(player, opponent, decks, infer_conn, balanced, rf_conn)
+        _X["helpers"] = list(helpers)
         for g in games:
             conn.send(("row", _game(g)))
         conn.send(("done", None))
@@ -282,6 +683,11 @@ def _worker(conn, infer_conn, player, opponent, decks, games, balanced=False, rf
         except (OSError, ValueError):
             pass
     finally:
+        for h in _X.get("helpers", ()):
+            try:
+                h.send(None)                    # (its helpers end too)
+            except (OSError, ValueError):
+                pass
         if "env" in _X:
             _X["env"].close()
         if _X.get("client") is not None:
@@ -475,6 +881,81 @@ def _progress(run, state):
         pass
 
 
+def _policy_server(player, opponent, iconns):
+    """The policy server (a thread) answering the pipes in iconns for the two players' saved policies."""
+    import torch
+    from .cards import CardTable
+    from .env import Vocab
+    from .infer import PolicyServer
+    from .model import ClashNet
+    vocab = Vocab(CardTable())
+    # a saved policy with the attention core (rl.model.Core): every network of the server gets one
+    # (a policy without it then plays with a zero core: the same moves), so the copies line up
+    for spec in (player, opponent):
+        path = policy_spec(spec)[0]
+        if path.endswith(".pt") and os.path.exists(path):
+            st = torch.load(path, map_location="cpu", weights_only=False)
+            keys = st.get("net", st) if isinstance(st, dict) else st
+            if any(k.startswith("core.") for k in keys):
+                ClashNet.use_core = True
+            if any(k.startswith("slots.") for k in keys):      # (the shared slot scorer: likewise, off for one without)
+                ClashNet.use_slots = True
+            if "sym_on" in keys and float(keys["sym_on"]) > 0:   # (the symmetric network: every network
+                ClashNet.symmetric = True                          # reads both halves, sym_on picks the answer)
+            if "canon_on" in keys and float(keys["canon_on"]) > 0:   # (the one-pass symmetric network: every
+                ClashNet.canonical = True                              # network turns, canon_on picks the answer)
+    server = PolicyServer(lambda: iconns, lambda: ClashNet(len(vocab.units), len(vocab.cards)),
+                          device="cuda" if torch.cuda.is_available() else "cpu")
+    server.prepare()                        # the saved policy's moves through a recorded graph
+    server.start()
+    return server
+
+
+class _Recorder:
+    """EXAM_RECORD (user 2026-12-16): an exam game written for the viewer as training's --watch battles are
+    (rl/replay.BattleWriter: a frame at least every 4 ticks, env.max_run / on_run - battle copies drop those),
+    one file per game, all kept: tools/viewer.py --run <the folder's parent>."""
+
+    def __init__(self, folder, g, side):
+        from pathlib import Path
+        from .replay import BattleWriter
+        self.w, self.side, self.battle = BattleWriter(Path(folder), tag=f"g{g:04d}_", keep=None), side, None
+
+    def step(self, env):
+        if env.battle is not self.battle:       # (a new battle - a retried one starts its file again)
+            self.battle = env.battle
+            me, op = _X["player"], _X["opponent"]
+            name = lambda s: ("RoyaleFish" if s.startswith("royalefish:") else
+                              os.path.basename(policy_spec(search_parts(s)[0])[0]).removesuffix(".pt")
+                              + (" (searching)" if "+search" in s or "+choice" in s else ""))
+            names = [name(me), name(op)] if self.side == 0 else [name(op), name(me)]
+            self.w.start(env, {"names": names, "decks": [getattr(env.decks[t], "name", "") or env.decks[t].label
+                                                         or env.decks[t].source for t in (0, 1)]})
+            env.max_run, env.on_run = 4, (lambda: self.w.frame(env))
+        self.w.frame(env)
+
+    def done(self, env):
+        self.w.end_battle(env)
+        env.max_run = env.on_run = None
+
+
+def _recorder(g, side):
+    folder = os.environ.get("EXAM_RECORD")
+    return _Recorder(folder, g, side) if folder else None
+
+
+def _steps(ahead, side, rec=None):
+    """play_match's on_step: rl/ahead.py's and the recorder's (EXAM_RECORD), or None."""
+    fns = ([lambda e: ahead.step(e, side)] if ahead is not None else []) + ([rec.step] if rec is not None else [])
+    if not fns:
+        return None
+
+    def step(e):
+        for f in fns:
+            f(e)
+    return step
+
+
 def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, progress=None, balanced=False,
                on_row=None) -> list:
     """Play the games (a count: games 0..games-1, or a list of game numbers) in `workers`
@@ -482,6 +963,11 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
     adding the workers' pipes to this list it serves; otherwise the exam starts its own. stop: a
     threading.Event that calls the exam off (ExamStopped). progress: called with the number of
     games done after each one; on_row: with each game's result as it comes."""
+    if mp.parent_process() is not None:
+        # (a script that calls this at its top level, without `if __name__ == "__main__":`, runs
+        # again in every worker it starts on Windows: 12-15 freeze check)
+        raise RuntimeError("_run_games was called inside an exam worker: the calling script needs "
+                           "`if __name__ == \"__main__\":` around its top-level code")
     numbers = list(range(games)) if isinstance(games, int) else list(games)
     workers = max(1, min(workers, len(numbers)))
     from multiprocessing.connection import wait
@@ -492,16 +978,32 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
     ctx = mp.get_context("spawn")
     procs, conns, iconns, rconns = [], [], [], []
     rf = opponent.startswith("royalefish:")     # (its moves: an RF server of the exam's own, below)
+    n_help = int(search_parts(player)[1].get("procs") or 1) if "+procs" in player else 0
+    hprocs = []                                 # (search helper processes: rl/search_pool.py, "+procs:N")
     for k in range(workers):
         parent, child = ctx.Pipe()
         iparent, ichild = ctx.Pipe()
         rparent, rchild = ctx.Pipe() if rf else (None, None)
         share = numbers[k::workers]
-        p = ctx.Process(target=_worker, args=(child, ichild, player, opponent, decks, share, balanced, rchild),
+        hwork = []
+        for _ in range(n_help):
+            from .search_pool import helper_main
+            wparent, wchild = ctx.Pipe()
+            hiparent, hichild = ctx.Pipe()
+            hp = ctx.Process(target=helper_main, args=(wchild, hichild), daemon=True)
+            hp.start()
+            wchild.close()
+            hichild.close()
+            hprocs.append(hp)
+            hwork.append(wparent)
+            iconns.append(hiparent)             # (the policy server answers the helpers too)
+        p = ctx.Process(target=_worker, args=(child, ichild, player, opponent, decks, share, balanced, rchild, hwork),
                         daemon=True)
         p.start()
         child.close()
         ichild.close()
+        for w in hwork:
+            w.close()                           # (the worker has its own ends)
         if rf:
             rchild.close()
             rconns.append(rparent)
@@ -517,31 +1019,7 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
     if pipes is not None:
         pipes.extend(iconns)                    # the running server picks them up on its next round
     elif any(s != "heuristic" and not s.startswith(("random", "royalefish:")) for s in (player, opponent)):
-        import torch
-        from .cards import CardTable
-        from .env import Vocab
-        from .infer import PolicyServer
-        from .model import ClashNet
-        vocab = Vocab(CardTable())
-        # a saved policy with the attention core (rl.model.Core): every network of the server gets one
-        # (a policy without it then plays with a zero core: the same moves), so the copies line up
-        for spec in (player, opponent):
-            path = policy_spec(spec)[0]
-            if path.endswith(".pt") and os.path.exists(path):
-                st = torch.load(path, map_location="cpu", weights_only=False)
-                keys = st.get("net", st) if isinstance(st, dict) else st
-                if any(k.startswith("core.") for k in keys):
-                    ClashNet.use_core = True
-                if any(k.startswith("slots.") for k in keys):      # (the shared slot scorer: likewise, off for one without)
-                    ClashNet.use_slots = True
-                if "sym_on" in keys and float(keys["sym_on"]) > 0:   # (the symmetric network: every network
-                    ClashNet.symmetric = True                          # reads both halves, sym_on picks the answer)
-                if "canon_on" in keys and float(keys["canon_on"]) > 0:   # (the one-pass symmetric network: every
-                    ClashNet.canonical = True                              # network turns, canon_on picks the answer)
-        server = PolicyServer(lambda: iconns, lambda: ClashNet(len(vocab.units), len(vocab.cards)),
-                              device="cuda" if torch.cuda.is_available() else "cpu")
-        server.prepare()                        # the saved policy's moves through a recorded graph
-        server.start()
+        server = _policy_server(player, opponent, iconns)
     rows, open_ = [], set(range(workers))
     try:
         while open_:
@@ -575,6 +1053,10 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
             for p in procs:                     # called off: don't wait for the battles to end
                 p.kill()
         for p in procs:
+            p.join(5)
+            if p.is_alive():
+                p.kill()
+        for p in hprocs:
             p.join(5)
             if p.is_alive():
                 p.kill()
@@ -668,4 +1150,6 @@ def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 
                if rows and all("held" in r for r in rows) else {})
             | ({"search": {k: round(sum(r["search"][k] for r in rows if "search" in r), 1) for k in rows[0]["search"]}}
                if rows and "search" in rows[0] else {})
+            | ({"choice": {k: round(sum(r["choice"][k] for r in rows if "choice" in r), 1) for k in rows[0]["choice"]}}
+               if rows and "choice" in rows[0] else {})
             | ({"balanced": True} if balanced else {}) | ({"resumed": resumed} if resumed else {}))

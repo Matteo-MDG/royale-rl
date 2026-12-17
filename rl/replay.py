@@ -118,8 +118,8 @@ class PlayLog:
 class BattleWriter:
     """Writes the battles one env plays into a folder, one file per battle (the last KEEP_FILES kept)."""
 
-    def __init__(self, folder: Path, tag: str = ""):
-        self.folder = Path(folder)
+    def __init__(self, folder: Path, tag: str = "", keep: int | None = KEEP_FILES):
+        self.folder, self.keep = Path(folder), keep          # (keep None: every battle kept - a recorded match)
         self.folder.mkdir(parents=True, exist_ok=True)
         self.tag, self.f, self.n = tag, None, 0
         self.t0 = 0.0
@@ -136,8 +136,8 @@ class BattleWriter:
         self.last_tick = None
         self.f.write(json.dumps({"info": info}) + "\n")
         self.frame(env)
-        old = sorted(self.folder.glob("battle_*.jsonl"))
-        for p in old[:-KEEP_FILES]:
+        old = sorted(self.folder.glob("battle_*.jsonl")) if self.keep else []
+        for p in old[:-self.keep] if self.keep else []:
             try:
                 p.unlink()
             except OSError:

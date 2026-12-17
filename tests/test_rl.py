@@ -4130,6 +4130,7 @@ class Encoding(unittest.TestCase):
                 save_coef=0.0, save_floor=0.0, big_floor_coef=0.0, xbow_coef=0.0, xbow_floor=0.0, xbow_id=None,
                 card_cost=None, big_card_cost=5, gamma=0.996, lam=0.98, target_kl=None, half=2,
                 measure_every=10 ** 9, _measure_n=0)    # (the Layers numbers: not what this checks, ~9 s on the CPU)
+        torch.manual_seed(0)       # (2026-12-16: unseeded, the audit agreement fell to 0.978 once in a full run)
         net = ClashNet(len(vocab.units), len(vocab.cards))
         with torch.no_grad():
             for p in net.parameters():
@@ -5205,6 +5206,26 @@ class Encoding(unittest.TestCase):
                          ["Stage 7 battle mix: 40% itself, 20% the stage's opponent, 15% the bot, 25% older snapshots"])
         self.assertEqual([w for it, w in lines if it == 9], ["Battle mix: stage 70%, self 20%, snapshot 10%"])
 
+    def test_viewer_setting_only_entry(self):
+        """A CHANGES entry that only repeats a setting's own line ("bot-5pct" beside the battle-mix line
+        drawn from --stage-opponents, 2026-12-15) draws no second line: the mix line stays, alone."""
+        import json
+        import tempfile
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        old = "8=self:0.4,stage:0.2,heuristic:0.15,snapshot:0.25"
+        new = "8=self:0.5,stage:0.2,heuristic:0.05,snapshot:0.25"
+        upd = lambda it, o: {"it": it, "episodes": 1, "steps": 10, "sps": 10, "opponents": o.replace("8=", "")}   # noqa: E731
+        rows = [{"start": 0, "settings": {"name": "x", "stage_opponents": old}, "changes": {}}, upd(0, old), upd(1, old),
+                {"start": 2, "settings": {"name": "x", "stage_opponents": new},
+                 "changes": {"bot-5pct": "Bot battles 15% -> 5% of training"}}, upd(2, new), upd(3, new)]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            rs = viewer.RunStats(Path(tmp))
+            rs._read_log()
+        self.assertEqual([e["what"] for e in rs._events() if e["it"] in (2, 3)],
+                         ["Stage 8 battle mix: 50% itself, 20% the stage's opponent, 5% the bot, 25% older snapshots"])
+
     def test_viewer_rollback_time(self):
         """A roll back sets the training time, battles and decisions back to what the snapshot it went
         back to had (snap_N: after update N-1), past ones too; the update count carries on."""
@@ -5317,7 +5338,7 @@ class MovePick(unittest.TestCase):
         c = SearchConfig.parse("k6,c3,h100,p0.5")
         self.assertEqual((c.k, c.copies, c.horizon, c.share), (6, 3, 100, 0.5))
         self.assertEqual(SearchConfig.parse(""), SearchConfig())
-        self.assertRaises(ValueError, SearchConfig.parse, "z1")
+        self.assertRaises(ValueError, SearchConfig.parse, "x1")
 
     def test_picks(self):
         import torch
@@ -5474,6 +5495,28 @@ class BattleCopies(unittest.TestCase):
             ref.close()
             a.close()
 
+    def test_copies_made_at_once(self):
+        """fork_many: copies asked for in one message and connected to together play on exactly as
+        copies made one by one with the same dice and hiding (and the battle itself goes on)."""
+        a = self._battle()
+        try:
+            self._run(a, 40)
+            specs = [(7, 1), (9, -1), (7, 1), (0, 0)]
+            many = a.fork_many(specs)
+            ones = [a.fork(seed=s, hide=h) for s, h in specs]
+            for c in many + ones + [a]:
+                self._run(c, 60, 40)
+            for m, o in zip(many, ones):
+                self.assertEqual(_copy_state(m), _copy_state(o))
+            # (each its own engine: one played on leaves the others where they were)
+            self._run(many[0], 20, 100)
+            self.assertNotEqual(_copy_state(many[0]), _copy_state(many[2]))
+            self.assertEqual(_copy_state(many[2]), _copy_state(ones[2]))
+            for c in many + ones:
+                c.close()
+        finally:
+            a.close()
+
     def test_copy_hides_plays_not_landed(self):
         """hide=team: that team's card sent but not landed is gone from the copy (back in its hand,
         its elixir unspent); the battle itself keeps it."""
@@ -5604,8 +5647,8 @@ class BattleCopies(unittest.TestCase):
             self.assertEqual(_copy_state(env.battle), before)
             self.assertEqual(list(env.battle.decks[1]), deck1)                    # (its copies' guesses aren't its)
             self.assertEqual(ts.summary() | {"seconds": 0},
-                             {"plays": 1, "searched": 1, "moved": 0, "copies": 8, "real_cards": 0, "failed": 0,
-                              "seconds": 0})
+                             {"plays": 1, "searched": 1, "moved": 0, "held": 0, "copies": 8, "real_cards": 0, "failed": 0,
+                              "seconds": 0, "stale": 0})
         finally:
             env.close()
 
@@ -5646,13 +5689,12 @@ class BattleCopies(unittest.TestCase):
             slot = (client.legal[0] - PLAY_BASE) // CELLS
             client.legal = [a for a in client.legal if (a - PLAY_BASE) // CELLS == slot][::7][:4]
             act = client.legal[0]
-            fork = env.battle.fork
+            import rl.search as search_mod
+            fork, env_copies = env.battle.fork, search_mod.env_copies
             for how, paired in (("", True), ("u1", False)):
-                seeds, hands = [], []
+                seeds, hands, many = [], [], []
 
-                def spy(seed=None, hide=None):
-                    seeds.append(seed)
-                    b = fork(seed=seed, hide=hide)
+                def watch(b):
                     rc = b.recard
 
                     def recard(opp, hand, queue, swaps):
@@ -5660,14 +5702,30 @@ class BattleCopies(unittest.TestCase):
                         return rc(opp, hand, queue, swaps)
                     b.recard = recard
                     return b
-                env.battle.fork = spy
+
+                def spy(seed=None, hide=None):
+                    seeds.append(seed)
+                    return watch(fork(seed=seed, hide=hide))
+
+                def spy_many(env_, specs, blob=None):   # (paired: all copies made at once, rl.search.env_copies)
+                    many.append(len(specs))
+                    seeds.extend(s for s, _ in specs)
+                    made = env_copies(env_, specs, blob)
+                    for e in made:
+                        watch(e.battle)
+                    return made
+                env.battle.fork, search_mod.env_copies = spy, spy_many
                 cfg = SearchConfig.parse("k3,c3,h40,p1" + ("," + how if how else ""))
                 cfg.keep_rows = True
                 ts = TileSearch(client, "net", cfg, decks=[HOG.cards, PUMP.cards])
-                ts.choose(env, 0, env._obs(0), mask, act)
-                del env.battle.fork
+                try:
+                    ts.choose(env, 0, env._obs(0), mask, act)
+                finally:
+                    del env.battle.fork
+                    search_mod.env_copies = env_copies
                 n = len(ts.rows[0]["cands"])
                 self.assertEqual(len(seeds), 3 * n)
+                self.assertEqual(many, [3 * n] if paired else [])
                 per = [seeds[i * 3:(i + 1) * 3] for i in range(n)]       # (candidate-major, copy j)
                 self.assertEqual(all(p == per[0] for p in per), paired)
                 self.assertEqual(len(set(per[0])), 3)                    # (the copies themselves differ)
@@ -5719,10 +5777,8 @@ class BattleCopies(unittest.TestCase):
                 e.close()
 
         class Client:                               # moves: the first legal one of a kind; values from the view
-            slots = 2
-
-            def __init__(self):
-                self.asks = []
+            def __init__(self, slots=2):
+                self.asks, self.slots = [], slots
 
             def send(self, parts, slot=0, greedy=False):
                 self.asks.append(parts)
@@ -5742,10 +5798,29 @@ class BattleCopies(unittest.TestCase):
                     out.append((acts, [0.0] * len(acts), vals))
                 return out
 
+        import multiprocessing as mp
+        import threading
+        import rl.search as search
+        from rl.search_pool import helper_loop
         got = []
-        for threads in (1, 4):
+        # (and the copies made all at once, EngineBattle.fork_many; the halves taking turns instead of
+        # lockstep; the copies shared with helpers (rl/search_pool.py, here threads with their own
+        # stand-in clients): the same scores every way)
+        for threads, at_once, lockstep, n_help in ((1, False, True, 0), (4, False, True, 0), (4, True, True, 0),
+                                                   (4, True, False, 0), (4, True, False, 2)):
             env = TwoPlayerEnv(CARDS)
+            search.FORK_AT_ONCE = at_once
+            pipes, workers = [], []
+            for _ in range(n_help):
+                mine, theirs = mp.Pipe()
+                w = threading.Thread(target=helper_loop, args=(theirs, Client(slots=8)), daemon=True)
+                w.start()
+                pipes.append(mine)
+                workers.append(w)
             try:
+                # (both views flipped left-right: a helper must see the battle's flip, not its own
+                # encoder's - 2026-12-15, a packed env left it behind)
+                env.battle_flip = lambda: [True, True]
                 env.reset(seed=5, decks=(HOG, HOG))
                 for _ in range(100):
                     if env._acting(0) and env._mask(0)[PLAY_BASE:].any():
@@ -5753,18 +5828,635 @@ class BattleCopies(unittest.TestCase):
                     env.step([6, 6])
                 mask = env._mask(0)
                 act = int(np.flatnonzero(mask[PLAY_BASE:])[0]) + PLAY_BASE
-                ts = TileSearch(Client(), "net", SearchConfig(k=3, copies=2, horizon=60, share=1.0, seed=3,
-                                                              keep_rows=True, threads=threads),
+                ts = TileSearch(Client(slots=8), "net", SearchConfig(k=3, copies=2, horizon=60, share=1.0, seed=3,
+                                                                     keep_rows=True, threads=threads, lockstep=lockstep),
                                 decks=[HOG.cards, PUMP.cards])
+                ts.helpers = pipes
                 ts.choose(env, 0, env._obs(0), mask, act)
-                got.append((ts.rows[-1]["cands"], ts.rows[-1]["scores"], ts.rows[-1]["best"]))
+                got.append((ts.rows[-1]["cands"], ts.rows[-1]["scores"], ts.rows[-1]["best"], ts.stats["copies"]))
+                self.assertEqual(ts.client.asks, [])                # (every answer read)
             finally:
                 env.close()
+                search.FORK_AT_ONCE = True
+                for c in pipes:
+                    c.send(None)
+                for w in workers:
+                    w.join(30)
         self.assertGreater(len(set(got[0][1])), 1)          # (the copies' scores differ: a real check)
-        self.assertEqual(got[0], got[1])
+        for g in got[1:]:
+            self.assertEqual(got[0], g)
 
+    def test_search_from_where_the_battle_will_be(self):
+        """A search told how long it thinks (TileSearch.think / lead, "+live:...,a1" in rl/exam.py,
+        user 2026-12-15): every copy first plays that long on with its player waiting, then plays its
+        candidate and looks ahead its full horizon from there; a candidate no longer legal by then
+        is counted stale and the network's own move played. The same with helpers."""
+        import multiprocessing as mp
+        import threading
+        import numpy as np
+        import rl.search as search
+        from rl.env import WAITS, TwoPlayerEnv
+        from rl.exam import search_parts
+        from rl.search import SearchConfig, TileSearch, thinking_wait
+        from rl.search_pool import helper_loop
 
-@unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
+        m = np.zeros(len(WAITS) + 4, bool)
+        m[:len(WAITS)] = True
+        self.assertEqual(WAITS[thinking_wait(m, 5)], 5)
+        self.assertEqual(WAITS[thinking_wait(m, 4)], 3)
+        self.assertEqual(WAITS[thinking_wait(m, 0)], 1)
+        m[:len(WAITS) - 1] = False                  # (nothing to time: only the long wait is offered)
+        self.assertEqual(thinking_wait(m, 5), len(WAITS) - 1)
+        self.assertEqual(search_parts("a.pt@split0.1+search:k8+live:t5,a1"), ("a.pt@split0.1", {"search": "k8", "live": "t5,a1"}))
+
+        class Client:                               # moves: the last legal one; values from the view
+            def __init__(self, slots=8):
+                self.asks, self.slots = [], slots
+
+            def send(self, parts, slot=0, greedy=False):
+                self.asks.append(parts)
+
+            def recv(self):
+                out = []
+                for _, obs, masks, how, *_ in self.asks.pop(0):
+                    acts = []
+                    for mk in masks:
+                        legal = np.flatnonzero(mk)
+                        if isinstance(how, tuple) and how[0] == "rank":
+                            legal = [a for a in legal if a >= PLAY_BASE] or legal
+                            acts.append(int(legal[min(int(how[2]) * 5, len(legal) - 1)]))
+                        else:
+                            acts.append(int(legal[-1]))
+                    vals = [float(sum(float(np.asarray(o[k], np.float64).sum()) for k in sorted(o)) % 1.0) for o in obs]
+                    out.append((acts, [0.0] * len(acts), vals))
+                return out
+
+        env_copies = search.env_copies
+        got = {}
+        for think, n_help in ((0, 0), (10, 0), (10, 2)):
+            env = TwoPlayerEnv(CARDS)
+            pipes, workers, steps = [], [], []
+            for _ in range(n_help):
+                mine, theirs = mp.Pipe()
+                w = threading.Thread(target=helper_loop, args=(theirs, Client()), daemon=True)
+                w.start()
+                pipes.append(mine)
+                workers.append(w)
+
+            def spy(env_, specs, blob=None):        # (every copy's steps noted: [tick, both moves])
+                made = env_copies(env_, specs, blob)
+                for e in made:
+                    log, step = [], e.step
+                    steps.append(log)
+                    e.step = lambda acts, observe=True, log=log, step=step, e=e: (log.append((e.battle.tick, list(acts))),
+                                                                                  step(acts, observe=observe))[1]
+                return made
+            try:
+                env.reset(seed=5, decks=(HOG, HOG))
+                for _ in range(100):
+                    if env._acting(0) and env._mask(0)[PLAY_BASE:].any():
+                        break
+                    env.step([6, 6])
+                mask = env._mask(0)
+                now = env.battle.tick
+                act = int(np.flatnonzero(mask[PLAY_BASE:])[0]) + PLAY_BASE
+                ts = TileSearch(Client(), "net", SearchConfig(k=3, copies=2, horizon=60, share=1.0, seed=3,
+                                                              keep_rows=True, threads=4),
+                                decks=[HOG.cards, PUMP.cards])
+                ts.helpers, ts.think = pipes, think
+                if not n_help:
+                    search.env_copies = spy
+                ts.choose(env, 0, env._obs(0), mask, act)
+                row = ts.rows[-1]
+                got[think, n_help] = (row["cands"], row["scores"], row["best"], ts.stats["copies"], ts.stats["stale"])
+                self.assertEqual(ts.client.asks, [])
+                if not n_help:
+                    self.assertEqual(len(steps), len(row["cands"]) * 2)
+                    for log in steps:
+                        mine_ = [(tick, a[0]) for tick, a in log]
+                        first_play = next((tick, a) for tick, a in mine_ if a >= PLAY_BASE)
+                        self.assertIn(first_play[1], row["cands"])              # (its candidate, when ready)
+                        if think:
+                            self.assertEqual(mine_[0], (now, thinking_wait(mask, think)))   # (waits while thinking)
+                            self.assertGreaterEqual(first_play[0], now + think)
+                            self.assertTrue(all(a < len(WAITS) for tick, a in mine_ if tick < now + think))
+                            self.assertGreaterEqual(log[-1][0], now + think)
+                        else:
+                            self.assertEqual(first_play[0], now)
+                if think and not n_help:
+                    # a candidate that isn't legal when the thinking is over: stale, the network's move there
+                    bad = int(np.flatnonzero(~mask[PLAY_BASE:])[0]) + PLAY_BASE
+                    before = ts.stats["stale"]
+                    sc = ts._score(env, 0, [bad, act], None, [think, think])
+                    self.assertEqual(ts.stats["stale"] - before, 2)
+                    self.assertEqual(len(sc), 2)
+                    self.assertEqual(ts.client.asks, [])
+            finally:
+                search.env_copies = env_copies
+                env.close()
+                for c in pipes:
+                    c.send(None)
+                for w in workers:
+                    w.join(30)
+        self.assertEqual(got[0, 0][4], 0)
+        self.assertEqual(got[0, 0][0], got[10, 0][0])       # (the same candidates,
+        self.assertNotEqual(got[0, 0][1], got[10, 0][1])    # judged from a later moment)
+        self.assertEqual(got[10, 0], got[10, 2])            # (helpers: the same search)
+
+    def test_searched_wait_counts_from_its_search(self):
+        """Live timing with "w1" (rl/exam.py, user 2026-12-16): the thinking time is taken off a
+        searched wait (trimmed_wait); one that is over already gives a new decision. A search looking
+        ahead (TileSearch.think) plays its wait candidates the same way in its copies."""
+        import numpy as np
+        import rl.search as search
+        from rl.env import WAITS, TwoPlayerEnv
+        from rl.search import SearchConfig, TileSearch, trimmed_wait
+
+        m = np.zeros(len(WAITS) + 4, bool)
+        m[:len(WAITS)] = True
+        w = WAITS.index
+        self.assertEqual(WAITS[trimmed_wait(m, w(40), 10)], 20)     # (30 ticks left: the longest wait not past them)
+        self.assertEqual(WAITS[trimmed_wait(m, w(20), 10)], 10)
+        self.assertEqual(WAITS[trimmed_wait(m, w(10), 9)], 1)
+        self.assertIsNone(trimmed_wait(m, w(10), 10))               # (over already)
+        self.assertIsNone(trimmed_wait(m, w(5), 12))
+
+        class Client:                               # moves: the last legal one; values from the view
+            slots = 8
+
+            def __init__(self):
+                self.asks = []
+
+            def send(self, parts, slot=0, greedy=False):
+                self.asks.append(parts)
+
+            def recv(self):
+                out = []
+                for _, obs, masks, how, *_ in self.asks.pop(0):
+                    acts = [int(np.flatnonzero(mk)[-1]) for mk in masks]
+                    vals = [float(sum(float(np.asarray(o[k], np.float64).sum()) for k in sorted(o)) % 1.0) for o in obs]
+                    out.append((acts, [0.0] * len(acts), vals))
+                return out
+
+        env_copies = search.env_copies
+        env = TwoPlayerEnv(CARDS)
+        try:
+            env.reset(seed=5, decks=(HOG, HOG))
+            for _ in range(100):
+                if env._acting(0) and env._mask(0)[PLAY_BASE:].any():
+                    break
+                env.step([6, 6])
+            mask, now = env._mask(0), env.battle.tick
+            self.assertTrue(mask[:len(WAITS)].all())            # (every wait is offered: a card can be played)
+            for trim in (False, True):
+                steps = []
+
+                def spy(env_, specs, blob=None):
+                    made = env_copies(env_, specs, blob)
+                    for e in made:
+                        log, step = [], e.step
+                        steps.append(log)
+                        e.step = lambda acts, observe=True, log=log, step=step, e=e: (log.append((e.battle.tick, acts[0])),
+                                                                                      step(acts, observe=observe))[1]
+                    return made
+                ts = TileSearch(Client(), "net", SearchConfig(copies=1, horizon=40, seed=3, threads=1, trim_waits=trim))
+                search.env_copies = spy
+                try:
+                    ts._score(env, 0, [w(40), w(5)], None, [10, 10])
+                finally:
+                    search.env_copies = env_copies
+                self.assertEqual(ts.client.asks, [])
+                long_, short = steps
+                self.assertEqual(long_[0], (now, w(10)))            # (the thinking time: a wait of its length)
+                self.assertEqual(short[0], (now, w(10)))
+                after = lambda log: next(a for tick, a in log if tick >= now + 10)    # noqa: E731
+                if trim:
+                    self.assertEqual(WAITS[after(long_)], 20)       # (40 less the 10 gone: the longest not past 30)
+                    self.assertGreaterEqual(after(short), PLAY_BASE)    # (over already: the network's move, a play here)
+                else:
+                    self.assertEqual(after(long_), w(40))
+                    self.assertEqual(after(short), w(5))
+        finally:
+            env.close()
+
+    def test_search_skipped_when_the_network_is_sure(self):
+        """"q<share>" (rl/search.py SearchConfig.sure, user 2026-12-16): the tile search reads how sure
+        the network is of its tile from the ranked tiles it asks for anyway - its tile's share of their
+        probability - and at that level or above plays it unsearched (no copies); below, it searches
+        and notes how sure it was and whether it changed the move (TileSearch.sure)."""
+        import math
+        import numpy as np
+        from rl.env import TwoPlayerEnv
+        from rl.search import SearchConfig, TileSearch
+
+        class Client:                               # ranked tiles: the top one 0.9 likely, the rest 0.01
+            slots = 8
+
+            def __init__(self):
+                self.asks = []
+
+            def send(self, parts, slot=0, greedy=False):
+                self.asks.append(parts)
+
+            def recv(self):
+                out = []
+                for _, obs, masks, how, *_ in self.asks.pop(0):
+                    acts, lps = [], []
+                    for mk in masks:
+                        legal = np.flatnonzero(mk)
+                        if isinstance(how, tuple) and how[0] == "rank":
+                            play = [a for a in legal if a >= PLAY_BASE] or list(legal)
+                            acts.append(int(play[min(int(how[2]), len(play) - 1)]))
+                            lps.append(math.log(0.9 if how[2] == 0 else 0.01))
+                        else:
+                            acts.append(int(legal[-1]))
+                            lps.append(0.0)
+                    vals = [float(sum(float(np.asarray(o[k], np.float64).sum()) for k in sorted(o)) % 1.0) for o in obs]
+                    out.append((acts, lps, vals))
+                return out
+
+        env = TwoPlayerEnv(CARDS)
+        try:
+            env.reset(seed=5, decks=(HOG, HOG))
+            for _ in range(100):
+                if env._acting(0) and env._mask(0)[PLAY_BASE:].any():
+                    break
+                env.step([6, 6])
+            mask = env._mask(0)
+            top = int(np.flatnonzero(mask[PLAY_BASE:])[0]) + PLAY_BASE      # (the top-ranked tile: its card, first legal)
+            sure = 0.9 / (0.9 + 0.01 * 7)
+            for q, searched in ((0.0, 1), (round(sure + 0.01, 3), 1), (round(sure - 0.01, 3), 0)):
+                ts = TileSearch(Client(), "net", SearchConfig(k=8, copies=1, horizon=20, share=1.0, seed=3, threads=1, sure=q))
+                ts.choose(env, 0, env._obs(0), mask, top)
+                self.assertEqual(ts.client.asks, [])
+                self.assertEqual(ts.stats["searched"], searched, q)
+                self.assertEqual(ts.sure["skip"], 1 - searched)
+                self.assertEqual(ts.stats["copies"] > 0, bool(searched))
+                if searched:
+                    self.assertEqual(ts.sure["n"], 1)
+                    self.assertEqual(ts.sure[f"cf{int(sure * 10)}"], 1)     # (noted as 0.9+ sure)
+            # (a tile that isn't its top one: not sure at all, always searched)
+            other = int(np.flatnonzero(mask[PLAY_BASE:])[1]) + PLAY_BASE
+            ts = TileSearch(Client(), "net", SearchConfig(k=8, copies=1, horizon=20, share=1.0, seed=3, threads=1, sure=0.5))
+            ts.choose(env, 0, env._obs(0), mask, other)
+            self.assertEqual((ts.stats["searched"], ts.sure["skip"], ts.sure["cf0"]), (1, 0, 1))
+            self.assertEqual(SearchConfig.parse("q0.8").sure, 0.8)
+        finally:
+            env.close()
+
+    def test_half_serving_only_on_the_gpu_when_asked(self):
+        """The server's moves in half precision: on the GPU by default (2026-12-16), never on the CPU,
+        off with ROYALE_SERVE_HALF=0 - which training sets for itself (examples/train_selfplay.py)."""
+        import contextlib
+        import os
+        from unittest import mock
+        from rl.infer import PolicyServer
+        srv = PolicyServer(lambda: [], lambda: None, device="cpu")
+        self.assertFalse(srv.half)
+        self.assertIsInstance(srv._amp(), contextlib.nullcontext)
+        with mock.patch.dict(os.environ, {"ROYALE_SERVE_HALF": "1"}):
+            self.assertFalse(PolicyServer(lambda: [], lambda: None, device="cpu").half)    # (the CPU: never)
+        env = {k: v for k, v in os.environ.items() if k != "ROYALE_SERVE_HALF"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertTrue(PolicyServer(lambda: [], lambda: None, device="cuda").half)    # (the GPU: on)
+        with mock.patch.dict(os.environ, {"ROYALE_SERVE_HALF": "0"}):
+            self.assertFalse(PolicyServer(lambda: [], lambda: None, device="cuda").half)
+        from pathlib import Path
+        src = (Path(__file__).resolve().parents[1] / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
+        self.assertIn('os.environ.setdefault("ROYALE_SERVE_HALF", "0")', src)       # (training: full precision)
+
+    def test_copies_pick_sharper_with_shared_draws(self):
+        """"m<T>" / "o<T>": a copy's side picks at split T; a split pick with a shared draw row is the
+        same pick every time (paired copies), the kind of move the one a sampled pick takes from that row."""
+        import torch
+        from rl.env import N_ACTIONS, PLAY_BASE
+        from rl.model import draw_table, pick_moves
+        from rl.search import SearchConfig, TileSearch
+        cfg = SearchConfig.parse("k8,c4,m0.1,o0.2")
+        self.assertEqual((cfg.pick_me, cfg.pick_opp), (0.1, 0.2))
+        self.assertEqual((SearchConfig.parse("k8").pick_me, SearchConfig.parse("k8").pick_opp), (-1.0, -1.0))
+        s = TileSearch(None, "net", cfg)
+        s._me = 1
+        self.assertEqual((s._how(1), s._how(0)), (("split", 0.1), ("split", 0.2)))
+        s.cfg = SearchConfig.parse("k8,m0.1")
+        self.assertEqual((s._how(1), s._how(0)), (("split", 0.1), False))
+        g = torch.Generator().manual_seed(5)
+        lg = torch.randn((64, N_ACTIONS), generator=g) * 3
+        mask = torch.rand((64, N_ACTIONS), generator=g) < 0.6
+        mask[:, 0] = True
+        draw = torch.arange(64) * 3
+        a1, _ = pick_moves(lg, mask, ("split", 0.1), draw=draw)
+        a2, _ = pick_moves(lg, mask, ("split", 0.1), draw=draw)
+        self.assertTrue(torch.equal(a1, a2))                                   # (paired: the same pick)
+        sampled, _ = pick_moves(lg, mask, False, draw=draw)
+        self.assertTrue(torch.equal(a1 >= PLAY_BASE, sampled >= PLAY_BASE))    # (the kind as sampled)
+        self.assertTrue(bool(mask.gather(1, a1[:, None]).all()))                # (always a legal move)
+        greedy, _ = pick_moves(lg, mask, ("split", 0.0), draw=draw)             # (T 0: the best play)
+        lgm = lg.masked_fill(~mask, -1e9)
+        play = greedy >= PLAY_BASE
+        self.assertTrue(torch.equal(greedy[play], lgm[play, PLAY_BASE:].argmax(-1) + PLAY_BASE))
+        self.assertEqual(draw_table("cpu").shape[1], N_ACTIONS)
+
+    def test_battle_writer_keeps_all_when_asked(self):
+        """rl/replay.BattleWriter keep=None (a recorded match, 12-16) keeps every battle; the default keeps KEEP_FILES."""
+        import tempfile
+        from pathlib import Path
+        from rl import replay
+        from rl.replay import BattleWriter
+        with tempfile.TemporaryDirectory() as d:
+            for keep, n in ((None, 5), (2, 2)):
+                sub = Path(d) / str(keep)
+                w = BattleWriter(sub, tag="x", keep=keep)
+                w.frame = lambda env: None
+                for _ in range(5):
+                    w.start(None, {})
+                    w.end_battle(None)
+                self.assertEqual(len(list(sub.glob("battle_*.jsonl"))), n)
+            self.assertEqual(BattleWriter(Path(d) / "dflt").keep, replay.KEEP_FILES)
+
+    def test_search_test_refuses_more_games_than_pairings(self):
+        """tools/search_test.py: more --games than deck pairings stops at once (exit 3, not retried) with the most it
+        can play (12-17: --games 338 on 13 decks quietly played 169)."""
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run([sys.executable, "-I", str(root / "tools" / "search_test.py"), "x.pt", "--games", "5",
+                                "--decks", "vs:Hog 2.6 Cycle|Hog EQ/Hog EQ", "--arms", "plain", "--out", d],
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 3, r.stderr[-500:])
+            self.assertIn("at most 4 games", r.stderr)
+            self.assertFalse(list(Path(d).iterdir()))
+
+    def test_real_play_spec(self):
+        """rl/play_setup.py (user 2026-12-16): a saved policy's real-play spec - split 0.1, both searches gated,
+        mixed batches, live timing with look-ahead, the short-wait skip and the rolling average; one game: its
+        searches' real times ("m1") and 2 helpers; many: drawn times; other specs untouched. And it parses."""
+        from rl.exam import search_parts
+        from rl.play_setup import real_play
+        s = real_play("x/snap.pt")
+        self.assertTrue(s.startswith("x/snap.pt@split0.1+choice:"))
+        path, parts = search_parts(s)
+        self.assertEqual(path, "x/snap.pt@split0.1")
+        self.assertIn("G1", parts["choice"])
+        self.assertIn("G1", parts["search"])
+        self.assertEqual((parts["together"], parts["procs"]), ("mix", "2"))
+        live = parts["live"].split(",")
+        for k in ("a1", "s1", "r1", "m1"):
+            self.assertIn(k, live)
+        many = search_parts(real_play("x/snap.pt@t1", one_game=False))[1]
+        self.assertNotIn("procs", many)
+        self.assertNotIn("m1", many["live"].split(","))
+        self.assertTrue(real_play("x/snap.pt@t1", one_game=False).startswith("x/snap.pt@t1+"))
+        self.assertEqual(real_play("heuristic"), "heuristic")
+        self.assertEqual(real_play("x/snap.pt+search:k8"), "x/snap.pt+search:k8")
+
+    def test_think_clock_rolls(self):
+        """rl/think_clock.py: the base time until one is seen, then the average of the last 100 (user
+        2026-12-16; q=0.85: the time 85% finished within); saved and read back; ms -> ticks rounded up."""
+        import os
+        import tempfile
+        from rl.exam import search_parts
+        from rl.think_clock import ThinkClock, think_ticks
+        c = ThinkClock({"c": 10, "t": 20, "b": 25})
+        self.assertEqual((c.guess("c"), c.guess("t"), c.guess("b")), (10, 20, 25))
+        for x in range(1, 201):                 # (only the last 100: 101..200)
+            c.add("t", x)
+        self.assertEqual(c.guess("t"), 151)                 # (average 150.5, rounded)
+        self.assertEqual(c.guess("c"), 10)
+        for x in (5, 5, 5, 5, 5, 5, 5, 5, 5, 40):
+            c.add("c", x)
+        self.assertEqual(c.guess("c"), 9)                   # (8.5, rounded)
+        q = ThinkClock({"t": 1}, q=0.85)
+        for x in range(1, 201):
+            q.add("t", x)
+        self.assertEqual(q.guess("t"), 185)                 # (the old aim: 85% of 101..200 within 185)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "clock.json")
+            c.path = p
+            c.save()
+            back = ThinkClock({"c": 1, "t": 1, "b": 1}, path=p)
+            self.assertEqual((back.guess("t"), back.guess("c"), back.guess("b")), (151, 9, 1))
+        self.assertEqual((think_ticks(1), think_ticks(50), think_ticks(51), think_ticks(620)), (1, 1, 2, 13))
+        self.assertEqual(search_parts("a.pt+choice:c4+live:c10,t20,b25,a1,v1,r1")[1]["live"], "c10,t20,b25,a1,v1,r1")
+
+    def test_mixed_batch_only_for_a_wanted_card(self):
+        """"+together:mix" (user 2026-12-16): one batch only when the network's own move is a card; a wait
+        or the ability button runs the wait-vs-play search alone (and its shorter thinking time decides
+        what counts as a short wait)."""
+        from rl.env import ABILITY, PLAY_BASE
+        from rl.exam import batch_now, search_parts, short_wait
+        card, wait = PLAY_BASE + 3, 2
+        self.assertEqual([batch_now("mix", card), batch_now("mix", wait), batch_now("mix", ABILITY)], [True, False, False])
+        self.assertEqual([batch_now(True, card), batch_now(True, wait)], [True, True])
+        self.assertEqual([batch_now(False, card), batch_now(False, wait)], [False, False])
+        self.assertEqual(search_parts("a.pt+choice:c4+search:k8+together:mix")[1]["together"], "mix")
+        from types import SimpleNamespace
+        from rl.exam import together_mode
+        self.assertEqual(together_mode(SimpleNamespace(together="mix"), object(), object()), "mix")
+        self.assertIs(together_mode(SimpleNamespace(together=True), object(), object()), True)
+        self.assertIs(together_mode(SimpleNamespace(together="mix"), None, object()), False)
+        self.assertIs(together_mode(SimpleNamespace(), object(), object()), False)
+        live = {"c": 8, "t": 16, "b": 12, "s": 1}
+        from rl.env import WAITS
+        w = WAITS.index(10)                     # (a wait between c and b)
+        self.assertFalse(short_wait(live, w, batch_now("mix", w)))  # (searched: c is the time that counts)
+        self.assertTrue(short_wait(live, w, batch_now(True, w)))
+
+    def test_batch_charged_for_what_it_ran(self):
+        """A batch is charged for the searches it ran (user 2026-12-16): both -> "b", only wait vs play -> "c",
+        only tiles -> "t" (the other skipped as sure); its copies look ahead by the batch time only when both ran."""
+        from rl.exam import batch_charge
+        live = {"c": 13, "t": 16, "b": 17}
+        self.assertEqual([batch_charge(live, True, True), batch_charge(live, True, False), batch_charge(live, False, True),
+                          batch_charge(live, False, False)], [("b", 17), ("c", 13), ("t", 16), (None, 0)])
+        self.assertEqual(batch_charge({"c": 13, "t": 16}, True, True), ("b", 16))      # (no measured batch: the longer)
+
+    def test_search_gate_logs_and_skips(self):
+        """rl/search_gate.py (user 2026-12-16): features from the battle, the gate's guessed gain against its
+        cut, "L1" / "G1" settings, a search's log entry."""
+        import json
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        from rl.engine import ARENA_H
+        from rl.env import PLAY_BASE
+        from rl.search import SearchConfig, TileSearch
+        from rl.search_gate import FEATURES, SearchGate, gate_features
+        u = lambda team, y: SimpleNamespace(team=team, y=y)
+        b = SimpleNamespace(units=[u(0, 1000), u(1, 2000), u(1, ARENA_H - 1000), u(0, ARENA_H - 2000)], tick=2400,
+                            crowns=lambda: [1, 0], free_elixir=lambda t: 5.0, tower_fraction=lambda t: 0.75 if t == 0 else 0.5)
+        f = gate_features(SimpleNamespace(battle=b), 0, PLAY_BASE + 4, 0.8, 8)
+        self.assertEqual(len(f), len(FEATURES))
+        d = dict(zip(FEATURES, f))
+        self.assertEqual((d["conf"], d["options"], d["elixir"], d["minutes"], d["overtime"]), (0.8, 8.0, 5.0, 2.0, 0.0))
+        self.assertEqual((d["crowns_own"], d["crowns_opp"], d["towers_own"], d["towers_opp"]), (1.0, 0.0, 0.75, 0.5))
+        self.assertEqual((d["units_own"], d["units_opp"], d["threat"], d["push"], d["is_card"]), (2.0, 2.0, 1.0, 1.0, 1.0))
+        n = len(FEATURES)
+        gate = {"features": list(FEATURES), "kinds": {k: {"mu": [0.0] * n, "sd": [1.0] * n, "w": [0.1] + [0.0] * (n - 1),
+                                                          "b": 0.0, "cut": 0.05} for k in ("tile", "choice")}}
+        with tempfile.TemporaryDirectory() as dd:
+            p = os.path.join(dd, "gate.json")
+            open(p, "w").write(json.dumps(gate))
+            g = SearchGate(p)
+            self.assertAlmostEqual(g.gain("tile", f), 0.08)
+            self.assertFalse(g.skip("tile", f))                          # (0.08 >= 0.05: searched)
+            self.assertTrue(g.skip("tile", [0.2] + f[1:]))               # (0.02: skipped)
+        cfg = SearchConfig.parse("k8,L1,G1")
+        self.assertEqual((cfg.log, cfg.gate), (True, True))
+        s = TileSearch(None, "net", SearchConfig.parse("k8,L1"))
+        s._feats = f
+        s._note_sure(0.8, True, 0.031234567)
+        self.assertEqual(s.log, [{"f": [round(x, 4) for x in f], "c": 0.8, "m": 1, "g": 0.03123}])
+        s._note_sure(0.8, False, 0.0)                                   # (no features worked out: nothing logged)
+        self.assertEqual(len(s.log), 1)
+
+    def test_gate_warns_on_another_network(self):
+        """The guard (user 2026-12-16): a gate file names the network it was fit on; a search with a different
+        network gets a warning (once), the same network none, a file with no record one, a stand-in key none."""
+        import io
+        import json
+        import os
+        import tempfile
+        from contextlib import redirect_stderr
+        from rl import search_gate
+        from rl.search_gate import FEATURES, SearchGate, net_id
+        n = len(FEATURES)
+        kinds = {k: {"mu": [0.0] * n, "sd": [1.0] * n, "w": [0.0] * n, "b": 0.0, "cut": 0.0} for k in ("tile", "choice")}
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a.pt"), os.path.join(d, "b.pt")
+            open(a, "wb").write(b"net a")
+            open(b, "wb").write(b"net b")
+            g = os.path.join(d, "gate.json")
+            open(g, "w").write(json.dumps({"features": list(FEATURES), "kinds": kinds, "net": net_id(a)}))
+            gate = SearchGate(g)
+            search_gate._WARNED.clear()
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertIsNone(gate.check(a))                    # (its own network)
+                self.assertIn("a.pt", gate.check(b))                # (another: named both ways)
+                gate.check(b)
+                self.assertIsNone(gate.check("net"))                # (a stand-in, not a file)
+            self.assertEqual(err.getvalue().count("WARNING"), 1)    # (once)
+            open(g, "w").write(json.dumps({"features": list(FEATURES), "kinds": kinds}))
+            with redirect_stderr(io.StringIO()):
+                self.assertIn("doesn't say", SearchGate(g).check(a))
+
+    def test_gate_fit_runs_on_few_games(self):
+        """tools/fit_search_gate.py fits and writes a gate even from one logged game (12-16: splitting by game
+        left the judged half empty); the gate file loads and guesses."""
+        import json
+        import os
+        import random
+        import sys
+        import tempfile
+        from unittest import mock
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+        import fit_search_gate
+        from rl.search_gate import FEATURES, SearchGate
+        rng = random.Random(3)
+        n = len(FEATURES)
+        slog = {k: [{"f": [rng.random() for _ in range(n)], "c": rng.random(), "m": 1, "g": rng.random() * 0.05}
+                    for _ in range(60)] for k in ("tile", "choice")}
+        with tempfile.TemporaryDirectory() as d:
+            src, out = os.path.join(d, "gatelog.jsonl"), os.path.join(d, "gate.json")
+            open(src, "w").write(json.dumps({"won": True, "slog": slog}) + "\n")
+            with mock.patch.object(sys, "argv", ["fit", src, out, "20"]), mock.patch("builtins.print"):
+                fit_search_gate.main()
+            g = SearchGate(out)
+            self.assertGreaterEqual(g.gain("tile", slog["tile"][0]["f"]), 0.0)
+
+    def test_short_wait_skips_the_search(self):
+        """"+live:...,s1": only a network wait shorter than a wait-vs-play search's thinking time skips the searches."""
+        from rl.env import ABILITY, PLAY_BASE, WAITS
+        from rl.exam import search_parts, short_wait
+        live = {"c": 10, "t": 10, "a": 1, "s": 1}
+        self.assertTrue(any(w < 10 for w in WAITS) and any(w >= 10 for w in WAITS))
+        for i, w in enumerate(WAITS):
+            self.assertEqual(short_wait(live, i), w < 10, (i, w))
+        self.assertFalse(short_wait(live, ABILITY))
+        self.assertFalse(short_wait(live, PLAY_BASE))
+        self.assertFalse(short_wait({"c": 10, "t": 10, "a": 1}, 0))          # (off without s1)
+        self.assertEqual(search_parts("a.pt+choice:c4+live:c10,a1,s1")[1]["live"], "c10,a1,s1")
+        # (one batch with its own measured time "b": the skip compares with that, not with "c")
+        batch = {"c": 8, "t": 27, "b": 25, "s": 1}
+        i20 = WAITS.index(20)
+        self.assertTrue(short_wait(batch, i20, together=True))
+        self.assertFalse(short_wait(batch, i20))
+        self.assertEqual(short_wait({"c": 8, "t": 27, "s": 1}, i20, together=True), False)   # (no b: c)
+
+    def test_search_copies_drop_the_candidate_when_the_opponent_plays(self):
+        """Live timing with "e1" (rl/exam.py, user 2026-12-16): the opponent playing a card while a
+        search thinks throws the search away. A search looking ahead plays its copies the same way:
+        a copy whose opponent played a card during the thinking time goes on with the network's own
+        move, its candidate never played."""
+        import numpy as np
+        import rl.search as search
+        from rl.env import WAITS, TwoPlayerEnv
+        from rl.search import SearchConfig, TileSearch
+
+        class Client:                               # moves: the last legal one; values from the view
+            slots = 8
+
+            def __init__(self):
+                self.asks = []
+
+            def send(self, parts, slot=0, greedy=False):
+                self.asks.append(parts)
+
+            def recv(self):
+                out = []
+                for _, obs, masks, how, *_ in self.asks.pop(0):
+                    acts = [int(np.flatnonzero(mk)[-1]) for mk in masks]
+                    vals = [float(sum(float(np.asarray(o[k], np.float64).sum()) for k in sorted(o)) % 1.0) for o in obs]
+                    out.append((acts, [0.0] * len(acts), vals))
+                return out
+
+        env_copies = search.env_copies
+        env = TwoPlayerEnv(CARDS)
+        try:
+            env.reset(seed=5, decks=(HOG, HOG))
+            for _ in range(100):
+                if env._acting(0) and env._mask(0)[PLAY_BASE:].any():
+                    break
+                env.step([6, 6])
+            mask, now = env._mask(0), env.battle.tick
+            cand = int(np.flatnonzero(mask[PLAY_BASE:])[0]) + PLAY_BASE     # (not the stand-in network's own: the last legal)
+            lead, seen0, logs = 60, len(env.battle.played[1]), {}
+            for drop in (False, True):
+                steps = []
+
+                def spy(env_, specs, blob=None):
+                    made = env_copies(env_, specs, blob)
+                    for e in made:
+                        log, step = [], e.step
+                        steps.append(log)
+                        e.step = lambda acts, observe=True, log=log, step=step, e=e: (
+                            log.append((e.battle.tick, acts[0], len(e.battle.played[1]))), step(acts, observe=observe))[1]
+                    return made
+                ts = TileSearch(Client(), "net", SearchConfig(copies=1, horizon=40, seed=3, threads=1, drop_on_play=drop))
+                search.env_copies = spy
+                try:
+                    ts._score(env, 0, [cand, cand + 1 if mask[cand + 1] else cand], None, [lead, lead])
+                finally:
+                    search.env_copies = env_copies
+                self.assertEqual(ts.client.asks, [])
+                logs[drop] = steps[0]
+            # (the copies' opponent - the stand-in network - plays a card that lands inside the thinking time)
+            landed = next((tick for tick, _, n in logs[False] if n > seen0), None)
+            if landed is None or landed >= now + lead:
+                self.skipTest("the opponent's card did not land inside the thinking time")
+            plays = {d: [(tick, a) for tick, a, _ in logs[d] if a >= PLAY_BASE] for d in logs}
+            self.assertEqual(plays[False][0][1], cand)              # (kept: its candidate, when the thinking is over)
+            self.assertGreaterEqual(plays[False][0][0], now + lead)
+            self.assertTrue(all(a < len(WAITS) for tick, a, _ in logs[False] if tick < now + lead))
+            self.assertNotEqual(plays[True][0][1], cand)            # (thrown away: the network's own move,
+            self.assertLess(plays[True][0][0], now + lead)          # at once, before the thinking would have ended)
+            self.assertGreaterEqual(plays[True][0][0], landed)
+        finally:
+            env.close()
+
 class Mirror(unittest.TestCase):
     def test_agreement_lesson(self):
         """--agree (train_selfplay.agree_loss): 0 when a decision's mirrored view gives each mirror move the
@@ -8115,6 +8807,285 @@ class WithBackend(unittest.TestCase):
         by_process, b = play(E.backend_cmd())
         b.close()
         self.assertEqual(by_host, by_process)
+
+
+
+class WinSplit(unittest.TestCase):
+    def test_parts_add_up_to_the_win_push(self):
+        """train_selfplay.win_split_parts: the waits / which card / which tile pieces' gradients add up
+        to the win part's own (ppo_pg's mean), clipped rows included; play_rows and play_adv count right."""
+        sys.path.insert(0, str(ROOT / "examples"))
+        import torch
+        import train_selfplay as t
+        from rl.env import CELLS, N_ACTIONS, PLAY_BASE
+        t.torch = torch
+        g = torch.Generator().manual_seed(3)
+        n = 40
+        x = torch.randn(n, 6, generator=g)
+        W = torch.randn(6, N_ACTIONS, generator=g).mul_(0.3).requires_grad_()
+        act = torch.cat([torch.randint(0, PLAY_BASE, (n // 2,), generator=g),
+                         PLAY_BASE + torch.randint(0, 4 * CELLS, (n - n // 2,), generator=g)])
+        ad = torch.randn(n, generator=g)
+        probs = torch.softmax(x @ W, -1)
+        logp = torch.log(probs.gather(1, act[:, None])[:, 0])
+        old = (logp + 0.3 * torch.randn(n, generator=g)).detach()      # (some rows past the clip)
+        (gw,) = torch.autograd.grad(t.ppo_pg(logp, old, ad, 0.2).mean(), W, retain_graph=True)
+        parts, info = t.win_split_parts(logp, old, ad, act, probs, 0.2, n)
+        gs = sum(torch.autograd.grad(v, W, retain_graph=True)[0] for v in parts.values())
+        self.assertTrue(torch.allclose(gs, gw, atol=1e-6), float((gs - gw).abs().max()))
+        self.assertEqual(sorted(parts), ["card", "tile", "waits"])
+        self.assertAlmostEqual(info["play_rows"], 0.5, places=3)
+        play = act >= PLAY_BASE
+        self.assertAlmostEqual(info["play_adv"], float(ad.abs()[play].sum() / ad.abs().sum()), places=3)
+
+
+class SearchNoiseCheck(unittest.TestCase):
+    """rl/search.py's noise check (z, user 2026-12-15), the battle copies stubbed: a random tile, or
+    another kind of move, replaces the network's pick only when clearly better (more than z standard
+    errors of the difference); z 0 keeps the old way (the best mean wins)."""
+
+    def _tile(self, z, gap, dse):
+        import numpy as np
+        from rl.env import N_ACTIONS, PLAY_BASE
+        from rl.search import SearchConfig, TileSearch
+        mask = np.zeros(N_ACTIONS, bool)
+        mask[PLAY_BASE:PLAY_BASE + 20] = True
+        pick, top2, rnd = PLAY_BASE + 0, PLAY_BASE + 1, PLAY_BASE + 9
+
+        class Stub(TileSearch):
+            def _ask(self, obs_list, mask_list, hows, draws=None):
+                return [pick, top2][:len(hows)], [0.0] * len(hows)
+
+            def _outside(self, env, team, mask, slot, cands):
+                return [(rnd, "random")]
+
+            def _score(self, env, team, cands):
+                sc = {pick: 0.10, top2: 0.12, rnd: 0.12 + gap}
+                self.last_se = [0.05] * len(cands)
+                self.last_dse = [[0.0 if i == k else dse for k in range(len(cands))] for i in range(len(cands))]
+                return [sc[a] for a in cands]
+        ts = Stub(None, "x", SearchConfig.parse(f"k2,p1,z{z}"))
+        return ts.choose(None, 0, None, mask, pick), (pick, top2, rnd), ts.stats
+
+    def test_random_tile_needs_to_be_clearly_better(self):
+        a, (pick, top2, rnd), st = self._tile(1, 0.03, 0.1)       # 0.15 vs 0.10: 0.5 SE better only
+        self.assertEqual(a, top2)                                   # (the best of the network's own top tiles)
+        self.assertEqual(st["held"], 1)
+        a, _, st = self._tile(1, 0.3, 0.1)                          # 0.42 vs 0.10: 3.2 SE better
+        self.assertEqual(a, rnd)
+        self.assertEqual(st["held"], 0)
+        a, _, _ = self._tile(0, 0.03, 0.1)                          # z 0: the old way, best mean
+        self.assertEqual(a, rnd)
+
+    def test_other_kind_of_move_needs_to_be_clearly_better(self):
+        import numpy as np
+        from rl.env import N_ACTIONS, PLAY_BASE
+        from rl.search import ChoiceSearch, SearchConfig
+        mask = np.zeros(N_ACTIONS, bool)
+        mask[0] = True                                  # a wait
+        mask[PLAY_BASE:PLAY_BASE + 5] = True            # card 0's tiles
+        wait, play = 0, PLAY_BASE + 2
+
+        def run(z, gap, dse):
+            class Stub(ChoiceSearch):
+                def _ask(self, obs_list, mask_list, hows, draws=None):
+                    return [lo for (_, lo, hi) in hows], [0.0] * len(hows)
+
+                def _score(self, env, team, cands):
+                    self.last_se = [0.05] * len(cands)
+                    self.last_dse = [[0.0 if i == k else dse for k in range(len(cands))] for i in range(len(cands))]
+                    return [0.0 if a == wait else gap for a in cands]
+            cs = Stub(None, "x", SearchConfig.parse(f"c4,z{z}"))
+            return cs.choose(None, 0, None, mask, wait), cs.stats
+        a, st = run(1, 0.05, 0.1)
+        self.assertEqual((a, st["held"]), (wait, 1))    # playing looked 0.5 SE better: still waits
+        a, st = run(1, 0.25, 0.1)
+        self.assertEqual((a, st["held"]), (PLAY_BASE, 0))   # 2.5 SE better: plays (the card's top tile)
+        a, _ = run(0, 0.05, 0.1)
+        self.assertEqual(a, PLAY_BASE)
+
+    def test_exam_spec_parts(self):
+        from rl.exam import policy_spec, search_parts
+        self.assertEqual(search_parts("s.pt@split0.1+choice:c4,h300,z1+search:k8,r2,z1"),
+                         ("s.pt@split0.1", {"choice": "c4,h300,z1", "search": "k8,r2,z1"}))
+        self.assertEqual(policy_spec("s.pt+search:k8")[0], "s.pt")
+        with self.assertRaises(ValueError):
+            search_parts("s.pt+serch:k8")
+
+
+
+class SearchAhead(unittest.TestCase):
+    """rl/ahead.py: when the next card becomes affordable, foreseen from the bar, the refill and the
+    player's own Elixir Collectors (user 2026-12-15)."""
+
+    @staticmethod
+    def _battle(tick=100, elixir=3.0, spend=None, cost=(4, 5, 2, 3), units=()):
+        from types import SimpleNamespace as NS
+        pl = NS(elixir=elixir, spend=spend if spend is not None else int(elixir), cost=list(cost))
+        return NS(tick=tick, players=[pl, NS(elixir=5.0, spend=5, cost=[1, 1, 1, 1])], units=list(units))
+
+    def test_refill_only(self):
+        from rl.ahead import afford_tick
+        b = self._battle()
+        self.assertEqual(afford_tick(b, 0, 3), 100)            # (affordable now)
+        self.assertEqual(afford_tick(b, 0, 4), 157)            # (1 elixir at single rate: 56.2 ticks)
+
+    def test_collector_drop_comes_first(self):
+        from types import SimpleNamespace as NS
+        from rl.ahead import afford_tick
+        b = self._battle(units=[NS(team=0, name="ElixirCollector", spawn=1000)])
+        self.assertEqual(afford_tick(b, 0, 4), 120)            # (its drop in 1000 ms = 20 ticks)
+        b = self._battle(units=[NS(team=1, name="ElixirCollector", spawn=1000)])
+        self.assertEqual(afford_tick(b, 0, 4), 157)            # (the opponent's Collector feeds the opponent)
+
+    def test_plays_on_their_way_hold_elixir(self):
+        from rl.ahead import free_now, next_moment
+        b = self._battle(elixir=5.0, spend=3)
+        self.assertAlmostEqual(free_now(b, 0), 3.0)
+        self.assertEqual(next_moment(b, 0), 157)               # (the 4-cost card, the soonest not yet playable)
+
+    def test_spec_takes_ahead(self):
+        from rl.exam import search_parts
+        self.assertEqual(search_parts("a.pt@split0.1+choice:c4+search:k8+ahead:L55")[1],
+                         {"choice": "c4", "search": "k8", "ahead": "L55"})
+
+    def test_audit_second_look(self):
+        """+audit: a flagged mistake is looked at again on just the two moves (12-15: picking the
+        best of many noisy candidates flagged 30% of a won game's decisions)."""
+        from rl.exam import _verdict, search_parts
+        self.assertEqual(search_parts("a.pt@split0.1+choice:c4+search:k8+audit:c8")[1]["audit"], "c8")
+
+        class S:
+            class cfg:
+                copies = 4
+            def __init__(self, z):
+                self.rows = [{"cands": [7, 9], "scores": [0.1, 0.5], "dse": [[0, 0.4 / z], [0.4 / z, 0]]}]
+                self.calls = []
+                self.last_dse = [[0, 0.1], [0.1, 0]]
+            def _score(self, env, team, cands):
+                self.calls.append((list(cands), self.cfg.copies))
+                return [0.2, 0.1]
+        s = S(3.0)
+        v = _verdict(s, 7, None, 0, 8)
+        self.assertEqual(s.calls, [([9, 7], 8)])        # (best first, the network's second, 8 copies)
+        self.assertEqual(S.cfg.copies, 4)                # (put back)
+        self.assertEqual(v[:3], [9, 0.4, 3.0])
+        self.assertEqual(v[3:], [0.1, 1.0])              # (didn't hold up: 1 standard error)
+        s = S(1.0)
+        self.assertEqual(len(_verdict(s, 7, None, 0, 8)), 3)   # (not flagged: no second look)
+        self.assertEqual(s.calls, [])
+
+
+class SearchTogether(unittest.TestCase):
+    """rl/search.choose_together: both searches' candidates in one batch of copies (user 2026-12-15),
+    picked by the same rules as running them in turn."""
+
+    def _fakes(self, scores):
+        import random
+        import numpy as np
+        from rl.env import N_ACTIONS, PLAY_BASE, CELLS
+        from rl.search import SearchConfig
+        mask = np.zeros(N_ACTIONS, bool)
+        mask[2] = True                                  # (a wait)
+        mask[PLAY_BASE + 5] = mask[PLAY_BASE + 6] = mask[PLAY_BASE + 7] = True       # card 0: 3 tiles
+        mask[PLAY_BASE + CELLS + 5] = True              # card 1: 1 tile
+        test = self
+
+        class F:
+            def __init__(self, cfg):
+                self.cfg = SearchConfig.parse(cfg)
+                self.rng = random.Random(1)
+                self.stats = {"plays": 0, "searched": 0, "moved": 0, "held": 0, "seconds": 0.0}
+                self.batches, self.extra = [], []
+                self.last_se = None
+
+            def _ask(self, obs, masks, hows, draws=None):
+                out = []
+                for h in hows:
+                    if h[0] == "top":                   # (the network's own move of each kind)
+                        out.append({0: 2}.get(h[1], h[1] + 5))
+                    else:                               # (card 0's ranked tiles)
+                        out.append(PLAY_BASE + 5 + min(h[2], 2))
+                return out, None
+
+            def _outside(self, env, team, mask, slot, cands):
+                return []
+
+            def _score(self, env, team, cands, horizons=None):
+                self.batches.append((list(cands), horizons))
+                sc = [scores.get(a, 0.0) for a in cands]
+                self.last_dse = [[0.01] * len(cands) for _ in cands]
+                return sc
+
+            def choose(self, env, team, obs, mask, a):
+                self.extra.append(a)
+                return a
+        return mask, F("c4,h300,z1"), F("k3,c4,h180,z1")
+
+    def test_batch_looks_ahead_by_its_own_time(self):
+        """One batch with look-ahead (rl/exam.py "+together:" + "a1"): the copies start where the battle will be
+        when the batch is done - its own measured time ("bN": search.batch_think) when given, else the longer of
+        the two searches; a pick of another card adds its own tile search's time (12-16: aimed short before)."""
+        from rl.env import PLAY_BASE, CELLS
+        from rl.search import choose_together
+        net, other = PLAY_BASE + 5, PLAY_BASE + CELLS + 5
+        for batch, lead in ((25, 25), (0, 20)):
+            mask, ch, se = self._fakes({net: 0.9})
+            ch.think, se.think, se.batch_think = 10, 20, batch
+            seen = []
+
+            def score(env, team, cands, horizons=None, leads=None, se=se):
+                seen.append(list(leads))
+                se.last_dse = [[0.01] * len(cands) for _ in cands]
+                return [0.9 if a == net else 0.0 for a in cands]
+            se._score = score
+            choose_together(ch, se, None, 0, None, mask, net)
+            ccands = [2, net, other]                 # (the move-choice candidates come first: see test_one_batch_same_card)
+            self.assertEqual(seen[0][:3], [lead + (20 if a == other else 0) for a in ccands])
+            self.assertTrue(all(x == lead for x in seen[0][3:]))
+        mask, ch, se = self._fakes({2: 0.9})            # (a wait: no tile search in the batch - no batch time)
+        ch.think, se.think, se.batch_think = 10, 20, 25
+        seen = []
+
+        def score2(env, team, cands, horizons=None, leads=None, se=se):
+            seen.append(list(leads))
+            se.last_dse = [[0.01] * len(cands) for _ in cands]
+            return [0.9 if a == 2 else 0.0 for a in cands]
+        se._score = score2
+        choose_together(ch, se, None, 0, None, mask, 2)
+        self.assertEqual(se.batch_parts, (True, False))
+        self.assertEqual(seen[0], [10, 10 + 20, 10 + 20])   # (wait vs play's own time; either card adds its tile search)
+
+    def test_one_batch_same_card(self):
+        from rl.env import PLAY_BASE, CELLS
+        from rl.search import choose_together
+        net = PLAY_BASE + 5
+        mask, ch, se = self._fakes({PLAY_BASE + 7: 0.9, net: 0.5, 2: 0.1, PLAY_BASE + CELLS + 5: 0.2})
+        a = choose_together(ch, se, None, 0, None, mask, net)
+        self.assertEqual(len(se.batches), 1)            # (one batch for both)
+        cands, hz = se.batches[0]
+        self.assertEqual(cands, [2, net, PLAY_BASE + CELLS + 5, net, PLAY_BASE + 6, PLAY_BASE + 7])
+        self.assertEqual(hz, [300, 300, 300, 180, 180, 180])
+        self.assertEqual(a, PLAY_BASE + 7)              # (kept its card, then its best tile)
+        self.assertEqual(se.extra, [])
+
+    def test_other_card_gets_its_own_tile_search(self):
+        from rl.env import PLAY_BASE, CELLS
+        from rl.search import choose_together
+        net, other = PLAY_BASE + 5, PLAY_BASE + CELLS + 5
+        mask, ch, se = self._fakes({other: 0.9, net: 0.2, PLAY_BASE + 7: 0.95})
+        a = choose_together(ch, se, None, 0, None, mask, net)
+        self.assertEqual(a, other)
+        self.assertEqual(se.extra, [other])             # (its tiles weren't in the batch)
+        self.assertEqual(se.stats["extra"], 1)
+
+    def test_wait_needs_no_tiles(self):
+        from rl.env import PLAY_BASE
+        from rl.search import choose_together
+        net = PLAY_BASE + 5
+        mask, ch, se = self._fakes({2: 0.9, net: 0.1})
+        self.assertEqual(choose_together(ch, se, None, 0, None, mask, net), 2)
+        self.assertEqual(se.extra, [])
 
 
 if __name__ == "__main__":

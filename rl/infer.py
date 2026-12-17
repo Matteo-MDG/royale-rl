@@ -276,6 +276,10 @@ class PolicyServer(threading.Thread):
         self.nets: OrderedDict = OrderedDict()
         # "play" / "spare" -> batch size -> a recorded CUDA graph (see _record_graphs)
         self.graphs: dict = {}
+        # moves worked out in half precision on the GPU (user 2026-12-16, a speed test; ROYALE_SERVE_HALF=1):
+        # the network under autocast float16, as the learning step runs it; answers back in float32
+        # (user 2026-12-16: on for real play - same moves, searches 3-9% faster; training sets "0")
+        self.half = os.environ.get("ROYALE_SERVE_HALF", "1") != "0" and str(device).startswith("cuda")
         self.spare = None           # the network saved policies are copied into for their graphs
         # the saved policy whose weights the spare network holds now (its key and its network):
         # copied again only when another one is asked for (see _to_spare)
@@ -413,6 +417,13 @@ class PolicyServer(threading.Thread):
     # operations costs more than computing them (measured: 1.15 vs 2.74 ms for 20 observations).
     BUCKETS = (8, 16, 32, 64)
 
+    def _amp(self):
+        """The network's pass in half precision when self.half (autocast; weights cast on the fly, no
+        cache, so a recorded graph holds no stale copy of them), else as it is."""
+        if not self.half:
+            return contextlib.nullcontext()
+        return self.torch.autocast("cuda", dtype=self.torch.float16, cache_enabled=False)
+
     def _record_graphs(self, net) -> dict:
         """-> batch size -> a recorded graph of `net` (forward pass and sampling)."""
         torch = self.torch
@@ -467,7 +478,9 @@ class PolicyServer(threading.Thread):
             host_np = {k: part(host_b, k).numpy() for k in list(shapes) + ["mask", "draw"]}
 
             def body():
-                logits, v = net(st, st_m)
+                with self._amp():
+                    logits, v = net(st, st_m)
+                logits, v = logits.float(), v.float()
                 lg = logits.masked_fill(~st_m, -1e9)
                 # Gumbel-max: argmax(logits + Gumbel noise) is a sample of softmax(logits); a row
                 # with a shared move draw takes its noise from that row of the table
@@ -488,7 +501,7 @@ class PolicyServer(threading.Thread):
                 with torch.cuda.graph(g, pool=pool, stream=cap, capture_error_mode="thread_local"):
                     out = body()
                 pool = g.pool()
-            graphs[P] = {"g": g, "in": st, "m": st_m, "u": st_u, "dev_b": dev_b, "host_b": host_b, "host_np": host_np,
+            graphs[P] = {"g": g, "in": st, "m": st_m, "u": st_u, "d": st_d, "dev_b": dev_b, "host_b": host_b, "host_np": host_np,
                          "out": out[:3], "lg": out[3]}
         return graphs
 
@@ -539,7 +552,7 @@ class PolicyServer(threading.Thread):
             from .model import pick_moves
             gr = self._launch(self.graphs[name], parts, n)
             with torch.inference_mode():
-                a, lp = pick_moves(gr["lg"][:n], gr["m"][:n], how)
+                a, lp = pick_moves(gr["lg"][:n], gr["m"][:n], how, draw=gr["d"][:n])
                 return a.tolist(), lp.tolist(), gr["out"][2][:n].tolist()
 
     @staticmethod
@@ -847,7 +860,7 @@ class PolicyServer(threading.Thread):
                         done[g] = tuple(x[j:j + m] for x in flat)
                     else:                           # (a pick made from the graph's logits: _graph_moves)
                         with torch.inference_mode():
-                            a, lp = pick_moves(gr["lg"][j:j + m], gr["m"][j:j + m], g[1])
+                            a, lp = pick_moves(gr["lg"][j:j + m], gr["m"][j:j + m], g[1], draw=gr["d"][j:j + m])
                             done[g] = (a.tolist(), lp.tolist(), gr["out"][2][j:j + m].tolist())
                         self.timing["n_picked"] += 1
                     j += m
@@ -911,7 +924,9 @@ class PolicyServer(threading.Thread):
                 if ob[k].dtype == torch.float16:
                     ob[k] = ob[k].float()
             m = torch.as_tensor(np.concatenate([v["mask"][s, i:i + n] for v, s, i, n in parts]), device=self.device)
-            logits, val = net(ob, m)
+            with self._amp():
+                logits, val = net(ob, m)
+            logits, val = logits.float(), val.float()
             dr = np.concatenate([_draws(v, s, i, n) for v, s, i, n in parts])
             a, lp = pick_moves(logits, m, greedy, draw=dr if (dr >= 0).any() else None)
             a, lp, val = a.tolist(), lp.tolist(), val.reshape(-1).tolist()

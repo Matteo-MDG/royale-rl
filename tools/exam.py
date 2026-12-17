@@ -40,6 +40,9 @@ def main(argv=None):
     ap.add_argument("--games", type=int, default=200)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--balanced", action="store_true", help="every deck pairing the same games (rl/exam.py)")
+    ap.add_argument("--real-play", action="store_true",
+                    help="the player plays as it does for real (rl/play_setup.py: both searches, the search gate, "
+                         "the battle going on while it thinks); a measurement, not written to exam.jsonl")
     ap.add_argument("--watch", help="runs/<name>: score every snap_*.pt as it appears (skips ones already scored)")
     a = ap.parse_args(argv)
     if a.watch:
@@ -56,6 +59,10 @@ def main(argv=None):
                 time.sleep(30)
     if not a.player:
         ap.error("give a player or --watch")
+    if a.real_play:
+        from rl.play_setup import real_play
+        a.player = real_play(a.player, one_game=a.workers == 1)
+        print(f"real play: {a.player}", flush=True)
     record(exam(a.player, a.vs, a.decks, a.games, a.workers, balanced=a.balanced), a.player)
 
 

@@ -120,13 +120,20 @@ def pack_env(env) -> bytes:
     table, deck pool and encoder are left for the other side's own (unpack_env)."""
     f = io.BytesIO()
     _Packer(f).dump(env)
+    # (its battle's left-right view flip: kept by the encoder, which stays behind. Until 2026-12-15
+    # the other side read the battle with its own encoder's flip - unflipped - whatever the battle's)
+    pickle.dump(list(env.enc.flip) if getattr(env, "enc", None) is not None else None, f)
     return f.getvalue()
 
 
 def unpack_env(blob: bytes, shared: dict):
     """pack_env's env, around this process's shared objects: shared = {"cards", "pool", "enc",
     "fx"} (shared_objects)."""
-    env = _Unpacker(io.BytesIO(blob), shared).load()
+    f = io.BytesIO(blob)
+    env = _Unpacker(f, shared).load()
+    flip = pickle.load(f)
+    if flip is not None and getattr(env, "enc", None) is not None:
+        env.enc.flip = list(flip)               # (shared["enc"]: one battle at a time is read with it)
     env.max_run = env.on_run = None
     return env
 
