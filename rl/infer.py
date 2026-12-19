@@ -985,6 +985,12 @@ class PolicyServer(threading.Thread):
             groups: dict = {}
             for r, (c, msg) in enumerate(reqs):
                 views = self.shared.get(c, (None, None))[1]
+                if views is None:
+                    # its pipe closed after this request was read (an exam closes its pipes as it ends):
+                    # nobody waits for the answer. Until 2026-12-18 its parts went in with no observations,
+                    # failed the whole round - every request asking the same network (training's own games
+                    # against the frozen AI too) answered with an error - and switched the streams off
+                    continue
                 for j, part in enumerate(msg):
                     if part is not None:
                         key, slot, start, n, greedy = part
@@ -1018,6 +1024,8 @@ class PolicyServer(threading.Thread):
                             j += n
                     groups = groups_left
                 except Exception as e:              # noqa: BLE001 (one network after another still works)
+                    import traceback                # (2026-12-18: the reason alone did not say where it failed)
+                    traceback.print_exc()
                     print(f"policy server: answering on several streams failed ({type(e).__name__}: {e}); "
                           "one network after another from now on", file=sys.stderr, flush=True)
                     self.slots = []

@@ -98,6 +98,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "forms": "Evos, heroes and tower troops: each list plays its real picks; the AI sees evo cycles, diamonds and hero slots",
     "champion-press-newest": "Ability press goes to the last placed champion (with two of one out it was refused)",
     "card-timers": "Card timers the AI couldn't see: Goblin Hut spawns and sleep, Ronin's parry, Goblin Machine's rocket, Goblinstein's tether; hero/evo pieces get ids of their own",
     "still-boost": "Weights that never moved in stage 7 (champion button, ability inputs, champions' rows) learn at 5x",

@@ -128,6 +128,7 @@ class BattleWriter:
 
     def start(self, env, info: dict):
         self.end_battle(None)
+        info = {**info, **battle_forms(env)}
         name = f"battle_{time.strftime('%Y%m%d_%H%M%S')}_{self.tag}{self.n:05d}.jsonl"
         self.n += 1
         self.f = (self.folder / name).open("w", encoding="utf-8", buffering=1)   # line by line: the viewer follows it
@@ -160,6 +161,21 @@ class BattleWriter:
             self.f.write(json.dumps({"end": result_of(env)}) + "\n")
         self.f.close()
         self.f = None
+
+
+def battle_forms(env) -> dict:
+    """Each side's special slots and tower troop, for the viewer (from run3 ~29423): {"forms":
+    [{card: "e" (evo slot) | "h" (hero slot)}] per side, "evo_cycles": [{evo-slot card: its cycles}],
+    "towers": [tower troop display name, "" = the Tower Princess]}."""
+    b = getattr(env, "battle", None)
+    if b is None:
+        return {}
+    ev = getattr(b, "evo_slot", (set(), set()))
+    he = getattr(b, "hero_slot", (set(), set()))
+    cards = getattr(env, "cards", None)
+    return {"forms": [{**{c: "e" for c in ev[t]}, **{c: "h" for c in he[t]}} for t in (0, 1)],
+            "evo_cycles": [{c: cards.evo_cycles(c) for c in ev[t]} if cards is not None else {} for t in (0, 1)],
+            "towers": [getattr(d, "tower", "") or "" for d in getattr(env, "decks", ("", ""))]}
 
 
 def display_names(cards) -> dict:

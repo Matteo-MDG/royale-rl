@@ -330,7 +330,8 @@ class EngineBattle:
                  cmd: list[str] | None = None, max_ticks: int = 12000, reuse: "EngineBattle | None" = None,
                  zones: tuple[str, ...] | None = None, evo: bool = False,
                  towers: tuple[str | None, str | None] | None = None,
-                 levels: tuple[list[int] | None, list[int] | None] | None = None):
+                 levels: tuple[list[int] | None, list[int] | None] | None = None,
+                 forms: tuple[dict | None, dict | None] | None = None):
         """reuse: a finished (or abandoned) battle whose backend process plays this one.
         zones: ask the backend where each hand card may be played (the game's own drop check),
         after every step: self.zones[team][slot]. The names are the cards dropped on a tile's
@@ -339,8 +340,16 @@ class EngineBattle:
         None = the Tower Princess. The princess towers then carry that troop's name (Cannoneer,
         DaggerDuchess, ChefTower) and its numbers.
         levels: each team's card levels, in deck order, as each card's own level index (within its
-        rarity: rl.env.card_index); None = the battle program's default (level 11 for all)."""
+        rarity: rl.env.card_index); None = the battle program's default (level 11 for all).
+        forms: each team's special slots, {card: "e" (evolution slot) or "h" (hero slot)}; the
+        battle program builds those cards in that form (a deck token "Name#e" / "Name#h"). A
+        champion needs no mark. Needs a battle program that reads the marks (scen.c, 2026-12-18)."""
         self.decks = (list(deck0), list(deck1))
+        self.forms = tuple(dict(f or {}) for f in (forms or (None, None)))
+        for t, f in enumerate(self.forms):
+            bad = {c: m for c, m in f.items() if m not in ("e", "h") or c not in self.decks[t]}
+            if bad:
+                raise ValueError(f"team {t}: form marks {bad} are not 'e' / 'h' on a card of its deck")
         self.max_ticks = max_ticks
         broken = reuse is not None and reuse.crashed
         proc = reuse.detach() if reuse is not None else None
@@ -392,6 +401,8 @@ class EngineBattle:
         self.unread: list[list[int]] = [[], []]        # costs of plays sent since the last state read
         # where each play was sent: a spell flying from the king lands there (its target)
         self.sent: list[list[tuple]] = [[], []]        # (tick, card, x, y)
+        # each card's first play sent, per team: card -> (tick, x, y) (an evo slot's diamond: rl.env)
+        self.first_sent: list[dict] = [{}, {}]
         self.fx_target: dict[int, tuple[int, int]] = {}
         # shots in flight, by id (the K line): (x, y) where it is going and whether it follows its
         # target; a shot that doesn't (a Mortar's shell, a Bowler's rock) lands where it was aimed
@@ -401,6 +412,9 @@ class EngineBattle:
         # card is in its cycle - its plays since its last evolved one - follows from self.played
         self.evo_on = bool(evo)
         self.evo_cards: set[str] = set()
+        # each team's cards in an evolution slot (forms "e"), on top of evo_cards (the global switch)
+        self.evo_slot: tuple[set, set] = tuple({c for c, m in f.items() if m == "e"} for f in self.forms)
+        self.hero_slot: tuple[set, set] = tuple({c for c, m in f.items() if m == "h"} for f in self.forms)
         # a mirrored Miner / Goblin Drill shows where it will come up (its effect does in the game):
         # unit id underground -> (x, y)
         self.dig_target: dict[int, tuple[int, int]] = {}
@@ -429,7 +443,9 @@ class EngineBattle:
             lines += [f"tower{t} {self.tower_rows[t] or TOWER_ROW}" for t in (0, 1)]
         for t in (0, 1):
             lv = (levels or (None, None))[t]
-            lines.append(f"deck{t} " + ",".join(c.replace(" ", "+") + (f"@{int(lv[i])}" if lv and lv[i] is not None and lv[i] >= 0 else "")
+            fm = self.forms[t]
+            lines.append(f"deck{t} " + ",".join(c.replace(" ", "+") + (f"#{fm[c]}" if c in fm else "")
+                                                + (f"@{int(lv[i])}" if lv and lv[i] is not None and lv[i] >= 0 else "")
                                                 for i, c in enumerate(self.decks[t])))
         lines.append("run 0")
         self._send(lines)
@@ -690,6 +706,7 @@ class EngineBattle:
         card = pl.hand[slot]
         real = self.mirrored(team) if card == MIRROR else card
         self.sent[team] = [e for e in self.sent[team] if self.tick - e[0] < 60] +             [(self.tick, real, min(max(int(x), 0), ARENA_W - 1), min(max(int(y), 0), ARENA_H - 1), card == MIRROR)]
+        self.first_sent[team].setdefault(card, self.sent[team][-1][:4])     # (a Mirror under its own name)
         self.holds[team].append((self.tick, cost, slot))
         self.unread[team].append(cost)
         x = min(max(int(x), 0), ARENA_W - 1)
@@ -923,7 +940,11 @@ class EngineBattle:
                 self._player_line(p)
         deck = list(self.decks[team])
         for i, name in swaps.items():
+            old = deck[i]
             deck[i] = name
+            if old != name and old not in deck:      # a swapped-out card takes its slot's form with it
+                self.forms[team].pop(old, None)
+                self.evo_slot[team].discard(old); self.hero_slot[team].discard(old)
         self.decks = tuple(deck if t == team else list(d) for t, d in enumerate(self.decks))
 
     def detach(self):

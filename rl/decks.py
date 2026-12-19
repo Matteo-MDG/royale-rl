@@ -130,6 +130,7 @@ FAMILY_LISTS = {
         "PEKKA Bridge Spam Dark Prince": ["P.E.K.K.A", "Battle Ram", "Bandit", "Dark Prince", "Electro Wizard", "Minions", "Poison", "Zap"],   # 2 [official]
         "Bridge Spam Cannon Cart": ["Battle Ram", "Bandit", "Royal Ghost", "Electro Wizard", "Magic Archer", "Cannon Cart", "Heal Spirit", "Barbarian Barrel"],   # 3 [official]
         "Bridge Spam Archer Queen": ["Battle Ram", "Archer Queen", "Elite Barbarians", "Magic Archer", "Royal Ghost", "Bandit", "Heal Spirit", "Rage"],   # 4 [official: the game's Classic Champion deck "AQ Ebarbs"]
+        "PEKKA Bridge Spam Wizard": ["P.E.K.K.A", "Battle Ram", "Bandit", "Royal Ghost", "Electro Wizard", "Wizard", "Fireball", "Zap"],   # 2 [played 1.3K: DeckShop's hero Wizard decks, 2026-12-18 - added so the hero Wizard has a list (user: every evo / hero / tower troop at least once)]
     },
     "Royal Giant Fisherman": {
         "Royal Giant Fisher Hunter": ["Royal Giant", "Fisherman", "Hunter", "Heal Spirit", "Skeleton Dragons", "Skeletons", "Fireball", "The Log"],   # 3 [official]
@@ -436,14 +437,16 @@ def validate(data, deck: list[str]) -> list[str]:
         raise DeckError(f"deck needs 8 cards, got {len(deck)}")
     if len(set(deck)) != 8:
         raise DeckError("duplicate cards in deck")
+    # the game's 3 special slots (user 2026-12-14): 2 evolutions + 1 hero/champion, or 2 heroes/champions
+    # + 1 evolution - so up to 2 champions. (Until 2026-12-18 this said one, the game's old rule.)
     champions = sum(1 for c in deck if data.card(c).get("Rarity") == "Champion")
-    if champions > 1:
-        raise DeckError("at most one champion per deck")
+    if champions > 2:
+        raise DeckError("at most two champions per deck")
     return deck
 
 
 def random_deck(data, rng: random.Random) -> list[str]:
-    """A random legal deck: 8 distinct in-use cards, at most one champion."""
+    """A random legal deck: 8 distinct in-use cards, at most two champions."""
     pool = data.playable_cards()
     while True:
         deck = rng.sample(pool, 8)
@@ -464,6 +467,168 @@ DEFAULT_TOWER = "Tower Princess"
 # each archetype's tower troop (display name). One not listed plays the Tower Princess: all of
 # them today
 ARCHETYPE_TOWERS: dict[str, str] = {}
+
+# The special forms each list plays: {list: {"evo": [cards in an evo slot], "hero": [cards in a hero slot],
+# "tower": tower troop}}, display names. User 2026-12-18: every list fills its 3 special slots (2 evos + 1
+# hero/champion or 1 evo + 2 heroes/champions) with the real picks, tower troop on top. Each list's most
+# played version among every legal fill of its slots (DeckShop usage pages, last 7 days, 2026-12-18; the
+# comment is its appearances; experiments/forms_1218: picks.json, picks_table.md), tower troop the most
+# played for that version (the Tower Princess unless named). User 2026-12-18: every evolution, hero and
+# tower troop at least once (as with base cards): the few that no top version holds go where a real
+# version has them (comments), the Royal Chef on the 3 lists where it is a close 2nd; the 10 lists no one
+# plays now with any forms get each card in the form the other lists give it most. The game's own Classic
+# decks (predefined_decks.csv) carry one evolution each; 7 of their 9 are inside these picks. Must obey the 3 special slots (special_slots_ok, checked when a deck is built).
+LIST_FORMS: dict[str, dict] = {
+    "Hog 2.6 Cycle": {"evo": ["Skeletons", "Cannon"], "hero": ["Musketeer"]},   # 946.7K
+    "Classic Log Bait": {"evo": ["Goblin Barrel", "Ice Spirit"], "hero": ["Knight"]},   # 127.2K, its 2nd most played (top: evo Princess, 860.4K): the evo Ice Spirit's list
+    "Golem Beatdown": {"evo": ["Baby Dragon", "Lumberjack"], "hero": ["Mega Minion"]},   # 1.3K
+    "X-Bow 3.0": {"evo": ["Tesla", "Archers"], "hero": ["Knight"]},   # 243.8K
+    "LavaLoon": {"evo": ["Barbarians"], "hero": ["Balloon", "Mega Minion"]},   # 759
+    "Miner WB": {"evo": ["Wall Breakers", "Valkyrie"], "hero": ["Magic Archer"]},   # 25.0K
+    "PEKKA Bridge Spam": {"evo": ["Battle Ram", "Royal Ghost"], "hero": ["Electro Wizard"]},   # 41.8K
+    "Royal Giant Fisherman": {"evo": ["Royal Giant", "Hunter"]},   # 11.0K
+    "Splashyard": {"evo": ["Baby Dragon"], "hero": ["Ice Wizard", "Tombstone"]},   # 146.2K
+    "Mortar Bait": {"evo": ["Mortar", "Skeleton Barrel"], "hero": ["Knight"]},   # 10.9K
+    "Giant Double Prince": {"evo": ["Zap"], "hero": ["Giant", "Mega Minion"]},   # 924
+    "Mega Knight Miner": {"evo": ["Mega Knight", "Skeleton Barrel"]},   # 22.7K
+    "Giant Sparky": {"evo": ["Minion Horde", "Zap"], "hero": ["Giant"]},   # 12.1K
+    "Three Musketeers": {"evo": ["Battle Ram", "Minion Horde"], "hero": ["Ice Golem"]},   # 179
+    "Goblin Giant Sparky": {"evo": ["Goblin Giant", "Goblin Cage"], "hero": ["Mega Minion"]},   # 509
+    "Lumberloon Freeze": {"evo": ["Baby Dragon", "Inferno Dragon"], "hero": ["Balloon"]},   # 39.6K
+    "Electro Giant": {"evo": ["Electro Giant", "Inferno Dragon"], "hero": ["Dark Prince"]},   # 55
+    "Royal Hogs Recruits": {"evo": ["Royal Recruits", "Goblin Cage"], "hero": ["Barbarian Barrel"]},   # 7.2K
+    "Elixir Golem": {"evo": ["Electro Dragon", "Inferno Dragon"]},   # 12.3K
+    "Hog EQ": {"evo": ["Firecracker", "Tesla"], "hero": ["Valkyrie"]},   # 136.8K
+    "Hog 2.8 Cycle": {"evo": ["Musketeer", "Cannon"], "hero": ["Knight"]},   # 1.1K
+    "Hog EQ Royal Delivery": {"evo": ["Firecracker", "Cannon"], "hero": ["Knight"]},   # 7.5K
+    "Hog EQ Valkyrie Delivery": {"evo": ["Firecracker", "Tesla"], "hero": ["Valkyrie"]},   # 13.3K
+    "Hog-Quake": {"evo": ["Valkyrie", "Archers"], "hero": ["Barbarian Barrel"]},   # 101
+    "Hog Exenado": {"evo": ["Executioner", "Valkyrie"], "hero": ["Goblins"]},   # 140.1K
+    "Hog Mortar Mighty Miner": {"evo": ["Mortar", "Musketeer"]},   # 1.3K
+    "Hog EQ Mighty Miner": {"evo": ["Firecracker", "Cannon"]},   # 220.8K
+    "Log Bait Valkyrie": {"evo": ["Goblin Barrel", "Princess"], "hero": ["Valkyrie"]},   # 142.8K
+    "Log Bait Dart Goblin": {"evo": ["Goblin Barrel", "Dart Goblin"], "hero": ["Knight"]},   # 844
+    "Prince Bait": {"evo": ["Goblin Barrel", "Dart Goblin"]},   # 12.0K
+    "Mirror Bait": {"evo": ["Goblin Barrel", "Furnace"], "hero": ["Bowler"]},   # 44
+    "Golem Pump": {"evo": ["Baby Dragon", "Lumberjack"], "hero": ["Mega Minion"]},   # 234
+    "Golem Guards Poison": {"evo": ["Lumberjack", "Zap"], "hero": ["Mega Minion"]},   # 143
+    "Golem Phoenix": {"evo": ["Elite Barbarians", "Zap"], "hero": ["Mini P.E.K.K.A"], "tower": "Royal Chef"},   # 101.9K; Royal Chef a close 2nd (85.5K)
+    "Golem Little Prince": {"evo": ["Electro Dragon", "Barbarians"], "tower": "Dagger Duchess"},   # 460; towers (user 2026-12-18): each tower troop on the 3 lists where its share is highest, battle counts aside - Dagger Duchess 26.3% (170 of 647)
+    "Golem Miner Goblin Curse": {"evo": ["Inferno Dragon", "Skeleton Army"]},   # 183.8K
+    "Ice Bow": {"evo": ["Tesla", "Archers"], "hero": ["Ice Golem"]},   # 8.7K
+    "X-Bow Mega Minion": {"evo": ["Tesla", "Archers"], "hero": ["Mega Minion"]},   # 7
+    "X-Bow Little Prince": {"evo": ["Tesla", "Knight"]},   # 1.5K
+    "X-Bow Archer Queen": {"evo": ["Tesla", "Knight"]},   # 22.0K
+    "LavaLoon Void": {"evo": ["Barbarians"], "hero": ["Balloon", "Mega Minion"]},   # 15
+    "LavaLoon Spirit Empress": {"evo": ["Valkyrie", "Zap"], "hero": ["Balloon"]},   # 2.5K
+    "Lava Spirit Empress": {"evo": ["Goblin Cage", "Zap"], "hero": ["Dark Prince"]},   # 10.2K
+    "Lava Miner Skeleton King": {"evo": [], "hero": ["Tombstone"]},   # 156
+    "Lava Miner Goblin Curse": {"evo": ["Barbarians", "Zap"], "hero": ["Tombstone"]},   # 23.7K
+    "Lava Clone": {"evo": ["Baby Dragon", "Lumberjack"]},   # 139
+    "Miner WB Cycle": {"evo": ["Wall Breakers", "Dart Goblin"], "hero": ["Ice Golem"], "tower": "Cannoneer"},   # 237; Cannoneer 4.0% (10 of 248)
+    "PEKKA Bridge Spam Dark Prince": {"evo": ["P.E.K.K.A", "Battle Ram"], "hero": ["Electro Wizard"]},   # 5.0K
+    "Bridge Spam Cannon Cart": {"evo": ["Battle Ram", "Royal Ghost"], "hero": ["Electro Wizard"], "tower": "Cannoneer"},   # 80; Cannoneer 8.0% (7 of 87), its highest share
+    "Bridge Spam Archer Queen": {"evo": ["Battle Ram", "Elite Barbarians"]},   # 244
+    "Royal Giant Fisher Hunter": {"evo": ["Royal Giant", "Hunter"]},   # 236
+    "Royal Giant Furnace": {"evo": ["Royal Giant", "Furnace"], "hero": ["Electro Wizard"]},   # 264
+    "Royal Giant Monk": {"evo": ["Royal Giant", "Hunter"]},   # 895
+    "Splashyard Bomb Tower": {"evo": ["Baby Dragon", "Knight"], "hero": ["Ice Wizard"]},   # 3.4K
+    "Graveyard Control Goblin Cage": {"evo": ["Knight", "Goblin Cage"], "hero": ["Ice Wizard"]},   # 39.5K
+    "Splashyard Cannon Cart": {"evo": ["Baby Dragon", "Goblin Cage"], "hero": ["Ice Wizard"]},   # 103
+    "Mortar Miner Rascals": {"evo": ["Mortar", "Minion Horde"], "tower": "Cannoneer"},   # 193; Cannoneer 4.5% (9 of 202)
+    "Mortar Bait Berserker": {"evo": ["Mortar", "Skeleton Barrel"], "hero": ["Berserker"]},   # 58.4K
+    "Mortar Bait Demolisher": {"evo": ["Mortar", "Skeleton Barrel"], "hero": ["Ice Wizard"]},   # 5.6K
+    "Mortar Bait Ronin": {"evo": ["Mortar", "Skeleton Barrel"], "hero": ["Goblins"]},   # 5.1K
+    "Mortar Goblinstein": {"evo": ["Mortar", "Minion Horde"]},   # 17.3K
+    "Giant Prince Electro Dragon": {"evo": ["Giant", "Electro Dragon"], "hero": ["Mega Minion"]},   # 181
+    "Giant Double Prince Magic Archer": {"evo": ["Archers"], "hero": ["Giant", "Dark Prince"]},   # 8
+    "Mega Knight Miner Snowball": {"evo": ["Mega Knight", "Skeleton Barrel"]},   # 2.6K
+    "Mega Knight Goblin Hut": {"evo": ["Inferno Dragon", "Skeleton Barrel"]},   # 15
+    "Giant Sparky Goblin Barrel": {"evo": ["Goblin Barrel", "Minion Horde"], "hero": ["Ice Wizard"]},   # 56
+    "Three Musketeers Lumberjack": {"evo": ["Lumberjack", "Minion Horde"], "hero": ["Ice Golem"]},   # 70
+    "Three Musketeers Bandit": {"evo": ["Valkyrie", "Minion Horde"], "hero": ["Barbarian Barrel"]},   # 22
+    "Giant Three Musketeers": {"evo": ["Battle Ram", "Minion Horde"], "hero": ["Giant"]},   # 1.6K
+    "Three Musketeers Golden Knight": {"evo": ["Elite Barbarians", "Royal Ghost"]},   # 625
+    "Three Musketeers Monk": {"evo": ["Elite Barbarians", "Knight"]},   # 42.2K
+    "Goblin Giant Sparky Rage": {"evo": ["Goblin Giant", "Wizard"], "hero": ["Mini P.E.K.K.A"]},   # 63
+    "Goblin Giant PEKKA Machine": {"evo": ["Goblin Giant", "P.E.K.K.A"], "hero": ["Electro Wizard"], "tower": "Royal Chef"},   # 3.9K; Royal Chef a close 2nd (2.2K)
+    "Goblin Giant Demolisher": {"evo": ["Goblin Giant", "Goblin Cage"], "hero": ["Knight"], "tower": "Dagger Duchess"},   # 165; Dagger Duchess 24.3% (53 of 218)
+    "Lumberloon Freeze Electro Dragon": {"evo": ["Lumberjack", "Electro Dragon"], "hero": ["Balloon"]},   # 36.4K
+    "PEKKA Lumberloon Freeze": {"evo": ["P.E.K.K.A", "Electro Dragon"], "hero": ["Balloon"]},   # 9.6K
+    "Lumberloon Freeze Phoenix": {"evo": ["Lumberjack", "Baby Dragon"], "hero": ["Balloon"]},   # 4.4K
+    "Lumberloon Cycle": {"evo": ["Lumberjack", "Musketeer"], "hero": ["Balloon"]},   # 7.4K
+    "Electro Giant Phoenix": {"evo": ["Bomber"], "hero": ["Bowler", "Knight"]},   # 151
+    "Electro Giant Bowler": {"evo": ["Electro Giant", "Baby Dragon"], "hero": ["Bowler"]},   # 6.6K
+    "Electro Giant Golden Knight": {"evo": ["Electro Giant", "Bomber"]},   # 4.1K
+    "Royal Hogs Recruits Berserker": {"evo": ["Royal Hogs", "Royal Recruits"], "hero": ["Berserker"]},   # 1.1K
+    "Royal Hogs Recruits Golden Knight": {"evo": ["Royal Recruits", "Goblin Cage"]},   # 78.3K
+    "Royal Hogs EQ": {"evo": ["Royal Hogs", "Cannon"]},   # 632.6K
+    "Elixir Golem Night Witch": {"evo": ["Electro Dragon", "Elite Barbarians"]},   # 87
+    "Elixir Golem Monk": {"evo": ["Electro Dragon", "Elite Barbarians"]},   # 290
+    "Elixir Golem Goblin Curse": {"evo": ["Witch", "Skeleton Army"]},   # 110.9K
+    "Double Golem": {"evo": ["Witch", "Inferno Dragon"], "hero": ["Mini P.E.K.K.A"], "tower": "Royal Chef"},   # 11.4K; Royal Chef a close 2nd (7.5K)
+    "Ram Rider Rush": {"evo": ["Lumberjack", "Giant Snowball"], "hero": ["Musketeer"]},   # 27
+    "PEKKA Ram Rider": {"evo": ["P.E.K.K.A", "Firecracker"], "hero": ["Electro Wizard"], "tower": "Dagger Duchess"},   # 1
+    "Ram Rider Boss Bandit": {"evo": ["Executioner", "Giant Snowball"]},   # 8.8K
+    "Giant Skeleton Battle Ram": {"evo": ["Battle Ram", "Lumberjack"], "hero": ["Electro Wizard"]},   # 17.4K
+    "Giant Skeleton Ronin": {"evo": ["Battle Ram", "Lumberjack"], "hero": ["Electro Wizard"]},   # 974
+    "Giant Skeleton Balloon": {"evo": ["Hunter", "Bats"], "hero": ["Balloon"]},   # 270
+    "Rune Giant Elite Barbarians": {"evo": ["Elite Barbarians", "Inferno Dragon"], "hero": ["Tombstone"]},   # 3.3K
+    "Bush Bait": {"evo": ["Skeleton Barrel", "Royal Ghost"], "hero": ["Goblins"]},   # 67.6K
+    "Bush Bait Freeze": {"evo": ["Skeleton Barrel", "Dart Goblin"], "hero": ["Goblins"]},   # 18.9K
+    "Bush Hyperbait": {"evo": ["Skeleton Barrel", "Wall Breakers"], "hero": ["Mini P.E.K.K.A"]},   # 19.7K
+    "Hyperbait Vines": {"evo": ["Skeleton Barrel", "Wall Breakers"]},   # 3.3K
+    "Minion Giant Control": {"evo": ["Bats", "Cannon"], "hero": ["Ice Wizard"]},   # 159.9K
+    "Minion Giant Fireball": {"evo": ["Bats", "Cannon"], "hero": ["Ice Wizard"]},   # 81.5K
+    "Minion Giant Poison": {"evo": ["Knight", "Goblin Cage"], "hero": ["Ice Wizard"]},   # 3.6K
+    "Goblin Drill Cycle": {"evo": ["Goblin Drill", "Tesla"], "hero": ["Knight"]},   # 13.5K
+    "Goblin Drill Cannon": {"evo": ["Goblin Drill", "Cannon"], "hero": ["Knight"]},   # 849
+    "Goblin Drill Mirror": {"evo": ["Goblin Drill", "Mirror"], "hero": ["Bowler"]},   # 6.1K
+    "Giant Graveyard": {"evo": ["Witch", "Giant Snowball"], "hero": ["Bowler"]},   # 54.5K
+    "Giant Graveyard Zappies": {"evo": ["Witch", "Giant Snowball"], "hero": ["Bowler"]},   # 19.7K
+    "Giant Graveyard Guards": {"evo": ["Witch", "Giant Snowball"], "hero": ["Bowler"]},   # 184.5K
+    "PEKKA Bridge Spam Wizard": {"evo": ["Battle Ram", "Royal Ghost"], "hero": ["Wizard"]},   # 1.3K (the hero Wizard's list)
+    "Miner Poison Control": {"evo": ["Bats", "Ice Spirit"], "hero": ["Valkyrie"]},   # no version played now: each card in the form the other lists give it most
+    "Miner Poison Magic Archer": {"evo": ["Tesla", "Zap"], "hero": ["Electro Wizard"]},   # no version played now: each card in the form the other lists give it most
+    "Royal Giant Huts": {"evo": ["Royal Giant", "Archers"], "hero": ["Goblins"]},   # no version played now: each card in the form the other lists give it most
+    "Bowler Graveyard": {"evo": ["Baby Dragon"], "hero": ["Ice Wizard", "Bowler"]},   # no version played now: each card in the form the other lists give it most
+    "Skeleton King Graveyard": {"evo": [], "hero": ["Ice Wizard"]},   # no version played now: each card in the form the other lists give it most
+    "Giant Witch": {"evo": ["Witch", "Zap"], "hero": ["Mega Minion"]},   # no version played now: each card in the form the other lists give it most
+    "Miner Balloon": {"evo": ["Inferno Dragon", "Zap"], "hero": ["Balloon"]},   # no version played now: each card in the form the other lists give it most
+    "Giant Skeleton Graveyard": {"evo": [], "hero": ["Ice Wizard", "Mega Minion"]},   # no version played now: each card in the form the other lists give it most
+    "Rune Giant Lumberjack": {"evo": ["Lumberjack", "Baby Dragon"], "hero": ["Berserker"]},   # no version played now: each card in the form the other lists give it most
+    "Rune Giant Berserker": {"evo": ["Dart Goblin", "Baby Dragon"], "hero": ["Berserker"]},   # no version played now: each card in the form the other lists give it most
+}
+
+
+def special_slots_ok(data, deck: list[str], evo: list[str], hero: list[str]) -> bool:
+    """The game's 3 special slots (user 2026-12-14; loadout.toml: an evo slot, a hero slot and a flex
+    slot): 2 evolutions + 1 hero/champion, or 2 heroes/champions + 1 evolution. Champions take the
+    hero side. Each marked card is in the deck, once, and has that form."""
+    champs = [c for c in deck if data.card(c).get("Rarity") == "Champion"]
+    if len(set(evo) | set(hero)) != len(evo) + len(hero) or not set(evo + hero) <= set(deck):
+        return False
+    if any(data.evo_cycles(c) <= 0 for c in evo) or set(hero) & set(champs):
+        return False
+    e, h = len(evo), len(hero) + len(champs)
+    return (e <= 2 and h <= 1) or (e <= 1 and h <= 2)
+
+
+def list_forms(data, name: str, cards: list[str]) -> tuple[dict, str]:
+    """A list's special forms as a battle takes them: ({internal card: "e" | "h"}, tower troop
+    display name or ""), from LIST_FORMS; ({}, "") for a list with none. cards: the list's
+    internal names (its marks must be on them and obey the 3 special slots)."""
+    f = LIST_FORMS.get(name)
+    if not f:
+        return {}, ""
+    evo = to_internal(data, f.get("evo", []))
+    hero = to_internal(data, f.get("hero", []))
+    if not special_slots_ok(data, cards, evo, hero):
+        raise DeckError(f"{name}: forms {f} break the 3 special slots or name cards not in the list")
+    tower = f.get("tower", "")
+    if tower:
+        tower_row(tower)                        # (an unknown name: DeckError)
+    return {**{c: "e" for c in evo}, **{c: "h" for c in hero}}, tower
 
 
 def tower_row(name: str | None) -> str | None:
@@ -486,6 +651,15 @@ class DeckEntry:
     tower: str = ""                  # its tower troop (a TOWER_TROOPS name); "" = the Tower Princess
     levels: list[int] | None = None  # each card's in-game level (11 = tournament standard); None = all 11
     name: str = ""                   # the list's own name where the label is its family's (DeckStage "families")
+    forms: dict = field(default_factory=dict)   # its special slots: {internal card: "e" | "h"} (LIST_FORMS)
+
+
+def _entry(data, label: str, names: list[str], list_name: str, name: str = "") -> DeckEntry:
+    """A named list's DeckEntry: its cards checked, its special forms and tower troop (LIST_FORMS;
+    a list without its own tower troop plays its family's, ARCHETYPE_TOWERS)."""
+    cards = validate(data, to_internal(data, names))
+    forms, tower = list_forms(data, list_name, cards)
+    return DeckEntry(cards, "archetype", label, tower=tower or ARCHETYPE_TOWERS.get(label, ""), name=name, forms=forms)
 
 
 @dataclass
@@ -513,8 +687,7 @@ class DeckPool:
 
     def add_archetypes(self):
         for label, names in ARCHETYPES.items():
-            self.add(DeckEntry(validate(self.data, to_internal(self.data, names)), "archetype", label,
-                               tower=ARCHETYPE_TOWERS.get(label, "")))
+            self.add(_entry(self.data, label, names, label))
 
     def load(self, path: Path, source: str):
         """Load a file written by tools/fetch_decks.py ({"decks": [{"cards": [...], "count": n, ...}]})."""
@@ -588,9 +761,7 @@ class DeckStage:
             missing = [lb for lb in labels if lb not in FAMILIES]
             if missing:
                 raise DeckError(f"unknown deck families {missing}; known: {sorted(FAMILIES)}")
-            lists = {f: [DeckEntry(validate(data, to_internal(data, cards)), "archetype", f,
-                                   tower=ARCHETYPE_TOWERS.get(f, ""), name=n) for n, cards in FAMILIES[f].items()]
-                     for f in labels}
+            lists = {f: [_entry(data, f, cards, n, name=n) for n, cards in FAMILIES[f].items()] for f in labels}
             decks = [lists[f][0] for f in labels]
             return cls(spec, decks, lists=lists, mains=[d for d in decks if d.label in ARCHETYPES])
         if kind not in ("mirror", "archetypes", "vs"):
@@ -602,8 +773,7 @@ class DeckStage:
             missing = [lb for lb in labels if lb not in known]
             if missing:
                 raise DeckError(f"unknown archetypes {missing}; known: {sorted(known)}")
-            return [DeckEntry(validate(data, to_internal(data, known[lb])), "archetype", lb,
-                              tower=ARCHETYPE_TOWERS.get(lb, "")) for lb in labels]
+            return [_entry(data, lb, known[lb], lb) for lb in labels]
 
         if kind == "vs":
             mine, slash, theirs = rest.partition("/")

@@ -50,6 +50,9 @@
   .card.ready { opacity: 1; border-color: var(--ok); }
   .card .c { color: var(--elixir); font-weight: 700; margin-right: 4px; }
   .card.next { border-style: dashed; }
+  .card .evo { color: #c45cff; margin-right: 3px; }      /* an evo-slot card's diamond (full: its next play evolves) */
+  .card.evo-full { border-color: #c45cff; }
+  .card .hero { color: #e0a800; margin-right: 3px; }     /* a hero-slot card */
   canvas { display: block; max-width: 100%; }
   /* one height whatever the status says (1 or 2 lines): the board's size is fitted to what is left
      of the window, so a changing height here would resize - and blank - the board each time */
@@ -522,6 +525,8 @@ const BUFF_COL = {frozen: "#8fd8ff", stunned: "#ffe14d", slowed: "#4d8dff", rage
 function nameOf(n) {
   if (!n) return n;
   if (NAMES[n]) return NAMES[n];
+  const form = formName(n);
+  if (form) return form;
   const base = n.replace(/(Projectile|Spell|Bullet|Deploy|Spawn)$/, "");
   if (base !== n && NAMES[base]) return NAMES[base];
   return base.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2");
@@ -553,9 +558,48 @@ function isSpellShot(n) {
   const m = /^[A-Za-z]+?(?=Spell|Projectile|Rolling|_|$)/.exec(n || "");
   return !!m && SPELLS.has(SPELL_SHOT_ALIAS[m[0]] || m[0]);
 }
+// an evolved or hero unit's name (Knight_EV1 -> Evo Knight, GiantHero -> Hero Giant), else null
+function formName(n) {
+  const evo = /^(.+)_EV\d+$/.exec(n), hero = /^(.+)Hero$/.exec(n);
+  if (evo && NAMES[evo[1]]) return "Evo " + NAMES[evo[1]];
+  if (hero && NAMES[hero[1]]) return "Hero " + NAMES[hero[1]];
+  return null;
+}
+
+// the special slots (from run3 ~29423; older battles have none): a side's mark on a card ("e" evo
+// slot, "h" hero slot, "") and, for an evo-slot card, its plays up to a tick: [n, cycles]
+function formOf(t, card) { return (((P.info || {}).forms || [])[t] || {})[card] || ""; }
+function evoCount(t, card, tick, before = false) {
+  const cyc = ((((P.info || {}).evo_cycles || [])[t]) || {})[card];
+  if (!cyc) return null;
+  return [P.allPlays.filter(pl => pl[1] === t && pl[2] === card && !pl[4] && (before ? pl[0] < tick : pl[0] <= tick)).length, cyc];
+}
+// a card's mark in the hand: a diamond for an evo slot (full when its next play evolves), a star for a hero
+function markOf(t, card, tick) {
+  const f = formOf(t, card);
+  if (f === "h") return [`<span class="hero">★</span>Hero `, " · hero slot: plays as its hero, with the hero's ability", ""];
+  const n = f === "e" && evoCount(t, card, tick);
+  if (!n) return ["", "", ""];
+  const st = n[0] % (n[1] + 1), full = st === n[1];
+  return [`<span class="evo">${full ? "◆" : "◇"}</span>`,
+          ` · evo slot: every ${["", "", "2nd", "3rd"][n[1] + 1] || `${n[1] + 1}th`} play is evolved; ${full ? "the next one is" : `${st} of ${n[1]} cycles done`}`,
+          full ? " evo-full" : ""];
+}
+// a play's mark in the log and on the board: an evo-slot card shows its diamond (the game shows it as
+// the card lands), its evolved plays say so. tick: a landed play's (the log); sent: a play sent then,
+// not landed yet (the board's ring: the plays landed before it, plus this one)
+function playMark(t, card, tick, sent = false) {
+  const f = formOf(t, card);
+  if (f === "h") return "★ Hero ";
+  const n = f === "e" && evoCount(t, card, tick, sent);
+  return !n ? "" : (n[0] + (sent ? 1 : 0)) % (n[1] + 1) === 0 ? "◆ Evo " : "◆ ";
+}
+
 function labelOf(n) {
   if (!n) return "";
   if (NAMES[n]) return NAMES[n];
+  const form = formName(n);
+  if (form) return form;
   if (TOWER_NAMES[n]) return TOWER_NAMES[n];
   if (NOHP_NAMES[n]) return NOHP_NAMES[n];
   const base = n.replace(/(ProjectileRolling|ProjectileReRolling|Projectile|Rolling|Spell|_rework|_AeO|AOE|Area)$/i, "");
@@ -655,7 +699,8 @@ function draw(F, N, frac, Pv, fi = 0) {
     ctx.beginPath(); ctx.arc(X, Y, (0.4 + 1.2 * k) * S, 0, 7); ctx.stroke();
     ctx.fillStyle = "#fff"; ctx.font = `600 ${Math.max(9, S * 0.45)}px system-ui`; ctx.textAlign = "center";
     ctx.strokeStyle = "rgba(0,0,0,.7)"; ctx.lineWidth = 3;
-    ctx.strokeText(labelOf(card), X, Y - (0.6 + 1.2 * k) * S); ctx.fillText(labelOf(card), X, Y - (0.6 + 1.2 * k) * S);
+    const lab = playMark(team, card, tk, true) + labelOf(card);
+    ctx.strokeText(lab, X, Y - (0.6 + 1.2 * k) * S); ctx.fillText(lab, X, Y - (0.6 + 1.2 * k) * S);
     ctx.globalAlpha = 1;
   }
   // the Fisherman's hook: a rope to what he reels in (he is in state 14, it in 12) or to the building
@@ -998,10 +1043,13 @@ function panels(F) {
     // the bar: the battle's own elixir, as the game shows it - a card takes its elixir when it
     // lands, ~1 s after it is placed, so it stays full until then (user 2026-12-02)
     const e = Math.max(0, Math.min(10, p.elixir));
-    const cards = p.hand.map((c, i) => `<span class="card ${p.ready[i] ? "ready" : ""}" id="hc${t}_${i}" data-tip="${esc(nameOf(c))}"><span class="c">${p.cost[i] ?? ""}</span>${esc(nameOf(c))}</span>`).join("");
-    const next = p.next ? `<span class="card next muted" data-tip="next: ${esc(nameOf(p.next))}">${esc(nameOf(p.next))}</span>` : "";
+    const cards = p.hand.map((c, i) => { const [m, tip, cls] = markOf(t, c, F.tick);
+      return `<span class="card ${p.ready[i] ? "ready" : ""}${cls}" id="hc${t}_${i}" data-tip="${esc(nameOf(c) + tip)}"><span class="c">${p.cost[i] ?? ""}</span>${m}${esc(nameOf(c))}</span>`; }).join("");
+    const nm = p.next ? markOf(t, p.next, F.tick) : ["", "", ""];
+    const next = p.next ? `<span class="card next muted" data-tip="next: ${esc(nameOf(p.next) + nm[1])}">${nm[0]}${esc(nameOf(p.next))}</span>` : "";
+    const tower = ((info.towers || [])[t]) || "";
     $("p" + t).innerHTML = `<div class="row"><span class="who t${t}">${t ? "Top" : "Bottom"}: ${esc(info.names[t])}</span>
-      <span class="muted">${esc(ln(info.decks[t]))}</span></div>
+      <span class="muted">${esc(ln(info.decks[t]))}${tower && tower !== "Tower Princess" ? " · " + esc(tower) : ""}</span></div>
       <div class="row" style="margin-top:6px"><div class="bar" data-tip="Its elixir. A card takes its elixir when it lands, about 1 s after it is placed, as in the game."><i id="eb${t}" style="width:${e * 10}%"></i><b id="et${t}">${(Math.floor(e * 100) / 100).toFixed(2)}</b></div></div>
       <div class="hand">${cards}${next}</div>`;
   }
@@ -1013,7 +1061,7 @@ function panels(F) {
   const fits = Math.max(1, Math.floor((log.clientHeight + 1) / rowH + 0.01));
   // (an ability press: [tick, team, unit, cost, 1], from run3 ~27100)
   log.innerHTML = P.allPlays.filter(pl => pl[0] <= F.tick).slice(-fits).reverse().map(([tk, t, card, cost, ab]) =>
-    `<div class="t${t}">${(tk * TICK_MS / 1000).toFixed(1)}s · ${t ? "Top" : "Bottom"} · ${esc(nameOf(card))}${ab ? " ability" : ""} (${cost})</div>`).join("");
+    `<div class="t${t}">${(tk * TICK_MS / 1000).toFixed(1)}s · ${t ? "Top" : "Bottom"} · ${ab ? "" : playMark(t, card, tk)}${esc(nameOf(card))}${ab ? " ability" : ""} (${cost})</div>`).join("");
 }
 
 // ---- the list of recorded battles

@@ -55,7 +55,7 @@ class Decks(unittest.TestCase):
 
 
     def test_deck_families(self):
-        """The deck families (rl.decks.FAMILIES): every list is a legal deck (one champion at most), no
+        """The deck families (rl.decks.FAMILIES): every list is a legal deck (two champions at most), no
         two lists are the same, each of the 20 archetypes is the main (first) list of the family
         with its name, and between them the lists hold every card in the game - the 8 champions
         too (stage 8), none of them in a family's main list, each in one to four lists. A saved AI is
@@ -139,6 +139,77 @@ class Decks(unittest.TestCase):
                          ["Log", "IceGolemite", "DarkMagic", "Assassin"])
         with self.assertRaises(DeckError):
             to_internal(DATA, ["Not A Card"])
+
+    def test_two_champions_allowed_three_not(self):
+        """The game's 3 special slots (2 evolutions + 1 hero/champion, or 2 heroes/champions + 1 evolution)
+        allow two champions in a deck, never three (2026-12-18: the check still said one, the old rule)."""
+        two = to_internal(DATA, ["Archer Queen", "Golden Knight", "Hog Rider", "The Log", "Fireball",
+                                 "Ice Spirit", "Skeletons", "Cannon"])
+        self.assertEqual(validate(DATA, two), two)
+        three = two[:7] + to_internal(DATA, ["Monk"])
+        with self.assertRaises(DeckError):
+            validate(DATA, three)
+        r = random.Random(3)
+        self.assertTrue(any(sum(DATA.card(c)["Rarity"] == "Champion" for c in random_deck(DATA, r)) == 2
+                            for _ in range(2000)))        # (random decks can hold two as well)
+
+    def test_official_list_forms(self):
+        """The lists' special forms (rl.decks.LIST_FORMS, user 2026-12-18: every list fills its 3 special
+        slots with real picks, tower troop on top): each names a real list, its marks are legal (the 3
+        special slots, evolutions with an evolved form, cards of the list), each fills at least 2 slots,
+        the tower troop is known, and the game's own Classic Deck evolutions are inside the picks (two
+        lists, where the ladder's most played version drops the Classic's evolution, excepted)."""
+        import csv
+        from rl.decks import LIST_FORMS, LISTS, special_slots_ok, tower_row
+        for label, f in LIST_FORMS.items():
+            deck = to_internal(DATA, LISTS[label])
+            evo, hero = to_internal(DATA, f.get("evo", [])), to_internal(DATA, f.get("hero", []))
+            self.assertTrue(special_slots_ok(DATA, deck, evo, hero), label)
+            champs = sum(DATA.card(c).get("Rarity") == "Champion" for c in deck)
+            self.assertGreaterEqual(len(evo) + len(hero) + champs, 2, label)
+            tower_row(f.get("tower", ""))
+        self.assertGreater(len(LIST_FORMS), 100)
+        path = ROOT / "decoded" / "csv_logic" / "predefined_decks.csv"
+        if not path.exists():
+            return
+        rows = list(csv.reader(open(path, encoding="utf-8")))
+        ix = {k: i for i, k in enumerate(rows[0])}
+        game, cur = {}, None
+        for r in rows[2:]:
+            if r and r[0]:
+                cur = r[0]; game[cur] = []
+            if r and cur and r[ix["Spells"]]:
+                game[cur].append((r[ix["Spells"]], r[ix["CardForm"]]))
+        want = {}
+        for d in game.values():
+            if len(d) == 8 and any(f for _, f in d):
+                for label, names in LISTS.items():
+                    if set(to_internal(DATA, names)) == {c for c, _ in d}:
+                        want[label] = {c for c, f in d if f == "EvoForm"}
+        self.assertEqual(len(want), 9)
+        for label, evo in want.items():
+            if label in ("Hog 2.6 Cycle", "Royal Hogs EQ"):
+                continue
+            self.assertLessEqual(evo, set(to_internal(DATA, LIST_FORMS[label]["evo"])), label)
+
+    def test_special_slots(self):
+        from rl.decks import special_slots_ok
+        deck = to_internal(DATA, ["Archer Queen", "Golden Knight", "Hog Rider", "The Log", "Fireball",
+                                  "Ice Spirit", "Skeletons", "Cannon"])
+        ice, sk, can = to_internal(DATA, ["Ice Spirit", "Skeletons", "Cannon"])
+        self.assertTrue(special_slots_ok(DATA, deck, [ice], []))          # 2 champions + 1 evo
+        self.assertFalse(special_slots_ok(DATA, deck, [ice, sk], []))     # 2 champions + 2 evos
+        plain = to_internal(DATA, ["Knight", "Hog Rider", "The Log", "Fireball", "Ice Spirit", "Skeletons",
+                                   "Cannon", "Musketeer"])
+        self.assertTrue(special_slots_ok(DATA, plain, [ice, sk], ["Knight"]))
+        self.assertFalse(special_slots_ok(DATA, plain, [ice, sk, can], []))     # 3 evos
+        self.assertFalse(special_slots_ok(DATA, plain, [ice, ice], []))         # (a card twice)
+
+    def test_mirror_evo_cycle_is_two(self):
+        """Mirror's evolution comes every 3rd Mirror (2 plays between), as the real engine plays it
+        (2026-12-18, watch/mirror_evo_check2.py: copies of a plain Knight came out evolved on Mirror
+        3 and 6). The game's table says 1 (spells_evolved DarkElixirCost) - rl/cards.json keeps 2."""
+        self.assertEqual(DATA.evo_cycles("Mirror"), 2)
 
     def test_random_decks_are_legal(self):
         r = random.Random(1)

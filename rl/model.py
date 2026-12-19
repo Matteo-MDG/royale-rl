@@ -895,7 +895,7 @@ class ClashNet(nn.Module):
         # (and the units' timers: inputs added after the layer went in - idle_prog, idle_left, charge)
         # (and the play history's 5-minute age, added with the longer history, and its Mirror mark:
         # every layer that reads a play row - the newest plays', the older plays', the core's)
-        for k in ("card_stat.own.weight", "card_stat.a.weight", "card_stat.b.weight", "unit_stat.inp.weight",
+        for k in ("card_live.inp.weight", "card_stat.own.weight", "card_stat.a.weight", "card_stat.b.weight", "unit_stat.inp.weight",
                   "unit_state.net.0.weight", "play_hist.inp.0.weight", "play_long.inp.0.weight", "core.p_in.weight"):
             mod, _, par = k.rpartition(".")
             if k not in sd:

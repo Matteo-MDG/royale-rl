@@ -218,9 +218,9 @@ def run_check(check: str) -> bool:
                 if r == 0:
                     say(f"{time.strftime('%I:%M:%S %p')} check passed")
                     return True
-                say(f"check failed (exit {r})")
+                say(f"{time.strftime('%I:%M:%S %p')} check failed (exit {r})")   # (timed like a pass: watchers wait for "(AM|PM) check (passed|failed)")
             except (OSError, subprocess.TimeoutExpired) as e:
-                say(f"check failed ({type(e).__name__}: {e})")
+                say(f"{time.strftime('%I:%M:%S %p')} check failed ({type(e).__name__}: {e})")
     print(f"(the check's whole output: {CHECK_LOG})", flush=True)
     return False
 

@@ -147,6 +147,10 @@ MAX_UNITS = 64
 UNDERGROUND = 6                        # unit state while travelling underground (Miner, Goblin Drill)
 GRID_C = 10
 UNIT_F = 25
+# HP read into the inputs at most this much: the engine gives helper objects huge HP (the hero
+# Tombstone's TombstoneHero_visual_dummy: 2,559,997), which read as 2560 overflowed half precision and
+# made training's first update with heroes NaN (2026-12-19). The largest real one is a King Tower's ~4,800.
+HP_CAP = 20000
 N_SCALARS = 27
 N_UNIT_IDS = 1024
 # the play history (PlayHistory): the last MAX_PLAYS plays of both sides, PLAY_F numbers each.
@@ -242,10 +246,17 @@ SHOT_F = 10
 # each card's evolution cycle (obs "card_live": a row for each of the 16 cards the network reads -
 # its hand and next card, its last three plays, the opponent's eight). CL_F numbers: 1 when the
 # card's evolution is on, 1 when its next play comes out evolved, how far through the cycle it is
-# (plays since its last evolved one / the cycle), plays still to go (/3). All 0 while no deck
-# has evolutions. An opponent's card: only once it has been seen evolved
+# (plays since its last evolved one / the cycle), plays still to go (/3), 1 when the card is in a
+# hero slot (2026-12-18). All 0 while no deck has evolutions or heroes. An opponent's card: its evo
+# slot once its first play's diamond showed (DIAMOND_SPEED), its hero slot once played; with the
+# old all-cards switch (evo_cards) only once it has been seen evolved
 CARD_SLOTS = 16
-CL_F = 4
+CL_F = 5
+# the diamond over an evo-slot card's play shows at once, except for these two (the game's
+# EvoInfoSpeed): when the barrel lands / the drill surfaces, distance from the king tower / speed
+# ticks after the play lands (measured 2026-12-18, watch/diamond_timing_check.py: 20 ticks + that)
+DIAMOND_SPEED = {"GoblinBarrel": 400, "GoblinDrill": 275}
+DIAMOND_LAND_TICKS = 20
 # each read card's level (obs "card_level": a row for each of the 16 cards the network reads, as
 # "card_live"): levels above / below the average of the cards this player knows the levels of
 # (its own eight from the start, the opponent's as each is played), /3. All 0 when every card is
@@ -681,7 +692,7 @@ class Encoder:
             for c in cols:
                 col = self.view_col(team, c)
                 if (own or u.state != UNDERGROUND) and u.hp > 0:     # an enemy underground: no HP shown
-                    grid[(0 if own else 4) + cat, row, col] += share * u.hp / 1000.0
+                    grid[(0 if own else 4) + cat, row, col] += share * min(u.hp, HP_CAP) / 1000.0
                 grid[8 if own else 9, row, col] += share
             rows.append((0 if own else 1, abs(vy - king_y), u, vy, own))
         # spells on their way (from the king tower) and spell areas on the board: where they are and
@@ -738,7 +749,7 @@ class Encoder:
             dig = dig_target.get(u.id) if hidden else None
             if dig:                               # a mirrored digger: its effect shows where it comes up
                 tdx, tdy = sx * (dig[0] - u.x) / ARENA_W, sgn * (dig[1] - u.y) / ARENA_H
-            hp, mhp = (0, 0) if hidden or u.hp < 0 else (u.hp, u.max_hp)     # (a bomb: no HP)
+            hp, mhp = (0, 0) if hidden or u.hp < 0 else (min(u.hp, HP_CAP), min(u.max_hp, HP_CAP))     # (a bomb: no HP)
             urows.append([(ARENA_W - u.x if flipped else u.x) / ARENA_W, vy / ARENA_H, hp / max(1, mhp), hp / 1000.0,
                           float(own), float(u.air), float(u.building), float(u.tower), mhp / 1000.0, 1.0,
                           float(u.state == 1), float(u.state == 2), float(u.state == 4),
@@ -997,8 +1008,10 @@ class Encoder:
         opponent's card shows only once it has come out evolved (until then a player can't know
         its evolution is on)."""
         out = np.zeros((CARD_SLOTS, CL_F), np.float32)
-        on = getattr(b, "evo_cards", None)        # (cards whose evolution is on in this battle)
-        if not on:
+        on = getattr(b, "evo_cards", None) or set()   # (the all-cards switch: cards seen with theirs on)
+        slot = getattr(b, "evo_slot", (set(), set()))  # (each team's evolution slots)
+        hero = getattr(b, "hero_slot", (set(), set()))
+        if not on and not any(slot) and not any(hero):
             return out
         name = self._card_names()
         n_played = [{}, {}]
@@ -1008,13 +1021,35 @@ class Encoder:
         ids = [(int(i), team) for i in hand] + [(int(i), team) for i in cycle] + [(int(i), 1 - team) for i in opp]
         for k, (cid, t) in enumerate(ids[:CARD_SLOTS]):
             card = name.get(cid)
-            cyc = self.cards.evo_cycles(card) if card in on else 0
             n = n_played[t].get(card, 0)
-            if cyc <= 0 or (t != team and n <= cyc):
+            if card in hero[t] and (t == team or n > 0):
+                out[k, 4] = 1.0
+            in_slot = card in slot[t]
+            cyc = self.cards.evo_cycles(card) if (in_slot or card in on) else 0
+            if cyc <= 0:
+                continue
+            if t != team and not (self.diamond_seen(b, t, card) if in_slot else n > cyc):
                 continue
             stage = n % (cyc + 1)
-            out[k] = [1.0, float(stage == cyc), stage / cyc, (cyc - stage) / 3.0]
+            out[k, :4] = [1.0, float(stage == cyc), stage / cyc, (cyc - stage) / 3.0]
         return out
+
+    @staticmethod
+    def diamond_seen(b, t: int, card: str) -> bool:
+        """Has team t's evo-slot card shown its diamond yet: on its first play's landing, or for the
+        Goblin Barrel / Drill once it lands / surfaces (DIAMOND_SPEED)."""
+        if not any(c == card for _, c, _ in b.played[t]):
+            return False
+        speed = DIAMOND_SPEED.get(card)
+        if speed is None:
+            return True
+        first = getattr(b, "first_sent", ({}, {}))[t].get(card)
+        if first is None:                       # (a play not sent through this battle object: at once)
+            return True
+        tick, x, y = first[0], first[2], first[3]
+        k = b.towers[3 * t] if len(b.towers) > 3 * t else None
+        d = math.hypot(x - k.x, y - k.y) if k is not None else 0.0
+        return b.tick >= tick + DIAMOND_LAND_TICKS + d / speed
 
     def corner_cards(self) -> tuple[str, ...]:
         """Cards dropped on a tile's lower-left corner (2x2 buildings: see _apply)."""
@@ -1340,7 +1375,8 @@ class _Base:
         self.battle = EngineBattle(order[0], order[1], seed=self.rng.randrange(1, 2 ** 31), level=self.level,
                                    max_ticks=self.max_ticks, reuse=old, zones=self.enc.corner_cards(),
                                    towers=tuple(tower_row(getattr(d, "tower", "")) for d in decks),
-                                   levels=lvls if any(lvls) else None)
+                                   levels=lvls if any(lvls) else None,
+                                   forms=tuple(getattr(d, "forms", None) or None for d in decks))
         if not self.battle.crashed and all(z is None for t in (0, 1) for z in self.battle.zones[t]):
             self.battle.close()
             raise RuntimeError("the battle backend reports no drop zones: rebuild it (tools/parity/host/build.sh)")
@@ -1368,12 +1404,16 @@ class _Base:
         self._held_tick = self.battle.tick
 
     def _end_now(self) -> tuple:
-        """(how the battle stands decided, tick, each bar, the elixir each side's plays cost so far)."""
+        """(how the battle stands decided, tick, each bar, the elixir each side's plays and ability
+        presses cost so far - 2026-12-18: the presses too, else every hero / champion press read as
+        elixir wasted at a full bar)."""
         b = self.battle
         king = any(b.towers[3 * k].hp <= 0 for k in (0, 1) if len(b.towers) > 3 * k)
         how = ("king" if king else "tiebreak" if b.tick > OVERTIME_END_TICK
                else "overtime" if self._overtime else "regulation")
-        return (how, b.tick, [p.elixir for p in b.players], [sum(c or 0 for _, _, c in b.played[t]) for t in (0, 1)])
+        return (how, b.tick, [p.elixir for p in b.players],
+                [sum(c or 0 for _, _, c in b.played[t]) + sum(a[2] or 0 for a in getattr(b, "abilities", ([], []))[t])
+                 for t in (0, 1)])
 
     def _track_end(self):
         """Measured only: keeps how the battle was decided and each bar at that moment (what a bar

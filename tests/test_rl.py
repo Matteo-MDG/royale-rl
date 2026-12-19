@@ -5,6 +5,8 @@ import unittest
 import warnings
 from pathlib import Path
 
+import math
+
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1431,6 +1433,23 @@ class Encoding(unittest.TestCase):
                 PolicyClient(mine).policy("no_such_file.pt", [obs], [mask])
         finally:
             server.stop()
+        # a request read from a pipe whose block the server no longer has (an exam's, closed as it ended)
+        # is dropped; the others asking the same network in that round are answered (2026-12-18: it
+        # failed the whole round)
+        mine, theirs = mp.Pipe()
+        gone_w, gone_s = mp.Pipe()
+        server = PolicyServer(lambda: [theirs, gone_s], lambda: ClashNet(len(vocab.units), len(vocab.cards)))
+        server.set_net("play", ClashNet(len(vocab.units), len(vocab.cards)).state_dict())
+        client = PolicyClient(mine)
+        gone_w.send([("play", 0, 0, 1, False)])                     # (no "hello": no block for it)
+        client.send([("play", [obs, obs], [mask, mask])])
+        server.start()
+        try:
+            acts, logps, vals = client.recv()[0]
+            self.assertEqual(len(acts), 2)
+            self.assertTrue(all(mask[a] for a in acts))
+        finally:
+            server.stop()
 
     def test_saved_on_cpu(self):
         """--saved-on-cpu: a saved policy's sampled moves come from the CPU threads, the same as the
@@ -1776,11 +1795,13 @@ class Encoding(unittest.TestCase):
             withs = ClashNet(len(vocab.units), len(vocab.cards))
         finally:
             ClashNet.use_core = ClashNet.use_slots = False
-        with torch.no_grad():                                   # (as if trained: the heads and the core shaped)
+        # (as if trained: the heads and the core shaped. 0.1, not 0.5: at 0.5 one card took every chance
+        # in every order on about half the seeds - an input added on 2026-12-18 moved the draws there)
+        with torch.no_grad():
             for lin in (plain.pi_type, plain.core.x_out, plain.core.u_out):
-                lin.weight.normal_(0, 0.5)
+                lin.weight.normal_(0, 0.1)
             for q in plain.queries:
-                q.weight.normal_(0, 0.5)
+                q.weight.normal_(0, 0.1)
         self.assertIsNone(plain.slots)
         withs.load_state_dict(plain.state_dict())               # a network from before it: off
         self.assertEqual(float(withs.slots.on), 0.0)
@@ -2725,6 +2746,15 @@ class Encoding(unittest.TestCase):
         self.assertAlmostEqual(float(ar[I("shot_time")]), 0.3, places=6)
         self.assertEqual([float(o["unit_fx"][row("Golem")][I(k)]) for k in ("third_hit", "shot_dmg", "shot_time")],
                          [0.0, 0.0, 0.0])
+        # an engine helper with huge HP (the hero Tombstone's, 2,559,997): read at most HP_CAP (2026-12-19:
+        # read as 2560 it made training's first update NaN in half precision)
+        b.units.append(Unit(5000030, 0, "TombstoneHero_visual_dummy", 14500, 13500, 2559997, 2559997, building=True))
+        o = enc.observe(b, 0)
+        from rl.env import HP_CAP
+        self.assertLessEqual(float(o["units"][row("TombstoneHero_visual_dummy")][3]), HP_CAP / 1000.0)
+        self.assertLessEqual(float(np.abs(o["units"]).max()), 100.0)
+        self.assertLessEqual(float(np.abs(o["grid"]).max()), 100.0)
+        del b.units[-1]
         del b.units[-5:]
         # an enemy underground: that it is underground, nothing else (as for its HP and target)
         minion.state = UNDERGROUND
@@ -2957,12 +2987,43 @@ class Encoding(unittest.TestCase):
         self.assertFalse(enc.observe(b, 0)["card_live"].any())           # (evolutions off: nothing)
         b.evo_cards = {"Knight", "Cannon"}          # (as the battle program reports them)
         live = enc.observe(b, 0)["card_live"]
-        self.assertEqual(live[0].tolist(), [1.0, 1.0, 1.0, 0.0])         # slot 0, the Knight: evolved next
+        self.assertEqual(live[0].tolist(), [1.0, 1.0, 1.0, 0.0, 0.0])    # slot 0, the Knight: evolved next
         cyc = CARDS.evo_cycles("Cannon")
-        for got, want in zip(live[3].tolist(), [1.0, float(cyc == 1), 1.0 / cyc, (cyc - 1) / 3.0]):
+        for got, want in zip(live[3].tolist(), [1.0, float(cyc == 1), 1.0 / cyc, (cyc - 1) / 3.0, 0.0]):
             self.assertAlmostEqual(got, want, places=6)
         self.assertFalse(live[1].any())                                  # the Fireball has none
         self.assertFalse(live[8:].any())                                 # the opponent's: not seen evolved yet
+        # per-slot forms (2026-12-18): only the evo slot's card cycles; the opponent's shows after its
+        # diamond (at once for a Knight); a hero slot is its own column, the opponent's once played
+        b.evo_cards = set()
+        b.evo_slot, b.hero_slot = ({"Knight"}, {"Knight"}), ({"Cannon"}, set())
+        b.first_sent = [{}, {}]
+        live = enc.observe(b, 0)["card_live"]
+        self.assertEqual(live[0].tolist(), [1.0, 1.0, 1.0, 0.0, 0.0])
+        self.assertEqual(live[3].tolist(), [0.0, 0.0, 0.0, 0.0, 1.0])    # the Cannon: hero slot, no cycle
+        kid, cid = vocab.card_id["Knight"], vocab.card_id["Cannon"]
+        opp_rows = lambda: enc.card_live(b, 0, [0] * 5, [0] * 3, [kid, cid] + [0] * 6)[8:10]
+        np.testing.assert_allclose(opp_rows()[0], [1.0, 0.0, 0.5, 1 / 3, 0.0], rtol=1e-6)   # diamond seen, 1 of 2
+        b.hero_slot = ({"Cannon"}, {"Cannon"})
+        self.assertEqual(opp_rows()[1].tolist(), [0.0] * 5)              # its hero Cannon: not played, unknown
+        b.played[1] = [(20, "Knight", 3), (30, "Cannon", 3)]
+        self.assertEqual(opp_rows()[1].tolist(), [0.0, 0.0, 0.0, 0.0, 1.0])
+        b.hero_slot = ({"Cannon"}, set())
+        b.played[1] = []                                                 # not played yet: no diamond, hero unknown
+        self.assertFalse(opp_rows().any())
+        b.played[1] = [(20, "GoblinBarrel", 3)]                          # the barrel: only once it lands
+        b.evo_slot = ({"Knight"}, {"GoblinBarrel"})
+        gid = vocab.card_id["GoblinBarrel"]
+        b.first_sent = [{}, {"GoblinBarrel": (20, "GoblinBarrel", 9000, 23000)}]
+        k = b.towers[3]
+        land = 20 + 20 + math.hypot(9000 - k.x, 23000 - k.y) / 400
+        b.tick = int(land) - 1
+        self.assertFalse(enc.card_live(b, 0, [0] * 5, [0] * 3, [gid] + [0] * 7)[8].any())
+        b.tick = int(land) + 1
+        self.assertEqual(enc.card_live(b, 0, [0] * 5, [0] * 3, [gid] + [0] * 7)[8, 0], 1.0)
+        b.played[1] = [(20, "Knight", 3)]
+        b.evo_slot, b.hero_slot = (set(), set()), (set(), set())
+        b.evo_cards = {"Knight", "Cannon"}          # (back to the all-cards switch for what follows)
         seen = enc.observe(b, 0)
         # the network: one saved before all of this
         mask = torch.as_tensor(enc.action_mask(b, 0))[None]
@@ -3666,6 +3727,11 @@ class Encoding(unittest.TestCase):
         self.assertIn('"settings_now.json"', src)
         tool = (ROOT / "tools" / "restart_at_snapshot.py").read_text(encoding="utf-8")
         self.assertNotIn("it // 50", tool)
+        # (2026-12-18: "check failed" had no clock time, so the watcher waiting for
+        # "(AM|PM) check (passed|failed)" never saw two failed restarts)
+        import re as _re
+        for line in [x for x in tool.splitlines() if _re.search(r"say\(.*check (passed|failed)", x)]:
+            self.assertIn("strftime", line, line)
         html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
         self.assertIn("d.snapshot_every", html)
         self.assertIn('"snapshot_every"', (ROOT / "tools" / "viewer.py").read_text(encoding="utf-8"))
@@ -8513,7 +8579,10 @@ class WithBackend(unittest.TestCase):
                 pairs.add(tuple(env.enc.flip))
             self.assertEqual(len(pairs), 4)
             seed = next(x for x in range(1, 200) if env.reset(seed=x) and env.enc.flip == [True, True])
-            decks = env.decks
+            # (no hero / evo forms: a hero's ability press is not in the play log, so such a battle can't be
+            # replayed - env.play_log_whole; the lists carry forms from 2026-12-18)
+            import dataclasses
+            decks = tuple(dataclasses.replace(d, forms={}) for d in env.decks)
             obs, info = env.reset(seed=seed, decks=decks)
             self.assertEqual(env.enc.flip, [True, True])
             bots = (HeuristicAgent(seed=1), HeuristicAgent(seed=2))
@@ -8552,6 +8621,7 @@ class WithBackend(unittest.TestCase):
             plays, tick = list(env.play_log), env.battle.tick
             crowns, units = env.battle.crowns(), sorted((u.name, u.x, u.y, u.hp) for u in env.battle.units)
             self.assertGreater(len(plays), 10)
+            self.assertTrue(env.play_log_whole)       # (no ability pressed: else it can't be replayed)
             env.flip_mode = "off"
             env.reset(seed=seed, decks=decks, start={"plays": plays, "until": tick})
             self.assertEqual(env.enc.flip, [False, False])
