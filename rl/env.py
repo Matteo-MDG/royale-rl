@@ -161,8 +161,10 @@ MAX_PLAYS = 96
 RECENT_PLAYS = 32
 # (10th: played through a Mirror, user 2026-12-09; 11th-13th: the play's place in its card's evolution
 # cycle as both players see it - came out evolved, plays into the cycle (/its cycle: 1 = the evolved
-# one), the cycle's length (/3) - so a 1-cycle and a 2-cycle evolution read apart, user 2026-12-19)
-PLAY_F = 13
+# one), the cycle's length (/3) - so a 1-cycle and a 2-cycle evolution read apart, user 2026-12-19;
+# 14th: came out as a hero - its card in its team's hero slot, where every play is the hero; the
+# opponent's shows as it lands, so every play the history holds can show it, user 2026-12-19)
+PLAY_F = 14
 PLAY_F_OLD = 10                        # (the width before the evolution numbers: the reading-direction rule's draws)
 PLAY_AGES = (100, 1200, 6000)          # a play's age on three scales (ticks: 5 s, 60 s, 5 min), each capped at 1
 PLAY_EXPIRES = 60                      # ticks after which a play that never landed is forgotten
@@ -862,6 +864,7 @@ class Encoder:
             a0, a1, a2 = PLAY_AGES[0], PLAY_AGES[1], PLAY_AGES[2]
             card_id = self.vocab.card_id
             evo = self.play_evo_view(b, team)
+            hero = getattr(b, "hero_slot", (set(), set()))
             for mine, card, x, y, age, on_way, mirrored, k in history.seen_by(team, b.tick)[:MAX_PLAYS]:
                 where = x is not None
                 cyc = evo(team if mine else 1 - team, card) if (k is not None and not mirrored) else 0
@@ -872,7 +875,8 @@ class Encoder:
                               min(1.0, age / a2),               # (the 5-minute scale: added later)
                               float(mirrored),                  # (played through a Mirror)
                               float(cyc > 0 and stage == cyc), stage / cyc if cyc > 0 else 0.0,
-                              cyc / 3.0])                       # (its evolution cycle: added last)
+                              cyc / 3.0,                        # (its evolution cycle)
+                              float(not mirrored and card in hero[team if mine else 1 - team])])  # (a hero: added last)
                 pids.append(card_id.get(card, 0))
             if prows:
                 plays[:len(prows)] = prows

@@ -10,9 +10,11 @@ full (user 2026-12-10). Run it in a terminal tab of its own: the new trainer the
 
 Every restart goes through here, --now included, never a stop by hand and a start after: this runs
 in its tab before anything stops, so a tab that can't open stops nothing (2026-12-11: training was
-stopped twice by hand and then its new tab was refused - down 3 and 11 minutes). If the new
-command dies within FALL_BACK_S (an error, not a Ctrl-C), the files copied in are put back and the
-command training ran before is started again.
+stopped twice by hand and then its new tab was refused - down 3 and 11 minutes). If the --check
+fails, the new code never ran: the files copied in are put back and the command training ran before
+is started again. If the new trainer crashes after it started, nothing is undone (user 2026-12-19:
+fix the crash and restart with the fix): training stays STOPPED with the new files in place, and
+watch/after_restart.py reports the crash.
 
 The start command is read from a file (one line, shell quoting), so this process's own command line
 never holds "train_selfplay.py" and tools/stop_training.py finds only the trainer. Exam-code changes
@@ -33,7 +35,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-FALL_BACK_S = 600       # a new start that dies sooner than this gets the old files and command back
+EARLY_S = 600           # a new start that crashes sooner than this is reported as the new code's crash
+CLEAN_EXITS = (0, 130, -2, 3221225786)     # (finished, or stopped with Ctrl-C)
 
 
 def trainer_cmd():
@@ -122,7 +125,7 @@ RUN_NAME = ["run3"]
 
 def run_trainer(cmd) -> int:
     """Start `cmd` in this tab and wait for it; Ctrl-C reaches it as in its own tab. -> its exit
-    code, or None when it died (non-zero) within FALL_BACK_S of starting."""
+    code, or None when it could not be run at all."""
     t0 = time.time()
     try:
         proc = subprocess.Popen(cmd, cwd=ROOT)
@@ -136,11 +139,23 @@ def run_trainer(cmd) -> int:
         except KeyboardInterrupt:                       # (the trainer gets the Ctrl-C too and stops itself)
             continue
     record_exit(code, time.time() - t0)
-    if code not in (0, 130, -2, 3221225786) and time.time() - t0 < FALL_BACK_S:
-        print(f"{time.strftime('%I:%M:%S %p')} the new start exited with {code} after {time.time() - t0:.0f} s "
+    if code not in CLEAN_EXITS and time.time() - t0 < EARLY_S:
+        print(f"{time.strftime('%I:%M:%S %p')} the new start crashed with {code} after {time.time() - t0:.0f} s: "
+              f"training is STOPPED with the new files in place - fix the crash and restart with the fix "
               f"(its error: watch/logs/last_crash.txt)", flush=True)
-        return None
     return code
+
+
+def has_console() -> bool:
+    """Whether this process has a console window: the trainer it starts shares it, and only then can
+    tools/stop_training.py's Ctrl-C reach that trainer. A background shell (Claude's Bash tool) gives
+    none (2026-12-19: two trainers started that way ignored the stop - one ran on 9 minutes past it
+    and the restart gave up)."""
+    import ctypes
+    try:
+        return bool(ctypes.windll.kernel32.GetConsoleWindow())
+    except (AttributeError, OSError):
+        return True                                     # (not Windows: Ctrl-C goes by signal)
 
 
 def trainer_running() -> bool:
@@ -266,6 +281,9 @@ def main() -> int:
                     help="stop and start right away (a running exam is called off and picked up again later)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    if not a.dry_run and not has_console():
+        raise SystemExit("no console window here: a trainer started from this process could not be stopped with "
+                         "Ctrl-C (tools/stop_training.py). Run this in a terminal tab. Nothing stopped, nothing started.")
     RUN_NAME[0] = a.run
     run = ROOT / "runs" / a.run
     cmd = shlex.split(Path(a.cmd_file).read_text(encoding="utf-8").strip())
@@ -325,11 +343,11 @@ def main() -> int:
         shutil.copyfile(src / f, ROOT / f)
         print(f"copied {f}", flush=True)
     if a.check and not run_check(a.check):
-        code = None                                     # (as a start that died: the old files and command)
+        code = None                                     # (the new code never ran: the old files and command)
     else:
         print(f"{time.strftime('%I:%M:%S %p')} starting", flush=True)
         print(queue_reminder(), end="", flush=True)
-        code = run_trainer(cmd)
+        code = run_trainer(cmd)                         # (a crash once started undoes nothing: run_trainer)
     if code is not None:
         return code
     if old_cmd is None:

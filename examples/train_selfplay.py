@@ -99,6 +99,7 @@ def opp_text(spec: str) -> str:
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
     "evo-plays": "Play history marks each play's place in its evo cycle: evolved or not, 1-cycle vs 2-cycle",
+    "hero-plays": "Play history marks each play that came out as a hero",
     "forms": "Evos, heroes and tower troops: each list plays its real picks; the AI sees evo cycles, diamonds and hero slots",
     "champion-press-newest": "Ability press goes to the last placed champion (with two of one out it was refused)",
     "card-timers": "Card timers the AI couldn't see: Goblin Hut spawns and sleep, Ronin's parry, Goblin Machine's rocket, Goblinstein's tether; hero/evo pieces get ids of their own",

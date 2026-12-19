@@ -2596,7 +2596,7 @@ class Encoding(unittest.TestCase):
         from rl.engine import MIRROR
         from rl.env import PLAY_F, PlayHistory, Vocab
         from rl.model import ClashNet, to_torch
-        self.assertEqual(PLAY_F, 13)                            # (9 before the mark; 11th-13th: evolutions)
+        self.assertEqual(PLAY_F, 14)                            # (9 before the mark; 11th-13th: evolutions; 14th: heroes)
         enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
         h = PlayHistory(CARDS)
         fake = types.SimpleNamespace(tick=60, played=[[], []], refused=[], units=[])
@@ -2661,9 +2661,10 @@ class Encoding(unittest.TestCase):
         import types
         import torch
         from rl.engine import MIRROR
-        from rl.env import PLAY_F, PlayHistory, Vocab
+        from rl.env import PLAY_F, PLAY_F_OLD, PlayHistory, Vocab
         from rl.model import ClashNet, to_torch
-        self.assertEqual(PLAY_F, 13)
+        self.assertEqual(PLAY_F, 14)
+        nn_ = PLAY_F - PLAY_F_OLD                           # (the numbers added since: evolutions, then heroes)
         enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
         kc, cc = CARDS.evo_cycles("Knight"), CARDS.evo_cycles("Cannon")
         self.assertEqual(kc, 2)
@@ -2680,7 +2681,7 @@ class Encoding(unittest.TestCase):
         h.sent(fake, 0, "Knight", "Knight", 4500, 9500)     # (on its way: not landed)
         b.played, b.first_sent, b.tick = fake.played, [{}, {}], fake.tick + 10
         b.evo_slot, b.hero_slot = ({"Knight"}, {"Cannon"}), (set(), set())
-        rows = lambda: enc.observe(b, 0, None, h)["plays"][:9, 10:].tolist()     # noqa: E731 (newest first)
+        rows = lambda: enc.observe(b, 0, None, h)["plays"][:9, 10:13].tolist()   # noqa: E731 (newest first)
         k3 = kc / 3.0
         want = [[0.0, 0.0, k3],                             # the Knight on its way: its 4th, starting a new cycle
                 None,                                       # the opponent's 2nd Cannon (filled in below)
@@ -2718,12 +2719,12 @@ class Encoding(unittest.TestCase):
                 q.weight.normal_(0, 0.5)
             for lin in (net.play_hist.out, net.play_long.out, net.core.x_out, net.core.u_out):
                 lin.weight.normal_(0, 0.05)
-        old = {k: (v[:, :-3].clone() if k in names else v) for k, v in net.state_dict().items()}   # (play numbers last)
+        old = {k: (v[:, :-nn_].clone() if k in names else v) for k, v in net.state_dict().items()}   # (play numbers last)
         net2 = ClashNet(len(vocab.units), len(vocab.cards))
         net2.load_state_dict(old)
         for k in names:
-            self.assertFalse(bool(net2.state_dict()[k][:, -3:].any()), k)
-            self.assertTrue(torch.equal(net2.state_dict()[k][:, :-3], old[k]), k)
+            self.assertFalse(bool(net2.state_dict()[k][:, -nn_:].any()), k)
+            self.assertTrue(torch.equal(net2.state_dict()[k][:, :-nn_], old[k]), k)
         self.assertFalse(bool(net2._cw_play[10:].any()))     # (the reading-direction rule: unchanged by them)
         net2.eval()
         with torch.no_grad():
@@ -2732,7 +2733,71 @@ class Encoding(unittest.TestCase):
             self.assertTrue(torch.allclose(la, lb, atol=1e-5) and torch.allclose(va, vb, atol=1e-5))
             self.assertTrue(all(torch.equal(x, y) for x, y in zip(net2._canon_q(obs), net2._canon_q(plain))))
             for k in names:                                  # (as if it had learned to read them)
-                net2.get_parameter(k)[:, -3:].normal_(0, 0.5)
+                net2.get_parameter(k)[:, -nn_:].normal_(0, 0.5)
+            lc, vc = net2(obs, mask)
+            ld, vd = net2(plain, mask)
+        self.assertFalse(torch.allclose(lc, ld, atol=1e-4) and torch.allclose(vc, vd, atol=1e-4))
+
+    def test_play_rows_hero_mark(self):
+        """Each play row's hero mark (PLAY_F 13 -> 14, user 2026-12-19): 1 when the play's card is in its
+        team's hero slot (every play of it comes out as the hero) - its own and the opponent's alike,
+        since the opponent's shows as it lands; a mirrored play and a card outside the hero slot: 0.
+        A network saved with 13 numbers loads with a zero weight for it and plays exactly as before."""
+        import types
+        import torch
+        from rl.engine import MIRROR
+        from rl.env import PLAY_F, PlayHistory, Vocab
+        from rl.model import ClashNet, to_torch
+        self.assertEqual(PLAY_F, 14)
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        h = PlayHistory(CARDS)
+        fake = types.SimpleNamespace(tick=60, played=[[], []], refused=[], units=[])
+        seq = [(0, "Knight", "Knight"), (1, "Cannon", "Cannon"), (0, "Archer", "Archer"), (0, MIRROR, "Archer"),
+               (1, "Knight", "Knight")]
+        for k, (team, hand, real) in enumerate(seq):
+            fake.tick = 60 + 40 * k
+            h.sent(fake, team, hand, real, 4500, 20500 if team else 9500)
+            fake.played[team].append((fake.tick, hand, 3))
+            h.update(fake)
+        h.sent(fake, 0, "Knight", "Knight", 4500, 9500)     # (on its way: not landed)
+        b.played, b.first_sent, b.tick = fake.played, [{}, {}], fake.tick + 10
+        b.evo_slot, b.hero_slot = (set(), set()), ({"Knight", "Archer"}, {"Cannon"})
+        col = lambda: enc.observe(b, 0, None, h)["plays"][:7, 13].tolist()     # noqa: E731 (newest first)
+        # newest first: own Knight on its way, their Knight (not their hero), own mirrored Archer, own Archer,
+        # their Cannon (their hero), own Knight, (no more plays)
+        self.assertEqual(col(), [1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0])
+        b.hero_slot = (set(), set())
+        self.assertFalse(any(col()))
+        # a network saved with 13 numbers a play: a zero weight for the mark, the same moves
+        b.hero_slot = ({"Knight", "Archer"}, {"Cannon"})
+        obs = to_torch(enc.observe(b, 0, None, h))
+        plain = {**obs, "plays": obs["plays"].clone()}
+        plain["plays"][..., 13] = 0
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None]
+        torch.manual_seed(8)
+        try:
+            ClashNet.use_core = True
+            net = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_core = False
+        names = ("play_hist.inp.0.weight", "play_long.inp.0.weight", "core.p_in.weight")
+        with torch.no_grad():
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)
+            for lin in (net.play_hist.out, net.play_long.out, net.core.x_out, net.core.u_out):
+                lin.weight.normal_(0, 0.05)
+        old = {k: (v[:, :-1].clone() if k in names else v) for k, v in net.state_dict().items()}
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)
+        for k in names:
+            self.assertFalse(bool(net2.state_dict()[k][:, -1].any()), k)
+        net2.eval()
+        with torch.no_grad():
+            la, va = net2(obs, mask)
+            lb, vb = net2(plain, mask)
+            self.assertTrue(torch.allclose(la, lb, atol=1e-5) and torch.allclose(va, vb, atol=1e-5))
+            for k in names:
+                net2.get_parameter(k)[:, -1].normal_(0, 0.5)
             lc, vc = net2(obs, mask)
             ld, vd = net2(plain, mask)
         self.assertFalse(torch.allclose(lc, ld, atol=1e-4) and torch.allclose(vc, vd, atol=1e-4))
@@ -3821,6 +3886,51 @@ class Encoding(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertIn("exit 1 (a Python error", lines[0])
         self.assertIn("Ctrl-C", lines[1])
+
+    def test_restart_needs_a_console(self):
+        """The restart tool refuses to run without a console window, before it stops or starts anything
+        (2026-12-19: restarts queued from a background shell started trainers that ignored the stop
+        tool's Ctrl-C); --dry-run still works anywhere."""
+        import importlib.util, tempfile, types
+        spec = importlib.util.spec_from_file_location("rs_console", ROOT / "tools" / "restart_at_snapshot.py")
+        rs = importlib.util.module_from_spec(spec); spec.loader.exec_module(rs)
+        touched = []
+        rs.gather_old_logs = lambda *a, **k: None
+        rs.has_console = lambda: False
+        rs.subprocess = types.SimpleNamespace(run=lambda *a, **k: touched.append(a), Popen=lambda *a, **k: touched.append(a))
+        rs.trainer_cmd = lambda: touched.append("trainer_cmd")
+        with tempfile.TemporaryDirectory() as d:
+            cf = Path(d) / "cmd.txt"
+            cf.write_text("python -I examples/train_selfplay.py --name nothing", encoding="utf-8")
+            old = sys.argv
+            try:
+                sys.argv = ["restart_at_snapshot.py", "--cmd-file", str(cf), "--now"]
+                with self.assertRaises(SystemExit) as e:
+                    rs.main()
+            finally:
+                sys.argv = old
+        self.assertIn("no console window", str(e.exception))
+        self.assertEqual(touched, [])
+
+    def test_new_start_crash_not_undone(self):
+        """A new trainer that crashes soon after it started is NOT rolled back (user 2026-12-19: fix the
+        crash and restart with the fix): the restart tool gets its exit code back, says training is
+        STOPPED, and never puts the old files back or starts the old command; only a failed --check
+        (the new code never ran) still does."""
+        import contextlib, importlib.util, io
+        spec = importlib.util.spec_from_file_location("rs_crash", ROOT / "tools" / "restart_at_snapshot.py")
+        rs = importlib.util.module_from_spec(spec); spec.loader.exec_module(rs)
+        rs.record_exit = lambda *a, **k: None               # (not into the real exit log)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = rs.run_trainer([sys.executable, "-c", "raise SystemExit(7)"])
+        self.assertEqual(code, 7)                           # (not None: None is what rolls back)
+        self.assertIn("training is STOPPED with the new files in place", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rs.run_trainer([sys.executable, "-c", "pass"]), 0)
+        self.assertIsNone(rs.run_trainer(["no_such_program_1219"]))   # (never ran: as a failed check)
+        src = (ROOT / "tools" / "restart_at_snapshot.py").read_text(encoding="utf-8")
+        self.assertNotIn("FALL_BACK_S", src)
 
     def test_trainer_help_prints(self):
         """--help lists every option: a bare % in an option's help text broke it (2026-12-14, found when
