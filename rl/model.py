@@ -48,7 +48,7 @@ import torch.nn.functional as Fn
 import torch.utils.checkpoint
 
 from .env import (CELLS, FX_F, FX_RESERVED, US_F, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, N_STATES, N_TAG_BITS, OBS_KEYS,  # noqa: F401
-                  OPP_KINDS, PLAY_BASE, PLAY_F, RECENT_PLAYS, SAVE_BASE, SAVES, UNIT_F, WAIT, W, SHOT_F, CL_F, CLV_F)
+                  OPP_KINDS, PLAY_BASE, PLAY_F, PLAY_F_OLD, RECENT_PLAYS, SAVE_BASE, SAVES, UNIT_F, WAIT, W, SHOT_F, CL_F, CLV_F)
 
 N_OTHER = PLAY_BASE                       # the waits, the ability, the save-ups
 N_TYPES = N_OTHER + N_SLOTS
@@ -846,8 +846,11 @@ class ClashNet(nn.Module):
         self.register_buffer("_cw_grid", torch.randn(GRID_C, H, W, generator=g), persistent=False)
         self.register_buffer("_cw_unit", torch.randn(UNIT_F, generator=g), persistent=False)
         self.register_buffer("_cw_shot", torch.randn(SHOT_F, generator=g), persistent=False)
-        self.register_buffer("_cw_play", torch.randn(PLAY_F, generator=g), persistent=False)
+        # (the play rows' first PLAY_F_OLD numbers as drawn before the evolution numbers, so the rule and
+        # the numbers after it stay the same; the evolution numbers: 0 - the mirror doesn't change them)
+        cw_play = torch.randn(PLAY_F_OLD, generator=g)
         self.register_buffer("_cw_scal", torch.randn(N_SCALARS, generator=g), persistent=False)
+        self.register_buffer("_cw_play", torch.cat([cw_play, torch.zeros(PLAY_F - PLAY_F_OLD)]), persistent=False)
         corner, self.mirror_card = card_corners(n_cards)
         self.register_buffer("card_corner", corner, persistent=False)
 

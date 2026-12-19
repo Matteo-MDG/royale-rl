@@ -140,8 +140,8 @@
       "How much its choices change without shots that land where aimed (Mortar shells, Bowler rocks, Magic Archer arrows): where each is, where and when it lands. Starts at 0%; grows only if training finds a use."},
     {key: "use_tower_troops", optional: true, label: "Tower troops", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without each side's tower troop (Cannoneer, Dagger Duchess, Royal Chef). 0% while every deck plays the Tower Princess."},
-    {key: "use_evo", optional: true, label: "Evolution cycles", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change without each card's evolution cycle (evolved on its next play, plays to go). 0% until decks have evolutions."},
+    {key: "use_evo", optional: true, label: "Evos and heroes", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without what it knows of evos and heroes: each card's evo cycle and slot, the opponent's once their diamond shows, hero slots, and which past plays came out evolved. Starts near 0% and grows as it learns them."},
     {key: "use_card_levels", optional: true, label: "Card levels", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without each card's level against the others in the battle. 0% while every card is at tournament level."},
     {key: "use_tilepos", optional: true, label: "Tile positions", avg: 20, fmt: v => pct(v), desc:

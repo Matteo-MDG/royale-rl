@@ -202,7 +202,7 @@ class Inputs:
                 H[k] = [self.vid.get(c, 3), 0, 0]
 
         mrows = []
-        for t, real, x, y, sent, landed, _, _, card in history.log[-MAXH:]:
+        for t, real, x, y, sent, landed, _, _, card, *_ in history.log[-MAXH:]:
             mine = t == team
             if not mine and landed is None:
                 continue

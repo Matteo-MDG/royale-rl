@@ -159,7 +159,11 @@ N_UNIT_IDS = 1024
 # 2026-12-03 stall plan step 1, was 32)
 MAX_PLAYS = 96
 RECENT_PLAYS = 32
-PLAY_F = 10                            # (10th: played through a Mirror, user 2026-12-09; was 9)
+# (10th: played through a Mirror, user 2026-12-09; 11th-13th: the play's place in its card's evolution
+# cycle as both players see it - came out evolved, plays into the cycle (/its cycle: 1 = the evolved
+# one), the cycle's length (/3) - so a 1-cycle and a 2-cycle evolution read apart, user 2026-12-19)
+PLAY_F = 13
+PLAY_F_OLD = 10                        # (the width before the evolution numbers: the reading-direction rule's draws)
 PLAY_AGES = (100, 1200, 6000)          # a play's age on three scales (ticks: 5 s, 60 s, 5 min), each capped at 1
 PLAY_EXPIRES = 60                      # ticks after which a play that never landed is forgotten
 # the effects on a unit ("unit_fx", filled by Effects from rl/effects.json: the game's own buff
@@ -857,13 +861,18 @@ class Encoder:
             prows, pids = [], []
             a0, a1, a2 = PLAY_AGES[0], PLAY_AGES[1], PLAY_AGES[2]
             card_id = self.vocab.card_id
-            for mine, card, x, y, age, on_way, mirrored in history.seen_by(team, b.tick)[:MAX_PLAYS]:
+            evo = self.play_evo_view(b, team)
+            for mine, card, x, y, age, on_way, mirrored, k in history.seen_by(team, b.tick)[:MAX_PLAYS]:
                 where = x is not None
+                cyc = evo(team if mine else 1 - team, card) if (k is not None and not mirrored) else 0
+                stage = k % (cyc + 1) if cyc > 0 else 0
                 prows.append([1.0, float(mine), (ARENA_W - x if flipped else x) / ARENA_W if where else 0.0,
                               (y if team == 0 else ARENA_H - y) / ARENA_H if where else 0.0, float(where),
                               min(1.0, age / a0), min(1.0, age / a1), float(on_way),
                               min(1.0, age / a2),               # (the 5-minute scale: added later)
-                              float(mirrored)])                 # (played through a Mirror: added last)
+                              float(mirrored),                  # (played through a Mirror)
+                              float(cyc > 0 and stage == cyc), stage / cyc if cyc > 0 else 0.0,
+                              cyc / 3.0])                       # (its evolution cycle: added last)
                 pids.append(card_id.get(card, 0))
             if prows:
                 plays[:len(prows)] = prows
@@ -1033,6 +1042,28 @@ class Encoder:
             stage = n % (cyc + 1)
             out[k, :4] = [1.0, float(stage == cyc), stage / cyc, (cyc - stage) / 3.0]
         return out
+
+    def play_evo_view(self, b, team: int):
+        """-> f(t, card): the evolution cycle `team` knows team t's `card` has (0: none, or not known),
+        by card_live's rule - its own evo slots from the start, the opponent's once the diamond
+        showed (with the old all-cards switch once seen evolved). For the play history's evolution
+        numbers: play k of a card (0 = its first) came out evolved when k % (cycle + 1) == cycle."""
+        on = getattr(b, "evo_cards", None) or set()
+        slot = getattr(b, "evo_slot", (set(), set()))
+        if not on and not any(slot):
+            return lambda t, card: 0
+        memo: dict = {}
+        def f(t, card):
+            if (t, card) not in memo:
+                in_slot = card in slot[t]
+                cyc = self.cards.evo_cycles(card) if (in_slot or card in on) else 0
+                if cyc > 0 and t != team:
+                    n = sum(1 for _, c, _ in b.played[t] if c == card)
+                    if not (self.diamond_seen(b, t, card) if in_slot else n > cyc):
+                        cyc = 0
+                memo[(t, card)] = cyc
+            return memo[(t, card)]
+        return f
 
     @staticmethod
     def diamond_seen(b, t: int, card: str) -> bool:
@@ -1242,15 +1273,17 @@ class PlayHistory:
     def __init__(self, cards: CardTable | None = None):
         self.table = cards
         # [team, card it plays as, x, y, tick sent, tick landed or None, place hidden from the
-        #  opponent, seen underground, card in hand (Mirror for a mirrored card)]
+        #  opponent, seen underground, card in hand (Mirror for a mirrored card), its number among
+        #  this team's landed plays of that hand card (0 = the first; None until it lands)]
         self.log: list[list] = []
+        self._count = [{}, {}]                       # (each team's landed plays per hand card)
         self._n, self._r = [0, 0], 0                 # the battle's played / refused entries read so far
 
     def sent(self, b: EngineBattle, team: int, card: str, real: str | None, x: int, y: int):
         """`team` just sent hand card `card` (playing as `real`: a Mirror's copy) to (x, y)."""
         real = real or card
         digs = bool(self.table is not None and self.table.transit(real) and self.table.kind(real) != "spell")
-        self.log.append([team, real, x, y, b.tick, None, digs and card != MIRROR, False, card])
+        self.log.append([team, real, x, y, b.tick, None, digs and card != MIRROR, False, card, None])
 
     def update(self, b: EngineBattle):
         """After each run of the battle: which plays landed, which never will, which diggers came up."""
@@ -1258,9 +1291,11 @@ class PlayHistory:
             for tick, card, _ in b.played[t][self._n[t]:]:
                 e = next((e for e in self.log if e[0] == t and e[5] is None and e[8] == card), None)
                 if e is None:                           # (not sent through the env: no place known)
-                    e = [t, card, None, None, tick, None, False, False, card]
+                    e = [t, card, None, None, tick, None, False, False, card, None]
                     self.log.append(e)
                 e[5] = tick
+                e[9] = self._count[t].get(card, 0)
+                self._count[t][card] = e[9] + 1
             self._n[t] = len(b.played[t])
         for tick, team, card, _ in getattr(b, "refused", [])[self._r:]:
             e = next((e for e in self.log[::-1] if e[0] == team and e[5] is None and e[8] == card), None)
@@ -1281,15 +1316,22 @@ class PlayHistory:
     def seen_by(self, team: int, tick: int) -> list[tuple]:
         """The plays `team` has seen, newest first: (its own?, card, x, y in arena coordinates
         (None, None: place not known), ticks since it saw it, still on its way (its own, not
-        landed yet), played through a Mirror). A mirrored play is listed as the card it copied and
-        marked: the game shows a Mirror play as one, both players see it (user 2026-12-09)."""
-        out = []
-        for t, card, x, y, sent, landed, hidden, _, hand in self.log[::-1]:
+        landed yet), played through a Mirror, its number among that side's plays of the card (0 = the
+        first: its place in the card's evolution cycle; an own play on its way counts as the next)).
+        A mirrored play is listed as the card it copied and marked: the game shows a Mirror play as
+        one, both players see it (user 2026-12-09)."""
+        out, ahead = [], {}
+        for t, card, x, y, sent, landed, hidden, _, hand, k in self.log:
+            if t == team and landed is None:            # (on its way: numbered after the landed ones)
+                n = ahead.get(hand, self._count[t].get(hand, 0))
+                ahead[hand] = n + 1
+                k = n
             if t == team:
-                out.append((sent, True, card, x, y, tick - sent, landed is None, hand == MIRROR))
+                out.append((sent, True, card, x, y, tick - sent, landed is None, hand == MIRROR, k))
             elif landed is not None:
                 out.append((landed, False, card, None if hidden else x, None if hidden else y, tick - landed, False,
-                            hand == MIRROR))
+                            hand == MIRROR, k))
+        out.reverse()                                   # (newest entry first, as before the sort)
         out.sort(key=lambda r: -r[0])                   # (stable: of two seen on one tick, the later sent first)
         return [r[1:] for r in out]
 

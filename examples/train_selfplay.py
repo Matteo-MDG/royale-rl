@@ -53,7 +53,7 @@ sys.path.insert(0, str(ROOT))
 from rl.agents import HeuristicAgent, RandomAgent  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.decks import FAMILIES_FROM, DeckStage, knows_families  # noqa: E402
-from rl.env import (ABILITY, N_ACTIONS, OBS_KEYS, OPP_KINDS, PLAY_BASE, RECENT_PLAYS, SAVE_BASE, WAIT, RewardConfig,  # noqa: E402
+from rl.env import (ABILITY, N_ACTIONS, OBS_KEYS, OPP_KINDS, PLAY_BASE, PLAY_F_OLD, RECENT_PLAYS, SAVE_BASE, WAIT, RewardConfig,  # noqa: E402
                     TwoPlayerEnv, Vocab)
 from rl.infer import PolicyClient  # noqa: E402
 
@@ -98,6 +98,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "evo-plays": "Play history marks each play's place in its evo cycle: evolved or not, 1-cycle vs 2-cycle",
     "forms": "Evos, heroes and tower troops: each list plays its real picks; the AI sees evo cycles, diamonds and hero slots",
     "champion-press-newest": "Ability press goes to the last placed champion (with two of one out it was refused)",
     "card-timers": "Card timers the AI couldn't see: Goblin Hut spawns and sleep, Ronin's parry, Goblin Machine's rocket, Goblinstein's tether; hero/evo pieces get ids of their own",
@@ -1724,7 +1725,10 @@ def _input_use(net, obs, mask, n: int, act=None) -> dict:
         if "shots" in ob:                                    # shots in flight (rl.model.Shots)
             out["use_shots"] = moved(run({**ob, "shots": zero("shots"), "shot_ids": zero("shot_ids")}))
         if "card_live" in ob:                                # the cards' evolution cycles (rl.model.CardLive)
-            out["use_evo"] = moved(run({**ob, "card_live": zero("card_live")}))
+            evo_p = ob["plays"].clone() if "plays" in ob else None   # (and the plays' evolution numbers, 2026-12-19)
+            if evo_p is not None:
+                evo_p[..., PLAY_F_OLD:] = 0
+            out["use_evo"] = moved(run({**ob, "card_live": zero("card_live"), **({"plays": evo_p} if evo_p is not None else {})}))
         if "tower_kind" in ob:                               # the tower troops (rl.model.TowerKind)
             out["use_tower_troops"] = moved(run({**ob, "tower_kind": zero("tower_kind")}))
         if "deck" in ob:                                     # its whole deck (rl.model.OwnDeck)

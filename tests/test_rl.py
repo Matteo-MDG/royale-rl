@@ -2391,27 +2391,27 @@ class Encoding(unittest.TestCase):
         from rl.engine import ARENA_H, ARENA_W, MIRROR
         from rl.env import MAX_PLAYS, PLAY_EXPIRES, PlayHistory, Vocab
         b = types.SimpleNamespace(tick=100, played=[[], []], refused=[], units=[])
-        h = PlayHistory(CARDS)
+        h = PlayHistory(CARDS)            # (each entry's last number: its card's play number, 0 = the first)
         h.sent(b, 0, "Knight", "Knight", 9500, 8500)
         h.update(b)
-        self.assertEqual(h.seen_by(0, 100), [(True, "Knight", 9500, 8500, 0, True, False)])    # its own: at once, on its way
+        self.assertEqual(h.seen_by(0, 100), [(True, "Knight", 9500, 8500, 0, True, False, 0)])    # its own: at once, on its way
         self.assertEqual(h.seen_by(1, 100), [])                                           # the opponent: not yet
         b.tick = 120
         b.played[0].append((120, "Knight", 3))
         h.update(b)
-        self.assertEqual(h.seen_by(0, 130), [(True, "Knight", 9500, 8500, 30, False, False)])
-        self.assertEqual(h.seen_by(1, 130), [(False, "Knight", 9500, 8500, 10, False, False)])  # (seen 10 ticks ago)
+        self.assertEqual(h.seen_by(0, 130), [(True, "Knight", 9500, 8500, 30, False, False, 0)])
+        self.assertEqual(h.seen_by(1, 130), [(False, "Knight", 9500, 8500, 10, False, False, 0)])  # (seen 10 ticks ago)
         # a Miner: the opponent sees the card when it is out, where only when it has come up
         h.sent(b, 1, "Miner", "Miner", 3500, 6500)
         b.tick = 140
         b.played[1].append((140, "Miner", 3))
         b.units = [Unit(7, 1, "Miner", 9000, 25000, 1000, 1000, state=6)]
         h.update(b)
-        self.assertEqual(h.seen_by(0, 140)[0], (False, "Miner", None, None, 0, False, False))
-        self.assertEqual(h.seen_by(1, 140)[0], (True, "Miner", 3500, 6500, 20, False, False))
+        self.assertEqual(h.seen_by(0, 140)[0], (False, "Miner", None, None, 0, False, False, 0))
+        self.assertEqual(h.seen_by(1, 140)[0], (True, "Miner", 3500, 6500, 20, False, False, 0))
         b.tick, b.units = 170, [Unit(7, 1, "Miner", 3500, 6500, 1000, 1000, state=1)]
         h.update(b)
-        self.assertEqual(h.seen_by(0, 170)[0], (False, "Miner", 3500, 6500, 30, False, False))
+        self.assertEqual(h.seen_by(0, 170)[0], (False, "Miner", 3500, 6500, 30, False, False, 0))
         # a mirrored Miner shows where it is going (as on the board); the list has the card it plays as,
         # marked as played through a Mirror for both players (the game shows it: user 2026-12-09)
         h.sent(b, 1, MIRROR, "Miner", 14500, 6500)
@@ -2419,8 +2419,8 @@ class Encoding(unittest.TestCase):
         b.played[1].append((190, MIRROR, 4))
         b.units = [Unit(8, 1, "Miner", 9000, 25000, 1000, 1000, state=6)]
         h.update(b)
-        self.assertEqual(h.seen_by(0, 190)[0], (False, "Miner", 14500, 6500, 0, False, True))
-        self.assertEqual(h.seen_by(1, 190)[0], (True, "Miner", 14500, 6500, 20, False, True))   # (its own: from when sent)
+        self.assertEqual(h.seen_by(0, 190)[0], (False, "Miner", 14500, 6500, 0, False, True, 0))
+        self.assertEqual(h.seen_by(1, 190)[0], (True, "Miner", 14500, 6500, 20, False, True, 0))   # (its own: from when sent)
         # refused at once, and one that never lands: both forgotten
         h.sent(b, 0, "Cannon", "Cannon", 8500, 9500)
         b.refused.append((190, 0, "Cannon", 3))
@@ -2436,7 +2436,7 @@ class Encoding(unittest.TestCase):
         # a play sent to the battle directly (not through the env): listed without a place
         b.played[0].append((b.tick, "Archer", 3))
         h.update(b)
-        self.assertEqual(h.seen_by(1, b.tick)[0], (False, "Archer", None, None, 0, False, False))
+        self.assertEqual(h.seen_by(1, b.tick)[0], (False, "Archer", None, None, 0, False, False, 0))
         # the observation: newest first, each player's own view (rows mirrored for team 1, columns not)
         enc, fb, vocab = Encoder(CARDS), FakeBattle(), Vocab(CARDS)
         fb.tick = b.tick
@@ -2560,7 +2560,7 @@ class Encoding(unittest.TestCase):
         from rl.engine import MIRROR
         from rl.env import PLAY_F, PlayHistory, Vocab
         from rl.model import ClashNet, to_torch
-        self.assertEqual(PLAY_F, 10)
+        self.assertEqual(PLAY_F, 13)                            # (9 before the mark; 11th-13th: evolutions)
         enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
         h = PlayHistory(CARDS)
         fake = types.SimpleNamespace(tick=60, played=[[], []], refused=[], units=[])
@@ -2590,17 +2590,17 @@ class Encoding(unittest.TestCase):
                 lin.weight.normal_(0, 0.05)                     # (trained layers that matter)
             sd = net.state_dict()
             for k in names:
-                sd[k][:, -1] = 0                                # (a network from before the mark)
-        old = {k: (v[:, :-1].clone() if k in names else v) for k, v in net.state_dict().items()}
-        self.assertTrue(all(old[k].shape[1] == sd[k].shape[1] - 1 for k in names))
+                sd[k][:, -(PLAY_F - 9):] = 0                    # (a network from before the mark: the play numbers are last)
+        old = {k: (v[:, :-(PLAY_F - 9)].clone() if k in names else v) for k, v in net.state_dict().items()}
+        self.assertTrue(all(old[k].shape[1] == sd[k].shape[1] - (PLAY_F - 9) for k in names))
         net2 = ClashNet(len(vocab.units), len(vocab.cards))
         net2.load_state_dict(old)                               # (the core built for it, as saved)
         self.assertEqual(net2.added_layers, [])
         p2 = net2.state_dict()
         for k in names:
             self.assertEqual(p2[k].shape, sd[k].shape)
-            self.assertFalse(bool(p2[k][:, -1].any()), k)
-            self.assertTrue(torch.equal(p2[k][:, :-1], old[k]), k)
+            self.assertFalse(bool(p2[k][:, -(PLAY_F - 9):].any()), k)
+            self.assertTrue(torch.equal(p2[k][:, :-(PLAY_F - 9)], old[k]), k)
         net.eval(), net2.eval()
         with torch.no_grad():
             la, va = net(obs, mask)
@@ -2609,10 +2609,97 @@ class Encoding(unittest.TestCase):
             self.assertTrue(torch.allclose(la, lb, atol=1e-5) and torch.allclose(va, vb, atol=1e-5))
             self.assertTrue(torch.allclose(lb, lc, atol=1e-5) and torch.allclose(vb, vc, atol=1e-5))
             for k in names:                                     # (as if it had learned to read the mark)
-                net2.get_parameter(k)[:, -1].normal_(0, 0.5)
+                net2.get_parameter(k)[:, 9 - PLAY_F].normal_(0, 0.5)
             ld, vd = net2(obs, mask)
             le, ve = net2(plain, mask)
         self.assertFalse(torch.allclose(ld, le, atol=1e-4) and torch.allclose(vd, ve, atol=1e-4))
+
+    def test_play_rows_evolution_numbers(self):
+        """Each play row's place in its card's evolution cycle (PLAY_F 10 -> 13, user 2026-12-19): came out
+        evolved, plays into the cycle (/the cycle: 1 = the evolved one), the cycle's length (/3) - so a
+        1-cycle and a 2-cycle evolution read apart. Play k (0 = the first) is evolved when k % (cycle + 1)
+        == cycle (watch/evo_play_check.py: the engine agreed on every play it could see). The opponent's
+        only once their evo slot showed (its diamond); a card with no evo slot, a mirrored play: zeros.
+        An own play on its way counts as the next. A network saved with 10 numbers loads with zero weights
+        for the three and plays exactly as before; the reading-direction rule ignores them."""
+        import types
+        import torch
+        from rl.engine import MIRROR
+        from rl.env import PLAY_F, PlayHistory, Vocab
+        from rl.model import ClashNet, to_torch
+        self.assertEqual(PLAY_F, 13)
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        kc, cc = CARDS.evo_cycles("Knight"), CARDS.evo_cycles("Cannon")
+        self.assertEqual(kc, 2)
+        self.assertGreater(cc, 0)
+        h = PlayHistory(CARDS)
+        fake = types.SimpleNamespace(tick=60, played=[[], []], refused=[], units=[])
+        seq = [(0, "Knight", "Knight"), (1, "Cannon", "Cannon"), (0, "Knight", "Knight"), (1, "Archer", "Archer"),
+               (0, "Knight", "Knight"), (0, MIRROR, "Knight"), (1, "Cannon", "Cannon")]
+        for k, (team, hand, real) in enumerate(seq):
+            fake.tick = 60 + 40 * k
+            h.sent(fake, team, hand, real, 4500, 20500 if team else 9500)
+            fake.played[team].append((fake.tick, hand, 3))
+            h.update(fake)
+        h.sent(fake, 0, "Knight", "Knight", 4500, 9500)     # (on its way: not landed)
+        b.played, b.first_sent, b.tick = fake.played, [{}, {}], fake.tick + 10
+        b.evo_slot, b.hero_slot = ({"Knight"}, {"Cannon"}), (set(), set())
+        rows = lambda: enc.observe(b, 0, None, h)["plays"][:9, 10:].tolist()     # noqa: E731 (newest first)
+        k3 = kc / 3.0
+        want = [[0.0, 0.0, k3],                             # the Knight on its way: its 4th, starting a new cycle
+                None,                                       # the opponent's 2nd Cannon (filled in below)
+                [0.0, 0.0, 0.0],                            # the mirrored Knight: zeros
+                [1.0, 1.0, k3],                             # the 3rd Knight: evolved
+                [0.0, 0.0, 0.0],                            # the Archer: no evo slot
+                [0.0, 0.5, k3],                             # the 2nd Knight: 1 of 2
+                None,                                       # the 1st Cannon (filled in below)
+                [0.0, 0.0, k3],                             # the 1st Knight
+                [0.0, 0.0, 0.0]]                            # (no more plays)
+        st = 1 % (cc + 1)
+        want[1] = [float(st == cc), st / cc, cc / 3.0]       # the opponent's Cannon: their evo slot, diamond seen
+        want[6] = [0.0, 0.0, cc / 3.0]
+        np.testing.assert_allclose(rows(), want, rtol=1e-6)
+        b.evo_slot = ({"Knight"}, set())                     # (the Cannon not in their evo slot: nothing shown)
+        got = rows()
+        self.assertEqual((got[1], got[6]), ([0.0] * 3, [0.0] * 3))
+        b.evo_slot = (set(), set())                          # no evolutions at all: every row's three are 0
+        self.assertFalse(any(any(r) for r in rows()))
+        # a network saved with 10 numbers a play: zero weights for the three, the same moves
+        b.evo_slot = ({"Knight"}, {"Cannon"})
+        obs = to_torch(enc.observe(b, 0, None, h))
+        plain = {**obs, "plays": obs["plays"].clone()}
+        plain["plays"][..., 10:] = 0
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None]
+        torch.manual_seed(7)
+        try:
+            ClashNet.use_core = True
+            net = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_core = False
+        names = ("play_hist.inp.0.weight", "play_long.inp.0.weight", "core.p_in.weight")
+        with torch.no_grad():
+            for q in net.queries:
+                q.weight.normal_(0, 0.5)
+            for lin in (net.play_hist.out, net.play_long.out, net.core.x_out, net.core.u_out):
+                lin.weight.normal_(0, 0.05)
+        old = {k: (v[:, :-3].clone() if k in names else v) for k, v in net.state_dict().items()}   # (play numbers last)
+        net2 = ClashNet(len(vocab.units), len(vocab.cards))
+        net2.load_state_dict(old)
+        for k in names:
+            self.assertFalse(bool(net2.state_dict()[k][:, -3:].any()), k)
+            self.assertTrue(torch.equal(net2.state_dict()[k][:, :-3], old[k]), k)
+        self.assertFalse(bool(net2._cw_play[10:].any()))     # (the reading-direction rule: unchanged by them)
+        net2.eval()
+        with torch.no_grad():
+            la, va = net2(obs, mask)
+            lb, vb = net2(plain, mask)
+            self.assertTrue(torch.allclose(la, lb, atol=1e-5) and torch.allclose(va, vb, atol=1e-5))
+            self.assertTrue(all(torch.equal(x, y) for x, y in zip(net2._canon_q(obs), net2._canon_q(plain))))
+            for k in names:                                  # (as if it had learned to read them)
+                net2.get_parameter(k)[:, -3:].normal_(0, 0.5)
+            lc, vc = net2(obs, mask)
+            ld, vd = net2(plain, mask)
+        self.assertFalse(torch.allclose(lc, ld, atol=1e-4) and torch.allclose(vc, vd, atol=1e-4))
 
     def test_older_plays_start_as_nothing(self):
         """The whole battle's plays (96, was 32: stall plan step 1, 2026-12-03). A network saved
@@ -6488,6 +6575,11 @@ class BattleCopies(unittest.TestCase):
         self.assertIsInstance(srv._amp(), contextlib.nullcontext)
         with mock.patch.dict(os.environ, {"ROYALE_SERVE_HALF": "1"}):
             self.assertFalse(PolicyServer(lambda: [], lambda: None, device="cpu").half)    # (the CPU: never)
+        # (only the flag is read: no network goes on the GPU, so the guard against a second GPU server
+        # beside running training is not in question here - 2026-12-19 it failed the suite run beside training)
+        guard = mock.patch("rl.infer.training_elsewhere", return_value=None)
+        guard.start()
+        self.addCleanup(guard.stop)
         env = {k: v for k, v in os.environ.items() if k != "ROYALE_SERVE_HALF"}
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertTrue(PolicyServer(lambda: [], lambda: None, device="cuda").half)    # (the GPU: on)
