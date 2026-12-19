@@ -798,6 +798,10 @@ class ClashNet(nn.Module):
         # numbers; learned only, never used to pick a move): only when asked for (use_dmg)
         self.dmg = nn.Linear(width + len(OPP_KINDS), 1) if self.use_dmg else None
         self.last_dmg = None
+        # the damage-dealt prediction (train_selfplay --aux-dealt, user 2026-12-19: the damage-taken one's pair):
+        # how much of the OPPONENT's towers' health goes in the next DMG_AHEAD_MS, the same way; learned only
+        self.dealt = nn.Linear(width + len(OPP_KINDS), 1) if self.use_dealt else None
+        self.last_dealt = None
         # the opponent's next play (train_selfplay --aux-next: which card it plays in the next
         # NEXT_AHEAD_MS of battle, id 0 for none; read from the decision vector the move picker reads, so
         # what it learns shapes what the picker sees; learned only, never used to pick a move): only when
@@ -871,6 +875,10 @@ class ClashNet(nn.Module):
             sd = {k: v for k, v in sd.items() if not k.startswith("dmg.")}
             if self.dmg is not None:
                 sd.update({"dmg." + k: v.detach().clone() for k, v in self.dmg.state_dict().items()})
+        if any(k.startswith("dealt.") for k in sd) != (self.dealt is not None):     # (the same for damage dealt)
+            sd = {k: v for k, v in sd.items() if not k.startswith("dealt.")}
+            if self.dealt is not None:
+                sd.update({"dealt." + k: v.detach().clone() for k, v in self.dealt.state_dict().items()})
         # (the opponent's next-play guess, and where and when it comes: the same way)
         for name in ("nxt", "nxt_where", "nxt_when"):
             mod = getattr(self, name)
@@ -948,6 +956,7 @@ class ClashNet(nn.Module):
     use_core = False
     # build the damage-taken prediction into new networks: train_selfplay --aux-damage
     use_dmg = False
+    use_dealt = False
     # build the opponent's next-play guess into new networks: train_selfplay --aux-next
     use_next = False
     # build the guesses where and when the opponent plays next: train_selfplay --aux-where / --aux-when
@@ -1106,7 +1115,7 @@ class ClashNet(nn.Module):
         idx, ok = mirror_index(cor)
         avg = torch.where(ok, 0.5 * (la + lb.gather(1, idx)), la)
         al = self.sym_on.float()
-        for k in ("last_dmg", "last_next", "last_where", "last_when"):
+        for k in ("last_dmg", "last_dealt", "last_next", "last_where", "last_when"):
             t = getattr(self, k, None)
             if t is not None:
                 setattr(self, k, t[:B])
@@ -1344,6 +1353,8 @@ class ClashNet(nn.Module):
             vin = torch.cat([x, kind.float()], -1)
             if self.dmg is not None and torch.is_grad_enabled():
                 self.last_dmg = self.dmg(vin).squeeze(-1)       # (read by the learning step: --aux-damage)
+            if self.dealt is not None and torch.is_grad_enabled():
+                self.last_dealt = self.dealt(vin).squeeze(-1)   # (read by the learning step: --aux-dealt)
             if self.nxt is not None and torch.is_grad_enabled():
                 self.last_next = self.nxt(x)                    # (read by the learning step: --aux-next)
             if self.nxt_where is not None and torch.is_grad_enabled():

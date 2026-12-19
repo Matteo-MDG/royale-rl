@@ -87,6 +87,10 @@
     {key: "aux_dmg_r2", optional: true, label: "Damage-taken prediction", avg: 10, fmt: v => pct(v), desc:
       "Beside who will win, it guesses how much of its towers' health it loses in the next 30 s. The share of " +
       "that it explains (0%: no better than always guessing the average). Higher: it sees counter-pushes coming."},
+    // (--aux-dealt, 2026-12-19: the damage-taken guess's pair)
+    {key: "aux_dealt_r2", optional: true, label: "Damage-dealt prediction", avg: 10, fmt: v => pct(v), desc:
+      "The same guess for the opponent's towers: how much of their health it takes in the next 30 s, and the " +
+      "share of that it explains. Higher: it tells pushes that will land from ones that will be stopped."},
     // (--aux-next, built 2026-12-11: off until turned on - the graphs show once the run logs them)
     {key: "aux_next_acc", optional: true, label: "Opponent's next card guessed", avg: 10, fmt: v => pct(v), desc:
       "How often it guesses right which card the opponent plays in the next 5 s, or none. " +

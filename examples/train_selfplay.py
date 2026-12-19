@@ -141,6 +141,7 @@ CHANGES = {
     "roll-back-21850": "Rolled back again, to snapshot 21850: fully before the stronger move-choice lessons",
     "roll-back-21900": "Rolled back to snapshot 21900: move-choice lessons back to 0.5, no 3-elixir aim, no pre-tower-fall tile searches",
     "aux-damage": "Also learns to predict the tower damage it takes in the next 30 s (shapes what it sees, not a reward)",
+    "aux-dealt": "Also learns to predict the tower damage it deals in the next 30 s (the damage-taken guess's pair)",
     "aux-next": "Also learns to guess the opponent's next card in the next 5 s (shapes what it sees, never picks moves)",
     "lower-share-floors": "Behind decks played more: even floor 32% of battles (was 80%), pairing floor 16% (was 32%)",
     "rf-own-handover": "Replayed losses to RoyaleFish get their own start time, moved by their own wins",
@@ -979,9 +980,10 @@ def _rollout(args):
         if s["obs"] is None:
             _new_episode(s, league, mix)
         s["buf"] = {k: [] for k in OBS_KEYS}
-        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck", "wall", "dmg", "nxt",
+        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck", "wall", "dmg", "dealt", "nxt",
                                      "nwhere", "nwhen")}
         s["dmg_wait"] = []                      # (--aux-damage: this segment's decisions waiting for their target)
+        s["dealt_wait"] = []                    # (--aux-dealt: the same, for the opponent's towers)
         s["nxt_wait"] = []                      # (--aux-next: and for the opponent's next play)
         s["ww_wait"] = []                       # (--aux-where / --aux-when: and for where and when it comes)
     finished, crashed = [], 0
@@ -1111,6 +1113,8 @@ def _rollout(args):
                 tr["mask"].append(np.packbits(mask[me]))
                 tr["dmg"].append(float("nan"))
                 s["dmg_wait"].append((len(tr["dmg"]) - 1, s["info"][me]["t_ms"], float(s["obs"][me]["scalars"][11])))
+                tr["dealt"].append(float("nan"))
+                s["dealt_wait"].append((len(tr["dealt"]) - 1, s["info"][me]["t_ms"], float(s["obs"][me]["scalars"][12])))
                 tr["nxt"].append(-1)            # (recorded whether --aux-next is on or not: a few list steps)
                 s["nxt_wait"].append((len(tr["nxt"]) - 1, *pre))
                 tr["nwhere"].append(-1); tr["nwhen"].append(-1)     # (recorded either way, as nxt)
@@ -1129,6 +1133,13 @@ def _rollout(args):
                 else:
                     settle_dmg(s["dmg_wait"], tr["dmg"], ninfo[me]["t_ms"], b_.tower_fraction(me) if b_.towers else 0.0,
                                final=done)
+            if s["dealt_wait"]:                 # (--aux-dealt: the same, the opponent's towers)
+                b_ = s["env"].battle
+                if done and b_.crashed:
+                    s["dealt_wait"] = []
+                else:
+                    settle_dmg(s["dealt_wait"], tr["dealt"], ninfo[me]["t_ms"],
+                               b_.tower_fraction(1 - me) if b_.towers else 0.0, final=done)
             if s["nxt_wait"]:                   # (--aux-next: the waiting decisions whose answer is in)
                 b_ = s["env"].battle
                 if done and b_.crashed:
@@ -1245,7 +1256,8 @@ def _rollout(args):
                      "mask": np.stack(tr["mask"]), "last_val": float(lv),
                      "t_ms": np.array(tr["t_ms"], np.int64), "t_end": int(s["info"][s["side"]]["t_ms"]),
                      "deck": tr["deck"], "wall": np.array(tr["wall"], np.float64),
-                     "dmg": np.array(tr["dmg"], np.float32), "nxt": np.array(tr["nxt"], np.int16),
+                     "dmg": np.array(tr["dmg"], np.float32), "dealt": np.array(tr["dealt"], np.float32),
+                     "nxt": np.array(tr["nxt"], np.int16),
                      "nwhere": np.array(tr["nwhere"], np.int8), "nwhen": np.array(tr["nwhen"], np.int8),
                      # (which worker slot played it: measuring only, --dump-rows follows a battle by it)
                      "sid": int(_W.get("wid") or 0) * 1000 + j_})
@@ -1450,7 +1462,7 @@ def dump_rows(segs, it: int, a, wait: bool = False):
         return None
     rng = np.random.default_rng(20261217 + int(it))
     cols = {key: [] for key in OBS_KEYS}
-    row = {key: [] for key in ("seg", "at", "act", "val", "logp", "mask", "t_ms", "dmg", "nxt", "nwhere", "nwhen")}
+    row = {key: [] for key in ("seg", "at", "act", "val", "logp", "mask", "t_ms", "dmg", "dealt", "nxt", "nwhere", "nwhen")}
     seg = {key: [] for key in ("sid", "n", "t_end", "last_val")}
     done, rew, decks = [], [], []
     for j, s in enumerate(segs):
@@ -1463,7 +1475,7 @@ def dump_rows(segs, it: int, a, wait: bool = False):
         row["at"].append(pick.astype(np.int32))
         for key in ("act", "val", "logp", "mask", "t_ms"):
             row[key].append(np.asarray(s[key])[pick])
-        for key, fill, kind in (("dmg", np.nan, np.float32), ("nxt", -1, np.int16), ("nwhere", -1, np.int8), ("nwhen", -1, np.int8)):
+        for key, fill, kind in (("dmg", np.nan, np.float32), ("dealt", np.nan, np.float32), ("nxt", -1, np.int16), ("nwhere", -1, np.int8), ("nwhen", -1, np.int8)):
             x = np.asarray(s[key]) if s.get(key) is not None and len(s[key]) == n else np.full(n, fill, kind)
             row[key].append(x[pick])
         d = s.get("deck")
@@ -2572,6 +2584,11 @@ def ppo_update(net, opt, segs, a, n_actions):
         dmg = torch.as_tensor(np.concatenate([s.get("dmg", np.full(len(s["act"]), np.nan, np.float32)) for s in segs]),
                               device=dev).float()
         d_sum = [0.0, 0, 0.0, 0.0]
+    dealt_on = getattr(a, "aux_dealt", 0.0) > 0 and getattr(net, "dealt", None) is not None
+    if dealt_on:                        # (--aux-dealt: the same for the opponent's towers)
+        dealt = torch.as_tensor(np.concatenate([s.get("dealt", np.full(len(s["act"]), np.nan, np.float32)) for s in segs]),
+                                device=dev).float()
+        e_sum = [0.0, 0, 0.0, 0.0]
     # (--aux-next: each decision's answer for the opponent's next-play guess, -1 where none; its
     # first-pass numbers for the log: [cross-entropy sum, right, n], and the answers seen, to measure
     # it against always guessing the commonest)
@@ -3028,6 +3045,8 @@ def ppo_update(net, opt, segs, a, n_actions):
                 # probe off from each start's second update, 22088-22350 - nothing reads it here)
                 if getattr(net, "last_dmg", None) is not None:
                     net.last_dmg = None
+                if getattr(net, "last_dealt", None) is not None:
+                    net.last_dealt = None
                 for k_ in ("last_next", "last_where", "last_when"):    # (--aux-next, -where, -when: the same)
                     if getattr(net, k_, None) is not None:
                         setattr(net, k_, None)
@@ -3115,6 +3134,8 @@ def ppo_update(net, opt, segs, a, n_actions):
             adv, ret, did = torch.cat([adv, adv[mpick]]), torch.cat([ret, ret[mpick]]), torch.cat([did, did[mpick]])
             if dmg_on:
                 dmg = torch.cat([dmg, dmg[mpick]])
+            if dealt_on:
+                dealt = torch.cat([dealt, dealt[mpick]])
             if nxt_on:
                 nxt = torch.cat([nxt, nxt[mpick]])
             n = len(act)
@@ -3222,7 +3243,7 @@ def ppo_update(net, opt, segs, a, n_actions):
                 opt.zero_grad()
                 with torch.autocast(dev.type, dtype=torch.float16, enabled=half):
                     lg_a, _ = net(both_a, torch.cat([ag_m, ag_mm]))
-                for k_ in ("last_dmg", "last_next", "last_where", "last_when"):
+                for k_ in ("last_dmg", "last_dealt", "last_next", "last_where", "last_when"):
                     if getattr(net, k_, None) is not None:
                         setattr(net, k_, None)          # (not left on the network)
                 n_ag = len(ag_sel)
@@ -3344,6 +3365,20 @@ def ppo_update(net, opt, segs, a, n_actions):
                     d_sum[1] += int(d_ok.sum())
                     d_sum[2] = d_sum[2] + tg.sum()
                     d_sum[3] = d_sum[3] + tg.pow(2).sum()
+            if dealt_on and net.last_dealt is not None:
+                pred, net.last_dealt = net.last_dealt[:m_rows], None
+                e_loss, e_ok = aux_damage_loss(pred, dealt[idx])
+                loss = loss + a.aux_dealt * e_loss
+                if parts is not None:
+                    parts["dealt"] = a.aux_dealt * e_loss
+                e_ok = e_ok.clone()
+                e_ok[n_r:] = False                  # (measured on the real rows only: --mirror)
+                if epoch == 0 and bool(e_ok.any()):
+                    tg = dealt[idx][e_ok]
+                    e_sum[0] = e_sum[0] + (pred[e_ok].detach().float() - tg).pow(2).sum()
+                    e_sum[1] += int(e_ok.sum())
+                    e_sum[2] = e_sum[2] + tg.sum()
+                    e_sum[3] = e_sum[3] + tg.pow(2).sum()
             for key, (w_, tg_all, sm) in ww.items():
                 lg = getattr(net, "last_" + key)
                 setattr(net, "last_" + key, None)               # (not left on the network, as last_next)
@@ -3500,6 +3535,8 @@ def ppo_update(net, opt, segs, a, n_actions):
         act, mask, old_logp, adv, ret, did = (x[:n_real] for x in (act, mask, old_logp, adv, ret, did))
         if dmg_on:
             dmg = dmg[:n_real]
+        if dealt_on:
+            dealt = dealt[:n_real]
         if nxt_on:
             nxt = nxt[:n_real]
         n = n_real
@@ -3582,6 +3619,12 @@ def ppo_update(net, opt, segs, a, n_actions):
         teach_out["aux_dmg_err"] = round((float(d_sum[0]) / n_) ** 0.5, 4)
         teach_out["aux_dmg_r2"] = round(1 - float(d_sum[0]) / n_ / var, 4) if var > 0 else None
         teach_out["aux_dmg_n"] = round(n_ / n, 4)
+    if dealt_on and e_sum[1]:           # (--aux-dealt: the same measures)
+        m_, n_ = float(e_sum[2]) / e_sum[1], e_sum[1]
+        var = float(e_sum[3]) / n_ - m_ * m_
+        teach_out["aux_dealt_err"] = round((float(e_sum[0]) / n_) ** 0.5, 4)
+        teach_out["aux_dealt_r2"] = round(1 - float(e_sum[0]) / n_ / var, 4) if var > 0 else None
+        teach_out["aux_dealt_n"] = round(n_ / n, 4)
     if nxt_on and x_sum[2]:
         # (--aux-next, first pass: its cross-entropy, how often its likeliest guess was the answer, and
         # the same for always guessing the batch's commonest answer - mostly "none in 5 s" - to beat;
@@ -4693,6 +4736,9 @@ def main(argv=None):
                     help="the win prediction also sees the opponent's real hand, next card and cycle (obs opp_real; "
                          "the move picker never does). Starts adding nothing and learns at the new-layer boost; "
                          "kept once a saved network has it")
+    ap.add_argument("--aux-dealt", type=float, default=0.0,
+                    help="weight of the damage-dealt prediction (user 2026-12-19): how much of the opponent's towers' "
+                         "health it takes in the next 30 s, the damage-taken one's pair (0: off, no such output)")
     ap.add_argument("--aux-damage", type=float, default=0.0,
                     help="weight of the damage-taken prediction: beside the win prediction it learns how much of its "
                          "own towers' health it loses in the next 30 s (0: off, the network has no such output)")
@@ -5302,6 +5348,9 @@ def main(argv=None):
     if a.aux_damage > 0:                # (--aux-damage: the damage-taken prediction built in before the optimizer's groups)
         from rl.model import ClashNet
         ClashNet.use_dmg = True
+    if getattr(a, "aux_dealt", 0.0) > 0:    # (--aux-dealt: the damage-dealt prediction, the same way)
+        from rl.model import ClashNet
+        ClashNet.use_dealt = True
     if a.aux_next > 0:                  # (--aux-next: the opponent's next-play guess, the same way)
         from rl.model import ClashNet
         ClashNet.use_next = True

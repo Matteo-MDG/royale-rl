@@ -1769,6 +1769,42 @@ class Encoding(unittest.TestCase):
         loss, ok = t.aux_damage_loss(torch.tensor([0.1]), torch.tensor([float("nan")]))
         self.assertEqual(float(loss), 0.0)
 
+    def test_damage_dealt_prediction(self):
+        """--aux-dealt (user 2026-12-19): the damage-dealt output is built only when asked for
+        (ClashNet.use_dealt), beside or without the damage-taken one; changes no move and no value, is
+        read only while learning, loads from a network without it (the live one) and is dropped by one
+        without it."""
+        import torch
+        from rl.env import Vocab
+        from rl.model import ClashNet, to_torch
+        enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
+        obs = to_torch([enc.observe(b, 0)] * 3)
+        mask = torch.as_tensor(enc.action_mask(b, 0))[None].repeat(3, 1)
+        torch.manual_seed(2)
+        try:
+            ClashNet.use_dmg = True
+            old = ClashNet(len(vocab.units), len(vocab.cards))          # (as the live network: damage taken only)
+            ClashNet.use_dealt = True
+            new = ClashNet(len(vocab.units), len(vocab.cards))
+        finally:
+            ClashNet.use_dmg = ClashNet.use_dealt = False
+        self.assertIsNone(old.dealt)
+        before = new.dealt.weight.detach().clone()
+        new.load_state_dict(old.state_dict())                         # (none saved: keeps its own)
+        self.assertTrue(torch.equal(new.dealt.weight, before))
+        self.assertTrue(torch.equal(new.dmg.weight, old.dmg.weight))  # (the damage-taken one carried over)
+        with torch.no_grad():
+            la, va = old(obs, mask)
+            lb, vb = new(obs, mask)
+        self.assertTrue(torch.allclose(la, lb, atol=1e-6) and torch.allclose(va, vb, atol=1e-6))
+        self.assertIsNone(new.last_dealt)                             # (not read when playing)
+        new(obs, mask)
+        self.assertEqual(tuple(new.last_dealt.shape), (3,))
+        new.last_dealt.sum().backward()
+        self.assertGreater(float(new.dealt.weight.grad.abs().sum()), 0)
+        old.load_state_dict(new.state_dict())                         # (a network without it ignores it)
+        self.assertFalse(any(k.startswith("dealt.") for k in old.state_dict()))
+
     def test_slot_scorer(self):
         """The shared slot scorer (rl.model.SlotScore): a network saved before it loads with it off and
         gives exactly the same moves and value (so the move server can hold old networks beside new);
@@ -4200,16 +4236,17 @@ class Encoding(unittest.TestCase):
         # (and with the opponent's next-play guess on too, --aux-next: the same)
         # (the network here the symmetric one, --sym: its learning step, other outputs and probe)
         try:
-            ClashNet.use_dmg = ClashNet.use_next = ClashNet.use_where = ClashNet.use_when = True
+            ClashNet.use_dmg = ClashNet.use_next = ClashNet.use_where = ClashNet.use_when = ClashNet.use_dealt = True
             netd = ClashNet(len(vocab.units), len(vocab.cards))
             netd.symmetric = True
             netd.sym_on.fill_(1.0)
         finally:
-            ClashNet.use_dmg = ClashNet.use_next = ClashNet.use_where = ClashNet.use_when = False
+            ClashNet.use_dmg = ClashNet.use_next = ClashNet.use_where = ClashNet.use_when = ClashNet.use_dealt = False
         ad = types.SimpleNamespace(**{k: v for k, v in vars(a).items() if not k.startswith("_")}, aux_damage=1.0,
-                                   aux_next=0.1, aux_where=0.1, aux_when=0.1)
+                                   aux_next=0.1, aux_where=0.1, aux_when=0.1, aux_dealt=0.25)
         optd = torch.optim.Adam(netd.parameters(), lr=3e-3)
         segd = dict(seg, dmg=np.linspace(0.0, 0.3, n).astype(np.float32),
+                    dealt=np.where(np.arange(n) % 5 == 0, np.nan, np.linspace(0.4, 0.0, n)).astype(np.float32),
                     nxt=np.array([(-1, 0, 3)[i % 3] for i in range(n)], np.int16),
                     nwhere=np.array([(-1, 1, 4, 4)[i % 4] for i in range(n)], np.int8),
                     nwhen=np.array([(4, 0, 2)[i % 3] for i in range(n)], np.int8))
@@ -4222,6 +4259,8 @@ class Encoding(unittest.TestCase):
             self.assertNotIn("gap_off", ad._times)
             self.assertEqual(ad._times["gap_versions"], want)
             self.assertIsNotNone(ad._times.get("aux_dmg_err"))
+            self.assertIsNotNone(ad._times.get("aux_dealt_err"))
+            self.assertIsNone(netd.last_dealt)                          # (not left on the network)
             self.assertIsNotNone(ad._times.get("aux_next_acc"))
             self.assertAlmostEqual(ad._times["aux_next_base"], 0.5, places=1)   # (0 and 3 half each)
             self.assertAlmostEqual(ad._times["aux_next_play"], 0.5, places=1)

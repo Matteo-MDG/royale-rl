@@ -458,7 +458,8 @@ class RunStats:
     # start is left out (user 2026-12-12: "--teach 4 -> 0" beside "Both search teachers off")
     _SAYS_SETTING = {"teachers-off": ("teach", "teach_choice"), "mirror": ("mirror", "mirror_on", "mirror_rest"),
                      "mirror-full": ("mirror_weight",), "mirror-good": ("mirror_good",),
-                     "mirror-bad": ("mirror_good", "mirror_bad"), "mirror-ratio": ("mirror_ratio",)}
+                     "mirror-bad": ("mirror_good", "mirror_bad"), "mirror-ratio": ("mirror_ratio",),
+                     "aux-dealt": ("aux_dealt",)}
     # a feature's own options: no line of their own when the feature itself turns on or off at the
     # same start, or while it stays off (user 2026-12-13: "--mirror-on plays -> all" and "--mirror-rest
     # 0.1 -> 0" beside "--mirror 1 -> 0" were confusing)
