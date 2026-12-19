@@ -14,7 +14,7 @@ The same game number is the same battle start in every arm (seed, decks, side), 
 compared with plain game by game (paired), which halves the noise of comparing two scores. The
 games are one per deck pairing of the 27 families, spread evenly (balanced exam numbering). Arms
 take turns in chunks, so a stop at any point leaves every arm with about the same games; each game
-is written as it ends (runs/search_test/<arm>.jsonl) and a rerun picks up where it stopped.
+is written as it ends (experiments/search_test/<arm>.jsonl) and a rerun picks up where it stopped.
 
 Run it with training stopped (it uses the whole PC and the GPU):
 
@@ -34,7 +34,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-OUT = ROOT / "runs" / "search_test"
+OUT = ROOT / "experiments" / "search_test"
 FROZEN = ROOT / "runs" / "snapshots" / "run3_stage7_passed_snap025450.pt"
 TILE = "k8,c4,h180,p1,r2,z1,t4"          # (rl/search.py SearchConfig settings)
 CHOICE = "c4,h300,z1,t4"
@@ -229,8 +229,25 @@ def report(arms: list[str]) -> str:
                        ("final", "vary_avg", "the whole final setup (gate, mixed, rolling average, half) against the rolling average alone"),
                        ("final", "vary_none", "the whole final setup against no fixes"),
                        ("final", "both", "what varying real search times still cost with the whole final setup"),
+                       ("final_r", "final", "the short-wait skip on the rolling average instead of the fixed time"),
+                       ("final_nogate", "final_r", "the final setup with the gate off (searching every decision)"),
+                       ("final_nogate", "final", "the gate off, against the first final run (fixed skip)"),
+                       ("final_e", "final_r", "stale-search throwing added to the final setup"),
+                       ("final_we", "final_r", "trimmed waits and stale-search throwing added to the final setup"),
+                       ("final_we", "final_e", "trimmed waits on top of stale-search throwing"),
+                       ("final_we", "both", "what real search times still cost, with them added"),
                        ("final_tile", "tile", "what real search times cost the tile search alone, with the final setup's fixes"),
                        ("final_choice", "choice", "what real search times cost wait vs play alone, with the final setup's fixes"),
+                       ("final_tile_e", "final_tile", "stale-search throwing added to the tile search alone"),
+                       ("final_choice_e", "final_choice", "stale-search throwing added to wait vs play alone"),
+                       ("final_tile_we", "final_tile_e", "trimmed waits on top, tile search alone"),
+                       ("final_choice_we", "final_choice_e", "trimmed waits on top, wait vs play alone"),
+                       ("final_choice_we", "final_choice", "all three fixes, wait vs play alone"),
+                       ("allc_again", "allc", "the 12-16 all-three-fixes run again"),
+                       ("allc_gate", "allc", "all three fixes + the gate"),
+                       ("allc_skip", "allc", "all three fixes + the short-wait skip"),
+                       ("allc_vary", "allc", "all three fixes + drawn delays"),
+                       ("allc_again", "live_choice", "all three fixes again, against none"),
                        ("final_tile", "plain", "the tile search alone in real time against no search"),
                        ("final_choice", "plain", "wait vs play alone in real time against no search"),
                        ("final", "final_tile", "adding wait vs play to the tile search, in real time"),
@@ -327,6 +344,8 @@ def main(argv=None):
                     help="arms gate*: wait vs play skipped when the network is this sure (0: always searched)")
     ap.add_argument("--gate-t", type=float, default=0.0,
                     help="arms gate*: the tile search skipped when the network is this sure (0: always searched)")
+    ap.add_argument("--other-side", action="store_true",
+                    help="play the other seat of each deck pairing (game 2p+1-(p%%2)): with the first run, both seats")
     ap.add_argument("--first", type=int, default=0,
                     help="play only the first N of the --games numbers (the games the full test played first: "
                          "a follow-up check on the same battle starts)")
@@ -421,6 +440,15 @@ def main(argv=None):
     # look-ahead, trimmed waits and thrown-away searches; "all_no*": "all" with one of its four left out)
     if "allc" in arms:
         specs["allc"] = choice + f"+live:c{a.live_c},a1,w1,e1"
+    if "allc_again" in arms:                    # (12-17 user: the 12-16 84.4% run again - luck or real?)
+        specs["allc_again"] = choice + f"+live:c{a.live_c},a1,w1,e1"
+    # (12-17 user: which final-setup part cancels the three fixes' gain - one added to allc at a time)
+    if "allc_gate" in arms:
+        specs["allc_gate"] = choice + ",G1" + f"+live:c{a.live_c},a1,w1,e1"
+    if "allc_skip" in arms:
+        specs["allc_skip"] = choice + f"+live:c{a.live_c},a1,w1,e1,s1"
+    if "allc_vary" in arms:                     # (drawn delays, look-ahead aimed by the rolling average as in the final setup)
+        specs["allc_vary"] = choice + f"+live:c{a.live_c},a1,w1,e1,v1,r1"
     if "all_noaim" in arms:
         specs["all_noaim"] = choice + tile + f"+together:+live:c{a.live_c},t{a.live_t},w1,e1"
     if "all_notrim" in arms:
@@ -441,6 +469,7 @@ def main(argv=None):
     # after the other / in one batch; the baseline at those times is "live")
     lb = f",b{a.live_b}" if a.live_b > 0 else ""
     fs = ",s1" if a.fix_short else ""
+    fs2 = ",s2" if a.fix_short else ""            # (12-17: the skip on the rolling guesses - the final_r/e/we arms)
     if "final_gate" in arms:
         specs["final_gate"] = choice + gc + tile + gt + f"+together:+live:c{a.live_c},t{a.live_t}{lb},a1"
     if "final_gate_short" in arms:
@@ -480,8 +509,22 @@ def main(argv=None):
         specs["vary_fixed"] = choice + gc + tile + gt + f"{vt}+live:c{a.live_c},t{a.live_t}{vb},a1{fs},v1"
     if "final" in arms:                         # (user 2026-12-16 9:45 PM: everything kept, together)
         specs["final"] = choice + ",G1" + tile + ",G1" + f"+together:mix+live:c{a.live_c},t{a.live_t}{lb},a1{fs},v1,r1"
+    if "final_r" in arms:                       # (12-17: "final" again after the short-wait skip went on the rolling average)
+        specs["final_r"] = choice + ",G1" + tile + ",G1" + f"+together:mix+live:c{a.live_c},t{a.live_t}{lb},a1{fs2},v1,r1"
+    if "final_nogate" in arms:                  # (12-17 user: the final setup with the gate off for both searches - vs final_r)
+        specs["final_nogate"] = choice + tile + f"+together:mix+live:c{a.live_c},t{a.live_t}{lb},a1{fs2},v1,r1"
+    if "final_e" in arms:                       # (12-17: + stale-search throwing only - trimmed waits double-count with look-ahead)
+        specs["final_e"] = choice + ",G1" + tile + ",G1" + f"+together:mix+live:c{a.live_c},t{a.live_t}{lb},a1{fs2},v1,r1,e1"
+    if "final_we" in arms:                      # (user 12-17 ~2:45 AM: + trimmed waits and stale-search throwing -
+        # wait vs play alone with look-ahead + both: 84.4% at 0.5 s, each alone ~73%)
+        specs["final_we"] = choice + ",G1" + tile + ",G1" + f"+together:mix+live:c{a.live_c},t{a.live_t}{lb},a1{fs2},v1,r1,w1,e1"
     if "final_tile" in arms:                    # (user 12-16 ~11:55 PM: the final setup with one search alone)
         specs["final_tile"] = tile + ",G1" + f"+live:t{a.live_t},a1{fs},v1,r1"
+    for x_, w_ in (("e", ",e1"), ("we", ",w1,e1")):  # (12-17: each search alone + stale-search throwing / + trimmed waits)
+        if f"final_tile_{x_}" in arms:
+            specs[f"final_tile_{x_}"] = tile + ",G1" + f"+live:t{a.live_t},a1{fs},v1,r1{w_}"
+        if f"final_choice_{x_}" in arms:
+            specs[f"final_choice_{x_}"] = choice + ",G1" + f"+live:c{a.live_c},a1{fs},v1,r1{w_}"
     if "final_choice" in arms:
         specs["final_choice"] = choice + ",G1" + f"+live:c{a.live_c},a1{fs},v1,r1"
     if "vary_avg" in arms:                      # (12-16 7 PM: the rolling estimate aimed at the average of the last 100)
@@ -504,6 +547,8 @@ def main(argv=None):
     decks = a.decks or families()
     # (the decks the tested player draws from: "vs:" names both sides', its own first)
     numbers = game_numbers(len(decks.partition(":")[2].partition("/")[0].split("|")), a.games)
+    if a.other_side:                              # (12-17: the same pairings, the tested player in the other seat)
+        numbers = [n ^ 1 for n in numbers]
     # (RoyaleFish picks its moves its own way: no pick after its name)
     opponent = a.opponent if a.opponent.startswith("royalefish:") else a.opponent + "@split0.1"
     if a.after:

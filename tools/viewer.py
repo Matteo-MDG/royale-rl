@@ -136,6 +136,9 @@ decks_now()
 SPELL_KEYS = [k for k in CARD_KEYS if CardTable().kind(k) == "spell"]
 _FX = json.loads((Path(__file__).resolve().parent / "effect_radius.json").read_text(encoding="utf-8"))
 RADIUS, ROLL, LIFE, BUFF_SPEED = _FX["radius"], _FX.get("roll", {}), _FX.get("life", {}), _FX.get("buff_speed", {})
+# (box: an area shaped as a rectangle, [half width, half height] in tiles; hide: the game's helper areas,
+# never shown - both from tools/fill_effects.py, 2026-12-18)
+BOX, MARK = _FX.get("box", {}), _FX.get("marker", [])
 SIZE = json.loads((Path(__file__).resolve().parent / "unit_size.json").read_text(encoding="utf-8"))
 SIZE.pop("about", None)
 
@@ -429,8 +432,11 @@ class RunStats:
                      "envs_per_worker",   # (battles per worker: the same decisions per update, --steps,
                                           # split over more battles at once; 2 -> 4 moved them +2%)
                      "batch_on_host",     # (where the learning batch waits: same maths, speed only)
-                     "saved_on_cpu"}      # (saved opponents answered on the CPU: speed only - a line
+                     "saved_on_cpu",      # (saved opponents answered on the CPU: speed only - a line
                                           # for its 2 -> 0 drew on 2026-12-14 and the user asked why)
+                     # measuring only: what is saved or measured beside training, never what it learns
+                     # ("--dump-rows 10 -> 120" drew a line on 2026-12-17 and the user asked why)
+                     "dump_rows", "dump_dir", "dump_max_gb", "measure_every"}
     # CHANGES entries that only made training faster (same moves, same learning): no line (user
     # 2026-12-05: lines are for changes to what the AI sees, does or learns)
     # CHANGES entries for an option that is off unless a setting turns it on: their line waits for a
@@ -942,7 +948,7 @@ def make_handler(rec: Recorder, a):
                 self._send(json.dumps({"off": OFF_BOARD}).encode(), "application/json")
             elif u.path == "/names":
                 self._send(json.dumps({"names": NAMES, "cards": CARD_KEYS, "spells": SPELL_KEYS, "radius": RADIUS, "roll": ROLL, "life": LIFE,
-                                       "buff_speed": BUFF_SPEED, "size": SIZE, "list_names": decks_now()["list_names"]}).encode(), "application/json")
+                                       "buff_speed": BUFF_SPEED, "box": BOX, "marker": MARK, "size": SIZE, "list_names": decks_now()["list_names"]}).encode(), "application/json")
             elif u.path == "/stats":
                 # the whole answer only when the run's logs have changed since the version the page
                 # has (?v=); otherwise just the exam's progress (the page asks every 5 s, training

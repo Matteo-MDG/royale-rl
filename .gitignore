@@ -22,8 +22,12 @@ vid_clips/
 *.pkl
 *.zip
 
-# --- Training output ---
+# --- Training output: the runs and the kept snapshots only ---
 runs/
+
+# --- Watcher / check scripts with their logs, and test or study output (local) ---
+watch/
+experiments/
 
 # --- The local training queue (what is planned next; the viewer's Queue section) ---
 plan/

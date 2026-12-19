@@ -124,13 +124,15 @@ def batch_charge(live: dict, ran_choice: bool, ran_tile: bool):
     return k, {"b": live.get("b") or max(live.get("c", 0), live.get("t", 0)), "c": live.get("c", 0), "t": live.get("t", 0)}[k]
 
 
-def short_wait(live: dict, move: int, together: bool = False) -> bool:
+def short_wait(live: dict, move: int, together: bool = False, guess: dict | None = None) -> bool:
     """Live timing "s1" (user 2026-12-16): the network's own move is a wait shorter than the thinking
     time its search would take ("c" ticks; "b" with both searches in one batch, when given) - the
     searches are skipped and the wait played, the player deciding again when it is over (a search
-    would only finish after that wait)."""
+    would only finish after that wait). guess: the rolling guesses {"c", "b"} ("s2" with "r1", user
+    2026-12-17: the thinking time as it is now, not the fixed one) in place of the fixed c / b."""
     from .env import ABILITY, WAITS
-    think = live["b"] if together and live.get("b") else live.get("c", 0)
+    src = guess if guess else live
+    think = src["b"] if together and live.get("b") and src.get("b") else src.get("c", 0)
     return bool(live.get("s")) and move < ABILITY and WAITS[move] < think
 
 
@@ -496,12 +498,13 @@ def _game(g: int) -> dict:
             a = ahead.decide(env, side, mask, a)
         a0 = a
         tog = batch_now(together, a)             # (this decision: one batch, or the searches in turn)
-        if on and live is not None and short_wait(live, a, tog):
+        gc = gt = gb = 0
+        if clock is not None:                    # ("r1": the rolling guesses of the thinking times)
+            gc, gt, gb = clock.guess("c"), clock.guess("t"), clock.guess("b")
+        if on and live is not None and short_wait(live, a, tog, {"c": gc, "b": gb} if clock is not None and live.get("s") == 2 else None):
             on = False                           # ("s1": a wait shorter than the thinking time - no search)
             lstat["short"] += 1
-        gc = gt = gb = 0
         if on and clock is not None and aim:      # ("r1": look ahead by the rolling guesses)
-            gc, gt, gb = clock.guess("c"), clock.guess("t"), clock.guess("b")
             if choice is not None:
                 choice.think = gc
                 choice.follow = gt if search is not None and not tog else 0

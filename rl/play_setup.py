@@ -54,5 +54,5 @@ def real_play(spec: str, one_game: bool = True) -> str:
         timing = "v1"
     else:
         timing = ""
-    live = f"c{c['c']},t{c['t']},b{c['b']},a1,s1,r1" + (f",{timing}" if timing else "")
+    live = f"c{c['c']},t{c['t']},b{c['b']},a1,s2,r1" + (f",{timing}" if timing else "")
     return f"{spec}+choice:{CHOICE}+search:{TILE}+together:mix" + ("+procs:2" if one_game else "") + f"+live:{live}"

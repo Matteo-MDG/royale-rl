@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import search_test as st  # noqa: E402
 
-OUT = ROOT / "runs" / "mistake_study"
+OUT = ROOT / "experiments" / "mistake_study"
 
 
 def rows() -> list[dict]:
@@ -124,7 +124,7 @@ def report(z: float) -> str:
 def main(argv=None):
     global OUT
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--snapshot", default=None, help="default: the search test's (runs/search_test/settings.json)")
+    ap.add_argument("--snapshot", default=None, help="default: the search test's (experiments/search_test/settings.json)")
     ap.add_argument("--games", type=int, default=120, help="games, spread over the deck pairings (~45%% are lost)")
     ap.add_argument("--confirm", type=int, default=8,
                     help="copies for the second look at a flagged decision (the network's move vs the search's "

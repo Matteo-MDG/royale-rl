@@ -57,18 +57,20 @@ def is_restart_tool(cmdline) -> bool:
     return any(x.endswith("restart_at_snapshot.py") for x in cmdline)
 
 
-# (the training program's own logs, in runs/logs/ since 2026-12-14 - they were loose in runs/)
-LOG_DIR = ROOT / "runs" / "logs"
+# (the training program's own logs, in watch/logs/ since 2026-12-17: runs/ holds only the runs and the kept
+# snapshots, user. They were in watch/logs/ from 2026-12-14 and loose in runs/ before)
+LOG_DIR = ROOT / "watch" / "logs"
 EXITS_LOG, CHECK_LOG, CRASH_LOG = LOG_DIR / "trainer_exits.log", LOG_DIR / "restart_checks.log", LOG_DIR / "last_crash.txt"
 
 
 def gather_old_logs(root=ROOT) -> list:
-    """Logs still written to their old place in runs/ - by a trainer or a copy of this tool started
-    before 2026-12-14 - moved into runs/logs/: the two logs' lines added to the end of the new ones,
-    a crash report that is newer replacing the one there. -> the names moved."""
-    old_dir, new_dir, moved = root / "runs", root / "runs" / "logs", []
+    """Logs still written to an old place - runs/ (before 2026-12-14) or watch/logs/ (to 2026-12-17), by
+    a trainer or a copy of this tool started back then - moved into watch/logs/: the two logs' lines added
+    to the end of the new ones, a crash report that is newer replacing the one there. -> the names moved."""
+    new_dir, moved = root / "watch" / "logs", []
     new_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("trainer_exits.log", "restart_checks.log", "last_crash.txt"):
+    for old_dir, name in [(d, n) for d in (root / "runs", root / "runs" / "logs")
+                          for n in ("trainer_exits.log", "restart_checks.log", "last_crash.txt")]:
         old, new = old_dir / name, new_dir / name
         if not old.is_file():
             continue
@@ -87,14 +89,14 @@ def gather_old_logs(root=ROOT) -> list:
     return moved
 
 
-EXIT_MEANING = {0: "ended cleanly: finished, or stopped with Ctrl-C / the stop tool", 1: "a Python error or a stop with a reason (runs/logs/last_crash.txt)",
+EXIT_MEANING = {0: "ended cleanly: finished, or stopped with Ctrl-C / the stop tool", 1: "a Python error or a stop with a reason (watch/logs/last_crash.txt)",
                 130: "Ctrl-C", -2: "Ctrl-C", 3221225786: "Ctrl-C / its window closed",
                 3221225477: "crashed in native code (access violation)",
                 3221226505: "crashed in native code (fast fail)"}
 
 
 def record_exit(code, secs, log=None):
-    """Every trainer exit, one line in runs/logs/trainer_exits.log: when, its exit code and what it means,
+    """Every trainer exit, one line in watch/logs/trainer_exits.log: when, its exit code and what it means,
     how long it ran, the last update logged. (2026-12-13: training stopped at 12:57 and nothing said
     why - the tab it ran in was cleared by the next restart.)"""
     if not log:
@@ -136,7 +138,7 @@ def run_trainer(cmd) -> int:
     record_exit(code, time.time() - t0)
     if code not in (0, 130, -2, 3221225786) and time.time() - t0 < FALL_BACK_S:
         print(f"{time.strftime('%I:%M:%S %p')} the new start exited with {code} after {time.time() - t0:.0f} s "
-              f"(its error: runs/logs/last_crash.txt)", flush=True)
+              f"(its error: watch/logs/last_crash.txt)", flush=True)
         return None
     return code
 
@@ -193,7 +195,7 @@ def exams_landed(run: Path) -> int:
 def run_check(check: str) -> bool:
     """--check: the command, run with training stopped and the new files in; a failure is tried
     once more (one GPU stream test has failed now and then). -> whether it passed. Everything it
-    prints also goes to runs/logs/restart_checks.log (2026-12-13: a failed check's reason scrolled out of
+    prints also goes to watch/logs/restart_checks.log (2026-12-13: a failed check's reason scrolled out of
     the terminal tab under the restarted trainer's output and was lost)."""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     with open(CHECK_LOG, "a", encoding="utf-8") as logf:

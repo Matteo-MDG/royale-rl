@@ -3,7 +3,7 @@ and play on from there twice - plain, and with the searches on until the moment 
 to see what the searches change and whether the tower survives.
 
   1. record: the snapshot plays the frozen stage-7 AI (both @split0.1) on the search test's games
-     (runs/search_test: the same battle starts), each battle's plays kept (EXAM_KEEP_PLAYS)
+     (experiments/search_test: the same battle starts), each battle's plays kept (EXAM_KEEP_PLAYS)
   2. each loss where our first tower fell is rebuilt (seed + plays: TwoPlayerEnv.reset start) at
      --before seconds before that fall, and played on from there:
        plain     the network alone (what the same moment gives without search: the baseline)
@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import search_test as st  # noqa: E402
 
-OUT = ROOT / "runs" / "hindsight"
+OUT = ROOT / "experiments" / "hindsight"
 TICKS_PER_S = 20
 
 
@@ -120,7 +120,7 @@ def report(before: int) -> str:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--snapshot", default=None, help="default: the search test's (runs/search_test/settings.json)")
+    ap.add_argument("--snapshot", default=None, help="default: the search test's (experiments/search_test/settings.json)")
     ap.add_argument("--before", type=int, default=20, help="seconds before the fall the rebuilt moment is")
     ap.add_argument("--games", type=int, default=400, help="the search test's game numbers recorded")
     ap.add_argument("--workers", type=int, default=12)

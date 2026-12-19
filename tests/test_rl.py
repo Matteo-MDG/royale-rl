@@ -1098,6 +1098,37 @@ class StagePass(unittest.TestCase):
         self.assertFalse(train_selfplay.overall_met([], 0.5, 0.015))
 
 
+class ViewerEffects(unittest.TestCase):
+    """The viewer's effect table covers every card kind (2026-12-18: base cards were complete, but 24
+    evolution, champion and hero effects were missing - drawn at a default 1.3-tile size, with no
+    countdown ring or no frozen / slowed look - and the game's helper areas were drawn as real ones; then
+    hidden, which dropped the Bush marker, Goblinstein's leftover etc.: now drawn as small markers)."""
+
+    def test_every_card_kind_has_its_effects(self):
+        if not (ROOT / "decoded" / "csv_logic").is_dir():
+            self.skipTest("no decoded game data on this machine")
+        sys.path.insert(0, str(ROOT / "tools"))
+        import copy
+        import json
+        import fill_effects
+        fx = json.loads((ROOT / "tools" / "effect_radius.json").read_text(encoding="utf-8"))
+        missing = fill_effects.fill(copy.deepcopy(fx))
+        self.assertEqual(missing, [], "run python -I tools/fill_effects.py")
+        self.assertEqual(fx["radius"]["Tesla_EV1_AppearStun"], 6.0)            # (a growing ring: its full size)
+        self.assertIn("SuspiciousBush_DummyAEO", fx["marker"])
+        self.assertNotIn("hide", fx)
+        self.assertIn("IceWizardHero_FreezeBuff", fx["buff_speed"])
+
+    def test_viewer_marks_helper_areas_and_draws_boxes(self):
+        html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
+        self.assertIn("if (MARK.has(name)) {", html)
+        self.assertNotIn("HIDE", html)            # (helpers are drawn, never skipped)
+        self.assertIn("MARK = new Set(n.marker || [])", html)
+        self.assertIn("BOX = n.box || {}", html)
+        src = (ROOT / "tools" / "viewer.py").read_text(encoding="utf-8")
+        self.assertIn('"box": BOX, "marker": MARK', src)
+
+
 class ViewerStages(unittest.TestCase):
     """Every stage the trainer has (its largest --stages set) has its entries in the viewer: an exam
     graph, a stage text, and for a stage against a frozen winner its opponent's name and the Bot check
@@ -3649,6 +3680,22 @@ class Encoding(unittest.TestCase):
                       "graph_learn", "exam_workers", "device"}
         self.assertFalse(speed_only - viewer.RunStats._NOT_TRAINING, "add them to tools/viewer.py _NOT_TRAINING")
 
+    def test_measuring_settings_draw_no_line(self):
+        """Settings that only save or measure something beside training draw no line on the graphs either
+        (2026-12-17: "--dump-rows 10 -> 120" drew one and the user asked why). Every trainer option whose help
+        says "measuring only" must be on the viewer's no-line list, so a new one can't be forgotten."""
+        import re
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
+        found = set()
+        for m in re.finditer(r'ap\.add_argument\("--([a-z0-9-]+)"(.*?)(?=\n    ap\.add_argument\(|\n    a = ap\.parse_args)', src, re.S):
+            if "measuring only" in m.group(2).lower():
+                found.add(m.group(1).replace("-", "_"))
+        self.assertIn("dump_rows", found)                               # (the scan itself works)
+        need = found | {"dump_rows", "dump_dir", "dump_max_gb", "measure_every"}
+        self.assertFalse(need - viewer.RunStats._NOT_TRAINING, "add them to tools/viewer.py _NOT_TRAINING")
+
     def test_saved_snapshot_is_next_result(self):
         """A snapshot saved but not examined yet (the exam program looks every 30 s) is the next result:
         the page counted to the snapshot after it and read 11:43 PM for an 11:15 result (user 2026-12-14).
@@ -3671,26 +3718,32 @@ class Encoding(unittest.TestCase):
         self.assertLess(html.index("d.newest_snap > examined"), html.index("const snapAt = "))
 
     def test_old_logs_gathered(self):
-        """Logs a trainer or restart tool from before 2026-12-14 still writes loose in runs/ are moved
-        into runs/logs/: lines added to the end, a newer crash report replacing the old one."""
+        """Logs a trainer or restart tool from before 2026-12-17 still writes in runs/ or runs/logs/ are
+        moved into watch/logs/ (runs/ holds only runs and kept snapshots): lines added to the end, a newer
+        crash report replacing the old one."""
         import importlib.util, os, tempfile
         spec = importlib.util.spec_from_file_location("rs_logs", ROOT / "tools" / "restart_at_snapshot.py")
         rs = importlib.util.module_from_spec(spec); spec.loader.exec_module(rs)
-        self.assertEqual(rs.CHECK_LOG.parent, ROOT / "runs" / "logs")
+        self.assertEqual(rs.CHECK_LOG.parent, ROOT / "watch" / "logs")
         with tempfile.TemporaryDirectory() as d:
-            root = Path(d); (root / "runs" / "logs").mkdir(parents=True)
-            (root / "runs" / "logs" / "trainer_exits.log").write_text("a\n", encoding="utf-8")
+            root = Path(d); (root / "watch" / "logs").mkdir(parents=True); (root / "runs" / "logs").mkdir(parents=True)
+            (root / "watch" / "logs" / "trainer_exits.log").write_text("a\n", encoding="utf-8")
             (root / "runs" / "trainer_exits.log").write_text("b\n", encoding="utf-8")
-            (root / "runs" / "logs" / "last_crash.txt").write_text("old", encoding="utf-8")
-            os.utime(root / "runs" / "logs" / "last_crash.txt", (1, 1))
-            (root / "runs" / "last_crash.txt").write_text("new", encoding="utf-8")
-            self.assertEqual(sorted(rs.gather_old_logs(root)), ["last_crash.txt", "trainer_exits.log"])
-            self.assertEqual((root / "runs" / "logs" / "trainer_exits.log").read_text(encoding="utf-8"), "a\nb\n")
-            self.assertEqual((root / "runs" / "logs" / "last_crash.txt").read_text(encoding="utf-8"), "new")
+            (root / "runs" / "logs" / "trainer_exits.log").write_text("c\n", encoding="utf-8")
+            (root / "watch" / "logs" / "last_crash.txt").write_text("old", encoding="utf-8")
+            os.utime(root / "watch" / "logs" / "last_crash.txt", (1, 1))
+            (root / "runs" / "logs" / "last_crash.txt").write_text("new", encoding="utf-8")
+            self.assertEqual(sorted(set(rs.gather_old_logs(root))), ["last_crash.txt", "trainer_exits.log"])
+            self.assertEqual((root / "watch" / "logs" / "trainer_exits.log").read_text(encoding="utf-8"), "a\nb\nc\n")
+            self.assertEqual((root / "watch" / "logs" / "last_crash.txt").read_text(encoding="utf-8"), "new")
             self.assertFalse((root / "runs" / "trainer_exits.log").exists())
-            self.assertFalse((root / "runs" / "last_crash.txt").exists())
+            self.assertFalse((root / "runs" / "logs" / "trainer_exits.log").exists())
+            self.assertFalse((root / "runs" / "logs" / "last_crash.txt").exists())
         # (the trainer writes its crash report there too)
-        self.assertIn('"runs" / "logs" / "last_crash.txt"', (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8"))
+        self.assertIn('"watch" / "logs" / "last_crash.txt"', (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8"))
+        # (user 2026-12-17: runs/ is for the runs and the kept snapshots only - no tool's own output lands there)
+        for tool, where in (("search_test.py", "experiments"), ("hindsight_study.py", "experiments"), ("mistake_study.py", "experiments")):
+            self.assertIn(f'OUT = ROOT / "{where}" / ', (ROOT / "tools" / tool).read_text(encoding="utf-8"))
 
     def test_mirror_loss_bounded(self):
         """A mirrored move the AI found very unlikely whose chance then grows many times over: its
@@ -3781,6 +3834,25 @@ class Encoding(unittest.TestCase):
             got = run(m_, host=2)[0]
             for (k, x), (_, y) in zip(want.state_dict().items(), got.state_dict().items()):
                 self.assertTrue(torch.equal(x, y), (m_, k))
+        # (one read-ahead thread for the whole run - 2026-12-18: a new pool each pass left ~9 torch worker
+        # threads behind every time, ~15 threads an update, 1,900 after three hours of training)
+        import concurrent.futures as _cf
+        import threading
+        made, real_pool = [], _cf.ThreadPoolExecutor
+
+        class Counted(real_pool):
+            def __init__(self, *a_, **k_):
+                made.append(1)
+                super().__init__(*a_, **k_)
+        _cf.ThreadPoolExecutor = Counted
+        try:
+            for _ in range(3):
+                run(0.0, host=2)
+        finally:
+            _cf.ThreadPoolExecutor = real_pool
+        self.assertEqual(made, [], "the learning step made a new thread pool")
+        self.assertEqual(len([th for th in threading.enumerate() if th.name.startswith("read-ahead")]), 1)
+        self.assertIs(train_selfplay.ahead_pool(), train_selfplay.ahead_pool())
         self.assertEqual(n1, n0)                                               # (decisions: the real ones)
         self.assertEqual((d1["Hog"]["n"], d1["Golem"]["n"]), (5, 7))           # (per deck: the real ones)
         self.assertEqual(a1._times["mirror_rows"] + a1._times["mirror_dropped"], 12)
@@ -4759,7 +4831,7 @@ class Encoding(unittest.TestCase):
         env._track_spell(0, "Log", 3000, 17000)             # rolls up the lane: both troops within reach
         env._track_spell(0, "Knight", 3000, 17000)          # (not a spell: not counted)
         got = env.spell_summary(0)
-        self.assertEqual(got["Fireball"], {"casts": 2, "units": 2, "empty": 1, "tower": 0})
+        self.assertEqual(got["Fireball"], {"casts": 2, "units": 2, "empty": 1, "tower": 0, "blind": 0, "ahead": 0})
         self.assertEqual(got["Rocket"]["tower"], 1)
         self.assertEqual(got["Log"]["units"], 2)
         self.assertNotIn("Knight", got)
@@ -4847,7 +4919,7 @@ class Encoding(unittest.TestCase):
         env.battle.effects, env.battle.units = [], []      # landed, and the Knight died from it
         env._check_spells(before)
         self.assertEqual(env.spell_pending[0], [])
-        self.assertEqual(env.spell_summary(0)["Fireball"], {"casts": 1, "units": 1, "empty": 0, "tower": 0})
+        self.assertEqual(env.spell_summary(0)["Fireball"], {"casts": 1, "units": 1, "empty": 0, "tower": 0, "blind": 0, "ahead": 0})
         # Royal Delivery: measured only once its Royal Recruit is out near where it was dropped
         knight = Unit(id=5, team=1, name="Knight", x=4000, y=9000, hp=100, max_hp=100)
         env.battle.units = [knight]
@@ -4857,7 +4929,151 @@ class Encoding(unittest.TestCase):
         self.assertEqual(len(env.spell_pending[0]), 1)
         env.battle.units = [knight, Unit(id=6, team=0, name="DeliveryRecruit", x=4500, y=9500, hp=500, max_hp=500)]
         env._check_spells(({}, None, None, None))
-        self.assertEqual(env.spell_summary(0)["RoyalDelivery"], {"casts": 1, "units": 1, "empty": 0, "tower": 0})
+        self.assertEqual(env.spell_summary(0)["RoyalDelivery"], {"casts": 1, "units": 1, "empty": 0, "tower": 0, "blind": 0, "ahead": 0})
+
+    def test_viewer_opponent_shares_from_the_log(self):
+        """(2026-12-17) Tooltips give the opponents' shares of the training battles from the log's
+        "opponents" mix ({share:KIND}), never typed in: the bot check said "a fifth" while stage 8 had 5%."""
+        import re
+        js = (ROOT / "tools" / "viewer_metrics.js").read_text(encoding="utf-8")
+        self.assertIn("{share:heuristic} of the battles", js)
+        self.assertIn("{share:stage} of the", js)
+        self.assertIsNone(re.search(r"\b(a|one) (half|third|fifth|tenth|quarter) of the (training )?battles", js, re.I))
+        self.assertIn('.replace(/\\{share:(\\w+)\\}/g', (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8"))
+
+    def test_exam_rows_sorted_by_snapshot_number_only(self):
+        """(2026-12-17) No list of (snapshot number, exam results) pairs is sorted whole: a snapshot with two
+        exam records would compare the results (dicts) and end the trainer."""
+        import re
+        src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
+        i = src.index('rows.append((int(m.group(1)), e["by_matchup"]))')
+        self.assertIsNone(re.search(r"rows\.sort\(\)", src[i:i + 600]))
+        self.assertIn("rows.sort(key=lambda r: r[0])", src[i:i + 600])
+        rows = [(5, {"a": 1}), (3, {"b": 2}), (5, {"c": 3})]
+        rows.sort(key=lambda r: r[0])                          # (what the trainer does: no error, order kept)
+        self.assertEqual([r[1] for r in rows], [{"b": 2}, {"a": 1}, {"c": 3}])
+
+    def test_ceiling_test_follows_a_battle_across_updates(self):
+        """(2026-12-17) tools/ceiling_test.py: a saved decision gets the result of ITS battle - the next battle end
+        in its worker slot, in the same update's piece or a later update's - and none across a restart or when the
+        slot's battle clock ran backwards (a new battle began)."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        import ceiling_test as ct
+
+        def upd(it, segs):
+            return {"it": it, "sid": np.array([s[0] for s in segs]), "n": np.array([s[1] for s in segs]),
+                    "t_end": np.array([s[2] for s in segs]), "done": np.concatenate([s[3] for s in segs]),
+                    "rew": np.concatenate([s[4] for s in segs]),
+                    "row_seg": np.concatenate([np.full(len(s[5]), j) for j, s in enumerate(segs)]),
+                    "row_at": np.concatenate([s[5] for s in segs]), "row_t_ms": np.concatenate([s[6] for s in segs])}
+
+        def ends(n, **at):                  # (which rows end a battle, and with what result)
+            d, r = np.zeros(n, bool), np.zeros(n, np.float32)
+            for k, v in at.items():
+                d[int(k[1:])], r[int(k[1:])] = True, v
+            return d, r
+        u1 = upd(1, [(1000, 6, 2000, *ends(6, r3=1.0), np.array([0, 3, 5]), np.array([100000, 170000, 1000])),
+                     (2000, 4, 9000, *ends(4), np.array([1, 2]), np.array([5000, 7000]))])
+        u2 = upd(2, [(1000, 5, 60000, *ends(5), np.array([0, 4]), np.array([2500, 50000])),
+                     (2000, 4, 30000, *ends(4, r1=-1.0), np.array([0, 1, 3]), np.array([9500, 12000, 800]))])
+        u3 = upd(3, [(1000, 5, 4000, *ends(5, r2=-1.0), np.array([1, 4]), np.array([70000, 3000])),
+                     (2000, 4, 20000, *ends(4), np.array([0]), np.array([100]))])
+        (z1, b1), (z2, b2), (z3, b3) = ct.results_of([u1, u2, u3])
+        self.assertEqual(z1[:3].tolist(), [1.0, 1.0, -1.0])            # slot 1000: battle A, then B's first decision
+        self.assertTrue(b1[0] == b1[1] != b1[2])
+        self.assertEqual(z2[:2].tolist(), [-1.0, -1.0])                # B goes on through update 2...
+        self.assertEqual((z3[0], b3[0], b2[0]), (-1.0, b1[2], b1[2]))  # ...and ends in update 3: one battle id
+        self.assertEqual(z1[3:].tolist() + z2[2:4].tolist(), [-1.0] * 4)   # slot 2000's battle ends in update 2
+        self.assertTrue(np.isnan(z2[4]) and np.isnan(z3[1]) and np.isnan(z3[2]))   # clock ran backwards / never ended
+        (y1, _), _, _ = ct.results_of([u1, u2, u3], breaks=[2])        # a restart at update 2: nothing followed into it
+        self.assertTrue(np.isnan(y1[2]) and np.isnan(y1[3]))
+        sp = ct.split_of(np.arange(2000))
+        self.assertTrue(0.6 < (sp == 0).mean() < 0.8 and (sp == 1).any() and (sp == 2).any())
+        self.assertEqual(ct.split_of(np.array([-1]))[0], -1)
+
+    def test_dump_rows_saves_a_sample(self):
+        """(2026-12-17, measuring only) --dump-rows: N decisions of each rollout piece saved with the pieces'
+        battle-end marks; off by default; stops at its size limit."""
+        import tempfile, types
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay as ts
+        from rl.env import OBS_KEYS
+        rng = np.random.default_rng(0)
+
+        def seg(n, sid):
+            return {"obs": {k: (rng.random((n, 3)).astype(np.float32) if i % 2 else rng.integers(0, 9, (n, 2)))
+                            for i, k in enumerate(OBS_KEYS)},
+                    "act": np.arange(n), "val": rng.random(n).astype(np.float32), "logp": rng.random(n),
+                    "mask": rng.integers(0, 255, (n, 4)).astype(np.uint8), "t_ms": np.arange(n) * 500, "t_end": n * 500,
+                    "last_val": 0.25, "done": np.arange(n) == n - 2, "rew": (np.arange(n) == n - 2).astype(np.float32),
+                    "deck": ["Hog 2.6 Cycle"] * n, "dmg": np.zeros(n, np.float32), "nxt": np.zeros(n, np.int16),
+                    "nwhere": np.zeros(n, np.int8), "nwhen": np.zeros(n, np.int8), "sid": sid}
+        segs = [seg(10, 1000), seg(3, 1001), seg(7, 2000)]
+        with tempfile.TemporaryDirectory() as tmp:
+            a = types.SimpleNamespace(dump_rows=0, dump_dir=tmp, dump_max_gb=8.0)
+            self.assertIsNone(ts.dump_rows(segs, 5, a))                       # off by default
+            a.dump_rows = 4
+            self.assertIsNotNone(ts.dump_rows(segs, 5, a, wait=True))
+            with np.load(Path(tmp) / "rows_000005.npz") as z:
+                self.assertEqual(len(z["row_act"]), 4 + 3 + 4)               # a short piece gives all it has
+                self.assertEqual(list(z["seg_sid"]), [1000, 1001, 2000])
+                self.assertEqual(list(z["seg_n"]), [10, 3, 7])
+                self.assertEqual(len(z["done"]), 20)
+                self.assertEqual(int(z["done"].sum()), 3)
+                for k in OBS_KEYS:
+                    self.assertEqual(len(z["obs_" + k]), 11)
+                at, sg = z["row_at"], z["row_seg"]
+                self.assertTrue(np.array_equal(z["row_act"], at))             # (act was the row's own index)
+                self.assertTrue(np.allclose(z["obs_" + OBS_KEYS[1]][0], segs[0]["obs"][OBS_KEYS[1]][at[0]], atol=1e-3))
+                self.assertEqual(int(sg[-1]), 2)
+            a.dump_max_gb = 0.0                                               # at its limit: nothing more
+            self.assertIsNone(ts.dump_rows(segs, 6, a))
+            self.assertFalse((Path(tmp) / "rows_000006.npz").exists())
+
+    def test_gpu_out_of_memory_check(self):
+        """(2026-12-17) The measuring passes skip an update on a GPU out-of-memory - torch's own error or
+        a CUDA 'out of memory' from a kernel (what ended training at 28874) - and only on that."""
+        import torch
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        oom = train_selfplay.gpu_out_of_memory
+        self.assertTrue(oom(torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 20.00 MiB")))
+        self.assertTrue(oom(torch.AcceleratorError("CUDA error: out of memory\nSearch for `cudaErrorMemoryAllocation'")))
+        self.assertFalse(oom(RuntimeError("CUDA error: an illegal memory access was encountered")))
+        self.assertFalse(oom(ValueError("out of memory")))
+        src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
+        self.assertIn("if not gpu_out_of_memory(e):", src)     # (the measuring block catches it)
+
+    def test_spell_cast_ahead_of_a_play(self):
+        """(2026-12-17) A spell cast where no enemy unit stood is 'blind'; it counts 'ahead' when it
+        lands on an enemy unit placed after the cast - not one that was already on the board and
+        walked in, and not a cast that had a target to begin with."""
+        import types
+        from rl.engine import Unit
+        from rl.env import TwoPlayerEnv
+        env = object.__new__(TwoPlayerEnv)
+        walker = Unit(id=1, team=1, name="Knight", x=3000, y=26000, hp=100, max_hp=100)     # far from the cast
+        env.battle = types.SimpleNamespace(units=[walker], tick=100, played=[[], []], effects=[])
+        env.spell_log, env.spell_pending = [{}, {}], [[], []]
+        snap = ({}, None, None, None)
+        land = lambda: (env.battle.played[0].append((env.battle.tick, "Fireball", 4)), env._check_spells(snap))  # noqa: E731
+        env._queue_spell(0, "Fireball", 3000, 20000)                      # 1: empty area; a new unit lands in it
+        env.battle.units = [walker, Unit(id=2, team=1, name="Giant", x=3000, y=20000, hp=900, max_hp=900)]
+        land()
+        env._queue_spell(0, "Fireball", 9000, 20000)                      # 2: empty area; the old Knight walks in
+        env.battle.units = [Unit(id=1, team=1, name="Knight", x=9000, y=20000, hp=100, max_hp=100)]
+        land()
+        env._queue_spell(0, "Fireball", 9000, 20000)                      # 3: the Knight there at the cast
+        env.battle.units.append(Unit(id=3, team=1, name="Archer", x=9000, y=20500, hp=100, max_hp=100))
+        land()
+        got = env.spell_summary(0)["Fireball"]
+        self.assertEqual((got["casts"], got["blind"], got["ahead"]), (3, 2, 1))
+        # a unit placed after the cast that the spell killed on landing still counts
+        env.spell_log, env.battle.units = [{}, {}], []
+        env._queue_spell(0, "Fireball", 3000, 20000)
+        env.battle.played[0].append((300, "Fireball", 4))
+        env._check_spells(({7: (1, 50, 20000, False, 0, 3000)}, None, None, None))       # id 7 died, inside the area
+        self.assertEqual(env.spell_summary(0)["Fireball"]["ahead"], 1)
 
     def test_spell_aim_floor(self):
         """The spell-aim floor: the share of a spell's chance on tiles from which it reaches an
@@ -5447,6 +5663,96 @@ def _copy_state(b):
     """What a battle copy must agree on: tick, units (id, name, team, place, hp), towers, hands, elixir."""
     return (b.tick, [(u.id, u.name, u.team, u.x, u.y, u.hp) for u in b.units],
             [(t.id, t.hp) for t in b.towers], [(p.hand, round(p.elixir, 3)) for p in b.players])
+
+
+@unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
+class TwoOfOneChampion(unittest.TestCase):
+    """Two of one champion on a side (the card comes back while the first still lives): the ability
+    button belongs to the last placed one. Until 2026-12-18 the engine host sent the press for the
+    oldest, the game refused it, and the AI pressed again every tick (seen in the viewer: 104 presses
+    in a row) - needs tools/parity/host scen.c use_ability trying the last placed first."""
+
+    def test_press_reaches_the_last_placed(self):
+        from rl.engine import EngineBattle
+        deck = ["Xbow", "Tesla", "ArcherQueen", "Knight", "ElectroSpirit", "Skeletons", "Fireball", "Log"]
+        b = EngineBattle(deck, to_internal(CARDS, ARCHETYPES["Golem Beatdown"]), seed=5, zones=())
+        try:
+            queens = lambda: sorted((u for u in b.units if u.team == 0 and u.name == "ArcherQueen"), key=lambda u: u.id)
+            b.advance(100)
+            # (the cards between go ahead of her in her lane: the tower shoots those first, so she still lives)
+            for _ in range(1500):                      # the Queen at the back, then again while she lives: on a full
+                                                       # bar, so the four cards between are played at once
+                if len(queens()) >= 2 and b.ability_units(0):
+                    break
+                hand = b.players[0].hand[:4]
+                if "ArcherQueen" in hand:
+                    s = hand.index("ArcherQueen")
+                    if b.slot_ready(0, s) and (queens() or b.players[0].elixir >= 9.9):
+                        b.play(0, s, 2500, 2500)
+                else:
+                    s = next((s for s in range(4) if b.slot_ready(0, s)), None)
+                    if s is not None and len(queens()) == 1:
+                        b.play(0, s, 2500, 13500)
+                    elif s is not None and not queens() and b.players[0].elixir >= 9.5:
+                        b.play(0, s, 2500, 13500)       # (no Queen in the first hand: cycle to her)
+                b.advance(5)
+            self.assertEqual(len(queens()), 2, (b.tick, b.played[0], b.players[0].hand[:4], b.players[0].elixir))
+            old, new = queens()
+            self.assertEqual([u.id for u in b.ability_units(0)], [new.id])     # the game's own check: only the newest
+            self.assertNotEqual(old.timers[19], 0)
+            bar = b.players[0].elixir
+            self.assertTrue(b.use_ability(0))
+            b.advance(1)
+            self.assertEqual(b.ability_units(0), [])   # the press is on its way: not offered again
+            b.advance(b.ABILITY_TICKS + 9)             # (the game takes it ~1 s after the press, as a card play)
+            old, new = queens()
+            self.assertTrue(new.buffs, "the last placed Queen's ability did not start")
+            self.assertFalse(old.buffs)
+            self.assertEqual(len(b.abilities[0]), 1)
+            self.assertLess(b.players[0].elixir, bar + 30 * 0.05 - 0.9)       # its elixir was taken (1, less what the bar gained)
+        finally:
+            b.close()
+
+
+    def test_press_reaches_a_mirrored_copy(self):
+        """A Mirror played right after the champion puts a second one out (one level up): it is the last
+        placed, so the button is its own - one press, taken, and the first one is not affected."""
+        from rl.engine import EngineBattle, MIRROR
+        deck = [MIRROR, "ArcherQueen", "Knight", "ElectroSpirit", "Skeletons", "Log", "Fireball", "Tesla"]
+        b = EngineBattle(deck, to_internal(CARDS, ARCHETYPES["Golem Beatdown"]), seed=5, zones=())
+        try:
+            queens = lambda: sorted((u for u in b.units if u.team == 0 and u.name == "ArcherQueen"), key=lambda u: u.id)
+            b.advance(100)
+            stage = 0
+            for _ in range(1500):
+                hand = b.players[0].hand[:4]
+                if stage == 0 and "ArcherQueen" in hand and MIRROR in hand:
+                    if b.players[0].elixir >= 9.9 and b.play(0, hand.index("ArcherQueen"), 2500, 2500):
+                        stage = 1
+                elif stage == 0 and b.players[0].elixir >= 9.5:       # (bring both into the hand)
+                    s = next((s for s in range(4) if hand[s] not in ("ArcherQueen", MIRROR) and b.slot_ready(0, s)), None)
+                    if s is not None:
+                        b.play(0, s, 2500, 13500)
+                elif stage == 1 and MIRROR in hand and b.slot_ready(0, hand.index(MIRROR)):
+                    self.assertEqual(b.mirrored(0), "ArcherQueen")
+                    stage = 2 if b.play(0, hand.index(MIRROR), 3500, 2500) else 1
+                elif stage == 2 and len(queens()) == 2 and b.ability_units(0):
+                    break
+                b.advance(5)
+            self.assertEqual(len(queens()), 2, (b.tick, b.played[0]))
+            first, copy = queens()
+            self.assertGreater(copy.level, first.level)                # (the mirrored one: a level up)
+            self.assertEqual([u.id for u in b.ability_units(0)], [copy.id])
+            self.assertTrue(b.use_ability(0))
+            b.advance(1)
+            self.assertEqual(b.ability_units(0), [])
+            b.advance(b.ABILITY_TICKS + 9)
+            first, copy = queens()
+            self.assertTrue(copy.buffs)
+            self.assertFalse(first.buffs)
+            self.assertEqual(len(b.abilities[0]), 1)
+        finally:
+            b.close()
 
 
 @unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
@@ -6203,7 +6509,7 @@ class BattleCopies(unittest.TestCase):
         self.assertIn("G1", parts["search"])
         self.assertEqual((parts["together"], parts["procs"]), ("mix", "2"))
         live = parts["live"].split(",")
-        for k in ("a1", "s1", "r1", "m1"):
+        for k in ("a1", "s2", "r1", "m1"):        # (s2: the short-wait skip on the rolling guesses, 12-17)
             self.assertIn(k, live)
         many = search_parts(real_play("x/snap.pt@t1", one_game=False))[1]
         self.assertNotIn("procs", many)
@@ -6367,6 +6673,19 @@ class BattleCopies(unittest.TestCase):
             g = SearchGate(out)
             self.assertGreaterEqual(g.gain("tile", slog["tile"][0]["f"]), 0.0)
 
+    def test_search_test_other_side_swaps_seats(self):
+        """search_test --other-side: every pairing's other game (the seat swapped), none in common."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("search_test_mod", Path(__file__).resolve().parents[1] / "tools" / "search_test.py")
+        st = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(st)
+        one = st.game_numbers(13, 169)
+        other = [n ^ 1 for n in one]
+        self.assertEqual(len(one), 169)
+        self.assertFalse(set(one) & set(other))
+        self.assertEqual(sorted(one + other), list(range(338)))
+        self.assertEqual(sorted({n % 2 for n in one}), [0, 1])          # (both seats in each half)
+
     def test_short_wait_skips_the_search(self):
         """"+live:...,s1": only a network wait shorter than a wait-vs-play search's thinking time skips the searches."""
         from rl.env import ABILITY, PLAY_BASE, WAITS
@@ -6385,6 +6704,11 @@ class BattleCopies(unittest.TestCase):
         self.assertTrue(short_wait(batch, i20, together=True))
         self.assertFalse(short_wait(batch, i20))
         self.assertEqual(short_wait({"c": 8, "t": 27, "s": 1}, i20, together=True), False)   # (no b: c)
+        # ("r1", 12-17: the rolling guesses in place of the fixed times - a guess past the wait skips it)
+        self.assertFalse(short_wait(live, i20))                                   # (fixed c 10 < wait 20)
+        self.assertTrue(short_wait(live, i20, guess={"c": 25, "b": 0}))           # (guessed 25 > 20)
+        self.assertFalse(short_wait(batch, i20, together=True, guess={"c": 8, "b": 15}))   # (batch guess 15)
+        self.assertTrue(short_wait(batch, i20, together=True, guess={"c": 8, "b": 22}))
 
     def test_search_copies_drop_the_candidate_when_the_opponent_plays(self):
         """Live timing with "e1" (rl/exam.py, user 2026-12-16): the opponent playing a card while a

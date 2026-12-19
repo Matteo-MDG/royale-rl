@@ -464,6 +464,8 @@ let RADIUS = {};                // effect / projectile name -> radius in tiles (
 let ROLL = {};                  // rolling shot (Log, Barbarian Barrel) -> [half width, half depth] of its hit box, in tiles
 let LIFE = {};                  // area effect -> how long it lasts, ms (the game's data)
 let BUFF_SPEED = {};            // buff -> its speed change in % (-100 stopped, <0 slowed, >0 raged)
+let BOX = {};                   // area shaped as a rectangle -> [half width, half height] in tiles (evo Baby Dragon's wind)
+let MARK = new Set();           // the game's helper areas (a spawn trigger, a leftover marker): no size, drawn as a small marker
 // underground unit id -> its path so far: {from, to, pts: [[frame, x, y]...]} over the frames it digs
 // (the engine routes it by the bridge on its side first, so the trail bends)
 const digPath = new Map();
@@ -481,7 +483,7 @@ let airScan = 0;
 let SIZE = {radius: {}, tiles: {}, deploy: {}};   // unit name -> collision radius / building footprint in tiles, deploy time ms
 fetch("/names").then(r => r.json()).then(n => {
   NAMES = n.names; CARDS = new Set(n.cards); RADIUS = n.radius || {}; ROLL = n.roll || {}; SIZE = n.size || SIZE;
-  LIFE = n.life || {}; BUFF_SPEED = n.buff_speed || {}; SPELLS = new Set(n.spells || []); LISTNAME = n.list_names || LISTNAME; lastShown = -1;
+  LIFE = n.life || {}; BUFF_SPEED = n.buff_speed || {}; BOX = n.box || {}; MARK = new Set(n.marker || []); SPELLS = new Set(n.spells || []); LISTNAME = n.list_names || LISTNAME; lastShown = -1;
 }).catch(() => {});
 
 // the first frame (searching back from fi) in which test(frame) still holds, cached per key
@@ -875,9 +877,28 @@ function drawFx(F, N, frac, Pv, fi = 0) {
     // (the tick the picture shows: F's plus the eased share of the gap to N)
     const tNow = F.tick + (N ? frac * (N.tick - F.tick) : 0);
     if (kind === 3) {                                        // an area: explosion, freeze, poison...
+      if (MARK.has(name)) {                                  // a helper with no size (Bush's spawn trigger, Goblinstein's leftover)
+        const mr = Math.max(5, 0.35 * S);
+        setA(0.9); ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([3, 2]);
+        ctx.beginPath(); ctx.arc(X, Y, mr, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle = col; ctx.beginPath(); ctx.arc(X, Y, Math.max(2, 0.08 * S), 0, 7); ctx.fill();
+        if ((LIFE[name] || 0) >= 1000 && LIFE[name] < 100000) {   // (its time left, as for a lasting spell)
+          const f0 = firstFrame("f" + id, fi, f => (f.fx || []).some(v => v[0] === id));
+          const left = Math.max(0, 1 - (tNow - P.frames[f0].tick) * 50 / LIFE[name]);
+          ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; setA(0.9);
+          ctx.beginPath(); ctx.arc(X, Y, mr, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * left); ctx.stroke();
+        }
+        setA(1);
+        if ($("names").checked) drawLabel(labelOf(name), X, Y - mr - 3, 0.42, true);
+        continue;
+      }
       setA(0.22); ctx.fillStyle = col;
-      const ar = (RADIUS[name] || 1.3) * S;                   // the area's real radius when known
-      ctx.beginPath(); ctx.arc(X, Y, ar, 0, 7); ctx.fill();
+      const bx = BOX[name];
+      const ar = bx ? Math.max(bx[0], bx[1]) * S : (RADIUS[name] || 1.3) * S;   // the area's real size when known
+      ctx.beginPath();
+      if (bx) ctx.rect(X - bx[0] * S, Y - bx[1] * S, 2 * bx[0] * S, 2 * bx[1] * S);   // (a rectangle: evo Baby Dragon's wind)
+      else ctx.arc(X, Y, ar, 0, 7);
+      ctx.fill();
       setA(0.8); ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]);
       setA(1);
       if ((LIFE[name] || 0) >= 1000) {
@@ -1284,14 +1305,21 @@ const STAGE_TEXT = {
 // it played first (logs from before the notes named it)
 const FROZEN_FIRST = {"3": 7050, "6": 16550, "7": 21500, "8": 25450};
 const FROZEN_TPL = [];
-function fillFrozen(fz) {
+// (also {share:KIND}: that opponent's share of the training battles now, from the newest logged
+// "opponents" mix, e.g. "self:0.5,stage:0.2,heuristic:0.05,snapshot:0.25" - never typed in, user 2026-12-17)
+const hasTpl = t => t.includes("{snap") || t.includes("{share:");
+function fillFrozen(fz, opp) {
   if (!FROZEN_TPL.length) {
-    for (const k of Object.keys(STAGE_TEXT)) if (STAGE_TEXT[k].includes("{snap")) FROZEN_TPL.push([STAGE_TEXT, k, STAGE_TEXT[k]]);
+    for (const k of Object.keys(STAGE_TEXT)) if (hasTpl(STAGE_TEXT[k])) FROZEN_TPL.push([STAGE_TEXT, k, STAGE_TEXT[k]]);
     for (const [, ms] of METRICS) for (const m of ms)
-      if (typeof m.desc === "string" && m.desc.includes("{snap")) FROZEN_TPL.push([m, "desc", m.desc]);
+      if (typeof m.desc === "string" && hasTpl(m.desc)) FROZEN_TPL.push([m, "desc", m.desc]);
   }
+  const mix = Object.fromEntries(String(opp || "").split(",").map(p => p.split(":")).filter(p => p.length === 2)
+                                 .map(([k, v]) => [k.trim(), parseFloat(v)]));
+  const share = kind => Number.isFinite(mix[kind]) ? `${+(mix[kind] * 100).toFixed(1)}%` : "a share";
   for (const [o, k, t] of FROZEN_TPL)
-    o[k] = t.replace(/\{snap([\d.]+)\}/g, (_, st) => String((fz && fz[st]) ?? FROZEN_FIRST[st] ?? "?"));
+    o[k] = t.replace(/\{snap([\d.]+)\}/g, (_, st) => String((fz && fz[st]) ?? FROZEN_FIRST[st] ?? "?"))
+            .replace(/\{share:(\w+)\}/g, (_, kind) => share(kind));
 }
 // the self-play stages' frozen opponent: the AI as it passed the stage before
 const FROZEN_FOE = {"3": "its frozen stage 2 self", "6": "its frozen stage 5 self", "7": "its frozen stage 6 self", "8": "its frozen stage 7 self"};
@@ -1847,6 +1875,19 @@ function renderSpells(rows, deck, stageStarts, events, deckCards, listCards) {
                               "(enemies it killed included; measured when cast until update ~4700)."
     : "Counted from the next update on.", !deck || !(spells.length || hasX));
   const items = [];
+  // (user 2026-12-17) spells sent ahead of the opponent's play: cast where no enemy unit stood, hitting one
+  // placed after the cast (logged from the first update that has "blind"; earlier updates draw nothing)
+  const since = rows.find(r => Object.values(r.deck_battles || {}).some(b => Object.values(b.spells || {}).some(x => "blind" in x)));
+  if (spells.length && since)
+    items.push({label: "Spells cast ahead of an enemy play, per battle", fmt: x => x.toFixed(2),
+      get: r => {
+        const b = deckB(r, deck);
+        if (!b || r.it < since.it) return null;
+        return [Object.values(b.spells || {}).reduce((t, x) => t + (x.ahead || 0), 0), b.n];
+      },
+      desc: k => `Spells cast with ${dn(deck)} where no enemy stood that then hit a unit the opponent placed after the cast ` +
+                 `(a Fireball sent to where the next push will be). Shows whether it predicts the opponent's plays` +
+                 (k ? ` (${k} battles).` : ".")});
   for (const c of spells) {
     const n = nameOf(c);
     const g = (num, per) => r => {
@@ -2057,7 +2098,7 @@ async function pollStats(cached) {
     };
     if (!d.run) return;                                   // the viewer's own battles: no run to show
     $("trainCol").hidden = false;
-    fillFrozen(d.frozen);
+    fillFrozen(d.frozen, ((d.rows || []).findLast(r => r.opponents) || {}).opponents);
     if (!trainBuilt) buildTrain();
     $("trainName").textContent = "· " + d.run;
     // (wt_moves: the share of the workers' time spent waiting for their moves, from worker_time)

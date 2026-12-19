@@ -27,7 +27,7 @@
     {key: "decks_reached", reached: true, optional: true, label: "Decks at their mark", fmt: v => v.toFixed(0), desc:
       "At each exam: how many decks reached their own mark (the dashed line on each deck's exam graph) in one of the stage's last 3 exams. The stage needs all of them (dashed line). Measured against today's marks."},
     {key: "vs_bot", optional: true, starts: "3", only: ["3", "6", "7", "8"], line: 0.75, label: "Bot check", avg: 1, fmt: v => pct(v), desc:
-      "Self-play stages: its training wins against the rule-based bot (a fifth of the battles), pairings counted equally as in the exam. The stage passes only while this is at the dashed line."},
+      "Self-play stages: its training wins against the rule-based bot ({share:heuristic} of the battles now), pairings counted equally as in the exam. The stage passes only while this is at the dashed line."},
     {key: "rf_yard", yard: "score", optional: true, label: "Score vs full-strength RoyaleFish", fmt: v => pct(v), desc:
       "A yardstick from outside the run: a snapshot plays RoyaleFish with nothing held back, every pairing of " +
       "the decks RoyaleFish knows once a side. Exams against its own frozen copy can rise without this rising."},
@@ -45,8 +45,8 @@
       "Training battles against the rule-based bot (stage 1): only a few per update and different " +
       "every time, so noisier than the exam."},
     {key: "win_vs_frozen", col: 2, starts: "3", only: ["3", "6", "7", "8"], label: "Wins vs its frozen self", avg: 20, fmt: v => pct(v), desc:
-      "Training battles against its frozen earlier self (stage 3: snapshot {snap3}; stage 6: {snap6}), a fifth of the " +
-      "battles: few per update, so noisier than the exam."},
+      "Training battles against its frozen earlier self (stage 3: snapshot {snap3}; stage 6: {snap6}; stage 7: {snap7}; stage 8: {snap8}), {share:stage} of the " +
+      "battles now: few per update, so noisier than the exam."},
     {key: "win_vs_snapshot", col: 2, label: "Wins vs old selves", avg: 20, fmt: v => pct(v), desc:
       "Battles against earlier saved versions of itself. Above 50% means it beats its past self, " +
       "so it is still improving."},

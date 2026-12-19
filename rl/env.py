@@ -1637,7 +1637,9 @@ class _Base:
     # spells that land later than their card goes out, shown by a unit they bring: Royal Delivery's box
     # (not in the battle's units) hits its area when its Royal Recruit comes out, ~2 s after the play
     SPELL_LANDS_WITH = {"RoyalDelivery": "DeliveryRecruit"}
-    SPELL_KEYS = ("casts", "units", "empty", "tower")
+    # (user 2026-12-17) blind: cast where no enemy unit it can hit stood in its area; ahead: of those, ones that
+    # hit an enemy unit placed after the cast (a spell sent ahead of the opponent's play - predicted)
+    SPELL_KEYS = ("casts", "units", "empty", "tower", "blind", "ahead")
 
     def _queue_spell(self, team, card, x, y):
         """A spell just cast: measured when it lands (_check_spells)."""
@@ -1645,7 +1647,12 @@ class _Base:
             n = sum(1 for _, c, _ in self.battle.played[team] if c == card)
             lands = self.SPELL_LANDS_WITH.get(card)
             had = {u.id for u in self.battle.units if u.team == team and u.name == lands} if lands else set()
-            self.spell_pending[team].append({"card": card, "x": x, "y": y, "t": self.battle.tick, "n": n, "had": had})
+            reach = spell_reach(card)
+            foes = [u for u in self.battle.units if u.team != team]
+            blind = not any(u.hp > 0 and u.state != UNDERGROUND and not u.tower and (reach is None or can_hit(reach, u))
+                            and self._in_spell_area(team, card, x, y, u, 0.5) for u in foes)
+            self.spell_pending[team].append({"card": card, "x": x, "y": y, "t": self.battle.tick, "n": n, "had": had,
+                                             "blind": blind, "board": {u.id for u in foes}})
 
     def _spell_fx(self, team, p):
         """The projectile of a pending spell still flying from the king tower, if any."""
@@ -1676,19 +1683,20 @@ class _Base:
                         keep.append(p)
                     continue
                 now = {u.id for u in b.units}
-                killed = [_Pos(*v) for i, v in before[0].items() if v[0] != team and i not in now and not v[3]]
-                self._track_spell(team, p["card"], p["x"], p["y"], killed)
+                killed = [_Pos(*v, id=i) for i, v in before[0].items() if v[0] != team and i not in now and not v[3]]
+                self._track_spell(team, p["card"], p["x"], p["y"], killed, p)
             self.spell_pending[team] = keep
 
     def _pending_spell_fx(self) -> list:
         """The projectiles of both players' pending spells (the battle run stops when one lands)."""
         return [i for t in (0, 1) for p in self.spell_pending[t] for i in [self._spell_fx(t, p)] if i is not None]
 
-    def _track_spell(self, team, card, x, y, killed=()):
+    def _track_spell(self, team, card, x, y, killed=(), cast=None):
         """Measure a spell where it lands (nothing here changes play): the enemy units in its area
         (troops and buildings, not towers; within half a tile of the edge, for their size; ones it
         just killed included), whether it reaches an enemy tower, and casts that reach neither
-        ('empty'). (Until run3 update ~4700 this was measured when cast.)"""
+        ('empty'). (Until run3 update ~4700 this was measured when cast.) cast: its _queue_spell
+        record - a cast on an empty area ('blind') that hits a unit placed after it counts 'ahead'."""
         if card not in self.SPELL_AREA:
             return
         inside = lambda u, pad: self._in_spell_area(team, card, x, y, u, pad)     # noqa: E731
@@ -1696,13 +1704,18 @@ class _Base:
         # only the units it can hit (game data: The Log, Barbarian Barrel and Earthquake don't hit
         # air units; user 2026-12-06 - before ~20400 every unit in its area counted)
         reach = spell_reach(card)
-        units = sum(1 for u in foes if not u.tower and inside(u, 0.5) and (reach is None or can_hit(reach, u)))
+        hit = [u for u in foes if not u.tower and inside(u, 0.5) and (reach is None or can_hit(reach, u))]
+        units = len(hit)
         tower = any(u.tower and inside(u, 1.5) for u in foes)
         c = self.spell_log[team].setdefault(card, {k: 0 for k in self.SPELL_KEYS})
         c["casts"] += 1
         c["units"] += units
         c["tower"] += int(tower)
         c["empty"] += int(units == 0 and not tower)
+        if cast is not None and cast.get("blind"):
+            c["blind"] = c.get("blind", 0) + 1
+            c["ahead"] = c.get("ahead", 0) + int(any(getattr(u, "id", None) is not None and u.id not in cast["board"]
+                                                     for u in hit))
 
     def _in_spell_area(self, team, card, x, y, u, pad) -> bool:
         """Whether unit `u` is in the area of `team`'s spell `card` landing at (x, y) (SPELL_AREA),
@@ -1782,7 +1795,7 @@ class _Base:
                 t[1] = self.battle.tick
 
     def spell_summary(self, team) -> dict:
-        """{spell: {casts, units (enemy units in reach, summed), empty, tower}} of this battle."""
+        """{spell: {casts, units (enemy units in reach, summed), empty, tower, blind, ahead}} of this battle."""
         return {c: dict(v) for c, v in self.spell_log[team].items()}
 
     def xbow_summary(self, team) -> list:
@@ -2197,10 +2210,10 @@ SAVE_TIERS = {**{c: 1 for c in ("Golem", "Xbow", "LavaHound", "ElectroGiant", "T
 
 class _Pos:
     """A unit as _snapshot keeps it (team, hp, y, tower, state, x), for near_my_towers."""
-    __slots__ = ("team", "hp", "y", "tower", "state", "x")
+    __slots__ = ("team", "hp", "y", "tower", "state", "x", "id")
 
-    def __init__(self, team, hp, y, tower, state, x):
-        self.team, self.hp, self.y, self.tower, self.state, self.x = team, hp, y, tower, state, x
+    def __init__(self, team, hp, y, tower, state, x, id=None):
+        self.team, self.hp, self.y, self.tower, self.state, self.x, self.id = team, hp, y, tower, state, x, id
 
 
 class TwoPlayerEnv(_Base):

@@ -1,5 +1,5 @@
 {
- "about": "Radius in tiles of area effects and projectiles, from the game's card data; used by the viewer to draw them at their real size (the battle engine applies the real areas itself). 'roll': a rolling shot's hit box (Log, Barbarian Barrel...) as [half width, half depth] in tiles. 'life': an area effect's duration in ms; 'buff_speed': a buff's SpeedMultiplier in % (-100 = stopped). ArrowsSpell is the Arrows card's Radius (3.5), not one arrow's (1.4): each wave's 10 arrows land spread around the tap and together cover the card's circle.",
+ "about": "Radius in tiles of area effects and projectiles, from the game's card data; used by the viewer to draw them at their real size (the battle engine applies the real areas itself). 'roll': a rolling shot's hit box (Log, Barbarian Barrel...) as [half width, half depth] in tiles. 'life': an area effect's duration in ms; 'buff_speed': a buff's SpeedMultiplier in % (-100 = stopped). ArrowsSpell is the Arrows card's Radius (3.5), not one arrow's (1.4): each wave's 10 arrows land spread around the tap and together cover the card's circle. Filled by tools/fill_effects.py from every card file (evolutions, champions, heroes, tower troops too); 'marker': helper areas with no size, damage or buff, drawn as a small marker.",
  "radius": {
   "AngryBarbarian_EV1_RageAEO": 1.0,
   "ArrowsSpell": 3.5,
@@ -75,7 +75,7 @@
   "EV1_Witch_Projectile": 1.5,
   "Earthquake": 3.5,
   "EarthquakeHiddenDamage": 3.5,
-  "ElectroGiant_EV1_Pulse_AEO": 0.0,
+  "ElectroGiant_EV1_Pulse_AEO": 6.0,
   "ElectroWizardHeroZap": 3.0,
   "ElectroWizardZap": 3.0,
   "EliteArcherArrow": 0.25,
@@ -222,7 +222,7 @@
   "SuperMiniPekkaPancakesHeal": 2.5,
   "SuperRage_AOE": 3.0,
   "SuperWitchCurse": 2.5,
-  "Tesla_EV1_AppearStun": 0.0,
+  "Tesla_EV1_AppearStun": 6.0,
   "ThrownBombExplosion": 2.5,
   "Tornado": 5.5,
   "TriWizardSpawn": 1.0,
@@ -247,7 +247,9 @@
   "Zap_EV1": 2.5,
   "Zap_EV1_SpawnAOE_medium": 3.0,
   "chr_wizardProjectile": 1.5,
-  "ice_wizardProjectile": 1.5
+  "ice_wizardProjectile": 1.5,
+  "GiantHero_LandingAEO": 1.0,
+  "IceGolemiteHero_Slow_AEO": 4.0
  },
  "roll": {
   "BarbLogProjectile": [
@@ -359,7 +361,29 @@
   "WarmAOE": 1000,
   "Wizard_EV1_ShieldLostExplosion": 1,
   "Zap": 1,
-  "goblin_machine_rocket_target_signal": 9999
+  "goblin_machine_rocket_target_signal": 9999,
+  "BushStatic": 25000,
+  "BushStatic_Middle": 25000,
+  "DummyZap_EV1_Visual": 1500,
+  "ElectroWizardHeroZap": 1,
+  "Event_Heal": 5000,
+  "Event_HolidayFeast_AEO": 800,
+  "Event_Invisibility": 1000,
+  "Event_Rage": 5000,
+  "GiantHero_LandingAEO": 1,
+  "Gift_Delivery_AEO": 2000,
+  "IceGolemiteHero_Damage_AEO": 3000,
+  "IceGolemiteHero_Slow_AEO": 3000,
+  "IceWizardHero_FreezeAeo": 999999,
+  "Knight_hero_TauntAEO": 1100,
+  "SuperKnight_ShieldAEO": 80,
+  "SuspiciousBush_DummyAEO": 1000,
+  "Tesla_EV1_AppearStun": 1500,
+  "TombstoneHero_Monster_Death_AEO": 2000,
+  "ValkyrieHero_AEO": 350,
+  "WizardHero_DamageAEO": 1,
+  "WizardHero_MiniTornadoAEO": 500,
+  "dead_goblinstein": 999999
  },
  "buff_speed": {
   "ArcherQueenRapid": -25,
@@ -392,6 +416,38 @@
   "ronin_reflect_stun_buff": -100,
   "snowball_spell_ev1_after_release": -35,
   "snowball_spell_ev1_hit": -35,
-  "snowball_spell_ev1_incapacitate_target": -100
- }
+  "snowball_spell_ev1_incapacitate_target": -100,
+  "BabyDragon_EV1_wind_buff_negative": -30,
+  "BabyDragon_EV1_wind_buff_positive": 130,
+  "Berserk_Rage": 170,
+  "BerserkerHero_buff": 150,
+  "BowlerHero_ability_buff": -100,
+  "ElectroWizardHero_Ability_Buff": 100,
+  "GiantHero_Slap_Stun": -100,
+  "GoblinCage_EV1_incapacitate_target": -100,
+  "IceGolemiteHero_Slow_Buff_Base": -30,
+  "IceWizardHero_FreezeBuff": -100,
+  "IceWizardHero_SlowBuff": -30,
+  "Tesla_EV1_WithDamage": -100,
+  "Tombstone_hero_Monster_NoAttacksBuff": -100,
+  "Tombstone_hero_Monster_StandStillBuff": -100,
+  "ValkyrieHero_AttackChain": 250,
+  "ValkyrieHero_Charge": 200,
+  "WizardHeroAbilityBuff": 150
+ },
+ "box": {
+  "BabyDragon_EV1_wind_aeo": [
+   4.0,
+   4.5
+  ]
+ },
+ "marker": [
+  "DummySpawnLittlePrinceGuard",
+  "DummyZap_EV1_Visual",
+  "RageBarbarianDummyForSpawn",
+  "RageBarbarianEvoDummyForSpawn",
+  "SuspiciousBush_DummyAEO",
+  "TombstoneHero_Monster_Death_AEO",
+  "dead_goblinstein"
+ ]
 }

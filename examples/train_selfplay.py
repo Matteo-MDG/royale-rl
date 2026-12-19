@@ -98,6 +98,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "champion-press-newest": "Ability press goes to the last placed champion (with two of one out it was refused)",
     "card-timers": "Card timers the AI couldn't see: Goblin Hut spawns and sleep, Ronin's parry, Goblin Machine's rocket, Goblinstein's tether; hero/evo pieces get ids of their own",
     "still-boost": "Weights that never moved in stage 7 (champion button, ability inputs, champions' rows) learn at 5x",
     "ability-floor": "Champion ability floor: each champion pressed on at least 2% of the moves it can be (training only)",
@@ -1231,7 +1232,7 @@ def _rollout(args):
     _, _, last_v = _policy("play", [s["obs"][s["side"]] for s in slots], [s["env"].action_masks()[s["side"]] for s in slots])
     t_wait += time.perf_counter() - t_a
     segs = []
-    for s, lv in zip(slots, last_v):
+    for j_, (s, lv) in enumerate(zip(slots, last_v)):
         tr = s.pop("traj")
         if not tr["act"]:            # the learner waited through the whole segment
             s.pop("buf")
@@ -1243,7 +1244,9 @@ def _rollout(args):
                      "t_ms": np.array(tr["t_ms"], np.int64), "t_end": int(s["info"][s["side"]]["t_ms"]),
                      "deck": tr["deck"], "wall": np.array(tr["wall"], np.float64),
                      "dmg": np.array(tr["dmg"], np.float32), "nxt": np.array(tr["nxt"], np.int16),
-                     "nwhere": np.array(tr["nwhere"], np.int8), "nwhen": np.array(tr["nwhen"], np.int8)})
+                     "nwhere": np.array(tr["nwhere"], np.int8), "nwhen": np.array(tr["nwhen"], np.int8),
+                     # (which worker slot played it: measuring only, --dump-rows follows a battle by it)
+                     "sid": int(_W.get("wid") or 0) * 1000 + j_})
     # where this worker's time went (WORKER_PARTS; seconds): the steps' battle-program, reading and
     # observation time, less what starting new battles took of them
     eng, par, ob = (x - b - n for x, b, n in zip(spent(), base, t_x["new_in"]))
@@ -1425,11 +1428,84 @@ def gae(rew, val, done, last_val, t_ms, t_end, gamma, lam):
     return adv, adv + val
 
 
-def unit_attn_effect(net, obs, mask, n: int = 1024):
+def dump_rows(segs, it: int, a, wait: bool = False):
+    """(--dump-rows N: measuring only, nothing in training reads it) Saves N randomly picked decisions of each
+    rollout piece of this update - what the AI saw, its move, its win estimate - with every piece's battle-end
+    marks and results, to <--dump-dir>/rows_<update>.npz, for tools/ceiling_test.py (how well a network can
+    predict who wins on battles it has not seen). The numbers are halved in precision and the file packed in a
+    thread of its own; writing stops for good once the folder holds --dump-max-gb. -> the thread, or None."""
+    import threading
+    k = int(getattr(a, "dump_rows", 0) or 0)
+    out = Path(getattr(a, "dump_dir", "") or "")
+    if k <= 0 or not str(out) or getattr(a, "_dump_full", False):
+        return None
+    if not hasattr(a, "_dump_bytes"):
+        out.mkdir(parents=True, exist_ok=True)
+        a._dump_bytes = sum(f.stat().st_size for f in out.glob("rows_*.npz"))
+    if a._dump_bytes >= float(getattr(a, "dump_max_gb", 8.0)) * 2**30:
+        a._dump_full = True
+        print(f"dump-rows: {out} holds {a._dump_bytes / 2**30:.1f} GB, no more is saved", flush=True)
+        return None
+    rng = np.random.default_rng(20261217 + int(it))
+    cols = {key: [] for key in OBS_KEYS}
+    row = {key: [] for key in ("seg", "at", "act", "val", "logp", "mask", "t_ms", "dmg", "nxt", "nwhere", "nwhen")}
+    seg = {key: [] for key in ("sid", "n", "t_end", "last_val")}
+    done, rew, decks = [], [], []
+    for j, s in enumerate(segs):
+        n = len(s["act"])
+        pick = np.sort(rng.choice(n, size=min(k, n), replace=False))
+        for key in OBS_KEYS:
+            x = np.asarray(s["obs"][key])[pick]
+            cols[key].append(x.astype(np.float16) if x.dtype.kind == "f" else x)
+        row["seg"].append(np.full(len(pick), j, np.int32))
+        row["at"].append(pick.astype(np.int32))
+        for key in ("act", "val", "logp", "mask", "t_ms"):
+            row[key].append(np.asarray(s[key])[pick])
+        for key, fill, kind in (("dmg", np.nan, np.float32), ("nxt", -1, np.int16), ("nwhere", -1, np.int8), ("nwhen", -1, np.int8)):
+            x = np.asarray(s[key]) if s.get(key) is not None and len(s[key]) == n else np.full(n, fill, kind)
+            row[key].append(x[pick])
+        d = s.get("deck")
+        decks.extend((d[i] or "") if d else "" for i in pick)
+        seg["sid"].append(int(s.get("sid", -1)))
+        seg["n"].append(n)
+        seg["t_end"].append(int(s["t_end"]))
+        seg["last_val"].append(float(s["last_val"]))
+        done.append(np.asarray(s["done"]).astype(bool))
+        rew.append(np.asarray(s["rew"], np.float32))
+    arrays = {"obs_" + key: np.concatenate(v) for key, v in cols.items()}
+    arrays.update({"row_" + key: np.concatenate(v) for key, v in row.items()})
+    arrays.update({"seg_" + key: np.array(v) for key, v in seg.items()})
+    arrays.update(done=np.concatenate(done), rew=np.concatenate(rew), row_deck=np.array(decks), it=np.array(int(it)))
+
+    def save():
+        try:
+            tmp = out / f"rows_{int(it):06d}.tmp.npz"
+            np.savez_compressed(tmp, **arrays)
+            a._dump_bytes += tmp.stat().st_size
+            tmp.replace(out / f"rows_{int(it):06d}.npz")
+        except Exception as e:          # noqa: BLE001 (measuring only: never in training's way)
+            print(f"dump-rows: update {it} not saved: {e!r}", file=sys.stderr, flush=True)
+    th = threading.Thread(target=save, name="dump-rows", daemon=True)
+    th.start()
+    if wait:
+        th.join()
+    return th
+
+
+def gpu_out_of_memory(e: BaseException) -> bool:
+    """Whether `e` is the GPU running out of memory: torch's own OutOfMemoryError, or a CUDA error
+    'out of memory' raised from a kernel or library (torch.AcceleratorError, 2026-12-17)."""
+    import torch as _t                  # (the module's torch is set only by main())
+    return isinstance(e, _t.OutOfMemoryError) or (isinstance(e, RuntimeError) and "out of memory" in str(e).lower())
+
+
+def unit_attn_effect(net, obs, mask, n: int = 512):
     """How much the unit attention (rl.model.UnitAttn) changes its choices now, on n of the
     batch's decisions: (the share of the move odds it moves, on average: half the summed
     difference between the odds with and without it; the share of decisions whose most likely
     move it changes). None for a network without it. Measured only."""
+    # (n was 1,024 until 2026-12-17: 512 halves this check's extra GPU memory - the card runs ~3.8 of 4 GB
+    # in training, and a 1,024-row check ran it out at update 28874)
     att = getattr(net, "unit_attn", None)
     if att is None:
         return None
@@ -2413,6 +2489,21 @@ def save_atomic_text(path, text: str) -> None:
     os.replace(tmp, path)
 
 
+_AHEAD_POOL = None
+
+
+def ahead_pool():
+    """The learning step's one read-ahead thread, kept for the whole run. Until 2026-12-18 each pass made
+    its own pool: every new thread that runs a torch op leaves ~9 worker threads behind when it ends, so
+    the trainer gained ~15 threads an update (1,900 after three hours), a suspect in updates slowing with
+    uptime. Speed only: the same rows, gathered by the same code."""
+    global _AHEAD_POOL
+    if _AHEAD_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _AHEAD_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="read-ahead")
+    return _AHEAD_POOL
+
+
 class HostRows:
     """One observation part of a learning batch kept in normal memory (--batch-on-host): rows[idx]
     gives those rows on the device, so only a minibatch at a time sits on the GPU. (2026-12-14: twice
@@ -3047,22 +3138,32 @@ def ppo_update(net, opt, segs, a, n_actions):
             for ch, n_r in chunks:
                 yield torch.as_tensor(ch, device=dev), n_r
             return
-        from concurrent.futures import ThreadPoolExecutor
         pin = dev.type == "cuda"
 
         def take(ch):
             ix = torch.from_numpy(np.ascontiguousarray(ch).astype(np.int64))
             out = {k: obs[k].t.index_select(0, ix) for k in OBS_KEYS}
             return {k: v.pin_memory() for k, v in out.items()} if pin else out
-        with ThreadPoolExecutor(max_workers=1) as ex:
-            futs = [ex.submit(take, ch[:n_r]) for ch, n_r in chunks[:2]]
+        ex = ahead_pool()
+        futs = [ex.submit(take, ch[:n_r]) for ch, n_r in chunks[:2]]
+        try:
             for j, (ch, n_r) in enumerate(chunks):
                 if j + 2 < len(chunks):
                     futs.append(ex.submit(take, chunks[j + 2][0][:chunks[j + 2][1]]))
                 ahead[0] = futs[j]
                 yield torch.as_tensor(ch, device=dev), n_r
                 futs[j] = None
-            ahead[0] = None
+        finally:
+            # (a pass left early: its gathers still waiting are dropped, one already running is waited
+            # for - the pool outlives the pass, so nothing may still be reading this batch afterwards)
+            if ahead[0] is None or any(ahead[0] is f for f in futs):
+                ahead[0] = None
+            for f in futs:
+                if f is not None and not f.cancel():
+                    try:
+                        f.result()
+                    except Exception:
+                        pass
 
     def gather(idx, n_r):
         """A minibatch's observations: its rows past n_r are mirrored copies of real rows (--mirror)."""
@@ -3419,18 +3520,30 @@ def ppo_update(net, opt, segs, a, n_actions):
         t_a = time.time()
         if cuda:
             torch.cuda.synchronize()
-        t_b = time.time()
-        a._attn_effect = unit_attn_effect(net, obs, mask)
-        if cuda:
-            torch.cuda.synchronize()
-        t_c = time.time()
-        a._input_use = input_use(net, obs, mask, act=act)
-        if cuda:
-            torch.cuda.synchronize()
+        t_b = t_c = time.time()
+        oom = 0
+        try:
+            a._attn_effect = unit_attn_effect(net, obs, mask)
+            if cuda:
+                torch.cuda.synchronize()
+            t_c = time.time()
+            a._input_use = input_use(net, obs, mask, act=act)
+            if cuda:
+                torch.cuda.synchronize()
+        except RuntimeError as e:
+            # (2026-12-17 7:53 PM: a CUDA out-of-memory in this measuring pass ended training at 28874;
+            # these numbers change nothing, so the update goes on without them)
+            if not gpu_out_of_memory(e):
+                raise
+            oom = 1
+            a._attn_effect = a._input_use = None
+            if cuda:
+                torch.cuda.empty_cache()
+            print(f"measuring passes skipped this update: GPU out of memory ({str(e).splitlines()[0][:120]})", flush=True)
         t_d = time.time()
         ms1 = torch.cuda.memory_stats() if cuda else {}
         a._measure_parts = {"wait_gpu": round(t_b - t_a, 2), "attn": round(t_c - t_b, 2), "input_use": round(t_d - t_c, 2),
-                            **{k: ms1.get(k, 0) - ms0.get(k, 0) for k in keys if k in ms1}}
+                            **{k: ms1.get(k, 0) - ms0.get(k, 0) for k in keys if k in ms1}, **({"oom": 1} if oom else {})}
     else:
         a._attn_effect = a._input_use = a._measure_parts = None
     # (logged: the update's parts; measure = the Layers numbers, which change nothing; probe = the
@@ -4499,7 +4612,7 @@ def stage_winner(run: Path, stage: str) -> Path:
 def stage_left(moved_on, cur: dict, start: int, names: list, passed_at: dict, entered: int):
     """(the stage a start leaves, the first update its pass may be from) for --stage-start-roll-back,
     or (None, 0) when this start doesn't begin a stage. Moved on by hand (after a hand pass,
-    runs/watch/hand_pass.py) or by a pass found in the log at this start: that stage, since the run
+    watch/hand_pass.py) or by a pass found in the log at this start: that stage, since the run
     entered it (`entered`, trainer.pt's stage_since). Already moved on by a pass just before the run
     stopped (--stop-on-pass): the stage before, its pass logged at the last update (passed_at)."""
     if isinstance(moved_on, tuple) and moved_on[0] == "by hand":
@@ -4930,6 +5043,11 @@ def main(argv=None):
                          "(each pass of an update uses each once)")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--minibatch", type=int, default=1024)
+    ap.add_argument("--dump-rows", type=int, default=0,
+                    help="measuring only: save this many randomly picked decisions of each rollout piece every update "
+                         "(what the AI saw, its move, the battle's result) to --dump-dir, for tools/ceiling_test.py; 0: off")
+    ap.add_argument("--dump-dir", default="", help="where --dump-rows saves (a folder outside runs/, e.g. experiments/...)")
+    ap.add_argument("--dump-max-gb", type=float, default=8.0, help="--dump-rows stops saving once its folder holds this much")
     ap.add_argument("--measure-every", type=int, default=2,
                     help="measure how much the AI uses each input (the viewer's Layers) every this many updates "
                          "(1: every update; each time ~2.6 s, 2026-12-03)")
@@ -5378,7 +5496,7 @@ def main(argv=None):
                 cur = {"stage": names.index(a.move_to), "since": start}
             moved_to = a.move_to
         # a stage's first start (user 2026-12-13): from the AI that passed the stage left, not from
-        # the updates trained after it. Left by hand (after a hand pass, runs/watch/hand_pass.py) or
+        # the updates trained after it. Left by hand (after a hand pass, watch/hand_pass.py) or
         # passed in the log at this start: that stage's pass from its own time; passed in the run
         # just before it stopped (--stop-on-pass: the stage was already moved on, starting now)
         left, entered = stage_left(moved_on, cur, start, names, passed_at, st.get("stage_since", 0))
@@ -5926,7 +6044,9 @@ def main(argv=None):
             if (m and e.get("decks") in (spec, now_spec(spec)) and e.get("by_matchup")
                     and int(m.group(1)) - 1 >= cur["since"]):
                 rows.append((int(m.group(1)), e["by_matchup"]))
-        rows.sort()
+        # (by the snapshot's number only: a snapshot with two exam records - examined again - made a plain
+        # sort compare the results themselves and ended the trainer, 2026-12-17; the later record stays later)
+        rows.sort(key=lambda r: r[0])
         labels = [s.strip() for s in spec.partition(":")[2].split("|") if s.strip()]
         tg = targets_now()
         w = deck_weights([deck_scores(b) for _, b in rows[-a.deck_exams:]], labels,
@@ -6219,6 +6339,11 @@ def main(argv=None):
                 tstat["teach_sent"] = sum(h[0] for h in hand)
                 tstat["teach_offer_fail"] = sum(h[1] for h in hand)
                 tstat["teach_offer_ms"] = round(1000 * sum(h[2] for h in hand) / max(1, sum(h[0] for h in hand)), 1)
+            if getattr(a, "dump_rows", 0):
+                try:                            # (measuring only: a sample of this update's decisions, saved)
+                    dump_rows(segs, it, a)
+                except Exception as e:          # noqa: BLE001
+                    print(f"dump-rows: update {it} skipped: {e!r}", file=sys.stderr, flush=True)
             (pg, vl, ent, kl0, clip0, ent_choice, floor_on, cards_low, save_on, big_save_low, big_play_low, xb_share, places), n, deck_learn = \
                 ppo_update(net, opt, segs, a, n_actions)
             for _, x in teach_labels:
@@ -6709,15 +6834,15 @@ if __name__ == "__main__":
     try:
         main()
     except (Exception, SystemExit) as e:
-        # (the error also into runs/logs/last_crash.txt: a start that dies in a terminal tab full of the
+        # (the error also into watch/logs/last_crash.txt: a start that dies in a terminal tab full of the
         # trainer's own output lost its traceback on 2026-12-12, and restart_at_snapshot.py points here;
         # a stop with a reason - SystemExit("stopped at ...: a non-number") - too, since 2026-12-13)
         if isinstance(e, SystemExit) and e.code in (None, 0):
             raise
         import traceback
         try:
-            (ROOT / "runs" / "logs").mkdir(parents=True, exist_ok=True)
-            with open(ROOT / "runs" / "logs" / "last_crash.txt", "w", encoding="utf-8") as f:
+            (ROOT / "watch" / "logs").mkdir(parents=True, exist_ok=True)
+            with open(ROOT / "watch" / "logs" / "last_crash.txt", "w", encoding="utf-8") as f:
                 f.write(f"{time.strftime('%Y-%m-%d %I:%M:%S %p')}  {' '.join(sys.argv)}\n\n{traceback.format_exc()}")
         except OSError:
             pass

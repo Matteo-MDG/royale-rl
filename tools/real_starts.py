@@ -1,6 +1,6 @@
 """Recorded battles as starting positions for training (train_selfplay --real-starts).
 
-    python -I tools/real_starts.py ../RoyaleFish/results/B-general_vs_18800_13decks.jsonl --out runs/real_starts.jsonl
+    python -I tools/real_starts.py ../RoyaleFish/results/B-general_vs_18800_13decks.jsonl --out experiments/real_starts.jsonl
 
 Reads match results that carry both sides' plays (tools/royalefish_match.py: "rf_log" / "our_log",
 each play its tick, card and tile) and plays every battle again from its seed and decks with only
