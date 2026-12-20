@@ -1163,20 +1163,65 @@ class ViewerEffects(unittest.TestCase):
         self.assertEqual(have["Prince"].get("charge_dist"), 0.25)      # (2.5 tiles: ChargeRange x 10)
         # the numbers read from 2026-12-20 on, spot checks (a stop-and-go walker at its real speed)
         cols = json.loads((ROOT / "rl" / "card_stats.json").read_text(encoding="utf-8"))["cols"]
-        self.assertEqual(cols[-1], "shot_jitter")
+        self.assertEqual(cols[-1], "act_area_top")
         self.assertEqual(cols[:3], ["hp", "shield", "speed"])        # (new columns only ever go last)
         for n, c, v in (("Giant", "speed", 0.45), ("Giant", "walk_for", 0.128), ("Giant", "stand_for", 0.1),
                         ("electro_dragon_ev1", "chain_endless", 1.0), ("Knight", "finish_wait", 0.25), ("Tesla", "up_time", 0.16),
                         ("GoblinGiant_EV1", "trig_hp", 0.5), ("GoblinGiant_EV1", "loop_every", 0.22), ("ElectroGiant_EV1", "act_delevel", 1 / 3),
                         ("GoblinCage_EV1_TEMPNAME", "act_capture_radius", 0.3), ("Monk", "act_self_armor", 0.65), ("Tesla_EV1", "act_stop", 0.1),
                         ("MegaKnight_EV1", "act_every_hits", 0.4), ("Bat", "attack_dart", 0.15), ("Hunter", "shot_jitter", 0.2),
-                        ("SkeletonKingSkeleton", "hp", 0.001), ("LittlePrince", "hit_time", 0.0), ("Witch_EV1", "spawn_every", 0.7), ("MegaKnight", "dash_every", 0.18),
+                        ("SkeletonKingSkeleton", "hp", 0.001), ("LittlePrince", "hit_time", 0.0), ("Witch_EV1", "spawn_every", 0.7),
+                        ("Archer_EV1", "far_from", 0.45), ("DaggerDuchess", "burst_n", 0.8), ("BabyDragon_EV1", "act_area_life", 0.6),
+                        ("ArcherQueen", "act_self_slow", 0.25), ("ArcherQueen", "act_slow", 0.0), ("KnightHero", "act_taunt", 0.4),
+                        ("AxeMan_EV1", "near_strong", 0.25), ("Pekka_EV1", "act_overheal", 1.5), ("MinionHorde_EV1", "act_self_slow", 0.33),
+                        # (2026-12-20, measured in 180 recorded engine battles, watch/scripted_record.py +
+                        # watch/table_vs_battles.py: a unit's damage is its ORDINARY attack's, never its strongest)
+                        ("Musketeer_EV1", "dmg", 0.217), ("Musketeer_EV1", "far_dmg", 0.391), ("Archer_EV1", "dmg", 0.112),
+                        ("Archer_EV1", "far_dmg", 0.14), ("BowlerHero", "dmg", 0.289), ("ElectroWizardHero", "dmg", 0.117),
+                        ("InfernoDragon_EV1", "dmg", 0.035), ("InfernoDragon_EV1", "ramp_dmg", 0.422), ("InfernoDragon_EV1", "ramp_last", 0.844),
+                        ("AxeMan_EV1", "dmg", 0.179), ("AxeMan_EV1", "far_dmg", 0.24), ("GiantHero", "act_stop", 0.4),
+                        ("Cannoneer", "hp", 2.616), ("DaggerDuchess", "hp", 2.768), ("ChefTower", "hp", 2.703), ("ChefTowerKing", "hp", 4.824), ("MegaKnight", "dash_every", 0.18),
+                        # (2026-12-20, every card staged in the engine, watch/table_vs_engine.py: crown towers'
+                        # damage, the Executioner's real throw, the Electro Giant's zap on a tower, the
+                        # Firecracker's 5 sparks, the hero Berserker as a bear, the evo Dart Goblin's first poison)
+                        ("KingTower", "dmg", 0.109), ("KingTower", "hp", 4.824), ("ChefTower", "dmg", 0.109), ("ChefTowerKing", "dmg", 0.109),
+                        ("Cannoneer", "dmg", 0.32), ("DaggerDuchess", "dmg", 0.107), ("AxeMan", "hit_every", 0.48), ("AxeMan", "dps", 0.1493),
+                        ("ElectroGiant", "reflect_tower", 0.097), ("Firecracker", "shots", 0.5), ("Firecracker", "dps", 0.1067),
+                        ("BerserkerHero_BearForm", "dmg", 0.167), ("BerserkerHero_BearForm", "hit_every", 0.04),
+                        ("BerserkerHero_BearForm", "speed", 1.35), ("BlowdartGoblin_EV1", "act_area_dmg", 0.064),
+                        ("BlowdartGoblin_EV1", "act_area_mid", 0.128), ("BlowdartGoblin_EV1", "act_area_top", 0.307),
+                        ("GoblinDrill_EV1", "trig_hp", 0.66), ("GoblinDrill_EV1", "trig_hp2", 0.33),
+                        # (2026-12-20, user: health and damage are the engine's whole numbers, rounded DOWN - an
+                        # evolved Musketeer's 85 x 256 / 100 is 217, not 217.6; the Archer Queen read 1001 for 1000)
+                        ("ArcherQueen", "hp", 1.0), ("Miner", "hp", 1.21), ("Knight", "dmg", 0.202), ("Knight", "dps", 0.1685),
                         ("ElectroDragonProjectile", "chain_reach", 0.4), ("Graveyard", "spawn_delay", 0.44),
                         ("ZapMachine", "load_first", 1.0)):
             self.assertAlmostEqual(have[n].get(c, 0.0), v, 4, f"{n} {c}: run python -I tools/make_card_stats.py")
         for n, cols in extra.items():
-            for c, v in cols.items():
+            for c, v in m.finish(cols).items():       # (as the table stores them: points rounded down)
                 self.assertAlmostEqual(have.get(n, {}).get(c, 0.0), v, 4, f"{n} {c}: run python -I tools/make_card_stats.py")
+        whole = [(n, c) for n, row in have.items() for c, v in row.items() if c in m.WHOLE and abs(v * 1000 - round(v * 1000)) > 1e-6]
+        self.assertEqual(whole, [], "health / damage with a fraction of a point: run python -I tools/make_card_stats.py")
+        # a card's own row (2026-12-20): its kind is what the engine makes of it - the evolved Giant, the
+        # evolved Elite Barbarians and the hero Tombstone read as spells, the Heal Spirit too, the Furnace
+        # (it walks) as a building - and its a_ numbers are its unit's FINISHED row: 79 card rows had none
+        # of their unit's scripted-move numbers or hand corrections
+        table = json.loads((ROOT / "rl" / "card_stats.json").read_text(encoding="utf-8"))
+        kinds = {k: [x for x in ("troop", "building", "spell") if table["cards"][k].get(x)]
+                 for k in ("Giant_EV1", "AngryBarbarians_EV1", "Heal", "FirespiritHut", "Tombstone_hero", "Rage", "GoblinBarrel_EV1", "Cannon")}
+        self.assertEqual(kinds, {"Giant_EV1": ["troop"], "AngryBarbarians_EV1": ["troop"], "Heal": ["troop"], "FirespiritHut": ["troop"],
+                                 "Tombstone_hero": ["building"], "Rage": ["spell"], "GoblinBarrel_EV1": ["spell"], "Cannon": ["building"]})
+        apart = []
+        for tb in ("spells_characters", "spells_buildings", "spells_other", "spells_evolved", "spells_hero_form"):
+            for name, row in table["cards"].items():
+                r = d.row(tb, name)
+                if not r or (tb == "spells_other" and row.get("spell")):
+                    continue
+                lead = r.get("SummonCharacter") or next((x for x in r.get("SummonCharactersList") or [] if isinstance(x, str) and x), None)
+                u = table["units"].get(lead)
+                if u and any(abs((row.get("a_" + k) or 0) - (u.get(k) or 0)) > 1e-4 for k in table["cols"]):
+                    apart.append(name)
+        self.assertEqual(apart, [], "card rows that differ from their unit's row: run python -I tools/make_card_stats.py")
 
     def test_viewer_marks_helper_areas_and_draws_boxes(self):
         html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
@@ -2993,23 +3038,68 @@ class Encoding(unittest.TestCase):
                          [0.0, 0.0, 0.0])
         # an engine helper with huge HP (the hero Tombstone's, 2,559,997): read at most HP_CAP (2026-12-19:
         # read as 2560 it made training's first update NaN in half precision)
-        b.units.append(Unit(5000030, 0, "TombstoneHero_visual_dummy", 14500, 13500, 2559997, 2559997, building=True))
+        # (any piece not listed as graphics-only or filler: here a Cannon given that HP)
+        before = {k: v.copy() for k, v in o.items() if isinstance(v, np.ndarray)}
+        b.units.append(Unit(5000030, 0, "Cannon", 14500, 13500, 2559997, 2559997, building=True))
         o = enc.observe(b, 0)
-        from rl.env import HP_CAP
-        self.assertLessEqual(float(o["units"][row("TombstoneHero_visual_dummy")][3]), HP_CAP / 1000.0)
+        from rl.env import HP_CAP, GRAPHICS_ONLY
+        self.assertLessEqual(float(o["units"][row("Cannon")][3]), HP_CAP / 1000.0)
         self.assertLessEqual(float(np.abs(o["units"]).max()), 100.0)
         self.assertLessEqual(float(np.abs(o["grid"]).max()), 100.0)
         del b.units[-1]
+        # the hero Tombstone's graphics-only pieces (2026-12-20, user): not in the inputs at all - with one
+        # on the board every input is what it was without it (the AI had it as a unit with 20,000 HP and as
+        # 20,000 building health on its tile of the board picture)
+        self.assertEqual(GRAPHICS_ONLY, {"TombstoneHero_visual_dummy", "TombstoneHero_broken_visual_dummy"})
+        for i, name in enumerate(sorted(GRAPHICS_ONLY)):
+            b.units.append(Unit(5000031 + i, i, name, 14500, 13500, 2559997, 2559997, building=True))
+        o = enc.observe(b, 0)
+        for k, v in before.items():
+            self.assertTrue(np.array_equal(o[k], v), f"a graphics-only piece changed the input {k!r}")
+        self.assertNotIn(enc.vocab.unit("TombstoneHero_visual_dummy"), o["unit_ids"].tolist())
+        del b.units[-2:]
         del b.units[-5:]
         # an enemy underground: that it is underground, nothing else (as for its HP and target)
         minion.state = UNDERGROUND
         o = enc.observe(b, 0)
         self.assertEqual(o["unit_bits"][row("Minion")].tolist(), [0, UNDERGROUND])
         self.assertFalse(o["unit_fx"][row("Minion")].any())
-        o1 = enc.observe(b, 1)                                              # (its own player sees it all)
-        mine = int(np.flatnonzero(o1["unit_ids"] == enc.vocab.unit("Minion"))[0])
-        self.assertEqual(int(o1["unit_bits"][mine][0]), fx.tag("UNTARGETABLE"))
-        self.assertEqual(float(o1["unit_fx"][mine][I("invisible")]), 1.0)
+        # (2026-12-20, user: its own player the same - no health, no target, nothing but the trail)
+        minion.target = knight.id
+        for team in (0, 1):
+            ou = enc.observe(b, team)
+            mine = int(np.flatnonzero(ou["unit_ids"] == enc.vocab.unit("Minion"))[0])
+            self.assertEqual(ou["unit_bits"][mine].tolist(), [0, UNDERGROUND], f"seen by {team}")
+            self.assertFalse(ou["unit_fx"][mine].any())
+            self.assertFalse(ou["unit_state"][mine].any())
+            r = ou["units"][mine]
+            # health share, health, max health, has a target, target offset x / y, target is a tower
+            self.assertEqual([float(r[k]) for k in (2, 3, 8, 16, 17, 18, 19)], [0.0] * 7, f"seen by {team}")
+            self.assertEqual(float(r[24]), 1.0)
+        minion.target = -1
+        # a Goblin Drill underground is a piece of its own with 2,560 filler health (2026-12-20): no health
+        # shown to its OWNER either, in its row or in the board picture; nor a Miner's (its 2,560 here), to anyone
+        from rl.env import FILLER_HP
+        self.assertEqual(FILLER_HP, {"GoblinDrillDig", "GoblinDrill_EV1_Dig"})
+        grid0 = enc.observe(b, 1)["grid"].copy()
+        for k, name in enumerate(("GoblinDrillDig", "GoblinDrill_EV1_Dig", "Miner")):
+            b.units.append(Unit(5000040 + k, 1, name, 3500 + 2000 * k, 9500, 2560, 2560, state=UNDERGROUND))
+        for team in (0, 1):
+            o = enc.observe(b, team)
+            for name in sorted(FILLER_HP):
+                r = o["units"][int(np.flatnonzero(o["unit_ids"] == enc.vocab.unit(name))[0])]
+                self.assertEqual([float(r[2]), float(r[3]), float(r[8]), float(r[24])], [0.0, 0.0, 0.0, 1.0], f"{name} seen by {team}")
+        for team in (0, 1):
+            ou = enc.observe(b, team)
+            miner = ou["units"][int(np.flatnonzero(ou["unit_ids"] == enc.vocab.unit("Miner"))[0])]
+            self.assertEqual([float(miner[k]) for k in (2, 3, 8)], [0.0, 0.0, 0.0], f"an underground Miner seen by {team}")
+        self.assertTrue(np.array_equal(enc.observe(b, 1)["grid"][:8], grid0[:8]))      # (no health in the board picture)
+        b.units[-1].state = 1                                                         # (the Miner up and walking: all of it)
+        o1 = enc.observe(b, 1)
+        miner = o1["units"][int(np.flatnonzero(o1["unit_ids"] == enc.vocab.unit("Miner"))[0])]
+        self.assertAlmostEqual(float(miner[3]), 2.56, places=5)
+        self.assertAlmostEqual(float((o1["grid"][:8] - grid0[:8]).sum()), 2.56, places=4)
+        del b.units[-3:]
 
     def test_unit_timers(self):
         """The R line's numbers become UNIT_STATE: repeats and timed effects as time left (/10 s)
@@ -3109,7 +3199,7 @@ class Encoding(unittest.TestCase):
         own = [c for c in raw["card_cols"] if not c.startswith(("a_", "b_"))]
         knight, fireball = vocab.unit("Knight"), vocab.card_id["Fireball"]
         # a Knight in a battle has 1766 hitpoints; a Fireball does 77% less to a crown tower
-        self.assertAlmostEqual(float(tabs["unit"][knight, col("hp")]), 1.7664, places=3)
+        self.assertAlmostEqual(float(tabs["unit"][knight, col("hp")]), 1.766, places=4)
         self.assertEqual(float(tabs["unit"][knight, col("melee")]), 1.0)
         self.assertAlmostEqual(float(tabs["card_a"][fireball, col("tower_cut")]), 0.77, places=3)
         self.assertEqual(float(tabs["card_own"][fireball, own.index("spell")]), 1.0)

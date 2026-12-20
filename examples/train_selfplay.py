@@ -104,6 +104,8 @@ CHANGES = {
     "charge-dist": "New unit number: how far a charger walks before charging; evo Royal Recruits marked as chargers",
     "more-numbers": "42 more game numbers per unit: dashes, Tesla timing, chain reach, spawn delays, stop-and-go walking, evo E-Dragon's endless chain...",
     "scripted-moves": "Numbers for evo/hero/champion scripted moves (evo Goblin Giant's goblins, evo E-Giant pulse, Cage capture...); 5 wrong values fixed",
+    "scripted-more": "Every card checked in the engine: ~20 cards' damage, health, hit speed or kind fixed, numbers rounded down like the engine; 14 new unit numbers",
+    "underground-hidden": "Underground Miner / Goblin Drill: no health or target shown to either side; hero Tombstone's graphics-only piece hidden",
     "evo-plays": "Play history marks each play's place in its evo cycle: evolved or not, 1-cycle vs 2-cycle",
     "hero-plays": "Play history marks each play that came out as a hero",
     "forms": "Evos, heroes and tower troops: each list plays its real picks; the AI sees evo cycles, diamonds and hero slots",

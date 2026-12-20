@@ -33,6 +33,7 @@ Sources (local game data, not in the repository): archive/simulator/database/all
 Run from the repository root: python -I tools/make_card_stats.py [--data <a checkout with the data>]"""
 from __future__ import annotations
 
+import math
 import json
 import sys
 from pathlib import Path
@@ -41,6 +42,15 @@ ROOT = Path(__file__).resolve().parent.parent
 LEVEL = 2.56                    # level 11 of a common: every unit's data is at "common level 1"
 # (measured in battles: a King Tower's 2400 is 4824, a Princess Tower's 1400 is 3052)
 TOWER_LEVEL = {"KingTower": 2.01, "PrincessTower": 2.18}
+# (2026-12-20, the engine's battles: tower troops' HEALTH levels up like the tower they stand on -
+# Cannoneer 1200 is 2616, Dagger Duchess 1270 is 2768, Royal Chef 1240 is 2703 and its king 2400 is
+# 4824 - while their damage is a card's: the Duchess's 42 is 107. The table had 3072 / 3251 / 3174 / 6144)
+TOWER_TROOP_HP = {"ChefTowerKing": 2.01, "ChefTower": 2.18, "Cannoneer": 2.18, "DaggerDuchess": 2.18}
+# (2026-12-20, staged engine scenes, watch/table_vs_engine.py: a crown tower's DAMAGE is 2.18 whatever
+# its health's scale - the King's 50 is 109 like a Princess Tower's, not 100 - and so is the Royal
+# Chef's and its king's (50 -> 109, the table said 128). The Cannoneer's 125 is 320 and the Dagger
+# Duchess's 42 is 107: a card's scale.)
+TOWER_DMG = {"KingTower": 2.18, "PrincessTower": 2.18, "ChefTowerKing": 2.18, "ChefTower": 2.18}
 
 # what a hit / an area / a death does to those it reaches (effects()): each a number 0..~1
 FX = ("dmg", "radius", "tower_cut", "bld_bonus", "stop", "slow", "dot", "heal", "pull", "haste", "curse", "clone",
@@ -113,6 +123,22 @@ COLS = (
     # random before leaving (the Hunter's pellets leave up to 0.2 s apart; each pellet's own wait is
     # drawn in the battle, not known before)
     "attack_dart", "shot_jitter",
+    # second pass over the scripted actions (2026-12-20, user: "double check everything"): another
+    # attack beyond this distance and its damage (evo Archers' power shot, evo Lumberjack... the
+    # enraged Barbarian's throw), a stronger hit inside this distance (evo Executioner), a burst's
+    # size and the time one more takes to come back (Dagger Duchess), how long an aura of its own
+    # lasts (evo Baby Dragon's wind), its own slow-down (evo Minions while unseen), the time before
+    # it returns (hero Mega Minion), how far past full HP a heal may go, how long a taunt holds
+    "far_from", "far_dmg", "near_strong", "burst_n", "burst_recharge", "act_area_life", "act_self_slow",
+    "act_return", "act_overheal", "act_taunt",
+    # (checked against the engine's battles 2026-12-20) a stage past the top one
+    "ramp_last",
+    # (staged engine scenes 2026-12-20) the second health share at which its move runs again: the evo
+    # Goblin Drill moves at 66% and at 33%
+    "trig_hp2",
+    # a scripted area that builds up by hits (the evo Dart Goblin's poison: 64 a second, 128 from its
+    # 4th dart on one target, 307 from its 7th): act_area_dmg is the FIRST, these the next and the top
+    "act_area_mid", "act_area_top",
 )
 CARD_OWN = ("cost", "n", "n2", "troop", "building", "spell", "enemy_side", "radius", "spread", "waves", "shots",
             "stagger", "mirror", "champion", "own_troops", "evo", "hero")
@@ -427,14 +453,51 @@ def unit_cols(d: Data, c: dict, depth=0) -> dict:
     for s in shots:
         merge(fx, shot_fx(d, s), sum_keys=())
     dmg_k = max(dmg * L, fx.get("dmg", 0.0))
+    # (2026-12-20: "the strongest" was wrong for a list that mixes attacks. The evo Musketeer's ordinary
+    # shot is 218, her 3 snipe shots 392 - the table said 392 for every shot; the hero Bowler and hero
+    # Electro Wizard the same with their ability's attack; the evo Inferno Dragon's four stages read as
+    # its top stage from the first hit. Now: the first attack in the list is the ordinary one, the other
+    # goes to far_dmg; a list of stages (Manual) is first stage / second / top like the base card's)
+    own = max(num(c.get("Damage")) * L, shot_fx(d, c["Projectile"]).get("dmg", 0.0) if c.get("Projectile") else 0.0)
+    stepd = [(max(num(s.get("Damage")) * L, shot_fx(d, s["Projectile"]).get("dmg", 0.0) if s.get("Projectile") else 0.0) or own)
+             for s in c.get("AttackSequenceList") or [] if isinstance(s, dict)]
+    other, stages = 0.0, []
+    # (the same for a second kind of shot: the evo Archers' ordinary arrow is the base Archers' 113,
+    # their power shot 141 - the engine's battles 2026-12-20: 210 hits of 112, 111 of 140)
+    first = next((x for x in (shot_fx(d, c[k]).get("dmg", 0.0) for k in ("Projectile", "CustomFirstProjectile") if c.get(k)) if x), 0.0)
+    more = [x for x in (shot_fx(d, c[k]).get("dmg", 0.0) for k in ("Projectile2", "Projectile3") if c.get(k)) if x and abs(x - first) > 1e-6]
+    if first and more:
+        dmg_k, other = max(num(c.get("Damage")) * L, first), more[0]
+    if len({round(x, 6) for x in stepd}) > 1:
+        if c.get("AttackSequenceMode") == "Manual":
+            stages = sorted(stepd)
+            dmg_k = stages[0]
+        else:
+            dmg_k, other = stepd[0], max(stepd[1:], key=lambda x: abs(x - stepd[0]))
     n_shots = max(1.0, num(c.get("MultipleProjectiles")))
+    # (2026-12-20, staged engine scene: the Firecracker's rocket bursts into 5 sparks of 64 - a Giant
+    # took 320 a shot; the table had the one spark and no count)
+    for x in shots:
+        burst = (d.row("projectiles", x) or {}).get("SpawnProjectile")
+        n_shots = max(n_shots, num((d.row("projectiles", burst) or {}).get("SpawnCount")) if burst else 1.0)
     every = num(c.get("HitSpeed"))
+    # (2026-12-20, staged engine scene: the Executioner throws again only once its axe is back - its
+    # hits on a tower came 9 ticks apart, out and back, then 40 ticks later: 2.45 s a throw, not the
+    # 0.9 s of its HitSpeed - and the axe hits on the way out and on the way back)
+    back = max((num((d.row("projectiles", x) or {}).get("PingpongVisualTime")) for x in shots), default=0.0)
+    twice = 2.0 if back else 1.0
+    every += back
     attacks = dmg_k > 0 or bool(shots) or bool(c.get("VariableDamage3"))
     if attacks:
         up(v, "dmg", dmg_k)
         up(v, "hit_every", every / 5000.0)
-        up(v, "dps", dmg_k * n_shots * 1000.0 / every if every > 0 else 0.0)
+        up(v, "dps", dmg_k * n_shots * twice * 1000.0 / every if every > 0 else 0.0)
         up(v, "first_hit", num(c.get("LoadTime")) / 5000.0)
+        up(v, "far_dmg", other)
+        if stages:                                   # (a fourth stage: the evo Inferno Dragon's, after 49 hits)
+            v["ramp_mid"], v["ramp_dmg"] = stages[1], stages[min(2, len(stages) - 1)]
+            if len(stages) > 3:
+                v["ramp_last"] = stages[-1]
         # (engine target_lost: LoadAfterRetarget / LoadFirstHit units drop the swing at once; the rest,
         # hitting every 2 ms or more, wait ATTACK_FINISH_TIME_MS 250, or their own AttackFinishTime)
         if not (c.get("LoadAfterRetarget") or c.get("LoadFirstHit")):
@@ -485,7 +548,8 @@ def unit_cols(d: Data, c: dict, depth=0) -> dict:
     up(v, "dash_min", num(c.get("DashMinRange")) / 10000.0)
     up(v, "dash_max", num(c.get("DashMaxRange")) / 10000.0)
     up(v, "dash_radius", num(c.get("DashRadius")) / 10000.0)
-    up(v, "ramp_dmg", num(c.get("VariableDamage3")) * L)
+    if not stages:
+        up(v, "ramp_dmg", num(c.get("VariableDamage3")) * L)
     up(v, "ramp_time", (num(c.get("VariableDamageTime1")) + num(c.get("VariableDamageTime2"))) / 10000.0)
     up(v, "kamikaze", 1.0 if c.get("Kamikaze") else 0.0)
     up(v, "hook_range", num(c.get("SpecialRange")) / 10000.0)
@@ -510,8 +574,11 @@ def unit_cols(d: Data, c: dict, depth=0) -> dict:
     up(v, "dash_reach", num(c.get("DashSecondaryRange")) / 10000.0)
     up(v, "hide_time", num(c.get("HideTimeMs")) / 5000.0)
     up(v, "up_time", num(c.get("UpTimeMs")) / 5000.0)
-    up(v, "ramp_mid", num(c.get("VariableDamage2")) * L)
-    up(v, "reflect_tower", num(c.get("ReflectAttackCrownTowerDamage")) / 100.0)
+    if not stages:
+        up(v, "ramp_mid", num(c.get("VariableDamage2")) * L)
+    # (2026-12-20, staged engine scene: the Electro Giant's zap does 97 to a crown tower - this field's
+    # 38 is a damage at level 1 like the zap's 75 (192), not a share; the table said "0.38 of it")
+    up(v, "reflect_tower", num(c.get("ReflectAttackCrownTowerDamage")) * L)
     up(v, "reflect_stop", num(c.get("ReflectedAttackBuffDuration")) / 5000.0)
     up(v, "push3", num(c.get("MeleePushback3")) / 3000.0)
     up(v, "kamikaze_time", num(c.get("KamikazeTime")) / 5000.0)
@@ -606,15 +673,28 @@ def thing_cols(d: Data, name: str) -> dict | None:
     return None
 
 
-def card_cols(d: Data, table: str, row: dict) -> dict:
+def card_cols(d: Data, table: str, row: dict, units: dict | None = None) -> dict:
+    """units: the finished unit rows. A card's a_ / b_ numbers are its unit's FINISHED row (2026-12-20:
+    they were read afresh from the tables, so a card in hand had none of its unit's scripted-move
+    numbers and none of the hand corrections - 79 card rows differed from their unit's row)."""
     v = {}
     up(v, "cost", num(row.get("ManaCost")) / 10.0)
     kind = {"spells_characters": "troop", "spells_buildings": "building", "spells_other": "spell"}.get(table)
     summon = row.get("SummonCharacter")
     if kind is None:                                         # (evolved and hero forms: by what they make)
-        kind = ("building" if d.row("characters", summon).get("IsBuilding") else "troop") if summon else "spell"
+        # (2026-12-20: the evolved Giant and evolved Elite Barbarians name their troops only in
+        # SummonCharactersList and were read as spells - watch/table_vs_engine.py found it)
+        lead = summon or next((x for x in row.get("SummonCharactersList") or [] if isinstance(x, str) and x), None)
+        kind = ("building" if d.row("characters", lead).get("IsBuilding") else "troop") if lead else "spell"
     if row.get("TypeOfSpell") in ("Troop", "Building", "Spell"):
         kind = row["TypeOfSpell"].lower()
+    else:
+        # (2026-12-20, the engine: the Furnace walks - it is a troop in the buildings' table - and so
+        # does the Heal Spirit, which read as a spell. A card that puts down a unit that walks is a troop)
+        lead = summon or next((x for x in row.get("SummonCharactersList") or [] if isinstance(x, str) and x), None)
+        c0 = d.row("characters", lead) if lead else None
+        if c0 and not c0.get("IsBuilding") and num(c0.get("Speed")) > 0 and num(c0.get("Hitpoints")) > 0:
+            kind = "troop"
     v[kind] = 1.0
     up(v, "enemy_side", 1.0 if row.get("CanDeployOnEnemySide") else 0.0)
     up(v, "radius", num(row.get("Radius")) / 10000.0)
@@ -645,7 +725,7 @@ def card_cols(d: Data, table: str, row: dict) -> dict:
     if kind == "spell" and not made and d.has("area_effect_objects", row.get("Name")):
         made.append((row["Name"], 1.0))
     for (name, count), pre, nk in zip(made[:2], ("a_", "b_"), ("n", "n2")):
-        cols = thing_cols(d, name) or {}
+        cols = dict(units[name]) if units and name in units else (thing_cols(d, name) or {})
         if table == "spells_other" and kind == "spell" and d.row("characters", name) and not d.has("projectiles", name):
             # a spell that is a unit going off at once (Rage's bottle, the Heal Spirit): what it leaves
             c = d.row("characters", name)
@@ -660,8 +740,55 @@ def card_cols(d: Data, table: str, row: dict) -> dict:
     return v
 
 
+def staged_areas(units: dict, root: Path = ROOT) -> dict:
+    """Units whose scripted area builds up in stages (ActionBlowdartGoblinEvoDamage's DamageList):
+    name -> act_area_dmg (first stage) / act_area_mid / act_area_top. 2026-12-20: the unit's row had
+    the top stage alone - the engine's first darts poison for 64 a second, not 307."""
+    import glob
+    import tomllib
+    out = {}
+    L = LEVEL / 1000.0
+    for f in sorted(glob.glob(str(root / "decoded/csv_logic/**/*.toml"), recursive=True)):
+        try:
+            d = tomllib.loads(Path(f).read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError:
+            continue
+        for a in (d.get("ACTION") or {}).values():
+            if isinstance(a, dict) and a.get("ClassType") == "ActionBlowdartGoblinEvoDamage" and len(a.get("DamageList") or []) > 1:
+                dl = [float(x) * L for x in a["DamageList"]]
+                for name in [*(d.get("CHARACTER") or {}), *(d.get("EXT") or {})]:
+                    if units.get(name, {}).get("act_area_dmg"):
+                        out[name] = {"act_area_dmg": dl[0], "act_area_mid": dl[1] if len(dl) > 2 else 0.0, "act_area_top": dl[-1]}
+    return out
+
+
+# Health and damage in points are whole numbers in the engine, rounded DOWN (value * 256 / 100 in whole
+# numbers: an evolved Musketeer's 85 -> 217, not 217.6). 2026-12-20, user: the table matches the engine -
+# measured on every card staged in it: 206 of 206 healths and 83 of 83 damages are the rounded-down value
+# (the table's 4 decimals had even rounded three UP: Archer Queen 1001 for 1000). Per-second numbers
+# (dps, dots), heals and shares keep their fractions.
+WHOLE = {"hp", "shield", "dmg", "far_dmg", "charge_dmg", "dash_dmg", "ramp_mid", "ramp_dmg", "ramp_last", "reflect_dmg",
+         "reflect_tower", "start_dmg", "death_dmg", "chain_after_dmg", "act_area_dmg", "act_area_mid", "act_area_top",
+         "spawn_hp", "death_hp", "act_spawn_hp"}
+
+
 def clean(v: dict, cols) -> dict:
-    return {k: round(min(float(v[k]), 20.0), 4) for k in cols if v.get(k)}
+    """A row while the table is being put together: full precision, so numbers worked out from other
+    rows start from the game's value (finish() rounds, once, at the end)."""
+    return {k: round(min(float(v[k]), 20.0), 9) for k in cols if v.get(k)}
+
+
+def finish(row: dict) -> dict:
+    """A row as the table stores it: health and damage in points rounded DOWN as the engine has them,
+    the rest to 4 decimals."""
+    out = {}
+    for k, x in row.items():
+        if (k[2:] if k[:2] in ("a_", "b_") else k) in WHOLE:
+            x = math.floor(x * 1000.0 + 1e-6) / 1000.0
+        x = round(x, 4)
+        if x:
+            out[k] = x
+    return out
 
 
 def action_damage(root: Path = ROOT) -> dict:
@@ -733,6 +860,9 @@ FIXES = {
     # the Skeleton King's graveyard brings out clones: 1 HP (the engine's battles: every one 1 / 1)
     "SkeletonKingSkeleton": {"hp": 0.001},
     "SkeletonKingGraveyard": {"spawn_hp": 0.001},
+    # (staged engine scenes 2026-12-20) the hero Berserker as a bear, 3.5 s: its hits 167 every 0.2 s
+    # (102 every 0.6 s before), walking 135 a tick (90) - the form's row had the ordinary numbers
+    "BerserkerHero_BearForm": {"dmg": 0.1679, "hit_every": 0.04, "dps": 0.8397, "speed": 1.35},
     # its only repeat is a joke (a sound every 5 s), nothing in the battle
     "MinionGiant": {"loop_every": 0, "loop_first": 0},
 }
@@ -771,8 +901,8 @@ def scripted_moves(units: dict, root: Path = ROOT) -> dict:
                 # list keeps both)
                 if isinstance(v, dict) and (sect != "EXT" or str(v.get("Base", "")).startswith(("PROJECTILE.", "AEO.", "BUFF.", "ACTION."))):
                     objs.setdefault(n, []).append((sect, v) if sect != "EXT" else (str(v["Base"]).split(".")[0], v))
-        if not any(s == "ACTION" for lst in objs.values() for s, _ in lst):
-            continue
+        # (no skipping of files without an ACTION section: an action can be written in place,
+        # inside the unit's own row - the Dagger Duchess's burst)
         var = {n: v.get("DefaultValue") for n, lst in objs.items() for s, v in lst if s == "VARIABLE"}
 
         def walk(v, other, seen, found):
@@ -780,7 +910,9 @@ def scripted_moves(units: dict, root: Path = ROOT) -> dict:
                 if v.get("ClassType") and seen:                 # (an action written in place)
                     found.append(("", "ACTION", v, other))
                 for k, x in v.items():
-                    walk(x, other or k in OTHERS, seen, found)
+                    # ("SuccessAction": what its own move then does to the one it hit - a buff from there
+                    # is on that unit (the hero Giant's 2 s stun), an area from there still its own: "t")
+                    walk(x, other or ("t" if k == "SuccessAction" else k in OTHERS), seen, found)
             elif isinstance(v, list):
                 for x in v:
                     walk(x, other, seen, found)
@@ -788,6 +920,12 @@ def scripted_moves(units: dict, root: Path = ROOT) -> dict:
                 seen.add((v, other))
                 for sect, o in objs[v]:
                     found.append((v, sect, o, other))
+                    if sect == "ABILITY":               # (an ability's own "Buff" is one it gives ITSELF:
+                        for k, x in o.items():          # the Archer Queen's cloak slows her, not others)
+                            if k == "Buff" and isinstance(x, str) and not other:
+                                found.extend((x, "SELFBUFF", o2, False) for s2, o2 in objs.get(x, []) if s2 == "BUFF")
+                            walk(x, other or (k in OTHERS and k != "Buff"), seen, found)
+                        continue
                     walk(o, other or sect in ("AEO", "PROJECTILE"), seen, found)
 
         for sect in ("CHARACTER", "EXT", "BUILDING"):
@@ -804,8 +942,10 @@ def scripted_moves(units: dict, root: Path = ROOT) -> dict:
                             up(v, "trig_hp", max(o.get("HealthPercentages") or [0]) / 100.0)
                         elif ct == "ActionGoblinDrillEvoRelocate":
                             up(v, "trig_hp", max(o.get("HideHpThresholds") or [0]) / 100.0)
+                            up(v, "trig_hp2", (sorted(set(o.get("HideHpThresholds") or []))[-2:-1] or [0])[0] / 100.0)
                         elif ct == "ActionSkeletonBarrelPopBalloon":
                             up(v, "trig_hp", max(o.get("DropBalloonAtHpList") or [0]) / 100.0)
+                            up(v, "trig_hp2", (sorted(set(o.get("DropBalloonAtHpList") or []))[-2:-1] or [0])[0] / 100.0)
                         elif ct == "ActionChangeGameObjectData" and o.get("NewCharacterData"):
                             v["act_transform"] = 1.0
                         elif ct in ("ActionInterval", "ActionHunterNetAttack", "ActionCounter") and \
@@ -844,12 +984,35 @@ def scripted_moves(units: dict, root: Path = ROOT) -> dict:
                             up(v, "act_push", num(o.get("PushBackStrength")) / 3000.0)
                             up(v, "act_area_radius", num(o.get("PushBackRadius")) / 10000.0)
                             up(v, "act_area_dmg", num(o.get("PushBackDamage")) * L)
+                        elif ct == "ActionExecutionerEvoProjectile":
+                            up(v, "near_strong", num(o.get("StrongDamageRange")) / 10000.0)
+                            # (its ordinary axe is "Damage" - the engine's battles: 179 - and the
+                            # stronger one inside near_strong 241; the row said 241 for both)
+                            old = units[name].get("dmg", 0.0)
+                            if old and units[name].get("hp") and num(o.get("Damage")) and num(o.get("StrongDamage")):
+                                v["dmg"], v["far_dmg"] = num(o["Damage"]) * L, num(o["StrongDamage"]) * L
+                                v["dps"] = units[name].get("dps", 0.0) * v["dmg"] / old
+                            up(v, "act_push", num(o.get("FirstStrongHitPushback")) / 3000.0)
+                        elif ct == "ActionBurstAttack":
+                            up(v, "burst_n", num(o.get("MaxChargeCount")) / 10.0)
+                            up(v, "burst_recharge", num(o.get("RechargeTime")) / 1000.0)
+                        elif ct == "ActionDoPushbackFromInstigator":
+                            up(v, "act_push", num(o.get("PushbackStrength")) / 3000.0)
+                        elif ct == "ActionMegaMinionHeroAbility":
+                            up(v, "act_return", num(o.get("ReturnDelay")) / 10000.0)
+                        elif ct == "ActionTaunt" and num(o.get("ValidDuration")) >= 500:
+                            up(v, "act_taunt", num(o.get("ValidDuration")) / 10000.0)
+                        elif ct in ("ActionFilter", "ActionWaitToActivate"):
+                            m = re.search(r"!target_in_range\((\w+)\)", str(o.get("Condition", "")))
+                            if m and m.group(1) in var:
+                                up(v, "far_from", num(var[m.group(1)]) / 10000.0)
                         elif ct == "ActionWarpCharacter":
                             up(v, "act_warp", abs(num(o.get("WarpY"))) / 10000.0)
                         elif ct == "ActionMusketeerSnipe":
                             up(v, "act_ammo", num(o.get("AmmoCount")) / 10.0)
                             up(v, "act_range", num(o.get("SnipeMaxRange")) / 100000.0)
                             up(v, "act_min_range", num(o.get("SnipeMinRange")) / 10000.0)
+                            up(v, "far_from", num(o.get("SnipeMinRange")) / 10000.0)
                         elif ct == "ActionCannonBarrage":
                             up(v, "act_shots_n", len(o.get("BombHorizontalOffsets") or []) / 10.0)
                         elif ct == "ActionKnockback":
@@ -860,6 +1023,8 @@ def scripted_moves(units: dict, root: Path = ROOT) -> dict:
                             lv = num(var[o["RelativeLevelAdjustmentExpression"]])
                             if lv < 0:
                                 up(v, "act_delevel", -lv / 3.0)
+                        if num(o.get("MaxOverHealPercent")) > 100:
+                            up(v, "act_overheal", num(o["MaxOverHealPercent"]) / 100.0)
                         if ct == "ActionSpawn" and o.get("SpawnType") == "BuffType" and o.get("SpawnData"):
                             b = me.resolved(o["SpawnData"], allbuffs) if o["SpawnData"] in allbuffs else {}
                             t = num(o.get("SpawnTime"))
@@ -876,23 +1041,43 @@ def scripted_moves(units: dict, root: Path = ROOT) -> dict:
                             else:
                                 if spd > 100 or num(b.get("HitSpeedMultiplier")) > 100:
                                     up(v, "act_self_haste", (max(spd, num(b.get("HitSpeedMultiplier"))) - 100) / 100.0)
+                                if -100 < spd < 0:
+                                    up(v, "act_self_slow", -spd / 100.0)
+                                if num(b.get("MaxOverHealPercent")) > 100:
+                                    up(v, "act_overheal", num(b["MaxOverHealPercent"]) / 100.0)
                                 if b.get("Invisible") and t < 100000:
                                     up(v, "act_self_invis", t / 5000.0)
                                 if num(b.get("DamageReduction")) > 0:
                                     up(v, "act_self_armor", num(b["DamageReduction"]) / 100.0)
                                 if num(b.get("HealPerSecond")) > 0:
                                     up(v, "act_self_heal", num(b["HealPerSecond"]) * min(t, 1000) / 1000.0 * L)
-                    elif osect == "AEO" and other is False and on in units:
-                        a = units[on]
+                    elif osect == "AEO" and other in (False, "t") and (on in units or o.get("FollowBehaviour")):
+                        a = units.get(on, {})
+                        if o.get("FollowBehaviour"):                  # (an aura that goes where the unit goes)
+                            sh = (d.get("SHAPE") or {}).get(o.get("Shape")) or {}
+                            up(v, "act_area_radius", max(num(sh.get("Width")), num(sh.get("Height")), 2 * num(sh.get("Radius"))) / 20000.0)
+                            if 1000 <= num(o.get("LifeDuration")) < 100000:
+                                up(v, "act_area_life", num(o["LifeDuration"]) / 10000.0)
                         # (an aura that follows the unit and gives its own side and the other side
                         # buffs: the evo Baby Dragon's wind)
                         up(v, "act_area_dmg", a.get("dmg", 0.0))
                         up(v, "act_area_radius", max(a.get("splash", 0.0), num(o.get("MaxRadius")) / 10000.0))
                         up(v, "act_push", a.get("push", 0.0))
+                    elif osect == "SELFBUFF":
+                        b = me.resolved(on, allbuffs) if on in allbuffs else o
+                        spd, hit = num(b.get("SpeedMultiplier")), num(b.get("HitSpeedMultiplier"))
+                        if -100 < spd < 0:
+                            up(v, "act_self_slow", -spd / 100.0)
+                        if spd > 100 or hit > 100:
+                            up(v, "act_self_haste", (max(spd, hit) - 100) / 100.0)
+                        if num(b.get("DamageReduction")) > 0:
+                            up(v, "act_self_armor", num(b["DamageReduction"]) / 100.0)
                     elif osect == "BUFF" and not other and on in allbuffs:
                         b = me.resolved(on, allbuffs)                 # (one its actions give itself, in place)
                         if num(b.get("HealPerSecond")) > 0 and num(b.get("HitFrequency")) <= 50:
                             up(v, "act_self_heal", num(b["HealPerSecond"]) * 0.05 * L)
+                        if num(b.get("AllowedOverHealPerc")) > 100:
+                            up(v, "act_overheal", num(b["AllowedOverHealPerc"]) / 100.0)
                     elif osect == "BUFF" and other and on in allbuffs:
                         b = me.resolved(on, allbuffs)
                         spd = num(b.get("SpeedMultiplier"))
@@ -904,6 +1089,14 @@ def scripted_moves(units: dict, root: Path = ROOT) -> dict:
                             up(v, "act_dot", num(b["DamagePerSecond"]) * L)
                 if spawned:
                     v["act_spawn_n"] = sum(spawned.values())
+                if v.get("far_from"):                  # (that other attack's shot: the strongest in its file)
+                    own = units[name].get("dmg", 0.0)
+                    far = max(((own * num(x["Damage"][1]) / 100.0 if isinstance(x.get("Damage"), list) and x["Damage"][:1] == ["%"]
+                                else units.get(n, {}).get("dmg", 0.0))
+                               for sect2 in ("PROJECTILE", "EXT") for n, x in (d.get(sect2) or {}).items()
+                               if n != name and isinstance(x, dict)), default=0.0)
+                    if far > units[name].get("dmg", 0.0):
+                        v["far_dmg"] = far
                 if v:
                     out[name] = v
     return out
@@ -950,15 +1143,23 @@ def main() -> None:
             missing.append(n)
             continue
         scale = next((f for pre, f in TOWER_LEVEL.items() if n.startswith(pre)), None)
-        if scale:                                            # (crown towers level up on their own table)
-            for k in ("hp", "dmg", "dps"):
+        if scale and cols.get("hp"):                         # (crown towers level up on their own table)
+            cols["hp"] *= scale / LEVEL
+        dscale = next((f for pre, f in TOWER_DMG.items() if n == pre or (n.startswith(pre) and pre in TOWER_LEVEL)), None)
+        if dscale:
+            for k in ("dmg", "dps"):
                 if cols.get(k):
-                    cols[k] *= scale / LEVEL
+                    cols[k] *= dscale / LEVEL
+        hp_scale = next((f for pre, f in TOWER_TROOP_HP.items() if n == pre), None)
+        if hp_scale and cols.get("hp"):
+            cols["hp"] *= hp_scale / LEVEL
         units[n] = clean(cols, COLS)
     for n, cols in {**action_damage(), **granted_charge(), **chain_attacks()}.items():
         if n in units:
             units[n] = clean({**units[n], **cols}, COLS)
     for n, cols in scripted_moves(units).items():
+        units[n] = clean({**units[n], **cols}, COLS)
+    for n, cols in staged_areas(units).items():
         units[n] = clean({**units[n], **cols}, COLS)
     # values the field rules got wrong, put right by hand (2026-12-20 audit, each checked in the game
     # files or the engine's battles): a buff a unit gives ITSELF read as one its hits give others, and
@@ -970,17 +1171,19 @@ def main() -> None:
     for table in ("spells_characters", "spells_buildings", "spells_other", "spells_evolved", "spells_hero_form"):
         for name, row in d.t[table].items():
             if name not in cards and not row.get("NotInUse"):
-                cards[name] = clean(card_cols(d, table, {**row, "Name": name}), CARD_COLS)
+                cards[name] = clean(card_cols(d, table, {**row, "Name": name}, units), CARD_COLS)
     out = {"about": "What the AI is told about each card and unit from the game's data (tools/make_card_stats.py, "
                     "rl/model.py CardStat / UnitStat). Columns that are 0 are left out. Only add columns at the end.",
            "level": LEVEL, "cols": list(COLS), "card_cols": list(CARD_COLS),
-           "units": dict(sorted(units.items())), "cards": dict(sorted(cards.items()))}
+           "units": {n: finish(r) for n, r in sorted(units.items())}, "cards": {n: finish(r) for n, r in sorted(cards.items())}}
     (ROOT / "rl/card_stats.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
     used = {k for v in units.values() for k in v}
     playable = json.loads((ROOT / "rl/cards.json").read_text(encoding="utf-8"))
     print(f"{len(units)} units ({len(missing)} names not in the data: {missing[:12]}), {len(cards)} cards; "
           f"{len(COLS)} columns ({len(set(COLS) - used)} never used: {sorted(set(COLS) - used)}); "
           f"{len(CARD_COLS)} card columns; playable cards without stats: {[c for c in playable if c not in cards]}")
+    print("NOT CHECKED YET: run  python -I watch/table_vs_engine.py --table <this table>  (every card staged in the "
+          "engine; restarts refuse a table that has not passed)")
 
 
 if __name__ == "__main__":

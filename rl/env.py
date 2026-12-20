@@ -15,8 +15,9 @@ Observation (dict):
   units    float32 (64, F)      per-unit features: position, HP, kind flags, state (walking /
                                 attacking / deploying / other), attack clock and load, target
                                 (offset and whether it is a tower), movement per tick, and flags
-                                for spells in flight, spell areas and units underground. An enemy
-                                underground (Miner, Goblin Drill) shows its trail, not its target;
+                                for spells in flight, spell areas and units underground. A unit
+                                underground (Miner, Goblin Drill), either side's, shows its trail, not
+                                its health or its target;
                                 a spell in flight shows where it is and how it moves
   unit_ids int64   (64,)        unit identity index (hashed name, 0 = padding), for embeddings
   hand     int64   (5,)         card index of the 4 hand cards + next card
@@ -151,6 +152,17 @@ UNIT_F = 25
 # Tombstone's TombstoneHero_visual_dummy: 2,559,997), which read as 2560 overflowed half precision and
 # made training's first update with heroes NaN (2026-12-19). The largest real one is a King Tower's ~4,800.
 HP_CAP = 20000
+# Pieces the engine keeps only to draw something, left out of the AI's inputs (2026-12-20, user): the hero
+# Tombstone is three pieces on one tile - the building (529 HP), the sleeping monster, and a dummy with
+# 2,559,997 filler HP that nothing can hit. A player sees one tombstone; the AI got the dummy as a third
+# unit with 20,000 HP, in its unit list and in the board picture's building health.
+# (watch/table_vs_engine.py fails on any new piece born with filler HP until it is listed here or explained.)
+GRAPHICS_ONLY = frozenset({"TombstoneHero_visual_dummy", "TombstoneHero_broken_visual_dummy"})
+# Pieces that are really there but whose engine health is a filler: a Goblin Drill travelling underground
+# is its own piece with 2,560 "health" until it comes up as the drill (1,313). Its owner was shown 2,560 /
+# 2,560 while it dug (the opponent nothing, as for any enemy underground); now no health for either side
+# (2026-12-20, user: a drill's health isn't known before it surfaces).
+FILLER_HP = frozenset({"GoblinDrillDig", "GoblinDrill_EV1_Dig"})
 N_SCALARS = 27
 N_UNIT_IDS = 1024
 # the play history (PlayHistory): the last MAX_PLAYS plays of both sides, PLAY_F numbers each.
@@ -685,6 +697,8 @@ class Encoder:
         own_lv, opp_lv, mean_lv = self.known_levels(b, team)
         # (with the death bombs on their fuse: no HP, their fuse is their deploy timer - from run3 ~14300)
         for u in b.units + getattr(b, "bombs", []):
+            if u.name in GRAPHICS_ONLY:
+                continue
             vy = self.view_y(team, u.y)
             row = min(H - 1, max(0, vy // TILE))
             # (a unit whose middle is exactly on the line between two columns - the King Towers, 4 tiles
@@ -697,7 +711,7 @@ class Encoder:
             cat = 3 if u.tower else 2 if u.building else 1 if u.air else 0
             for c in cols:
                 col = self.view_col(team, c)
-                if (own or u.state != UNDERGROUND) and u.hp > 0:     # an enemy underground: no HP shown
+                if u.state != UNDERGROUND and u.hp > 0 and u.name not in FILLER_HP:     # underground: no HP shown
                     grid[(0 if own else 4) + cat, row, col] += share * min(u.hp, HP_CAP) / 1000.0
                 grid[8 if own else 9, row, col] += share
             rows.append((0 if own else 1, abs(vy - king_y), u, vy, own))
@@ -741,10 +755,12 @@ class Encoder:
                     born = fx_born.get(u[0], b.tick)
                     fx.area(unit_fx[i], name, (b.tick - born) * TICK_MS)
                 continue
-            # an enemy travelling underground (Miner, Goblin Drill): its trail shows (the engine routes
-            # it by a bridge, so many targets share the same path), not its target or its HP
+            # a unit travelling underground (Miner, Goblin Drill): its trail shows (the engine routes
+            # it by a bridge, so many targets share the same path), not its target or its HP - to
+            # EITHER player (2026-12-20, user: neither sees an underground Miner's or drill's health
+            # or where it comes up; until then its owner was shown all of it)
             under = u.state == UNDERGROUND
-            hidden = under and not own
+            hidden = under
             # (a King Tower asleep - inactive, or waiting to switch on - has the enemy's right-hand princess
             # tower as its target in the engine, though it shoots nothing: not shown, 2026-12-14, as it told
             # the AI which side is its right)
@@ -755,7 +771,8 @@ class Encoder:
             dig = dig_target.get(u.id) if hidden else None
             if dig:                               # a mirrored digger: its effect shows where it comes up
                 tdx, tdy = sx * (dig[0] - u.x) / ARENA_W, sgn * (dig[1] - u.y) / ARENA_H
-            hp, mhp = (0, 0) if hidden or u.hp < 0 else (min(u.hp, HP_CAP), min(u.max_hp, HP_CAP))     # (a bomb: no HP)
+            hp, mhp = ((0, 0) if hidden or u.hp < 0 or u.name in FILLER_HP      # (a bomb: no HP)
+                       else (min(u.hp, HP_CAP), min(u.max_hp, HP_CAP)))
             urows.append([(ARENA_W - u.x if flipped else u.x) / ARENA_W, vy / ARENA_H, hp / max(1, mhp), hp / 1000.0,
                           float(own), float(u.air), float(u.building), float(u.tower), mhp / 1000.0, 1.0,
                           float(u.state == 1), float(u.state == 2), float(u.state == 4),
