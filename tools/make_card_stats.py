@@ -71,6 +71,48 @@ COLS = (
     # its splash / landing / death damage reaches flying units (2026-12-05: a Balloon's death bomb,
     # Wall Breakers' blast, a Bomb Tower's death bomb do, while their own attack hits the ground only)
     "splash_air",
+    # how far a charger walks before its charge (2026-12-20, user: it should know it; the engine counts
+    # its run-up as ChargeRange x 10 game units: Prince 2.5 tiles, Dark Prince / Battle Ram 3)
+    "charge_dist",
+    # game numbers the table didn't read until 2026-12-20 (user: "make sure there aren't any others"):
+    # dashes (Bandit, Mega Knight, Golden Knight): speed, time between dashes, time it can't be hurt,
+    # landing time, air time, push on landing, chain count and reach
+    "jump_speed", "dash_every", "dash_safe", "dash_land", "dash_time", "dash_push", "dash_count", "dash_reach",
+    # Tesla / Ghost: time to hide and to come up; Inferno's middle damage stage; Electro Giant's reflect
+    # to towers and its stun; Monk's third-hit push; Skeleton Barrel's fall time; a first hit it must
+    # load (Sparky); evo Battle Ram charging on after a hit; Fisherman's hook load
+    "hide_time", "up_time", "ramp_mid", "reflect_tower", "reflect_stop", "push3", "kamikaze_time",
+    "load_first", "charge_keep", "hook_load",
+    # spawns: how long death spawns take to come in, how far they and live spawns spread, death spawns
+    # pushed out (Golem, Lava Hound); crosses the river by hovering (Battle Healer, Ghost); area
+    # damage reaches it while invisible (Archer Queen, Ghost); most of a kind at once (evo Skeletons)
+    "death_deploy", "death_spread", "spawn_spread", "death_spawn_push", "hover", "area_hits_invis", "group_max",
+    # shots and areas: chain reach (Electro Dragon), shortest throw (Executioner, The Log), troops
+    # landing from a shot coming in (Goblin Barrel), width (The Log), first spawn of an area
+    # (Graveyard, Royal Delivery), an area hitting the biggest targets (Lightning)
+    "chain_reach", "shot_min_dist", "land_deploy", "width", "spawn_delay", "hits_biggest",
+    # stop-and-go walkers (Giant, Golem, Royal Giant...): walk this long, then stand this long (their
+    # "speed" is the file's, their average: 52 a tick while walking for a Giant); the wait after its
+    # target is lost mid-swing before it moves on (250 ms for most, own value for some); the evo
+    # Electro Dragon's chain that never ends (hops after the 3rd: less damage, no stun); clone / Skeleton
+    # King's souls skip it; Fisherman's pull speeds; a champion / hero ability's cast and trigger time
+    "walk_for", "stand_for", "finish_wait", "chain_endless", "chain_after_dmg", "no_clone", "no_soul",
+    "pull_speed", "self_pull_speed", "ability_cast", "ability_delay",
+    # what its scripted game actions do (scripted_moves: evolutions, heroes, champions): the HP share
+    # that sets one off, a repeating one's interval and first run, troops it brings out, an area of
+    # its own (damage, reach, push), what it does to others (slow, stop, damage over time, a level
+    # lost, launched in the air, pulled down from the air, captured), to its own side around it
+    # (haste) and to itself (haste, invisible, armor, heal), a hit every Nth attack, a jump back, a
+    # snipe's ammo and reach, a barrage's bombs, a reflect, a change of form
+    "trig_hp", "loop_every", "loop_first", "act_spawn_n", "act_spawn_hp", "act_spawn_dps", "act_area_dmg",
+    "act_area_radius", "act_push", "act_slow", "act_stop", "act_dot", "act_delevel", "act_launch",
+    "act_ground_air", "act_capture_dps", "act_capture_radius", "act_aura_haste", "act_self_haste",
+    "act_self_invis", "act_self_armor", "act_self_heal", "act_every_hits", "act_warp", "act_ammo", "act_range",
+    "act_min_range", "act_shots_n", "act_reflect", "act_transform",
+    # (user 2026-12-20) Bats' quick dart into their target as they bite; the most a shot may wait at
+    # random before leaving (the Hunter's pellets leave up to 0.2 s apart; each pellet's own wait is
+    # drawn in the battle, not known before)
+    "attack_dart", "shot_jitter",
 )
 CARD_OWN = ("cost", "n", "n2", "troop", "building", "spell", "enemy_side", "radius", "spread", "waves", "shots",
             "stagger", "mirror", "champion", "own_troops", "evo", "hero")
@@ -307,6 +349,11 @@ def shot_cols(d: Data, name) -> dict:
     up(v, "shot_speed", num(p.get("Speed")) / 2000.0)
     up(v, "homing", 1.0 if p.get("Homing") else 0.0)
     up(v, "chain", num(p.get("ChainedHitCount")) / 5.0)
+    up(v, "chain_reach", num(p.get("ChainedHitRadius")) / 10000.0)
+    up(v, "shot_min_dist", num(p.get("MinDistance")) / 10000.0)
+    up(v, "land_deploy", num(p.get("SpawnCharacterDeployTime")) / 5000.0)
+    up(v, "width", num(p.get("RadiusY")) / 10000.0)
+    up(v, "shot_jitter", num(p.get("RandomDelay")) / 1000.0)
     up(v, "gnd", 1.0 if p.get("AoeToGround") or not p.get("Radius") else 0.0)
     up(v, "air", 1.0 if p.get("AoeToAir") or not p.get("Radius") else 0.0)
     roll = p
@@ -332,6 +379,8 @@ def area_cols(d: Data, name) -> dict:
     up(v, "area_life", num(a.get("LifeDuration")) / 10000.0)
     up(v, "area_every", max(0.0, num(a.get("HitSpeed"))) / 5000.0)
     up(v, "targets", num(a.get("MaximumTargets")) / 5.0)
+    up(v, "spawn_delay", num(a.get("SpawnInitialDelay")) / 5000.0)
+    up(v, "hits_biggest", 1.0 if a.get("HitBiggestTargets") else 0.0)
     # who it hits, from its target filter (game_object_filters): an area against enemy troops hits
     # the ground, and the air unless the filter leaves flying things out (Earthquake, The Log's
     # kin). Areas for one's own troops (Rage, Graveyard's spawner), buildings-only ones and ones
@@ -353,6 +402,12 @@ def unit_cols(d: Data, c: dict, depth=0) -> dict:
     up(v, "hp", num(c.get("Hitpoints")) * L)
     up(v, "shield", num(c.get("ShieldHitpoints")) * L)
     up(v, "speed", num(c.get("Speed")) / 100.0 if not c.get("IsBuilding") else 0.0)
+    # (a stop-and-go walker steps Speed x (stop + wait) / stop while walking - the engine's loader: Giant
+    # 52 - and stands WaitMS in every cycle, so on average it covers its Speed: walk_for / stand_for)
+    up(v, "walk_for", num(c.get("StopMovementAfterMS")) / 5000.0)
+    up(v, "stand_for", num(c.get("WaitMS")) / 1000.0)
+    up(v, "no_clone", 1.0 if c.get("IgnoreClone") else 0.0)
+    up(v, "no_soul", 1.0 if c.get("IgnoreResurrect") else 0.0)
     up(v, "fly", 1.0 if c.get("FlyingHeight") else 0.0)
     up(v, "bld", 1.0 if c.get("IsBuilding") else 0.0)
     up(v, "life", max(num(c.get("LifeTime")), num(c.get("Lifetime"))) / 60000.0)
@@ -380,6 +435,10 @@ def unit_cols(d: Data, c: dict, depth=0) -> dict:
         up(v, "hit_every", every / 5000.0)
         up(v, "dps", dmg_k * n_shots * 1000.0 / every if every > 0 else 0.0)
         up(v, "first_hit", num(c.get("LoadTime")) / 5000.0)
+        # (engine target_lost: LoadAfterRetarget / LoadFirstHit units drop the swing at once; the rest,
+        # hitting every 2 ms or more, wait ATTACK_FINISH_TIME_MS 250, or their own AttackFinishTime)
+        if not (c.get("LoadAfterRetarget") or c.get("LoadFirstHit")):
+            up(v, "finish_wait", (num(c.get("AttackFinishTime")) if c.get("OverrideAttackFinishTime") else 250) / 1000.0)
         up(v, "range", num(c.get("Range")) / 10000.0)
         up(v, "min_range", num(c.get("MinimumRange")) / 10000.0)
         up(v, "melee", 1.0 if not shots and num(c.get("Range")) <= 2000 else 0.0)
@@ -397,7 +456,13 @@ def unit_cols(d: Data, c: dict, depth=0) -> dict:
             up(v, "shot_speed", num(p.get("Speed")) / 2000.0)
             up(v, "homing", 1.0 if p.get("Homing") else 0.0)
             up(v, "chain", num(p.get("ChainedHitCount")) / 5.0)
+            up(v, "chain_reach", num(p.get("ChainedHitRadius")) / 10000.0)
+            up(v, "shot_jitter", num(p.get("RandomDelay")) / 1000.0)
             up(v, "roll", num(p.get("ProjectileRange")) / 10000.0)
+        if c.get("ProjectileSpecial"):                     # (Fisherman's hook)
+            h = d.row("projectiles", c["ProjectileSpecial"])
+            up(v, "pull_speed", num(h.get("DragBackSpeed")) / 1000.0)
+            up(v, "self_pull_speed", num(h.get("DragSelfSpeed")) / 1000.0)
     up(v, "sight", num(c.get("SightRange")) / 10000.0)
     up(v, "only_bld", 1.0 if c.get("TargetOnlyBuildings") else 0.0)
     up(v, "only_troop", 1.0 if c.get("TargetOnlyTroops") else 0.0)
@@ -412,6 +477,7 @@ def unit_cols(d: Data, c: dict, depth=0) -> dict:
     put_fx(v, fx, "hit_", ("stop", "slow", "dot", "heal", "pull", "haste", "curse", "clone", "time"))
     # special moves
     up(v, "charge", 1.0 if c.get("ChargeRange") else 0.0)
+    up(v, "charge_dist", num(c.get("ChargeRange")) * 10 / 10000.0)
     up(v, "charge_dmg", num(c.get("DamageSpecial")) * L)
     up(v, "charge_speed", num(c.get("ChargeSpeedMultiplier")) / 400.0)
     up(v, "jump", 1.0 if c.get("JumpEnabled") else 0.0)
@@ -433,13 +499,42 @@ def unit_cols(d: Data, c: dict, depth=0) -> dict:
         up(v, "idle_invis", idle.get("invis", 0.0))
         up(v, "idle_heal", idle.get("heal", 0.0))
     up(v, "hides", 1.0 if c.get("HidesWhenNotAttacking") else 0.0)
+    up(v, "jump_speed", num(c.get("JumpSpeed")) / 1000.0)
+    up(v, "attack_dart", num(c.get("AttackDashTime")) / 1000.0)
+    up(v, "dash_every", num(c.get("DashCooldown")) / 5000.0)
+    up(v, "dash_safe", num(c.get("DashImmuneToDamageTime")) / 1000.0)
+    up(v, "dash_land", num(c.get("DashLandingTime")) / 1000.0)
+    up(v, "dash_time", num(c.get("DashConstantTime")) / 5000.0)
+    up(v, "dash_push", num(c.get("DashPushBack")) / 3000.0)
+    up(v, "dash_count", num(c.get("DashCount")) / 10.0)
+    up(v, "dash_reach", num(c.get("DashSecondaryRange")) / 10000.0)
+    up(v, "hide_time", num(c.get("HideTimeMs")) / 5000.0)
+    up(v, "up_time", num(c.get("UpTimeMs")) / 5000.0)
+    up(v, "ramp_mid", num(c.get("VariableDamage2")) * L)
+    up(v, "reflect_tower", num(c.get("ReflectAttackCrownTowerDamage")) / 100.0)
+    up(v, "reflect_stop", num(c.get("ReflectedAttackBuffDuration")) / 5000.0)
+    up(v, "push3", num(c.get("MeleePushback3")) / 3000.0)
+    up(v, "kamikaze_time", num(c.get("KamikazeTime")) / 5000.0)
+    up(v, "load_first", 1.0 if c.get("LoadFirstHit") else 0.0)
+    up(v, "charge_keep", 1.0 if c.get("KeepChargingAfterAttack") else 0.0)
+    up(v, "hook_load", num(c.get("SpecialLoadTime")) / 5000.0)
+    up(v, "death_deploy", num(c.get("DeathSpawnDeployTime")) / 5000.0)
+    up(v, "death_spread", num(c.get("DeathSpawnRadius")) / 10000.0)
+    up(v, "spawn_spread", num(c.get("SpawnRadius")) / 10000.0)
+    up(v, "death_spawn_push", 1.0 if c.get("DeathSpawnPushback") else 0.0)
+    up(v, "hover", 1.0 if c.get("Hovering") else 0.0)
+    up(v, "area_hits_invis", 1.0 if c.get("AllowAreaDmgWhenInvisible") else 0.0)
+    up(v, "group_max", num(c.get("GroupMaxSize")) / 10.0)
     if c.get("ManaCollectAmount") and c.get("ManaGenerateTimeMs"):
         up(v, "elixir_ps", 10.0 * num(c["ManaCollectAmount"]) / (num(c["ManaGenerateTimeMs"]) / 1000.0))
     up(v, "elixir_death", num(c.get("ManaOnDeath")) / 4.0)
     up(v, "elixir_death_opp", num(c.get("ManaOnDeathForOpponent")) / 4000.0)
     if c.get("Ability"):
         v["ability"] = 1.0
-        up(v, "ability_cost", num(d.row("character_abilities", c["Ability"]).get("ManaCost")) / 5.0)
+        ab = d.row("character_abilities", c["Ability"])
+        up(v, "ability_cost", num(ab.get("ManaCost")) / 5.0)
+        up(v, "ability_cast", num(ab.get("CastTime")) / 5000.0)
+        up(v, "ability_delay", num(ab.get("TriggerDelay")) / 1000.0)
     if depth >= 3:
         return v
     # what it brings out while alive
@@ -569,6 +664,281 @@ def clean(v: dict, cols) -> dict:
     return {k: round(min(float(v[k]), 20.0), 4) for k in cols if v.get(k)}
 
 
+def action_damage(root: Path = ROOT) -> dict:
+    """Damage the game deals through its own action classes rather than a Damage field the tables
+    have: name -> columns to set. (2026-12-20: these read as no damage at all.)
+      evo Blowdart Goblin's poison clouds (ActionBlowdartGoblinEvoDamage): DamageList[i] to the i-th
+        cloud of its controller's AeoList, every HitSpeed ms, CrownDamageDamageMultiplier % to towers
+      evo Executioner's axe (ActionExecutionerEvoProjectile): Damage to the _Normal axe of its file,
+        StrongDamage to the _Strong ones"""
+    import glob
+    import tomllib
+    out = {}
+    L = LEVEL / 1000.0
+    for f in sorted(glob.glob(str(root / "decoded/csv_logic/**/*.toml"), recursive=True)):
+        try:
+            d = tomllib.loads(Path(f).read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError:
+            continue
+        acts = d.get("ACTION") or {}
+        for a in acts.values():
+            if not isinstance(a, dict):
+                continue
+            if a.get("ClassType") == "ActionBlowdartGoblinEvoDamage":
+                ctl = acts.get(a.get("ActionToGetDataFrom")) or {}
+                every = float(a.get("HitSpeed") or 1000)
+                for name, dmg in zip(ctl.get("AeoList") or [], a.get("DamageList") or []):
+                    out[name] = {"dmg": dmg * L, "area_every": every / 5000.0,
+                                 "tower_cut": 1.0 - float(a.get("CrownDamageDamageMultiplier", 100)) / 100.0}
+            elif a.get("ClassType") == "ActionExecutionerEvoProjectile":
+                for name in [*(d.get("PROJECTILE") or {}), *(d.get("EXT") or {})]:
+                    if "_Projectile_Normal" in name:
+                        out[name] = {"dmg": float(a["Damage"]) * L}
+                    elif "_Projectile_Strong" in name:
+                        out[name] = {"dmg": float(a["StrongDamage"]) * L}
+    return out
+
+
+def granted_charge(root: Path = ROOT) -> dict:
+    """Troops that get their charge from a buff one of their own actions gives them (OverrideChargeRange:
+    evo Royal Recruits charge once their shield breaks): name -> {"charge": 1, "charge_dist"}."""
+    import glob
+    import tomllib
+    out = {}
+    for f in sorted(glob.glob(str(root / "decoded/csv_logic/**/*.toml"), recursive=True)):
+        try:
+            d = tomllib.loads(Path(f).read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError:
+            continue
+        rng = {n: b["OverrideChargeRange"] for n, b in (d.get("BUFF") or {}).items()
+               if isinstance(b, dict) and b.get("OverrideChargeRange")}
+        acts = {n: rng[a["SpawnData"]] for n, a in (d.get("ACTION") or {}).items()
+                if isinstance(a, dict) and a.get("SpawnType") == "BuffType" and a.get("SpawnData") in rng}
+        for sect in ("CHARACTER", "EXT"):
+            for n, c in (d.get(sect) or {}).items():
+                hit = [acts[v] for v in (c.values() if isinstance(c, dict) else ()) if isinstance(v, str) and v in acts]
+                if hit:
+                    out[n] = {"charge": 1.0, "charge_dist": hit[0] * 10 / 10000.0}
+    return out
+
+
+FIXES = {
+    # its speed-ups (+100% / +200% hit speed after 3 / 6 hits) are its own, not what its hits do
+    "LittlePrince": {"hit_haste": 0, "hit_time": 0},
+    # the evo Witch heals from her skeletons' souls (act_self_heal), not when she lands; she brings
+    # out 4 more skeletons every 7 s from 8 s (her ordinary skeletons stay as the base Witch's)
+    "Witch_EV1": {"start_heal": 0, "spawn_every": 0.7},
+    # lives as long as the cube (5 s at most), not for ever; its freeze lasts while it does
+    "IceWizardHero_FreezeAeo": {"area_life": 0.5, "hit_time": 0.5},
+    # the Skeleton King's graveyard brings out clones: 1 HP (the engine's battles: every one 1 / 1)
+    "SkeletonKingSkeleton": {"hp": 0.001},
+    "SkeletonKingGraveyard": {"spawn_hp": 0.001},
+    # its only repeat is a joke (a sound every 5 s), nothing in the battle
+    "MinionGiant": {"loop_every": 0, "loop_first": 0},
+}
+
+
+def scripted_moves(units: dict, root: Path = ROOT) -> dict:
+    """What a unit's scripted game actions do, as numbers (2026-12-20, user: "do it now ... make sure
+    there's nothing else missing from the scripted actions"). Evolutions, heroes and champions do
+    much of what makes them different through the game's action scripts, not table fields: the evo
+    Goblin Giant's goblins from half HP on, the evo Electro Giant's pulse, the evo Goblin Cage's
+    capture, the evo P.E.K.K.A's heal on a kill... From each unit every action, area, shot and buff
+    its own fields name is followed through its file; what each kind of action does is read from its
+    own numbers. A buff reached through something that hits others (an area's hit, a shot's hit, an
+    attacker's) counts as done to them, one reached straight from the unit's own actions as done to
+    itself. name -> columns (the units table: spawned troops' and areas' own numbers)."""
+    import glob
+    import re
+    import tomllib
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import make_effects as me
+    allbuffs = me.all_buffs()
+    L = LEVEL / 1000.0
+    OTHERS = {"OnHitAction", "OnHitTargetAction", "TargetBuff", "Buff", "InstigatorAction", "ActionOnTargets",
+              "HitAction", "StrongHitAction", "ActionOnDeflector"}
+    out = {}
+    for f in sorted(glob.glob(str(root / "decoded/csv_logic/**/*.toml"), recursive=True)):
+        try:
+            d = tomllib.loads(Path(f).read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError:
+            continue
+        objs = {}
+        for sect in ("ACTION", "AEO", "PROJECTILE", "BUFF", "ABILITY", "EXT", "VARIABLE"):
+            for n, v in (d.get(sect) or {}).items():
+                # (an EXT counts only as the shot, area, buff or action it extends: not a troop)
+                # (one name can be an action and an area at once: the evo Tesla's appear stun; a
+                # list keeps both)
+                if isinstance(v, dict) and (sect != "EXT" or str(v.get("Base", "")).startswith(("PROJECTILE.", "AEO.", "BUFF.", "ACTION."))):
+                    objs.setdefault(n, []).append((sect, v) if sect != "EXT" else (str(v["Base"]).split(".")[0], v))
+        if not any(s == "ACTION" for lst in objs.values() for s, _ in lst):
+            continue
+        var = {n: v.get("DefaultValue") for n, lst in objs.items() for s, v in lst if s == "VARIABLE"}
+
+        def walk(v, other, seen, found):
+            if isinstance(v, dict):
+                if v.get("ClassType") and seen:                 # (an action written in place)
+                    found.append(("", "ACTION", v, other))
+                for k, x in v.items():
+                    walk(x, other or k in OTHERS, seen, found)
+            elif isinstance(v, list):
+                for x in v:
+                    walk(x, other, seen, found)
+            elif isinstance(v, str) and v in objs and (v, other) not in seen:
+                seen.add((v, other))
+                for sect, o in objs[v]:
+                    found.append((v, sect, o, other))
+                    walk(o, other or sect in ("AEO", "PROJECTILE"), seen, found)
+
+        for sect in ("CHARACTER", "EXT", "BUILDING"):
+            for name, c in (d.get(sect) or {}).items():
+                if not isinstance(c, dict) or name not in units:
+                    continue
+                found = []
+                walk(c, False, {("", False)}, found)
+                v, spawned = {}, {}
+                for on, osect, o, other in found:
+                    ct = o.get("ClassType", "")
+                    if osect == "ACTION":
+                        if ct == "ActionRunActionAtHealth":
+                            up(v, "trig_hp", max(o.get("HealthPercentages") or [0]) / 100.0)
+                        elif ct == "ActionGoblinDrillEvoRelocate":
+                            up(v, "trig_hp", max(o.get("HideHpThresholds") or [0]) / 100.0)
+                        elif ct == "ActionSkeletonBarrelPopBalloon":
+                            up(v, "trig_hp", max(o.get("DropBalloonAtHpList") or [0]) / 100.0)
+                        elif ct == "ActionChangeGameObjectData" and o.get("NewCharacterData"):
+                            v["act_transform"] = 1.0
+                        elif ct in ("ActionInterval", "ActionHunterNetAttack", "ActionCounter") and \
+                                num(o.get("Interval") or o.get("Cooldown")) > 500:   # (faster: checks and effects)
+                            every = num(o.get("Interval") or o.get("Cooldown")) / 10000.0
+                            if not v.get("loop_every") or every < v["loop_every"]:
+                                v["loop_every"] = every
+                                v["loop_first"] = num(o.get("StartCounterAt") or o.get("InitialCooldown")) / 10000.0
+                            if ct == "ActionHunterNetAttack":
+                                up(v, "act_range", num(o.get("Range")) / 10000.0)
+                            if ct == "ActionCounter":
+                                m = None
+                                for on2, s2, o2, _ in found:
+                                    if o2.get("ClassType") == "ActionTakeDamage" and "AddedDamage" in o2:
+                                        m = re.search(r"\*\s*(\d+)", str(o2["AddedDamage"]))
+                                up(v, "act_reflect", float(m.group(1)) / 4.0 if m else 0.0)
+                        elif ct in ("ActionSpawn", "ActionSpawnToLocation") and o.get("SpawnType") == "CharacterType":
+                            s = units.get(o.get("SpawnData"), {})
+                            spawned[id(o)] = max(1.0, num(o.get("Count"))) / 10.0      # (once per action)
+                            up(v, "act_spawn_hp", s.get("hp", 0.0))
+                            up(v, "act_spawn_dps", s.get("dps", 0.0))
+                        elif ct == "ActionGhostEvoSpawnSummon":
+                            for k in ("LeftSummonType", "RightSummonType"):
+                                s = units.get(o.get(k), {})
+                                spawned[(id(o), k)] = 0.1
+                                up(v, "act_spawn_hp", s.get("hp", 0.0))
+                                up(v, "act_spawn_dps", s.get("dps", 0.0))
+                        elif ct == "ActionCaptureCharacter":
+                            up(v, "act_capture_dps", num(o.get("DamagePerHit")) * 1000.0 / max(1.0, num(o.get("HitFrequency"))) * L)
+                            up(v, "act_capture_radius", num(o.get("CaptureRadius")) / 10000.0)
+                        elif ct == "ActionMegaKnightUppercut":
+                            up(v, "act_push", num(o.get("PushBackStrength")) / 3000.0)
+                            m = re.search(r"%\s*(\d+)", str(o.get("ExecuteIfTrue", "")))
+                            up(v, "act_every_hits", float(m.group(1)) / 5.0 if m else 0.0)
+                        elif ct in ("ActionDamagingPushBack", "ActionSpawnGuard"):
+                            up(v, "act_push", num(o.get("PushBackStrength")) / 3000.0)
+                            up(v, "act_area_radius", num(o.get("PushBackRadius")) / 10000.0)
+                            up(v, "act_area_dmg", num(o.get("PushBackDamage")) * L)
+                        elif ct == "ActionWarpCharacter":
+                            up(v, "act_warp", abs(num(o.get("WarpY"))) / 10000.0)
+                        elif ct == "ActionMusketeerSnipe":
+                            up(v, "act_ammo", num(o.get("AmmoCount")) / 10.0)
+                            up(v, "act_range", num(o.get("SnipeMaxRange")) / 100000.0)
+                            up(v, "act_min_range", num(o.get("SnipeMinRange")) / 10000.0)
+                        elif ct == "ActionCannonBarrage":
+                            up(v, "act_shots_n", len(o.get("BombHorizontalOffsets") or []) / 10.0)
+                        elif ct == "ActionKnockback":
+                            up(v, "act_launch", num(o.get("Duration")) / 1000.0)
+                        elif ct == "ActionAirToGround" and other:     # (the evo Royal Hogs' own landing: not this)
+                            up(v, "act_ground_air", num(o.get("TotalDuration")) / 5000.0)
+                        elif ct == "ActionSetCharacterLevel" and o.get("RelativeLevelAdjustmentExpression") in var:
+                            lv = num(var[o["RelativeLevelAdjustmentExpression"]])
+                            if lv < 0:
+                                up(v, "act_delevel", -lv / 3.0)
+                        if ct == "ActionSpawn" and o.get("SpawnType") == "BuffType" and o.get("SpawnData"):
+                            b = me.resolved(o["SpawnData"], allbuffs) if o["SpawnData"] in allbuffs else {}
+                            t = num(o.get("SpawnTime"))
+                            spd = num(b.get("SpeedMultiplier"))
+                            if other:
+                                if spd > 100:
+                                    up(v, "act_aura_haste", (spd - 100) / 100.0)
+                                if spd <= -100 or num(b.get("HitSpeedMultiplier")) <= -95:
+                                    up(v, "act_stop", min(t, 5000) / 5000.0)
+                                elif spd < 0:
+                                    up(v, "act_slow", -spd / 100.0)
+                                if num(b.get("DamagePerSecond")) > 0:
+                                    up(v, "act_dot", num(b["DamagePerSecond"]) * L)
+                            else:
+                                if spd > 100 or num(b.get("HitSpeedMultiplier")) > 100:
+                                    up(v, "act_self_haste", (max(spd, num(b.get("HitSpeedMultiplier"))) - 100) / 100.0)
+                                if b.get("Invisible") and t < 100000:
+                                    up(v, "act_self_invis", t / 5000.0)
+                                if num(b.get("DamageReduction")) > 0:
+                                    up(v, "act_self_armor", num(b["DamageReduction"]) / 100.0)
+                                if num(b.get("HealPerSecond")) > 0:
+                                    up(v, "act_self_heal", num(b["HealPerSecond"]) * min(t, 1000) / 1000.0 * L)
+                    elif osect == "AEO" and other is False and on in units:
+                        a = units[on]
+                        # (an aura that follows the unit and gives its own side and the other side
+                        # buffs: the evo Baby Dragon's wind)
+                        up(v, "act_area_dmg", a.get("dmg", 0.0))
+                        up(v, "act_area_radius", max(a.get("splash", 0.0), num(o.get("MaxRadius")) / 10000.0))
+                        up(v, "act_push", a.get("push", 0.0))
+                    elif osect == "BUFF" and not other and on in allbuffs:
+                        b = me.resolved(on, allbuffs)                 # (one its actions give itself, in place)
+                        if num(b.get("HealPerSecond")) > 0 and num(b.get("HitFrequency")) <= 50:
+                            up(v, "act_self_heal", num(b["HealPerSecond"]) * 0.05 * L)
+                    elif osect == "BUFF" and other and on in allbuffs:
+                        b = me.resolved(on, allbuffs)
+                        spd = num(b.get("SpeedMultiplier"))
+                        if spd > 100:
+                            up(v, "act_aura_haste", (spd - 100) / 100.0)
+                        elif -100 < spd < 0:
+                            up(v, "act_slow", -spd / 100.0)
+                        if num(b.get("DamagePerSecond")) > 0:
+                            up(v, "act_dot", num(b["DamagePerSecond"]) * L)
+                if spawned:
+                    v["act_spawn_n"] = sum(spawned.values())
+                if v:
+                    out[name] = v
+    return out
+
+
+def chain_attacks(root: Path = ROOT) -> dict:
+    """Units whose attack is a game chain action (ActionChainProjectileAttack: the evo Electro Dragon):
+    name -> its chain columns. MaxChainLength -1 = the chain never ends; the hops past the stunning
+    ones use the last projectile (less damage, no stun)."""
+    import glob
+    import tomllib
+    out = {}
+    L = LEVEL / 1000.0
+    for f in sorted(glob.glob(str(root / "decoded/csv_logic/**/*.toml"), recursive=True)):
+        try:
+            d = tomllib.loads(Path(f).read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError:
+            continue
+        acts = d.get("ACTION") or {}
+        shots = {**(d.get("PROJECTILE") or {}), **(d.get("EXT") or {})}
+        for an, a in acts.items():
+            if not (isinstance(a, dict) and a.get("ClassType") == "ActionChainProjectileAttack"):
+                continue
+            groups = {gn for gn, g in acts.items() if isinstance(g, dict) and an in (g.get("SubActions") or [])} | {an}
+            last = (a.get("Projectiles") or [""])[-1]
+            dmg = num((shots.get(last) or {}).get("Damage"))
+            for sect in ("CHARACTER", "EXT"):
+                for n, c in (d.get(sect) or {}).items():
+                    steps = c.get("AttackSequenceList") if isinstance(c, dict) else None
+                    if any(isinstance(st, dict) and st.get("DoAttackAction") in groups for st in steps or []):
+                        out[n] = {"chain_endless": 1.0 if a.get("MaxChainLength") == -1 else 0.0,
+                                  "chain_after_dmg": dmg * L, "chain_reach": num(a.get("ChainRange")) / 10000.0}
+    return out
+
+
 def main() -> None:
     root = Path(sys.argv[sys.argv.index("--data") + 1]) if "--data" in sys.argv else ROOT
     d = Data(root)
@@ -585,6 +955,17 @@ def main() -> None:
                 if cols.get(k):
                     cols[k] *= scale / LEVEL
         units[n] = clean(cols, COLS)
+    for n, cols in {**action_damage(), **granted_charge(), **chain_attacks()}.items():
+        if n in units:
+            units[n] = clean({**units[n], **cols}, COLS)
+    for n, cols in scripted_moves(units).items():
+        units[n] = clean({**units[n], **cols}, COLS)
+    # values the field rules got wrong, put right by hand (2026-12-20 audit, each checked in the game
+    # files or the engine's battles): a buff a unit gives ITSELF read as one its hits give others, and
+    # "forever" (999999 ms) read as a time
+    for n, cols in FIXES.items():
+        if n in units:
+            units[n] = clean({**{k: x for k, x in units[n].items() if k not in cols}, **{k: x for k, x in cols.items() if x}}, COLS)
     cards = {}
     for table in ("spells_characters", "spells_buildings", "spells_other", "spells_evolved", "spells_hero_form"):
         for name, row in d.t[table].items():

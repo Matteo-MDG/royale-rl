@@ -1120,6 +1120,63 @@ class ViewerEffects(unittest.TestCase):
         self.assertIn("SuspiciousBush_DummyAEO", fx["marker"])
         self.assertNotIn("hide", fx)
         self.assertIn("IceWizardHero_FreezeBuff", fx["buff_speed"])
+        # an area that lives as long as its troop: that troop's life, never the game's "for ever"
+        # (2026-12-20: the hero Ice Wizard's freeze ring never emptied), and the troop's own clock
+        links = fill_effects.linked_lives()
+        self.assertEqual(links.get("IceWizardHero_FreezeAeo"), ("IceWizardHero_IceCube", 5000))
+        self.assertEqual(fx["life"]["IceWizardHero_FreezeAeo"], 5000)
+        size = json.loads((ROOT / "tools" / "unit_size.json").read_text(encoding="utf-8"))
+        self.assertEqual(fill_effects.fill_units(copy.deepcopy(size), links), [], "run python -I tools/fill_effects.py")
+        self.assertEqual(size["life"]["IceWizardHero_IceCube"], 5000)
+        self.assertIn("SIZE.life[name]", (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8"))
+
+    def test_ai_sees_every_area_time_the_viewer_has(self):
+        """The AI's own area times (rl/effects.json, written by tools/make_effects.py) are the viewer's
+        (tools/effect_radius.json "life"). (2026-12-20: 22 hero / evo / Bush areas filled into the
+        viewer's file on 12-18 never reached the AI, which saw no time left on them.)"""
+        import json
+        view = json.loads((ROOT / "tools" / "effect_radius.json").read_text(encoding="utf-8"))["life"]
+        ai = json.loads((ROOT / "rl" / "effects.json").read_text(encoding="utf-8"))["area_life"]
+        self.assertEqual({k: v for k, v in view.items() if ai.get(k) != v}, {}, "run python -I tools/make_effects.py")
+        buffs = json.loads((ROOT / "rl" / "effects.json").read_text(encoding="utf-8"))["buffs"]
+        self.assertEqual(buffs["BlowdartPoisonBuff"].get("dot"), 1)      # (its area does the damage)
+
+    def test_ai_has_numbers_for_every_unit_it_can(self):
+        """Every name in rl/unit_ids.json the game's data has numbers for has them in rl/card_stats.json,
+        as tools/make_card_stats.py writes them. (2026-12-20: the table was last made 12-05; the hero and
+        evo pieces given ids on 12-15 - every hero troop among them - read as all zeros.)"""
+        if not (ROOT / "decoded" / "csv_logic").is_dir() or not (ROOT / "archive").is_dir():
+            self.skipTest("no decoded game data on this machine")
+        sys.path.insert(0, str(ROOT / "tools"))
+        import json
+        import make_card_stats as m
+        d = m.Data(m.ROOT)
+        have = json.loads((ROOT / "rl" / "card_stats.json").read_text(encoding="utf-8"))["units"]
+        lacking = []
+        for n in json.loads((ROOT / "rl" / "unit_ids.json").read_text(encoding="utf-8"))["names"]:
+            if n not in have and m.thing_cols(d, n) is not None:
+                lacking.append(n)
+        self.assertEqual(lacking, [], "run python -I tools/make_card_stats.py")
+        # damage dealt through the game's own actions (evo Blowdart poison, evo Executioner's axe)
+        extra = {**m.action_damage(), **m.granted_charge()}
+        self.assertGreaterEqual(len(extra), 7)
+        self.assertEqual(have["Prince"].get("charge_dist"), 0.25)      # (2.5 tiles: ChargeRange x 10)
+        # the numbers read from 2026-12-20 on, spot checks (a stop-and-go walker at its real speed)
+        cols = json.loads((ROOT / "rl" / "card_stats.json").read_text(encoding="utf-8"))["cols"]
+        self.assertEqual(cols[-1], "shot_jitter")
+        self.assertEqual(cols[:3], ["hp", "shield", "speed"])        # (new columns only ever go last)
+        for n, c, v in (("Giant", "speed", 0.45), ("Giant", "walk_for", 0.128), ("Giant", "stand_for", 0.1),
+                        ("electro_dragon_ev1", "chain_endless", 1.0), ("Knight", "finish_wait", 0.25), ("Tesla", "up_time", 0.16),
+                        ("GoblinGiant_EV1", "trig_hp", 0.5), ("GoblinGiant_EV1", "loop_every", 0.22), ("ElectroGiant_EV1", "act_delevel", 1 / 3),
+                        ("GoblinCage_EV1_TEMPNAME", "act_capture_radius", 0.3), ("Monk", "act_self_armor", 0.65), ("Tesla_EV1", "act_stop", 0.1),
+                        ("MegaKnight_EV1", "act_every_hits", 0.4), ("Bat", "attack_dart", 0.15), ("Hunter", "shot_jitter", 0.2),
+                        ("SkeletonKingSkeleton", "hp", 0.001), ("LittlePrince", "hit_time", 0.0), ("Witch_EV1", "spawn_every", 0.7), ("MegaKnight", "dash_every", 0.18),
+                        ("ElectroDragonProjectile", "chain_reach", 0.4), ("Graveyard", "spawn_delay", 0.44),
+                        ("ZapMachine", "load_first", 1.0)):
+            self.assertAlmostEqual(have[n].get(c, 0.0), v, 4, f"{n} {c}: run python -I tools/make_card_stats.py")
+        for n, cols in extra.items():
+            for c, v in cols.items():
+                self.assertAlmostEqual(have.get(n, {}).get(c, 0.0), v, 4, f"{n} {c}: run python -I tools/make_card_stats.py")
 
     def test_viewer_marks_helper_areas_and_draws_boxes(self):
         html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")

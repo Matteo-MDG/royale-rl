@@ -76,6 +76,12 @@ def ramps() -> dict:
     return dict(sorted(out.items()))
 
 
+# buffs whose damage the game deals from elsewhere (the area that gives them), so their own columns say
+# nothing: marked as hurting all the same (2026-12-20: units in the evo Blowdart Goblin's poison read as
+# "some other effect")
+HURTS = {"BlowdartPoisonBuff": {"dot": 1}}
+
+
 def what_it_does(row: dict) -> dict:
     out = {}
     num = lambda k: row.get(k) if isinstance(row.get(k), (int, float)) and not isinstance(row.get(k), bool) else 0   # noqa: E731
@@ -116,7 +122,7 @@ def main():
     doc = {"about": "What the AI is told about the effects on a unit, from the game's data: written by "
                     "tools/make_effects.py (see its notes for each field).",
            "tags": tags,
-           "buffs": {n: what_it_does(resolved(n, buffs)) for n in sorted(buffs)},
+           "buffs": {n: {**what_it_does(resolved(n, buffs)), **HURTS.get(n, {})} for n in sorted(buffs)},
            "area_life": json.loads((ROOT / "tools/effect_radius.json").read_text(encoding="utf-8"))["life"],
            "ramp": ramps(),
            "deploy": json.loads((ROOT / "tools/unit_size.json").read_text(encoding="utf-8"))["deploy"]}

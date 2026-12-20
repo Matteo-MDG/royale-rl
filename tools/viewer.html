@@ -550,6 +550,8 @@ const NOHP_NAMES = {BalloonBomb: "Balloon bomb", GiantSkeletonBomb: "Giant Skele
   MightyMinerBomb: "Mighty Miner bomb", RageBarbarianBottle: "Lumberjack's Rage", RageBarbarianBottleEvo: "Lumberjack's Rage", RageBottle: "Rage bottle",
   SkeletonContainer: "Skeleton Barrel", SkeletonContainerNew: "Skeleton Barrel", HealBottle: "Heal bottle",
   CloneBottle: "Clone bottle", InvisibilityBottle: "Invisibility bottle", VinesBottle: "Vines bottle", VineSpellBottle: "Vines bottle"};
+// a hero's pieces with no card name of their own
+const SIDE_NAMES = {IceWizardHero_IceCube: "Ice cube", IceWizardHero_FreezeAeo: "Ice Wizard's freeze"};
 // is a shot a spell card's own (FireballSpell, LogProjectileRolling, GoblinBarrelSpell_EV1, RoyalDeliveryProjectile)?
 // By the name's first word against the spell cards, not by a word anywhere in it: DartBarrellProjectile
 // (Flying Machine), PhoenixFireball and GoblinMachineRocketProjectile are troop shots
@@ -602,6 +604,7 @@ function labelOf(n) {
   if (form) return form;
   if (TOWER_NAMES[n]) return TOWER_NAMES[n];
   if (NOHP_NAMES[n]) return NOHP_NAMES[n];
+  if (SIDE_NAMES[n]) return SIDE_NAMES[n];
   const base = n.replace(/(ProjectileRolling|ProjectileReRolling|Projectile|Rolling|Spell|_rework|_AeO|AOE|Area)$/i, "");
   // a spell card's own projectile or area, or a spirit leaping at its target (the spirit itself)
   if (base !== n && NAMES[base] && (SPELLS.has(base) || /Spirits?$/.test(base))) return NAMES[base];
@@ -861,6 +864,13 @@ function draw(F, N, frac, Pv, fi = 0) {
       const f0 = firstFrame("d" + id, fi, f => f.units.some(v => v[0] === id && v[10] === 4));
       const left = 1 - (now - P.frames[f0].tick) * 50 / SIZE.deploy[name];
       timePie(X, Y, Math.max(5, half * 0.6), left, "rgba(255,255,255,.85)");
+    }
+    if (state !== 4 && SIZE.life && SIZE.life[name]) {
+      // a troop with a set life (the hero Ice Wizard's ice cube, 5 s; its freeze lasts as long):
+      // a clock that empties; it is gone sooner if broken
+      const f0 = firstFrame("l" + id, fi, f => f.units.some(v => v[0] === id));
+      const left = 1 - (now - P.frames[f0].tick) * 50 / SIZE.life[name];
+      timePie(X, Y, Math.max(5, half * 0.7), left, "rgba(170,225,255,.95)");
     }
     if (mhp > 0) {
       const w = Math.max(2 * half, S * 0.9), f = Math.max(0, Math.min(1, hp / mhp));

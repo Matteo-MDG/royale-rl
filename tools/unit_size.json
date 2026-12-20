@@ -1,5 +1,5 @@
 {
- "about": "Unit sizes from the game's character and building data, in tiles: 'radius' is the collision radius, 'tiles' a building's square footprint. Used by the viewer to draw units at their real size. 'deploy': a unit's deploy time in ms.",
+ "about": "Unit sizes from the game's character and building data, in tiles: 'radius' is the collision radius, 'tiles' a building's square footprint. Used by the viewer to draw units at their real size. 'deploy': a unit's deploy time in ms. 'life': the time a troop lives (ms), for the ones an area's life follows (the hero Ice Wizard's ice cube): the viewer shows it as a clock.",
  "radius": {
   "AngryBarbarian": 0.5,
   "Archer": 0.5,
@@ -329,5 +329,8 @@
   "ZapMachine": 1000,
   "goblinstein": 1000,
   "goblinstein_doctor": 1000
+ },
+ "life": {
+  "IceWizardHero_IceCube": 5000
  }
 }

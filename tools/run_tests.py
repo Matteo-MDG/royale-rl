@@ -9,7 +9,7 @@ the end; the failures are printed in full.
 
 usage: python -I tools/run_tests.py [--workers 4] [--gpu] [names...]
   names: test files, classes or tests to run (as unittest takes them: Encoding, Encoding.test_slot_scorer);
-  none: every test of tests/test_rl.py and tests/test_decks.py
+  none: every test of tests/test_rl.py, tests/test_decks.py and tests/test_search_lessons.py
   --gpu: let the tests see the GPU (default: hidden, CUDA_VISIBLE_DEVICES=-1, as the usual CPU run)
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FILES = ("tests/test_rl.py", "tests/test_decks.py")
+FILES = ("tests/test_rl.py", "tests/test_decks.py", "tests/test_search_lessons.py")
 TIMES = ROOT / "tests" / ".durations.json"
 DURATION = re.compile(r"^\s*([\d.]+)s\s+\S+\s+\((?:__main__\.)?([\w.]+)\)")
 

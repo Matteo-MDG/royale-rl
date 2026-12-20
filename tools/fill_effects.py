@@ -16,6 +16,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "tools" / "effect_radius.json"
+UNITS = ROOT / "tools" / "unit_size.json"
+FOREVER = 100000                                    # (a life this long is the game's "no timer of its own")
 
 
 HELPER = re.compile(r"Dummy|^dead_|Death_AEO$")     # (the helper areas' names: spawn triggers, leftover markers)
@@ -55,7 +57,66 @@ def game_effects() -> tuple[dict, dict, dict, set, dict]:
         for name, v in (d.get("BUFF") or {}).items():
             if v.get("SpeedMultiplier") is not None:
                 speed.setdefault(name, int(float(v["SpeedMultiplier"])))
+    # areas written as an extension of another (an [EXT.Name] with Base = "AEO.Other": evo Zap, the
+    # evo Giant's and evo Elite Barbarians' rages...): their own LifeDuration, else the nearest one up
+    # their chain. (2026-12-20: 6 such areas lasted 0.4-5.5 s on the board with no time for the AI
+    # or the viewer; each matched the time measured in recorded battles.)
+    aeo = {k: v for d in docs for k, v in (d.get("AEO") or {}).items()}
+    ext = {k: v for d in docs for k, v in (d.get("EXT") or {}).items() if isinstance(v, dict)}
+    for name in ext:
+        seen, cur, found, is_area = set(), name, None, False
+        while cur and cur not in seen:
+            seen.add(cur)
+            v = ext.get(cur) if cur in ext else aeo.get(cur)
+            if v is None:
+                break
+            if found is None and float(v.get("LifeDuration") or 0) > 0:
+                found = int(float(v["LifeDuration"]))
+            if cur in aeo and cur not in ext:
+                is_area = True
+                break
+            kind, _, base = str(v.get("Base") or "").partition(".")
+            if kind != "AEO":
+                break
+            cur = base
+        if is_area and found and name not in aeo:
+            life.setdefault(name, found)
     return radius, life, speed, helpers, box
+
+
+def linked_lives() -> dict:
+    """Areas that live as long as the troop that made them (LinkToInstigatorLife, with the game's
+    "for ever" as their own life): area -> (that troop, its LifeTime in ms). Found through the troop's
+    starting actions that spawn the area. (2026-12-20: the hero Ice Wizard's freeze was drawn with a
+    ring that never emptied; it lasts as long as its ice cube, at most 5 s, less if the cube breaks.)"""
+    out = {}
+    for f in sorted(glob.glob(str(ROOT / "decoded/csv_logic/**/*.toml"), recursive=True)):
+        try:
+            d = tomllib.loads(Path(f).read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError:
+            continue
+        acts = d.get("ACTION") or {}
+        for area, v in (d.get("AEO") or {}).items():
+            if not v.get("LinkToInstigatorLife") or float(v.get("LifeDuration") or 0) < FOREVER:
+                continue
+            spawns = {n for n, x in acts.items() if isinstance(x, dict) and x.get("SpawnData") == area}
+            for troop, c in (d.get("CHARACTER") or {}).items():
+                start = c.get("OnStartingAction") or {}
+                if c.get("LifeTime") and spawns & set(start.get("SubActions") or []):
+                    out[area] = (troop, int(float(c["LifeTime"])))
+    return out
+
+
+def fill_units(size: dict, links: dict | None = None) -> list:
+    """Adds the troops whose life an area follows (linked_lives) to size["life"] (ms), so the viewer
+    can show their time left; returns what it added."""
+    table = size.setdefault("life", {})
+    added = []
+    for troop, ms in sorted(set((links if links is not None else linked_lives()).values())):
+        if table.get(troop) != ms:
+            table[troop] = ms
+            added.append(("unit life", troop, ms))
+    return added
 
 
 def fill(fx: dict) -> list:
@@ -69,6 +130,10 @@ def fill(fx: dict) -> list:
             if name not in table or (key == "radius" and not table[name]):
                 table[name] = v
                 added.append((key, name, v))
+    for area, (troop, ms) in sorted(linked_lives().items()):
+        if fx["life"].get(area) != ms:               # (its own "for ever" -> its troop's life)
+            fx["life"][area] = ms
+            added.append(("life", area, ms))
     mark = set(fx.get("marker", []))
     for name in sorted(helpers - mark - set(fx["radius"])):
         mark.add(name)
@@ -88,3 +153,12 @@ if __name__ == "__main__":
             " Filled by tools/fill_effects.py from every card file (evolutions, champions, heroes, tower troops"
             " too); 'marker': helper areas with no size, damage or buff, drawn as a small marker.")
         OUT.write_text(json.dumps(fx, indent=1, sort_keys=False), encoding="utf-8")
+    size = json.loads(UNITS.read_text(encoding="utf-8"))
+    more = fill_units(size)
+    for a in more:
+        print(*a)
+    if "--check" not in sys.argv and more:
+        if "'life'" not in size["about"]:
+            size["about"] += (" 'life': the time a troop lives (ms), for the ones an area's life follows"
+                              " (the hero Ice Wizard's ice cube): the viewer shows it as a clock.")
+        UNITS.write_text(json.dumps(size, indent=1) + "\n", encoding="utf-8")
