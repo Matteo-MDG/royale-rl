@@ -194,6 +194,9 @@
     // (user 2026-12-12; stage 8 brought the champions)
     {key: "ability_presses", optional: true, sub: true, label: "Ability presses per battle", avg: 20, fmt: v => v.toFixed(2), desc:
       "In its battles with a champion in its deck: how often it pressed the champion's ability button."},
+    // (the save-up for an ability's elixir: a move of its own from 2026-12-20)
+    {key: "ability_saves", optional: true, label: "Ability save-ups per battle", avg: 20, fmt: v => v.toFixed(2), desc:
+      "In its battles with a champion in its deck: how often it chose to save up for the ability's elixir. Offered when the button is ready but the elixir is short."},
     {key: "waits", optional: true, label: "Waits per battle", avg: 20, fmt: v => v.toFixed(1), desc:
       "How often a battle it chose a normal wait: keep its elixir and decide again within 2 s, or sooner if something happens."},
     {key: "saves", optional: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:

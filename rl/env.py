@@ -60,6 +60,8 @@ Action (Discrete):
                           would take the press and its elixir is free)
   SAVE_BASE + slot        save up for hand[slot]: wait until its cost is free to spend
   SAVE_BANK               save up to BANK (9) elixir free to spend
+  SAVE_ABILITY            save up for a champion's or hero's ability: until its cost is free to
+                          spend (offered when the game would take the press but for the elixir)
                           While saving only threats wake it (see _woken), not a card becoming
                           affordable or a card played on the far side
   PLAY_BASE + slot*576 + row*18 + col
@@ -135,9 +137,14 @@ ABILITY = len(WAITS)
 # at 10 wastes what it gains meanwhile (0.35 elixir, 0.7 in double elixir). (Until run3 update
 # ~1940 the saves were to 6, 8 and 10 elixir and every event woke them: they rarely got to 8.)
 BANK = 9
-SAVES = tuple(f"slot{s}" for s in range(N_SLOTS)) + (f"bank{BANK}",)
+SAVES = tuple(f"slot{s}" for s in range(N_SLOTS)) + (f"bank{BANK}", "ability")
 SAVE_BASE = ABILITY + 1
 SAVE_BANK = SAVE_BASE + N_SLOTS
+# Saving up for an ability's elixir, as for a card in hand (2026-12-20: until then a press it could
+# not pay for yet had no save-up, only waits to re-check with; user: the cards have one, even the
+# 1 and 2 elixir ones). The last of the save-ups: every move after it is one further on than in a
+# network saved before it (rl.model.upgrade_state_dict)
+SAVE_ABILITY = SAVE_BANK + 1
 SAVE_LONG = 600                        # (ticks: a save ends by its elixir or a threat well before this)
 FULL_WAKE = 9.0                        # a normal wait ends at this much elixir (see BANK)
 PLAY_BASE = SAVE_BASE + len(SAVES)
@@ -420,9 +427,9 @@ def wait_action(ticks: int) -> int:
     return WAITS.index(ticks)
 
 
-def save_action(slot: int | None = None) -> int:
-    """Save up for hand[slot]'s card, or (slot None) to BANK elixir."""
-    return SAVE_BANK if slot is None else SAVE_BASE + slot
+def save_action(slot: int | str | None = None) -> int:
+    """Save up for hand[slot]'s card, (slot None) to BANK elixir, or (slot "ability") for an ability."""
+    return SAVE_BANK if slot is None else SAVE_ABILITY if slot == "ability" else SAVE_BASE + slot
 
 
 WAIT = wait_action(10)                 # the usual wait: half a second, or until something happens
@@ -991,14 +998,14 @@ class Encoder:
 
     # ------------------------------------------------------------------ actions
     def decode(self, team: int, action: int):
-        """-> ("wait", ticks) | ("ability",) | ("save", slot or None for the bank) | (slot, x, y):
-        play hand[slot] at (x, y) in arena coordinates now."""
+        """-> ("wait", ticks) | ("ability",) | ("save", slot, None for the bank or "ability" for an
+        ability's elixir) | (slot, x, y): play hand[slot] at (x, y) in arena coordinates now."""
         if action < ABILITY:
             return ("wait", WAITS[max(0, action)])
         if action == ABILITY:
             return ("ability",)
         if action < PLAY_BASE:
-            return ("save", None if action == SAVE_BANK else action - SAVE_BASE)
+            return ("save", None if action == SAVE_BANK else "ability" if action == SAVE_ABILITY else action - SAVE_BASE)
         slot, cell = divmod(action - PLAY_BASE, CELLS)
         row, col = divmod(cell, W)
         return slot, self.view_col(team, col) * TILE + TILE // 2, self.view_y(team, row * TILE + TILE // 2)
@@ -1016,6 +1023,20 @@ class Encoder:
             return None
         cost = pl.cost[slot]
         return cost if 0 < cost <= 10 else None
+
+    @staticmethod
+    def ability_save_cost(b: EngineBattle, team: int):
+        """The elixir to save up for an ability: the cost of `team`'s cheapest ability whose button
+        the game would take now (its own check, unit timer 19: cooldown over, charges left, no
+        press on its way) but for the elixir (timer 20, above what is free to spend). None when
+        there is none - no champion or hero out, on cooldown, affordable (then the press itself is
+        offered: EngineBattle.ability_units), or plays aren't taken."""
+        if b.over or b.tick < b.FIRST_PLAY_TICK:
+            return None
+        free = b.free_elixir(team)
+        short = [u.timers[20] for u in b.units if u.team == team and len(getattr(u, "timers", ())) >= 21
+                 and u.timers[19] == 0 and free < u.timers[20] <= 10]
+        return min(short) if short else None
 
     @staticmethod
     def decided(b: EngineBattle) -> bool:
@@ -1129,6 +1150,7 @@ class Encoder:
                 cost = self.save_cost(b, team, s)
                 mask[SAVE_BASE + s] = cost is not None and free < cost
             mask[SAVE_BANK] = free < BANK
+            mask[SAVE_ABILITY] = self.ability_save_cost(b, team) is not None     # an ability it can't pay for yet
         zones = b.zones
         plays = mask[PLAY_BASE:].reshape(N_SLOTS, CELLS)                # a view into mask
         pl = b.players[team]
@@ -1577,9 +1599,10 @@ class _Base:
             wait = d[1]                        # decide again in that many ticks (or at an event)
         elif d[0] == "save":
             # until that much is free to spend (the wake below), or a threat
-            target = BANK if d[1] is None else self.enc.save_cost(b, team, d[1])
+            target = (BANK if d[1] is None else self.enc.ability_save_cost(b, team) if d[1] == "ability"
+                      else self.enc.save_cost(b, team, d[1]))
             self.save_to[team], wait = (target, SAVE_LONG) if target else (None, WAITS[WAIT])
-            if target and d[1] is not None:
+            if target and d[1] not in (None, "ability"):
                 self.save_tier[team] = SAVE_TIERS.get(self._slot_card(team, d[1]), 0)
         elif d == ("ability",):
             self.play_log_whole = False        # (replay sends card plays only: this battle can't be replayed)
@@ -1693,7 +1716,8 @@ class _Base:
 
     def _slot_card(self, team, slot):
         hand = self.battle.players[team].hand
-        return hand[slot] if slot is not None and 0 <= slot < len(hand) else None
+        # (None: the bank; "ability": an ability's save-up - neither is a card)
+        return hand[slot] if isinstance(slot, (int, np.integer)) and 0 <= slot < len(hand) else None
 
     def _track_save(self, team, d):
         """Measure save-ups for big cards (nothing here changes play). At each decision: the
@@ -1716,7 +1740,7 @@ class _Base:
                 nxt = "played_it" if self._slot_card(team, d[0]) == tr["card"] else "other_card"
             c[("r_" if reached else "i_") + nxt] += 1
         self.save_track[team] = None
-        if d[0] == "save" and d[1] is not None:
+        if d[0] == "save" and d[1] not in (None, "ability"):
             card = self._slot_card(team, d[1])
             try:
                 big = card is not None and card != MIRROR and self.cards.cost(card) >= self.BIG_SAVE_COST

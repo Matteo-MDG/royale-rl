@@ -48,7 +48,8 @@ import torch.nn.functional as Fn
 import torch.utils.checkpoint
 
 from .env import (CELLS, FX_F, FX_RESERVED, US_F, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, N_STATES, N_TAG_BITS, OBS_KEYS,  # noqa: F401
-                  OPP_KINDS, PLAY_BASE, PLAY_F, PLAY_F_OLD, RECENT_PLAYS, SAVE_BASE, SAVES, UNIT_F, WAIT, W, SHOT_F, CL_F, CLV_F)
+                  OPP_KINDS, PLAY_BASE, PLAY_F, PLAY_F_OLD, RECENT_PLAYS, SAVE_ABILITY, SAVE_BASE, SAVES, UNIT_F, WAIT, W, SHOT_F,
+                  CL_F, CLV_F)
 
 N_OTHER = PLAY_BASE                       # the waits, the ability, the save-ups
 N_TYPES = N_OTHER + N_SLOTS
@@ -858,6 +859,15 @@ class ClashNet(nn.Module):
         corner, self.mirror_card = card_corners(n_cards)
         self.register_buffer("card_corner", corner, persistent=False)
 
+    @torch.no_grad()
+    def start_ability_save(self, bias: float | None = None):
+        """The ability's save-up switched on for a network saved before it (where it loads as
+        never chosen: upgrade_state_dict): no weights and a bias it is tried now and then from
+        (ABILITY_SAVE_START); when to use it is learned from there. For the network in training
+        only (the trainer calls it once, when its saved state is from before the move)."""
+        self.pi_type.weight[SAVE_ABILITY].zero_()
+        self.pi_type.bias[SAVE_ABILITY] = ABILITY_SAVE_START if bias is None else bias
+
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         """Also loads a network saved with an older set of save-up actions (run3 before update
         ~1625: none; ~1625-1940: to 6, 8 and 10 elixir), its snapshots included: see
@@ -1459,6 +1469,26 @@ def graph_body(net, obs: dict) -> GraphedBody:
 
 
 OLD_SAVES = 3                              # the 6 / 8 / 10 elixir save-ups (run3 updates ~1625-1940)
+# the type head's bias for an ability's save-up in a network saved before that move (run3 until
+# 2026-12-20): never chosen, so a saved network - a frozen opponent, a league snapshot - plays
+# exactly as it did. The network in training gets a real start instead: ClashNet.start_ability_save
+ABILITY_SAVE_OFF = -30.0
+# ... and the bias it starts from in the network in training, with no weights: tried now and then.
+# Measured 2026-12-20 on snapshot 30325's own play (watch/ability_save_start.py, 14 battles, 1,013
+# moves where it is offered - 36 a side a battle, 86% of them with no card playable): chosen at
+# 2.8% of those, about once a battle (the press itself: 11% where offered). A copy of the press's
+# row was tried first: 54% (up to 99% in a battle) - the press's row had never been taught what to
+# say where the elixir is short. The least-chosen wait's bias (-2.0, how the first save-ups
+# started): 0.6%, once in five battles
+ABILITY_SAVE_START = 0.0
+
+
+def ability_save_missing(sd: dict) -> bool:
+    """Was this state saved before the ability's save-up (its type head one row short)?"""
+    for k in ("pi_type.bias", "pi.bias"):
+        if k in sd:
+            return sd[k].shape[0] < N_TYPES
+    return False
 
 
 def card_corners(n_cards: int) -> tuple:
@@ -1517,12 +1547,14 @@ def card_kinds(n_cards: int) -> torch.Tensor:
 
 def upgrade_state_dict(sd: dict) -> dict:
     """A state dict from an older action layout (see ClashNet.load_state_dict) -> the current one;
-    others unchanged. Two older layouts: no save-ups at all, and the three fixed save-ups (to 6, 8
-    and 10 elixir). The type head's rows for the save-ups are replaced by len(SAVES) new ones:
-    from no save-ups, no weights and the least-chosen wait's bias; from the fixed ones, their
-    average (what it had learned about when to save), with the bias lowered so that saving as a
-    whole starts out as likely as before."""
+    others unchanged. Three older layouts: no save-ups at all, the three fixed save-ups (to 6, 8
+    and 10 elixir), and the hand's and the bank's without the ability's. The type head's rows for
+    the hand's and the bank's save-ups: from no save-ups, no weights and the least-chosen wait's
+    bias; from the fixed ones, their average (what it had learned about when to save), with the
+    bias lowered so that saving as a whole starts out as likely as before. The ability's save-up
+    (all three): a row that is never chosen (ABILITY_SAVE_OFF), so the network plays as it did."""
     import math
+    pre = len(SAVES) - 1                        # the hand's and the bank's (the ability's is the last)
     n = N_TYPES - len(SAVES)
     out = dict(sd)
     for k in ("pi_type.weight", "pi.weight", "pi_type.bias", "pi.bias"):
@@ -1531,19 +1563,25 @@ def upgrade_state_dict(sd: dict) -> dict:
         old = sd[k]
         if old.shape[0] == n:                                   # no save-ups yet
             if k.endswith("weight"):
-                new = old.new_zeros((len(SAVES),) + tuple(old.shape[1:]))
+                new = old.new_zeros((pre,) + tuple(old.shape[1:]))
             else:
-                new = old.new_full((len(SAVES),), float(old[:SAVE_BASE - 1].min()))     # (not the ability)
+                new = old.new_full((pre,), float(old[:SAVE_BASE - 1].min()))     # (not the ability)
             rest = old[SAVE_BASE:]
         elif old.shape[0] == n + OLD_SAVES:                     # the fixed save-ups
             saves = old[SAVE_BASE:SAVE_BASE + OLD_SAVES].mean(0)
             if k.endswith("bias"):
-                saves = saves + math.log(OLD_SAVES / len(SAVES))
-            new = saves.unsqueeze(0).expand((len(SAVES),) + tuple(saves.shape)).clone()
+                saves = saves + math.log(OLD_SAVES / pre)
+            new = saves.unsqueeze(0).expand((pre,) + tuple(saves.shape)).clone()
             rest = old[SAVE_BASE + OLD_SAVES:]
+        elif old.shape[0] == n + pre:                           # all but the ability's save-up
+            new, rest = old[SAVE_BASE:SAVE_BASE + pre], old[SAVE_BASE + pre:]
         else:
             continue
-        out[k] = torch.cat([old[:SAVE_BASE], new, rest], 0)
+        if k.endswith("weight"):
+            off = old.new_zeros((1,) + tuple(old.shape[1:]))
+        else:
+            off = old.new_full((1,), ABILITY_SAVE_OFF)
+        out[k] = torch.cat([old[:SAVE_BASE], new, off, rest], 0)
     # from before the tiles' position features: their weights in the tile head's first layer
     # are small random ones (the size of the others), the features zero - so the network plays as
     # before, and both can learn (zero weights on zero features would never move)

@@ -2270,7 +2270,7 @@ async function pollStats(cached) {
       if (m.key === "calm_shared_tile" && last && typeof last.calm_tile_cap === "number") goal = last.calm_tile_cap;
       const deck = pick;
       let split = false;                   // (a deck is picked and this graph shows it alone)
-      let noChamp = false;                 // (ability_presses with a family none of whose lists has a champion: hidden)
+      let noChamp = false;                 // (ability_presses / ability_saves with a family none of whose lists has a champion: hidden)
       if (m.key === "ent_choice") {
         // the run's own entropy floor (logged with each update; before that was logged: 0.4 when
         // the floor existed, i.e. floor_on is logged; none for a run with a constant bonus)
@@ -2410,16 +2410,18 @@ async function pollStats(cached) {
         else if (s.ys.length === 1 && perUpdate) wait = `next ~${clock(d.now + perUpdate)}`;
         if (m.starts && stage && +stage < +m.starts) wait = `from stage ${m.starts}`;
         split = true;
-      } else if (deck && m.key === "ability_presses") {
+      } else if (deck && (m.key === "ability_presses" || m.key === "ability_saves")) {
         const champs = new Set(d.champions || []), fl = (d.family_list_cards || {})[deck];
         noChamp = !(fl ? Object.values(fl).flat() : (d.deck_cards || {})[deck] || []).some(c => champs.has(c));
         // the picked family's battles with a champion in their list, from its Champions counts
         // (deck_battles[deck].champ {champion: [battles, presses, could press]}), added up over the
         // window as the other Battles graphs; nothing before those counts (logged from ~25870)
+        // (the save-ups for the ability's elixir: a 4th count, in rows logged since that move exists)
+        const col = m.key === "ability_saves" ? 3 : 1;
         const sum = (r, i) => { const ch = ((r.deck_battles || {})[deck] || {}).champ;
-                                return ch ? Object.values(ch).reduce((s, x) => s + x[i], 0) : null; };
-        const pick_ = i => r => { const b = sum(r, 0); return b === null ? null : [sum(r, i), b]; };
-        const n = m.avg || 20, s = pooled(rows, pick_(1), n, MIN_BATTLES, MAX_WINDOW);
+                                return ch && Object.values(ch).every(x => x.length > i) ? Object.values(ch).reduce((s, x) => s + x[i], 0) : null; };
+        const pick_ = i => r => { const b = sum(r, 0), k = sum(r, i); return b === null || k === null ? null : [k, b]; };
+        const n = m.avg || 20, s = pooled(rows, pick_(col), n, MIN_BATTLES, MAX_WINDOW);
         ser = s; v = s.ys.length ? s.ys[s.ys.length - 1] : null;
         note = ` Showing ${dn(deck)} only: its battles with a champion in the list, added up over the last ${s.n || n} updates${mins(s.n || n)}` +
           (s.count ? `, ${s.count} now.` : ".") + widened(s.n, n);

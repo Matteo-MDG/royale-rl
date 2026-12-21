@@ -1634,7 +1634,9 @@ class Encoding(unittest.TestCase):
         try:
             obs, m = enc.observe(b, 0), enc.action_mask(b, 0)
             c, picked = PolicyClient(mine), []
-            for d in range(8):
+            # (64 draws: a fresh network takes the usual wait ~87% of the time, so 8 fixed draws could all
+            # pick it - they did once the move list grew by one, 2026-12-20, the draw table's numbers moving)
+            for d in range(64):
                 c.send([("play", [obs, obs], [m, m], False, [d, d]), ("play", [obs], [m], False, None)])
                 (x, _, _), _ = c.recv()
                 self.assertEqual(x[0], x[1])
@@ -4818,19 +4820,118 @@ class Encoding(unittest.TestCase):
         self.assertTrue(m[save_action()])
         self.assertFalse(enc.action_mask(FakeBattle(elixir=9.0), 0)[SAVE_BASE:PLAY_BASE].any())
 
+    def test_ability_save_action(self):
+        """Saving up for an ability's elixir: the last save-up, decoding to ("save", "ability");
+        offered when one of its own units' buttons would be taken now (the game's check, timer 19)
+        but its cost (timer 20) is above what is free to spend - not when it can pay (the press
+        itself is offered then), on cooldown, with a press on its way, for the opponent's unit,
+        or before plays are taken. With two, the cheaper one's cost."""
+        from rl.engine import Unit
+        from rl.env import SAVE_ABILITY, SAVE_BANK, save_action
+        enc = Encoder(CARDS)
+        self.assertEqual((SAVE_ABILITY, save_action("ability")), (SAVE_BANK + 1, PLAY_BASE - 1))
+        self.assertEqual(enc.decode(0, SAVE_ABILITY), ("save", "ability"))
+
+        def champ(team, check, cost, uid=9):
+            t = [-1] * 21
+            t[19], t[20] = check, cost
+            return Unit(id=uid, team=team, name="ArcherQueen", x=9000, y=8000, hp=1000, max_hp=1000, timers=tuple(t))
+
+        def offered(elixir, *units, team=0, tick=100):
+            b = FakeBattle(elixir=elixir)
+            b.units, b.tick = b.units + list(units), tick
+            return bool(enc.action_mask(b, team)[SAVE_ABILITY]), Encoder.ability_save_cost(b, team)
+        self.assertEqual(offered(2.0, champ(0, 0, 3)), (True, 3))
+        self.assertEqual(offered(3.0, champ(0, 0, 3)), (False, None))          # it can pay: the press itself
+        self.assertEqual(offered(2.0, champ(0, 3, 3)), (False, None))          # on cooldown
+        self.assertEqual(offered(2.0, champ(0, 9999, 3)), (False, None))       # a press on its way
+        self.assertEqual(offered(2.0, champ(1, 0, 3)), (False, None))          # the opponent's
+        self.assertEqual(offered(2.0, champ(1, 0, 3), team=1), (True, 3))
+        self.assertEqual(offered(0.5, champ(0, 0, 3), champ(0, 0, 1, uid=10)), (True, 1))
+        self.assertEqual(offered(2.0), (False, None))                          # no champion or hero out
+        self.assertEqual(offered(2.0, champ(0, 0, 3), tick=50), (False, None))  # plays aren't taken yet
+
+    def test_ability_save_row_for_older_networks(self):
+        """A network saved before the ability's save-up loads with that move never chosen and
+        every other move's chance as it was (a frozen opponent plays as it did). The network in
+        training starts the row with no weights and the starting bias (start_ability_save), and
+        the optimizer's history gets a row for it: the press's squared average, no momentum."""
+        import torch
+        from rl.env import SAVE_ABILITY, SAVES, Vocab
+        from rl.model import ABILITY_SAVE_OFF, ABILITY_SAVE_START, N_TYPES, ClashNet, ability_save_missing
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        vocab = Vocab(CARDS)
+        torch.manual_seed(0)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        with torch.no_grad():
+            net.pi_type.weight.normal_(0, 0.3)
+            net.pi_type.bias.normal_(0, 1.0)
+        sd = {k: v.clone() for k, v in net.state_dict().items()}
+        keys = [k for k in ("pi_type.weight", "pi_type.bias", "pi.weight", "pi.bias") if k in sd]
+        old = dict(sd)
+        for k in keys:                              # as saved before the move: one row fewer
+            old[k] = torch.cat([sd[k][:SAVE_ABILITY], sd[k][SAVE_ABILITY + 1:]], 0)
+        self.assertEqual(old["pi_type.bias"].shape[0], N_TYPES - 1)
+        self.assertTrue(ability_save_missing(old))
+        self.assertFalse(ability_save_missing(sd))
+        new = ClashNet(len(vocab.units), len(vocab.cards))
+        new.load_state_dict(old)
+        w, b = new.pi_type.weight.detach(), new.pi_type.bias.detach()
+        rest = [i for i in range(N_TYPES) if i != SAVE_ABILITY]
+        self.assertTrue(torch.equal(w[rest], sd["pi_type.weight"][rest]))
+        self.assertTrue(torch.equal(b[rest], sd["pi_type.bias"][rest]))
+        self.assertEqual(w[SAVE_ABILITY].abs().sum().item(), 0.0)
+        self.assertEqual(b[SAVE_ABILITY].item(), ABILITY_SAVE_OFF)
+        # the same chances with the move offered: it takes under a millionth of them
+        x = torch.randn(64, w.shape[1])
+        p_old = torch.softmax(x @ old["pi_type.weight"].T + old["pi_type.bias"], -1)
+        p_new = torch.softmax(x @ w.T + b, -1)
+        self.assertLess(p_new[:, SAVE_ABILITY].max().item(), 1e-6)
+        self.assertTrue(torch.allclose(p_new[:, rest], p_old, atol=1e-6))
+        self.assertEqual(SAVES[-1], "ability")
+        # the network in training: tried now and then, every other move's row untouched
+        new.start_ability_save()
+        w, b = new.pi_type.weight.detach(), new.pi_type.bias.detach()
+        self.assertEqual(w[SAVE_ABILITY].abs().sum().item(), 0.0)
+        self.assertEqual(b[SAVE_ABILITY].item(), ABILITY_SAVE_START)
+        self.assertGreater(ABILITY_SAVE_START, ABILITY_SAVE_OFF + 20)
+        self.assertTrue(torch.equal(w[rest], sd["pi_type.weight"][rest]))
+        self.assertTrue(torch.equal(b[rest], sd["pi_type.bias"][rest]))
+        # the optimizer's history, saved with the shorter head
+        opt = torch.optim.Adam(new.parameters(), lr=1e-4)
+        hist = {}
+        for p, k in ((new.pi_type.weight, "pi_type.weight"), (new.pi_type.bias, "pi_type.bias")):
+            hist[k] = {"exp_avg": torch.randn_like(old[k]), "exp_avg_sq": torch.rand_like(old[k]) + 0.1}
+            opt.state[p] = {"step": torch.tensor(1000.0), **{n: v.clone() for n, v in hist[k].items()}}
+        train_selfplay.fit_save_rows(opt, new)
+        for p, k in ((new.pi_type.weight, "pi_type.weight"), (new.pi_type.bias, "pi_type.bias")):
+            st = opt.state[p]
+            self.assertEqual(st["exp_avg"].shape, p.shape)
+            self.assertEqual(st["exp_avg_sq"].shape, p.shape)
+            self.assertTrue(torch.equal(st["exp_avg"][rest], hist[k]["exp_avg"]))
+            self.assertTrue(torch.equal(st["exp_avg_sq"][rest], hist[k]["exp_avg_sq"]))
+            self.assertEqual(st["exp_avg"][SAVE_ABILITY].abs().sum().item(), 0.0)
+            self.assertTrue(torch.equal(st["exp_avg_sq"][SAVE_ABILITY], hist[k]["exp_avg_sq"][ABILITY]))
+        new.pi_type(x).sum().backward()
+        opt.step()                                  # (the shapes line up: a step runs)
+        self.assertTrue(torch.isfinite(new.pi_type.weight).all())
+
     def test_upgrade_old_network(self):
         """Networks saved with older save-ups load: the other rows stay as they were; from none,
         the new rows have no weights and the least-chosen wait's bias; from the fixed 6/8/10 ones,
         their average, with saving as a whole as likely as before."""
         import math
         import torch
-        from rl.env import SAVE_BASE, SAVES, Vocab
-        from rl.model import OLD_SAVES, ClashNet
+        from rl.env import SAVE_ABILITY, SAVE_BASE, SAVES, Vocab
+        from rl.model import ABILITY_SAVE_OFF, OLD_SAVES, ClashNet
         vocab = Vocab(CARDS)
         net = ClashNet(len(vocab.units), len(vocab.cards))
         sd = {k: v.clone() for k, v in net.state_dict().items()}
         keys = [k for k in ("pi_type.weight", "pi_type.bias", "pi.weight", "pi.bias") if k in sd]
         after = SAVE_BASE + len(SAVES)
+        n_saves = len(SAVES) - 1                    # the hand's and the bank's (the ability's: switched off)
         for n_old in (0, OLD_SAVES):
             old = dict(sd)
             extras = {part: torch.randn((n_old,) + tuple(sd["pi_type." + part].shape[1:])) for part in ("weight", "bias")}
@@ -4841,12 +4942,15 @@ class Encoding(unittest.TestCase):
             w, b = new.pi_type.weight.detach(), new.pi_type.bias.detach()
             self.assertTrue(torch.equal(w[:SAVE_BASE], sd["pi_type.weight"][:SAVE_BASE]))
             self.assertTrue(torch.equal(w[after:], sd["pi_type.weight"][after:]))
+            self.assertEqual(SAVE_ABILITY, after - 1)
+            self.assertEqual(w[SAVE_ABILITY].abs().sum().item(), 0.0)
+            self.assertEqual(b[SAVE_ABILITY].item(), ABILITY_SAVE_OFF)
             if n_old == 0:
                 self.assertEqual(w[SAVE_BASE:after].abs().sum().item(), 0.0)
-                self.assertTrue(torch.allclose(b[SAVE_BASE:after], old["pi_type.bias"][:SAVE_BASE - 1].min()))
+                self.assertTrue(torch.allclose(b[SAVE_BASE:SAVE_ABILITY], old["pi_type.bias"][:SAVE_BASE - 1].min()))
             else:
                 ow, ob = old["pi_type.weight"][SAVE_BASE:SAVE_BASE + n_old], old["pi_type.bias"][SAVE_BASE:SAVE_BASE + n_old]
-                self.assertTrue(torch.allclose(w[SAVE_BASE:after], ow.mean(0).expand(len(SAVES), -1)))
+                self.assertTrue(torch.allclose(w[SAVE_BASE:SAVE_ABILITY], ow.mean(0).expand(n_saves, -1)))
                 # the chance of saving at all stays the same: sum of exp(bias) over the save rows
                 self.assertAlmostEqual(b[SAVE_BASE:after].exp().sum().item(), ob.mean().exp().item() * n_old, places=4)
 
@@ -7782,6 +7886,58 @@ class WithBackend(unittest.TestCase):
             if between:                                             # a card became affordable on the way
                 return
         self.skipTest("no seed with a Fireball in hand and a card costing between the drained elixir and 9")
+
+    def test_ability_save_up(self):
+        """Saving up for an ability's elixir in a real battle: with the Little Prince down, his
+        button ready and under his 3 elixir free, the save-up is offered and the press is not; taken,
+        it ends when 3 is free to spend - and then the press is offered, the save-up no longer."""
+        import random
+        from rl.decks import DeckStage
+        from rl.env import SAVE_ABILITY, TwoPlayerEnv, save_action
+        stage = DeckStage.parse("mirror:X-Bow Little Prince", CARDS)
+        still = ("Xbow", "Tesla", "Rocket", "Log")        # (spent to get short of elixir: none of them walks off and dies)
+        for seed in range(40):
+            env = TwoPlayerEnv(seed=seed)
+            obs, info = env.reset(seed=seed, decks=stage.sample(random.Random(seed)))
+            b, placed, ready = env.battle, False, False
+            for _ in range(900):
+                if b.over:
+                    break
+                move = wait_action(1)
+                if info[1]["acting"]:
+                    m = env.action_masks()[1]
+                    # (no play on its way or just landed: what is free to spend is the bar itself)
+                    settled = not b.pending[1] and not b.holds[1]
+                    if m[SAVE_ABILITY] and settled:
+                        ready = True
+                        break
+                    hand = b.players[1].hand[:4]
+                    want = ["LittlePrince"] if not placed else list(still) if settled and b.free_elixir(1) >= 3 else []
+                    for s in (hand.index(c) for c in want if c in hand):
+                        tiles = np.flatnonzero(m[PLAY_BASE + s * CELLS:PLAY_BASE + (s + 1) * CELLS])
+                        if len(tiles):                       # at the back: nothing reaches it meanwhile
+                            move, placed = PLAY_BASE + s * CELLS + int(tiles[(tiles // W).argmin()]), True
+                            break
+                obs, _, _, info = env.step([wait_action(1), move])
+            if not ready:
+                env.close()
+                continue
+            cost = Encoder.ability_save_cost(b, 1)
+            self.assertEqual(cost, 3)
+            free0 = b.free_elixir(1)
+            self.assertLess(free0, cost)
+            self.assertFalse(m[ABILITY])
+            obs, _, _, info = env.step([wait_action(40), save_action("ability")])
+            self.assertEqual(env.save_to[1], cost)
+            while not info[1]["acting"]:
+                obs, _, _, info = env.step([wait_action(40), 0])
+            m = env.action_masks()[1]
+            env.close()
+            self.assertEqual(b.free_elixir(1), cost, (seed, free0))  # woken when his elixir is there, not later
+            self.assertTrue(m[ABILITY])
+            self.assertFalse(m[SAVE_ABILITY])
+            return
+        self.fail("no seed in 40 where the save-up for the Little Prince's ability was offered (he is down, ready, under 3 elixir free)")
 
     def test_big_card_damage(self):
         """Tower damage by a side's own 6+ elixir units (Golem, Golemites) is credited to it; a deck

@@ -34,6 +34,36 @@ class Bank(unittest.TestCase):
         self.assertEqual(lessons[1]["z"], 2.6)                              # (the weaker of the two looks)
         self.assertEqual(steady, [(4, 0)])
 
+    def test_which_way_a_lesson_pushes(self):
+        from rl.search import MOVE_GROUPS
+        at = {name: lo for name, lo, _ in MOVE_GROUPS}
+        c = lambda net, best: {"kind": "c", "net": at[net], "best": at[best]}
+        self.assertEqual(sl.direction(c("wait", "card0")), "play")
+        self.assertEqual(sl.direction(c("save", "card3")), "play")
+        self.assertEqual(sl.direction(c("wait", "ability")), "play")
+        self.assertEqual(sl.direction(c("card1", "wait")), "hold")
+        self.assertEqual(sl.direction(c("ability", "save")), "hold")
+        self.assertEqual(sl.direction(c("card0", "card2")), "other")
+        self.assertEqual(sl.direction(c("wait", "save")), "other")
+        self.assertEqual(sl.direction({"kind": "t", "net": at["card0"], "best": at["card0"] + 5}), "tile")
+
+    def test_balance_leaves_as_many_play_as_hold_lessons(self):
+        from rl.search import MOVE_GROUPS
+        at = {name: lo for name, lo, _ in MOVE_GROUPS}
+        mk = lambda n, net, best, kind="c": [{"kind": kind, "net": at[net], "best": at[best], "i": k, "tag": net + best} for k in range(n)]
+        many = mk(28, "wait", "card0") + mk(2, "card1", "wait") + mk(3, "card0", "card0", "t") + mk(4, "card0", "card2")
+        got = sl.balance(many)
+        count = lambda xs: {d: sum(sl.direction(x) == d for x in xs) for d in ("play", "hold", "other", "tile")}
+        self.assertEqual(count(many), {"play": 28, "hold": 2, "other": 4, "tile": 3})
+        self.assertEqual(count(got), {"play": 2, "hold": 2, "other": 4, "tile": 3})
+        self.assertEqual(got, [x for x in many if x in got])                # (the order kept)
+        self.assertEqual(got, sl.balance(many))                             # (the same part every time)
+        back = mk(2, "wait", "card0") + mk(9, "card1", "wait")              # (the other side the bigger one)
+        self.assertEqual(count(sl.balance(back)), {"play": 2, "hold": 2, "other": 0, "tile": 0})
+        even = mk(3, "wait", "card0") + mk(3, "card1", "wait")
+        self.assertEqual(sl.balance(even), even)
+        self.assertEqual(sl.balance(mk(5, "wait", "card0")), [])            # (nothing to pair them with)
+
     def test_a_higher_bar_teaches_less(self):
         rows = [row(1, [{"i": 0, "net": 20, "t": [30, 0.2, 3.0, 0.15, 2.5]}])]
         self.assertEqual(len(sl.bank(rows, 3.0)[0]), 0)
@@ -119,6 +149,29 @@ class Files(unittest.TestCase):
             p.write_text(json.dumps(row(3, [])) + "\n" + json.dumps(row(3, [])) + "\n" + '{"game": 5, "aud', encoding="utf-8")
             self.assertEqual([r["game"] for r in sl.read_rows(p)], [3])
 
+    def test_folder_from_another_move_list_is_refused(self):
+        """A folder whose searches were saved under another list of moves (the pilot's: before the
+        ability's save-up, no count in its settings) is refused, not read one place off."""
+        import json
+        import tempfile
+        from rl.env import N_ACTIONS
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            (out / "settings.json").write_text(json.dumps({"snapshot": "x.pt"}), encoding="utf-8")
+            if N_ACTIONS == sl.MOVES_BEFORE_ABILITY_SAVE:
+                self.assertEqual(sl.same_moves(out)["snapshot"], "x.pt")
+            else:
+                with self.assertRaises(SystemExit) as e:
+                    sl.same_moves(out)
+                self.assertIn("no longer line up", str(e.exception))
+                with self.assertRaises(SystemExit):
+                    sl.load_inputs(out, [(0, 0)])
+            (out / "settings.json").write_text(json.dumps({"snapshot": "x.pt", "n_actions": N_ACTIONS}), encoding="utf-8")
+            self.assertEqual(sl.same_moves(out)["n_actions"], N_ACTIONS)
+            (out / "settings.json").write_text(json.dumps({"snapshot": "x.pt", "n_actions": N_ACTIONS + 1}), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                sl.same_moves(out)
+
     def test_kept_inputs_come_back_as_saved(self):
         """A worker keeps what the network saw at each judged decision and writes it when the game ends;
         load_inputs returns the rows asked for, in the order asked."""
@@ -154,6 +207,8 @@ class Files(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d:
                 out = Path(d)
                 (out / "obs").mkdir()
+                # (a folder says which list of moves its inputs are numbered by: same_moves)
+                (out / "settings.json").write_text(json.dumps({"n_actions": N_ACTIONS}), encoding="utf-8")
                 sl.keep_inputs(fake, out / "obs")
                 stub._sureness = lambda acts, own, top=None: TileSearch._sureness(stub, acts, own, top)
                 r5, r6 = fake._game(5), fake._game(6)

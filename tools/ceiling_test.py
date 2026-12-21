@@ -37,11 +37,18 @@ def said(*x):
 
 def load_index(folder: Path, breaks=()) -> list:
     """Every rows_<update>.npz in update order -> [{it, path, sid, n, t_end, done, rew}] (the small parts only)."""
+    from rl.env import N_ACTIONS
     out = []
     for f in sorted(folder.glob("rows_*.npz")):
         if ".tmp" in f.name:
             continue
         with np.load(f) as z:
+            # (rows saved under another list of moves would be read one place off without any error:
+            # 2317 moves until the save-up for an ability's elixir, 2026-12-20; files from then on say)
+            had = int(z["n_actions"]) if "n_actions" in z.files else 2317
+            if had != N_ACTIONS:
+                raise SystemExit(f"{f}: saved with {had} moves, the code now has {N_ACTIONS} (a move was added since): "
+                                 "its move numbers no longer line up. Dump new rows (--dump-rows) to test with.")
             out.append({"it": int(z["it"]), "path": f, "sid": z["seg_sid"].astype(np.int64), "n": z["seg_n"].astype(np.int64),
                         "t_end": z["seg_t_end"].astype(np.int64), "done": z["done"].astype(bool), "rew": z["rew"].astype(np.float32),
                         "row_seg": z["row_seg"].astype(np.int64), "row_at": z["row_at"].astype(np.int64),

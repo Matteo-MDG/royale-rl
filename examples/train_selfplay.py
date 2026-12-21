@@ -53,7 +53,7 @@ sys.path.insert(0, str(ROOT))
 from rl.agents import HeuristicAgent, RandomAgent  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.decks import FAMILIES_FROM, DeckStage, knows_families  # noqa: E402
-from rl.env import (ABILITY, N_ACTIONS, OBS_KEYS, OPP_KINDS, PLAY_BASE, PLAY_F_OLD, RECENT_PLAYS, SAVE_BASE, WAIT, RewardConfig,  # noqa: E402
+from rl.env import (ABILITY, N_ACTIONS, OBS_KEYS, OPP_KINDS, PLAY_BASE, PLAY_F_OLD, RECENT_PLAYS, SAVE_ABILITY, SAVE_BASE, WAIT, RewardConfig,  # noqa: E402
                     TwoPlayerEnv, Vocab)
 from rl.infer import PolicyClient  # noqa: E402
 
@@ -105,6 +105,7 @@ CHANGES = {
     "more-numbers": "42 more game numbers per unit: dashes, Tesla timing, chain reach, spawn delays, stop-and-go walking, evo E-Dragon's endless chain...",
     "scripted-moves": "Numbers for evo/hero/champion scripted moves (evo Goblin Giant's goblins, evo E-Giant pulse, Cage capture...); 5 wrong values fixed",
     "scripted-more": "Every card checked in the engine: ~20 cards' damage, health, hit speed or kind fixed, numbers rounded down like the engine; 14 new unit numbers",
+    "ability-save": "New move: save up for a champion's or hero's ability",
     "underground-hidden": "Underground Miner / Goblin Drill: no health or target shown to either side; hero Tombstone's graphics-only piece hidden",
     "evo-plays": "Play history marks each play's place in its evo cycle: evolved or not, 1-cycle vs 2-cycle",
     "hero-plays": "Play history marks each play that came out as a hero",
@@ -1064,6 +1065,8 @@ def _rollout(args):
                     mine = (a, lp, v)
                     if SAVE_BASE <= a < PLAY_BASE:
                         s["saves"] = s.get("saves", 0) + 1          # (how often it saves up: logged)
+                        if a == SAVE_ABILITY:
+                            s["ab_saves"] = s.get("ab_saves", 0) + 1  # (for an ability's elixir: logged apart too)
                     elif a < ABILITY:
                         s["waits"] = s.get("waits", 0) + 1          # (and how often it just waits: logged)
                     elif a == ABILITY:
@@ -1185,6 +1188,7 @@ def _rollout(args):
                                      "start_tick": getattr(s["env"], "started_at", 0),
                                      "saves": s.pop("saves", 0), "waits": s.pop("waits", 0), "big": s.pop("big", 0.0),
                                      "presses": s.pop("presses", 0), "offered": s.pop("offered", 0),
+                                     "ab_saves": s.pop("ab_saves", 0),
                                      # (the champion in its list, if any: the presses by champion and family)
                                      "champ": _champion_in(s["env"].decks[me].cards),
                                      "big_plays": sum(1 for _, _, c in b.played[me] if (c or 0) >= 5),
@@ -1498,7 +1502,8 @@ def dump_rows(segs, it: int, a, wait: bool = False):
     arrays = {"obs_" + key: np.concatenate(v) for key, v in cols.items()}
     arrays.update({"row_" + key: np.concatenate(v) for key, v in row.items()})
     arrays.update({"seg_" + key: np.array(v) for key, v in seg.items()})
-    arrays.update(done=np.concatenate(done), rew=np.concatenate(rew), row_deck=np.array(decks), it=np.array(int(it)))
+    arrays.update(done=np.concatenate(done), rew=np.concatenate(rew), row_deck=np.array(decks), it=np.array(int(it)),
+                  n_actions=np.array(N_ACTIONS))     # (the move list these rows' moves and legal-move bits are numbered by)
 
     def save():
         try:
@@ -1933,6 +1938,27 @@ def old_opt_layout(so: dict, net) -> list:
     if sizes != [len(rest), len(tiles)]:
         raise ValueError(f"saved optimizer groups {sizes}: no known layout")
     return [rest, tiles]
+
+
+def fit_save_rows(opt, net):
+    """The optimizer's running averages for the type head's save-up rows, loaded from a state saved
+    with an older set of them. From no save-ups, or the old fixed ones: none yet (zeros), like a new
+    parameter's. From before the ability's save-up (2026-12-20): its new row takes the ability
+    press's step-size history (the squared average: the same layer, a move as rare; with none its
+    first steps would be about 3 times the usual size) and no momentum."""
+    from rl.env import SAVES
+    from rl.model import OLD_SAVES
+    for p in net.parameters():
+        for k, v in list(opt.state.get(p, {}).items()):
+            if not (torch.is_tensor(v) and v.dim() >= 1 and v.shape != p.shape):
+                continue
+            old = {p.shape[0] - len(SAVES): 0, p.shape[0] - len(SAVES) + OLD_SAVES: OLD_SAVES}.get(v.shape[0])
+            if old is not None:
+                pad = v.new_zeros((len(SAVES),) + tuple(v.shape[1:]))
+                opt.state[p][k] = torch.cat([v[:SAVE_BASE], pad, v[SAVE_BASE + old:]], 0)
+            elif v.shape[0] == p.shape[0] - 1 and (p is net.pi_type.weight or p is net.pi_type.bias):
+                row = v[ABILITY:ABILITY + 1].clone() if k == "exp_avg_sq" else v.new_zeros((1,) + tuple(v.shape[1:]))
+                opt.state[p][k] = torch.cat([v[:SAVE_ABILITY], row, v[SAVE_ABILITY:]], 0)
 
 
 def regroup_opt_state(so: dict, layout: list, opt, net) -> dict:
@@ -2746,7 +2772,9 @@ def ppo_update(net, opt, segs, a, n_actions):
     # step's peak went 2.0 -> 2.4-2.6 GB, the card filled and ~2.3 GB spilled into system memory,
     # and learning took 76-108 s instead of 14. A 1,024-row full-precision pass keeps 1,267 MB for
     # the way back, 656 MB with the core recomputed (measured on that minibatch, CPU).
-    net.core_checkpoint = dev.type == "cuda" and not half
+    # (--core-recompute: the same in half precision too. 2026-12-20: every learning step filled the 4 GB
+    # card and spilled 500-880 MB into system memory beside the move server)
+    net.core_checkpoint = dev.type == "cuda" and (not half or bool(getattr(a, "core_recompute", 0)))
     if dev.type == "cuda" and not half:
         # (and the memory the comparisons' passes left reserved handed back first: once the card
         # has spilled, blocks kept in system memory are used again update after update)
@@ -5133,6 +5161,14 @@ def main(argv=None):
     ap.add_argument("--free-gpu-cache", action=argparse.BooleanOptionalAction, default=True,
                     help="hand PyTorch's spare GPU memory back after each update (logged as gpu_cache_mb): on Windows "
                          "the driver reserves system memory for GPU memory, so a full cache grew pagefile.sys")
+    ap.add_argument("--core-recompute", type=int, default=0,
+                    help="1: while learning in half precision too, the attention core's in-between results are "
+                         "worked out again on the way back instead of kept (as full-precision learning always "
+                         "does): the same numbers, less GPU memory, a little more work. 0: kept")
+    ap.add_argument("--slot-budget-mb", type=int, default=0,
+                    help="the GPU memory the move server's saved-opponent networks may hold (rl.infer.PolicyServer."
+                         "SLOT_BUDGET_MB, 900: 6 networks of ~150 MB at the 2026-12-20 start); fewer are kept "
+                         "loaded with less, the rest answered through the spare network. 0: as it is")
     ap.add_argument("--gpu-cap-mb", type=int, default=0,
                     help="a hard cap on the GPU memory PyTorch may hold (0 = none: a cap too low stops training - "
                          "3072 did at the 23782 start, the move server's recorded graphs hold ~1 GB more than "
@@ -5430,6 +5466,8 @@ def main(argv=None):
             born = layer_born.setdefault("sym", it)
             net.sym_on.fill_(min(1.0, max(0.0, (it - born + 1) / max(1, a.sym_ramp))))
 
+    from rl.model import ability_save_missing
+
     def roll_back_to(path, at: int):
         """The network as a saved snapshot had it, with fresh optimizer history (--roll-back, and a
         stage's start: --stage-start-roll-back); the update count, stage and logs carry on. The
@@ -5440,7 +5478,10 @@ def main(argv=None):
         # since (trainer.pt's, loaded above), beside a network it never trained with (run3
         # 2026-12-02: the play history, added at 12390, on the roll back to snap_012250)
         fresh = _make_net(vocab)
-        fresh.load_state_dict(snap["net"] if isinstance(snap, dict) and "net" in snap else snap)
+        snap_sd = snap["net"] if isinstance(snap, dict) and "net" in snap else snap
+        fresh.load_state_dict(snap_sd)
+        if ability_save_missing(snap_sd):       # (a snapshot from before the ability's save-up: started as at its first start)
+            fresh.start_ability_save()
         net.load_state_dict(fresh.state_dict())
         net.added_layers = list(fresh.added_layers)
         opt.state.clear()
@@ -5462,6 +5503,11 @@ def main(argv=None):
     if ckpt.exists() and not a.smoke:
         st = torch.load(ckpt, map_location="cpu", weights_only=False)
         net.load_state_dict(st["net"])          # (adds the save-up rows to a network from before them)
+        if ability_save_missing(st["net"]):
+            # the ability's save-up, new with this start: tried now and then from the first update
+            # (a saved opponent from before it never chooses it: rl.model.upgrade_state_dict)
+            net.start_ability_save()
+            print("new move, an ability's save-up: switched on for the network in training", flush=True)
         # when each added layer went in (saved since run3 ~11720; before: the units on tiles at
         # ~10000, boosted to 11000, and the cards' tile maps at 11694); one this load adds: now
         layer_born.update(st["layer_born"] if "layer_born" in st else
@@ -5491,18 +5537,7 @@ def main(argv=None):
                 elif (torch.is_tensor(v) and v.dim() == 2 and v.shape[0] == p.shape[0] and v.shape[1] == p.shape[1] + 1
                       and p is net.trunk[0].weight):
                     opt.state[p][k] = v[:, :p.shape[1]].contiguous()
-        # the optimizer's running averages for the save-up rows (from no save-ups, or the old
-        # fixed ones): none yet (zeros), like a new parameter's
-        from rl.env import SAVE_BASE, SAVES
-        from rl.model import OLD_SAVES
-        for p in net.parameters():
-            for k, v in list(opt.state.get(p, {}).items()):
-                if not (torch.is_tensor(v) and v.dim() >= 1 and v.shape != p.shape):
-                    continue
-                old = {p.shape[0] - len(SAVES): 0, p.shape[0] - len(SAVES) + OLD_SAVES: OLD_SAVES}.get(v.shape[0])
-                if old is not None:
-                    pad = v.new_zeros((len(SAVES),) + tuple(v.shape[1:]))
-                    opt.state[p][k] = torch.cat([v[:SAVE_BASE], pad, v[SAVE_BASE + old:]], 0)
+        fit_save_rows(opt, net)
         start = st["iteration"] + 1
         still[0] = st.get("still")
         rolled_back = st.get("rolled_back")
@@ -5828,6 +5863,8 @@ def main(argv=None):
         # (each CPU pass on 2 threads: torch's default, every core, from each of the CPU threads at once
         # would crowd the battles and the learning step's own thread)
         torch.set_num_threads(2)
+    if getattr(a, "slot_budget_mb", 0) > 0:
+        PolicyServer.SLOT_BUDGET_MB = a.slot_budget_mb
     server = PolicyServer(lambda: pool.infer_connections() + exam_pipes + [t["iconn"] for t in teachers],
                           lambda: _make_net(vocab), device=a.device, cpu_saved=a.saved_on_cpu)
     server.start()
@@ -6659,6 +6696,7 @@ def main(argv=None):
                 if champ:
                     row["ability_presses"] = round(sum(e.get("presses", 0) for e in champ) / len(champ), 3)
                     row["ability_offered"] = round(sum(e.get("offered", 0) for e in champ) / len(champ), 2)
+                    row["ability_saves"] = round(sum(e.get("ab_saves", 0) for e in champ) / len(champ), 3)
                     row["champ_battles"] = len(champ)
                 # the same by deck: {deck: {name: [plays, answers]}} (counts: the viewer pools them
                 # over its window, a deck plays only a few of each in an update)
@@ -6777,10 +6815,12 @@ def main(argv=None):
                         # its champion's ability: {champion: [battles with it in the list, presses,
                         # moves it could press at]} (the viewer's Champions section; user 2026-12-12)
                         if e.get("champ"):
-                            ch = b.setdefault("champ", {}).setdefault(e["champ"], [0, 0, 0])
+                            # (and, 4th, its save-ups for the ability's elixir: from 2026-12-20)
+                            ch = b.setdefault("champ", {}).setdefault(e["champ"], [0, 0, 0, 0])
                             ch[0] += 1
                             ch[1] += e.get("presses", 0)
                             ch[2] += e.get("offered", 0)
+                            ch[3] += e.get("ab_saves", 0)
                         sp = b.setdefault("spells", {})
                         for c, counts in (e.get("spells") or {}).items():
                             to = sp.setdefault(c, {})

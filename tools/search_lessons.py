@@ -107,6 +107,27 @@ def spans(lesson: dict) -> tuple[int, int, int, int]:
     return gb[1], gb[2], gn[1], gn[2]
 
 
+def direction(lesson: dict) -> str:
+    """Which way a lesson pushes: "play" (the network waited or saved up, the search used a card or
+    the ability), "hold" (the reverse), "other" (another card; wait against save up), "tile" (the
+    same card on another tile)."""
+    if lesson["kind"] == "t":
+        return "tile"
+    from rl.search import MOVE_GROUPS, move_group
+    b, n = (MOVE_GROUPS[move_group(lesson[k])][0] in ("wait", "save") for k in ("best", "net"))
+    return "other" if b == n else "hold" if b else "play"
+
+
+def balance(lessons: list[dict], seed: int = 1) -> list[dict]:
+    """The lessons with as many "play" as "hold" ones: the bigger side loses a random part (the same
+    part for the same lessons), the order kept. (Pilot 2026-12-20: 1402 play lessons against 50 hold
+    ones taught the copy to play more everywhere - 50 waits a game for 79 - and cost it 15.5 points.)"""
+    side = {d: [k for k, x in enumerate(lessons) if direction(x) == d] for d in ("play", "hold")}
+    big = max(side, key=lambda d: len(side[d]))
+    drop = set(random.Random(seed).sample(side[big], len(side[big]) - min(len(v) for v in side.values())))
+    return [x for k, x in enumerate(lessons) if k not in drop]
+
+
 def pair_loss(lo, q: float):
     """The lesson's loss for log-odds `lo` (the search's move against the network's own; a tensor):
     the distance from a fixed target share q for the search's move - no push once it is there."""
@@ -196,13 +217,33 @@ def need_gpu_free(cpu: bool):
         raise SystemExit("no graphics card visible to torch (CUDA_VISIBLE_DEVICES?). Nothing started.")
 
 
+# (the number of moves before the save-up for an ability's elixir, 2026-12-20: folders made before
+# their settings recorded it)
+MOVES_BEFORE_ABILITY_SAVE = 2317
+
+
+def same_moves(out: Path, s: dict | None = None) -> dict:
+    """The folder's settings, refused when its searches were saved under another list of moves: the
+    saved move numbers and legal-move rows would be read one place off without any error (a new
+    move shifts every move after it; the pilot's folders are from before the ability's save-up)."""
+    from rl.env import N_ACTIONS
+    if s is None:
+        s = json.loads((out / "settings.json").read_text(encoding="utf-8"))
+    had = s.get("n_actions", MOVES_BEFORE_ABILITY_SAVE)
+    if had != N_ACTIONS:
+        raise SystemExit(f"{out}: its searches were saved with {had} moves, the code now has {N_ACTIONS} "
+                         "(a move was added since): the saved move numbers no longer line up. Collect again in a new folder.")
+    return s
+
+
 def settle(out: Path, a) -> dict:
     """The folder's settings (made by the first collect, the same ever after: its lessons are one
     snapshot's, one search's)."""
     import search_test as st
+    from rl.env import N_ACTIONS
     f = out / "settings.json"
     if f.exists():
-        s = json.loads(f.read_text(encoding="utf-8"))
+        s = same_moves(out, json.loads(f.read_text(encoding="utf-8")))
         for k, v in (("choice", a.choice), ("tile", a.tile), ("confirm", a.confirm), ("games", a.games)):
             if v is not None and v != s[k]:
                 raise SystemExit(f"{f} has {k} = {s[k]!r}, not {v!r}: another folder (--out) for other settings")
@@ -213,7 +254,8 @@ def settle(out: Path, a) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     shutil.copy2(snap, out / "base.pt")             # (the run drops old snapshots; this one stays)
     s = {"snapshot": snap.name, "choice": a.choice or CHOICE, "tile": a.tile or TILE, "confirm": a.confirm or 8,
-         "games": a.games or 300, "decks": st.families(), "frozen": str(st.FROZEN), "made": time.strftime("%Y-%m-%d %H:%M")}
+         "games": a.games or 300, "decks": st.families(), "frozen": str(st.FROZEN), "made": time.strftime("%Y-%m-%d %H:%M"),
+         "n_actions": N_ACTIONS}
     f.write_text(json.dumps(s, indent=1), encoding="utf-8")
     return s
 
@@ -346,6 +388,7 @@ def load_inputs(out: Path, wanted: list[tuple[int, int]]):
     """The kept inputs of (game, row) pairs, in that order -> ({key: array [n, ...]}, masks [n, actions])."""
     import numpy as np
     from rl.env import N_ACTIONS
+    same_moves(out)
     by_game: dict[int, list[int]] = {}
     for n, (g, i) in enumerate(wanted):
         by_game.setdefault(g, []).append(n)
@@ -423,6 +466,11 @@ def train(out: Path, a, share: float = 1.0) -> dict | None:
     full = sum(not held_back(x["game"]) for x in lessons)
     tr = [x for x in lessons if not held_back(x["game"]) and in_share(x["game"], share)]
     he = [x for x in lessons if held_back(x["game"])]
+    if getattr(a, "balance", False):
+        was = {d: sum(direction(x) == d for x in tr) for d in ("play", "hold", "other", "tile")}
+        tr, he = balance(tr), balance(he)
+        print("balanced: " + ", ".join(f"{was[d]} -> {sum(direction(x) == d for x in tr)} {d}" for d in was) + " lessons to learn",
+              flush=True)
     rng = random.Random(1)
     st_tr = [x for x in steady if not held_back(x[0]) and in_share(x[0], share)]
     st_he = [x for x in steady if held_back(x[0])]
@@ -530,13 +578,15 @@ def train(out: Path, a, share: float = 1.0) -> dict | None:
     b = hist[best[1]]
     res = {"share": share, "lessons": len(tr), "epoch": best[1], "held_start": hist[0]["held"], "held": b["held"],
            "share_held_start": hist[0]["share_held"], "share_held": b["share_held"], "learned": b["learned"],
-           "secs": round(time.time() - t0, 1), "key": [a.z, a.lr, a.warm, a.target, a.steady, a.batch, full, len(he)]}
+           "secs": round(time.time() - t0, 1), "key": [a.z, a.lr, a.warm, a.target, a.steady, a.batch, full, len(he)]
+           + (["balanced"] if getattr(a, "balance", False) else [])}
     with (out / "curve.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps(res) + "\n")
     if share < 1:
         return res
     (out / "lessoned.json").write_text(json.dumps({"epoch": best[1], "held_loss": best[0], "lessons": len(tr), "z": a.z,
                                                     "lr": a.lr, "warm": a.warm, "target": a.target, "steady": a.steady,
+                                                    "epochs": a.epochs, "balance": bool(getattr(a, "balance", False)),
                                                     "crc": zlib.crc32((out / "lessoned.pt").read_bytes())}), encoding="utf-8")
     print(f"lessoned.pt = epoch {best[1]}" + (" (no epoch beat the snapshot itself on the held-back lessons)" if best[1] == 0 else ""), flush=True)
     return res
@@ -569,7 +619,7 @@ def match(out: Path, a) -> None:
     import rl.exam as ex
     import search_test as st
     need_gpu_free(a.cpu)
-    s = json.loads((out / "settings.json").read_text(encoding="utf-8"))
+    s = same_moves(out)
     if not (out / "lessoned.json").exists():
         raise SystemExit("no lessoned.pt yet: train first")
     crc = json.loads((out / "lessoned.json").read_text(encoding="utf-8"))["crc"]
@@ -613,6 +663,8 @@ def report(out: Path, a) -> str:
            f"  collected: {len(rows)} of {s['games']} games in {secs / 3600:.2f} h; {judged} decisions judged",
            f"  lessons (held up in the second look, > {a.z:g} standard errors): {len(lessons)} = {nc} other move + {nt} other tile"
            + (f"; {len(lessons) / (secs / 3600):.0f} an hour" if secs > 60 else ""),
+           "  which way they push: " + ", ".join(f"{sum(direction(x) == d for x in lessons)} {d}" for d in ("play", "hold", "other", "tile"))
+           + " (play: it waited or saved up, the search used a card; hold: the reverse)",
            f"  held back, never trained on: {sum(held_back(x['game']) for x in lessons)}; steady decisions: {len(steady)}",
            "", "False confidence (does the search overturn moves the network was sure of?):"]
     for k, name in (("c", "wait or play"), ("t", "which tile")):
@@ -627,7 +679,11 @@ def report(out: Path, a) -> str:
             r = json.loads(ln)
             txt.append(f"  epoch {r['epoch']:>2}: learned {r['learned']:.1%}  held back {r['held']:.1%}  moved on steady {r['drift']:.4f}")
         if (out / "lessoned.json").exists():
-            txt.append(f"  kept: epoch {json.loads((out / 'lessoned.json').read_text(encoding='utf-8'))['epoch']}")
+            lj = json.loads((out / "lessoned.json").read_text(encoding="utf-8"))
+            txt.append(f"  kept: epoch {lj['epoch']}" + (" (the snapshot itself: no epoch beat it on the held-back lessons)" if not lj["epoch"] else ""))
+            txt.append(f"  settings: {lj['lessons']} lessons" + (", play and hold lessons in equal numbers" if lj.get("balance") else "")
+                       + f", target share {lj['target']:g}, hold weight {lj['steady']:g}, learning rate {lj['lr']:g}"
+                       + (f", up to {lj['epochs']} passes" if "epochs" in lj else ""))
     cr = curve_rows(out)
     if len(cr) > 1:
         txt += ["", "How many lessons it takes (held-back lessons where it prefers the search's move, at its best epoch):"]
@@ -666,6 +722,7 @@ def main(argv=None) -> int:
     ap.add_argument("--zmax", type=float, default=4.0, help="a lesson this clear or clearer counts in full")
     ap.add_argument("--target", type=float, default=0.8, help="the search's move's share against the network's own, to reach")
     ap.add_argument("--steady", type=float, default=1.0, help="weight of staying as it was on steady decisions")
+    ap.add_argument("--balance", action="store_true", help="learn as many 'play' lessons as 'hold' ones (the bigger side cut at random)")
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--warm", type=int, default=30, help="steps the learning rate eases in over")
     ap.add_argument("--epochs", type=int, default=20)
