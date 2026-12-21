@@ -320,6 +320,13 @@ class PolicyServer(threading.Thread):
         # s_streams seconds)
         self.timing.update({"n_streams": 0, "b_streams": 0, "s_streams": 0.0, "n_slot": 0, "n_slot_copied": 0,
                             "n_merged": 0})   # (n_merged: saved policies answered for several picks in one replay)
+        # (measuring only, 2026-12-20: which recorded batch size each slot answer used - slot_p8 .. slot_p64 -
+        # and saved-policy asks too big for any (saved_big, answered one after another): whether slots could
+        # keep only the small sizes, which would shrink them without sending anything one after another.
+        # bucket_mb: the GPU memory a network's graphs had reserved after each size was recorded)
+        self.timing.update({f"slot_p{p}": 0 for p in self.BUCKETS})
+        self.timing["saved_big"] = 0
+        self.bucket_mb: dict = {}
 
     def set_net(self, key: str, state_dict):
         """Put (or replace) network `key` with these weights (copied into the same memory, so the
@@ -453,6 +460,7 @@ class PolicyServer(threading.Thread):
         # (each bucket's own pool made a slot ~220 MB, 2026-12-13). What a graph hands back (out,
         # lg) stays held, so a later capture doesn't reuse it
         pool = None
+        mb0 = torch.cuda.memory_reserved(self.device) if torch.cuda.is_available() else 0
         for P in self.BUCKETS:
             # every input and the mask in one block of memory, on the GPU and pinned on the host, so a
             # batch goes over in one copy instead of one per part (~20). Each copy is a driver call
@@ -501,6 +509,7 @@ class PolicyServer(threading.Thread):
                 with torch.cuda.graph(g, pool=pool, stream=cap, capture_error_mode="thread_local"):
                     out = body()
                 pool = g.pool()
+            self.bucket_mb[P] = round((torch.cuda.memory_reserved(self.device) - mb0) / 2**20, 1)
             graphs[P] = {"g": g, "in": st, "m": st_m, "u": st_u, "d": st_d, "dev_b": dev_b, "host_b": host_b, "host_np": host_np,
                          "out": out[:3], "lg": out[3]}
         return graphs
@@ -795,6 +804,8 @@ class PolicyServer(threading.Thread):
             picked = not (greedy is False or greedy is None)
             if (picked and key == "play") or n > self.BUCKETS[-1]:
                 rest[(key, greedy)] = items
+                if key != "play":
+                    self.timing["saved_big"] += 1
             else:
                 by_key.setdefault(key, []).append(((key, greedy), items, parts, n))
         units = []
@@ -842,6 +853,7 @@ class PolicyServer(threading.Thread):
             with torch.cuda.stream(stream):
                 if sl is not None:
                     self.timing["n_slot"] += 1
+                    self.timing[f"slot_p{next(p for p in self.BUCKETS if p >= n)}"] += 1
                     if not (sl["holds"] is net and sl["key"] == u[0]):
                         self._to_slot(sl, u[0], net)
                         self.timing["n_slot_copied"] += 1

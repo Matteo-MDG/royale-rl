@@ -106,6 +106,7 @@ CHANGES = {
     "scripted-moves": "Numbers for evo/hero/champion scripted moves (evo Goblin Giant's goblins, evo E-Giant pulse, Cage capture...); 5 wrong values fixed",
     "scripted-more": "Every card checked in the engine: ~20 cards' damage, health, hit speed or kind fixed, numbers rounded down like the engine; 14 new unit numbers",
     "ability-save": "New move: save up for a champion's or hero's ability",
+    "form-ids": "Evo and hero forms start from their base card's learned unit id (they had unrelated random ones)",
     "underground-hidden": "Underground Miner / Goblin Drill: no health or target shown to either side; hero Tombstone's graphics-only piece hidden",
     "evo-plays": "Play history marks each play's place in its evo cycle: evolved or not, 1-cycle vs 2-cycle",
     "hero-plays": "Play history marks each play that came out as a hero",
@@ -1938,6 +1939,14 @@ def old_opt_layout(so: dict, net) -> list:
     if sizes != [len(rest), len(tiles)]:
         raise ValueError(f"saved optimizer groups {sizes}: no known layout")
     return [rest, tiles]
+
+
+def fresh_rows(opt, p, rows):
+    """No momentum for these rows of parameter p in the optimizer's history (rows just overwritten:
+    copy_form_ids); their step-size history stays (the same kind of row, as often seen)."""
+    st = opt.state.get(p, {})
+    if torch.is_tensor(st.get("exp_avg")) and st["exp_avg"].shape == p.shape and rows:
+        st["exp_avg"][torch.as_tensor(rows, device=st["exp_avg"].device)] = 0
 
 
 def fit_save_rows(opt, net):
@@ -5466,7 +5475,7 @@ def main(argv=None):
             born = layer_born.setdefault("sym", it)
             net.sym_on.fill_(min(1.0, max(0.0, (it - born + 1) / max(1, a.sym_ramp))))
 
-    from rl.model import ability_save_missing
+    from rl.model import ability_save_missing, form_id_pairs
 
     def roll_back_to(path, at: int):
         """The network as a saved snapshot had it, with fresh optimizer history (--roll-back, and a
@@ -5482,6 +5491,8 @@ def main(argv=None):
         fresh.load_state_dict(snap_sd)
         if ability_save_missing(snap_sd):       # (a snapshot from before the ability's save-up: started as at its first start)
             fresh.start_ability_save()
+        if float(fresh.form_ids) == 0:          # (and from before the forms' ids were copied: copied as at that start)
+            fresh.copy_form_ids(form_id_pairs(vocab))
         net.load_state_dict(fresh.state_dict())
         net.added_layers = list(fresh.added_layers)
         opt.state.clear()
@@ -5503,11 +5514,17 @@ def main(argv=None):
     if ckpt.exists() and not a.smoke:
         st = torch.load(ckpt, map_location="cpu", weights_only=False)
         net.load_state_dict(st["net"])          # (adds the save-up rows to a network from before them)
+        forms_copied = False
         if ability_save_missing(st["net"]):
             # the ability's save-up, new with this start: tried now and then from the first update
             # (a saved opponent from before it never chooses it: rl.model.upgrade_state_dict)
             net.start_ability_save()
             print("new move, an ability's save-up: switched on for the network in training", flush=True)
+        if float(net.form_ids) == 0:
+            # the evo / hero forms' learned ids from their base form's, once (saved opponents keep theirs)
+            n_forms = net.copy_form_ids(form_id_pairs(vocab))
+            forms_copied = True                 # (their momentum dropped once the optimizer's history is in: below)
+            print(f"evo / hero forms: {n_forms} learned unit ids copied from their base form's", flush=True)
         # when each added layer went in (saved since run3 ~11720; before: the units on tiles at
         # ~10000, boosted to 11000, and the cards' tile maps at 11694); one this load adds: now
         layer_born.update(st["layer_born"] if "layer_born" in st else
@@ -5538,6 +5555,8 @@ def main(argv=None):
                       and p is net.trunk[0].weight):
                     opt.state[p][k] = v[:, :p.shape[1]].contiguous()
         fit_save_rows(opt, net)
+        if forms_copied:
+            fresh_rows(opt, net.unit_emb.weight, [f for f, _ in form_id_pairs(vocab)])
         start = st["iteration"] + 1
         still[0] = st.get("still")
         rolled_back = st.get("rolled_back")

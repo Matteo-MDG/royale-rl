@@ -847,6 +847,9 @@ class ClashNet(nn.Module):
         # frozen opponent) answers from its own view as it did. A network built `canonical` works the
         # orientation out every time and lets canon_on pick (the move server's recorded passes serve both)
         self.register_buffer("canon_on", torch.tensor(1.0 if self.canonical else 0.0))
+        # form_ids, saved with the weights: 1 once the evo and hero forms' learned ids were started from
+        # their base form's (copy_form_ids, 2026-12-20); 0 in a network saved before (it plays as it did)
+        self.register_buffer("form_ids", torch.tensor(0.0))
         g = torch.Generator().manual_seed(20261214)     # (the rule's fixed numbers: the same in every process)
         self.register_buffer("_cw_grid", torch.randn(GRID_C, H, W, generator=g), persistent=False)
         self.register_buffer("_cw_unit", torch.randn(UNIT_F, generator=g), persistent=False)
@@ -960,7 +963,27 @@ class ClashNet(nn.Module):
             sd["canon_on"] = torch.zeros_like(self.canon_on)
         if float(sd["canon_on"]) > 0 and not self.canonical:
             self.canonical = True               # (a one-pass symmetric one loaded into a plain network)
+        if "form_ids" not in sd:                # (saved before the forms' ids were copied: as it was)
+            sd = dict(sd)
+            sd["form_ids"] = torch.zeros_like(self.form_ids)
         return super().load_state_dict(sd, strict, assign)
+
+    @torch.no_grad()
+    def copy_form_ids(self, pairs) -> int:
+        """Each evo or hero form's learned unit id set to its base form's (pairs: [(form id, base id)],
+        form_id_pairs). Until 2026-12-20 every form had an id of its own, random and unrelated to its
+        base's (cosine 0.04 on 65 forms at 30325; they had moved ~2% from their random start), so what
+        the network learned about a Bat reached the evo Bat only through the game numbers they share.
+        What tells them apart from then on: the numbers that differ (health, the evo's extras) and what
+        they learn apart. For the network in training only, once (form_ids 0 -> 1). -> rows copied."""
+        w = self.unit_emb.weight
+        n = 0
+        for form, base in pairs:
+            if 0 < form < w.shape[0] and 0 < base < w.shape[0] and form != base:
+                w[form].copy_(w[base])
+                n += 1
+        self.form_ids.fill_(1.0)
+        return n
 
     # build the attention core (rl.model.Core) into new networks: train_selfplay --core
     use_core = False
@@ -1524,6 +1547,29 @@ def mirror_index(corner: torch.Tensor) -> tuple:
     ncol = torch.where(c, W - col, W - 1 - col)
     new = torch.where(tile, PLAY_BASE + slot * CELLS + row * W + ncol.clamp(max=W - 1), a)
     return new, ~tile | (ncol < W)
+
+
+# an evo / hero form's unit name -> its base form's: Bat_EV1 -> Bat, KnightHero -> Knight. Only
+# names whose base is itself a unit name (65 in rl/unit_ids.json, 2026-12-20); a form's own pieces
+# (Archer_EV1_Arrow, BalloonHero_Bomb...) have no plain base and keep their own ids
+FORM_SUFFIXES = (r"_EV\d$", r"_Hero$", r"Hero$")
+
+
+def form_base(name: str, names) -> str | None:
+    import re
+    for pat in FORM_SUFFIXES:
+        b = re.sub(pat, "", name)
+        if b != name and b in names:
+            return b
+    return None
+
+
+def form_id_pairs(vocab) -> list:
+    """[(form's unit id, base's unit id)] for every evo / hero form in rl/unit_ids.json with a base
+    form there (form_base), by vocab.unit (the ids the network reads)."""
+    from .env import UNIT_IDS
+    names = set(UNIT_IDS["names"])
+    return [(vocab.unit(n), vocab.unit(b)) for n in sorted(names) for b in [form_base(n, names)] if b]
 
 
 def card_kinds(n_cards: int) -> torch.Tensor:

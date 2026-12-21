@@ -194,13 +194,12 @@
     // (user 2026-12-12; stage 8 brought the champions)
     {key: "ability_presses", optional: true, sub: true, label: "Ability presses per battle", avg: 20, fmt: v => v.toFixed(2), desc:
       "In its battles with a champion in its deck: how often it pressed the champion's ability button."},
-    // (the save-up for an ability's elixir: a move of its own from 2026-12-20)
-    {key: "ability_saves", optional: true, label: "Ability save-ups per battle", avg: 20, fmt: v => v.toFixed(2), desc:
-      "In its battles with a champion in its deck: how often it chose to save up for the ability's elixir. Offered when the button is ready but the elixir is short."},
     {key: "waits", optional: true, label: "Waits per battle", avg: 20, fmt: v => v.toFixed(1), desc:
       "How often a battle it chose a normal wait: keep its elixir and decide again within 2 s, or sooner if something happens."},
+    // (the save-ups for a champion's or hero's ability are counted here too: a move of their own from
+    // 2026-12-20, with no graph or line of their own - user, the same day)
     {key: "saves", optional: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:
-      "How often a battle it chose to save up: for a card it can't pay for yet, or to 9 elixir for a push. While saving only threats wake it, so saving for a Golem is one decision."},
+      "How often a battle it chose to save up: for a card it can't pay for yet, to 9 elixir for a push, or for a champion's or hero's ability. While saving only threats wake it, so saving for a Golem is one decision."},
     {key: "refused", onlyIfAny: true, label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
       "Plays the game rejected, all run. Must stay 0: anything else means the AI was offered a " +
       "move the game doesn't allow. Hidden again 50 updates after the last one."},

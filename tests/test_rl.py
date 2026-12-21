@@ -4081,6 +4081,51 @@ class Encoding(unittest.TestCase):
         src = (ROOT / "tools" / "restart_at_snapshot.py").read_text(encoding="utf-8")
         self.assertNotIn("FALL_BACK_S", src)
 
+    def test_failed_check_never_falls_back(self):
+        """A failed --check leaves training STOPPED with the new files in place (user 2026-12-20: fix it and
+        restart with the new code, never resume on the old): the restart tool stops the trainer, copies the
+        files in, the check fails, and it starts nothing - no old command, no files put back - and says
+        so; watch/restart_checks.py puts nothing back either."""
+        import contextlib, importlib.util, io, tempfile, types
+        spec = importlib.util.spec_from_file_location("rs_nofall", ROOT / "tools" / "restart_at_snapshot.py")
+        rs = importlib.util.module_from_spec(spec); spec.loader.exec_module(rs)
+        started, checked = [], []
+        rs.gather_old_logs = lambda *a, **k: None
+        rs.has_console = lambda: True
+        rs.trainer_running = lambda: False
+        rs.last_update = lambda run: 30000
+        rs.exam_running = lambda run: False
+        rs.subprocess = types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(returncode=0))
+        rs.run_check = lambda c: checked.append(c) or False
+        rs.run_trainer = lambda cmd: started.append(cmd) or 0
+        rs.trainer_cmd = lambda: ["python", "old_trainer.py"]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "new").mkdir()
+            (d / "new" / "x.txt").write_text("new", encoding="utf-8")
+            cf = d / "cmd.txt"
+            cf.write_text("python -I examples/train_selfplay.py --name nothing", encoding="utf-8")
+            rs.ROOT = d / "root"
+            (rs.ROOT / "tools").mkdir(parents=True)
+            (rs.ROOT / "x.txt").write_text("old", encoding="utf-8")
+            old, out = sys.argv, io.StringIO()
+            try:
+                sys.argv = ["restart_at_snapshot.py", "--run", str(d / "run"), "--cmd-file", str(cf), "--now",
+                            "--check", "fake", "--copy-from", str(d / "new"), "--files", "x.txt"]
+                with contextlib.redirect_stdout(out):
+                    code = rs.main()
+            finally:
+                sys.argv = old
+            self.assertEqual(code, 1)
+            self.assertEqual(checked, ["fake"])
+            self.assertEqual(started, [])                                   # (neither the new nor the old command)
+            self.assertEqual((rs.ROOT / "x.txt").read_text(encoding="utf-8"), "new")   # (left in place)
+            self.assertIn("training is STOPPED with the new files in place", out.getvalue())
+        tool = (ROOT / "tools" / "restart_at_snapshot.py").read_text(encoding="utf-8")
+        self.assertNotIn("FALLING BACK", tool)
+        checks = (ROOT / "watch" / "restart_checks.py").read_text(encoding="utf-8")
+        self.assertNotIn("put_back()", checks)
+
     def test_trainer_help_prints(self):
         """--help lists every option: a bare % in an option's help text broke it (2026-12-14, found when
         checking --batch-on-host; argparse reads % as a format code - write %%)."""
@@ -4917,6 +4962,54 @@ class Encoding(unittest.TestCase):
         new.pi_type(x).sum().backward()
         opt.step()                                  # (the shapes line up: a step runs)
         self.assertTrue(torch.isfinite(new.pi_type.weight).all())
+
+    def test_form_ids_from_base(self):
+        """Evo / hero forms are paired with their base by name (Bat_EV1 -> Bat, KnightHero -> Knight;
+        a form's own pieces like Archer_EV1_Arrow are not); copy_form_ids sets each form's learned id to
+        its base's and nothing else, and marks the network (form_ids 1, saved with it); a network saved
+        before loads with form_ids 0 and its ids as they were. The trainer's fresh_rows drops those rows'
+        momentum only."""
+        import torch
+        from rl.env import UNIT_IDS, Vocab
+        from rl.model import ClashNet, form_base, form_id_pairs
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        train_selfplay.torch = torch
+        names = set(UNIT_IDS["names"])
+        self.assertEqual(form_base("Bat_EV1", names), "Bat")
+        self.assertEqual(form_base("KnightHero", names), "Knight")
+        self.assertEqual(form_base("Giant_EV1", names), "Giant")
+        self.assertIsNone(form_base("Archer_EV1_Arrow", names))
+        self.assertIsNone(form_base("Bat", names))
+        vocab = Vocab(CARDS)
+        pairs = form_id_pairs(vocab)
+        self.assertGreaterEqual(len(pairs), 60)
+        self.assertIn((vocab.unit("Bat_EV1"), vocab.unit("Bat")), pairs)
+        self.assertEqual(len({f for f, _ in pairs}), len(pairs))          # (each form once)
+        net = ClashNet(len(vocab.units), len(vocab.cards))
+        before = net.unit_emb.weight.detach().clone()
+        old = {k: v.clone() for k, v in net.state_dict().items()}
+        del old["form_ids"]                                               # (as saved before)
+        self.assertEqual(net.copy_form_ids(pairs), len(pairs))
+        w = net.unit_emb.weight.detach()
+        forms = {f for f, _ in pairs}
+        for f, b in pairs:
+            self.assertTrue(torch.equal(w[f], before[b]))
+        rest = [i for i in range(w.shape[0]) if i not in forms]
+        self.assertTrue(torch.equal(w[rest], before[rest]))
+        self.assertEqual(float(net.form_ids), 1.0)
+        self.assertEqual(float(net.state_dict()["form_ids"]), 1.0)
+        again = ClashNet(len(vocab.units), len(vocab.cards))
+        again.load_state_dict(old)
+        self.assertEqual(float(again.form_ids), 0.0)
+        self.assertTrue(torch.equal(again.unit_emb.weight.detach(), before))
+        opt = torch.optim.Adam(net.parameters(), lr=1e-4)
+        p = net.unit_emb.weight
+        opt.state[p] = {"step": torch.tensor(10.0), "exp_avg": torch.ones_like(p), "exp_avg_sq": torch.ones_like(p)}
+        train_selfplay.fresh_rows(opt, p, sorted(forms))
+        self.assertEqual(float(opt.state[p]["exp_avg"][sorted(forms)].abs().sum()), 0.0)
+        self.assertEqual(float(opt.state[p]["exp_avg"][rest].sum()), float(len(rest) * p.shape[1]))
+        self.assertEqual(float(opt.state[p]["exp_avg_sq"].sum()), float(p.numel()))
 
     def test_upgrade_old_network(self):
         """Networks saved with older save-ups load: the other rows stay as they were; from none,

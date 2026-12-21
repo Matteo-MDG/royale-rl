@@ -10,11 +10,13 @@ full (user 2026-12-10). Run it in a terminal tab of its own: the new trainer the
 
 Every restart goes through here, --now included, never a stop by hand and a start after: this runs
 in its tab before anything stops, so a tab that can't open stops nothing (2026-12-11: training was
-stopped twice by hand and then its new tab was refused - down 3 and 11 minutes). If the --check
-fails, the new code never ran: the files copied in are put back and the command training ran before
-is started again. If the new trainer crashes after it started, nothing is undone (user 2026-12-19:
-fix the crash and restart with the fix): training stays STOPPED with the new files in place, and
-watch/after_restart.py reports the crash.
+stopped twice by hand and then its new tab was refused - down 3 and 11 minutes). Nothing is ever
+undone: if the --check fails (after its one retry), or the new trainer crashes after it started,
+training stays STOPPED with the new files in place (user 2026-12-19 for a crash; 2026-12-20 for a
+failed check: "if it fails to restart training under the new code it doesnt resume on the old code
+and you just fix whatever went wrong to restart again under the new code"), the files they replaced
+are kept (runs/<run>/restart_backup/<time>/, watch/backups/swap_<time>/), and watch/after_restart.py
+reports it. Fix what failed and restart with the new code.
 
 The start command is read from a file (one line, shell quoting), so this process's own command line
 never holds "train_selfplay.py" and tools/stop_training.py finds only the trainer. Exam-code changes
@@ -275,8 +277,8 @@ def main() -> int:
                          "start at once, so the exam showing as running is no sign)")
     ap.add_argument("--check", default="",
                     help="a command run after training stops and the files are copied in, before the start (e.g. "
-                         "GPU tests, which can't run beside training); failing twice puts the files back and starts "
-                         "the command training ran before")
+                         "GPU tests, which can't run beside training); failing twice leaves training STOPPED with the "
+                         "new files in place, to be fixed and restarted")
     ap.add_argument("--now", action="store_true",
                     help="stop and start right away (a running exam is called off and picked up again later)")
     ap.add_argument("--dry-run", action="store_true")
@@ -324,7 +326,6 @@ def main() -> int:
             size = snap.stat().st_size
             time.sleep(1)
     print(f"{time.strftime('%I:%M:%S %p')} ready: stopping training", flush=True)
-    old_cmd = trainer_cmd()                             # (started again if the new start dies)
     r = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "stop_training.py")], cwd=ROOT)
     # (what counts is that the trainer is gone, not what the stop tool said: on 2026-12-11 it stopped
     # training, then failed on a print, and this started nothing)
@@ -342,23 +343,19 @@ def main() -> int:
             shutil.copyfile(ROOT / f, backup / f)
         shutil.copyfile(src / f, ROOT / f)
         print(f"copied {f}", flush=True)
+    kept = f"the files they replaced: {backup} (and watch/backups/swap_<time>/ for a pending swap)"
     if a.check and not run_check(a.check):
-        code = None                                     # (the new code never ran: the old files and command)
-    else:
-        print(f"{time.strftime('%I:%M:%S %p')} starting", flush=True)
-        print(queue_reminder(), end="", flush=True)
-        code = run_trainer(cmd)                         # (a crash once started undoes nothing: run_trainer)
-    if code is not None:
-        return code
-    if old_cmd is None:
-        print("no earlier command to fall back to (training wasn't running): training is STOPPED", flush=True)
+        print(f"{time.strftime('%I:%M:%S %p')} NOT STARTED: the check failed - training is STOPPED with the new files "
+              f"in place; fix what failed and restart with the new code ({kept})", flush=True)
         return 1
-    for f in a.files:
-        if (backup / f).is_file():
-            shutil.copyfile(backup / f, ROOT / f)
-            print(f"put back {f}", flush=True)
-    print(f"{time.strftime('%I:%M:%S %p')} FALLING BACK: starting the command training ran before:\n  {old_cmd}", flush=True)
-    return run_trainer(old_cmd) or 0
+    print(f"{time.strftime('%I:%M:%S %p')} starting", flush=True)
+    print(queue_reminder(), end="", flush=True)
+    code = run_trainer(cmd)                             # (a crash once started undoes nothing: run_trainer)
+    if code is None:
+        print(f"{time.strftime('%I:%M:%S %p')} NOT STARTED: the new command could not run - training is STOPPED with "
+              f"the new files in place; fix it and restart ({kept})", flush=True)
+        return 1
+    return code
 
 
 if __name__ == "__main__":
