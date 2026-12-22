@@ -283,6 +283,18 @@ def main() -> int:
                     help="stop and start right away (a running exam is called off and picked up again later)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    # (user 2026-12-21: "in general when theres a pause to training that will result in a big change dont
+    # automatically start it back up" - a chain that would start training on its own after such a pause is
+    # held by watch/hold_restart.json {"why": ..., "since": ...}; only a restart the user asked for removes it)
+    hold = ROOT / "watch" / "hold_restart.json"
+    if hold.exists() and not a.dry_run:
+        try:
+            why = json.loads(hold.read_text(encoding="utf-8")).get("why", "")
+        except ValueError:
+            why = "(its file can't be read)"
+        print(f"RESTART HELD by {hold.relative_to(ROOT)}: {why}. Nothing stopped, nothing started; training "
+              "stays as it is until the user says to restart (then remove the file and run this again).", flush=True)
+        return 1
     if not a.dry_run and not has_console():
         raise SystemExit("no console window here: a trainer started from this process could not be stopped with "
                          "Ctrl-C (tools/stop_training.py). Run this in a terminal tab. Nothing stopped, nothing started.")

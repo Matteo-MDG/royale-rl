@@ -127,6 +127,11 @@ class SearchConfig:
     pick_me: float = -1.0
     pick_opp: float = -1.0
     log: bool = False           # ("L1") each search's features and gain kept in self.log (rl/search_gate.py)
+    # the bare search (user 2026-12-21, "b1"): after the candidate nobody plays anything in the copies -
+    # both sides only wait to the end, where the network's value scores the copy as usual. No network
+    # moves are asked on the way (what makes a search slow), so a search costs its copies' engine time
+    # and one value request. Its blind spot: the opponent never answers, and neither side follows up
+    bare: bool = False
     gate: bool = False          # ("G1") skipped when the fitted gate guesses too little gain (ROYALE_SEARCH_GATE)
 
     @classmethod
@@ -165,12 +170,15 @@ class SearchConfig:
                 cfg.pick_opp = float(val)
             elif key == "L":
                 cfg.log = bool(int(val))
+            elif key == "b":
+                cfg.bare = bool(int(val))
             elif key == "G":
                 cfg.gate = bool(int(val))
             else:
                 raise ValueError(f"unknown search setting {item!r}: k<tiles>, c<copies>, h<ticks>, p<share>, s<seed>, "
                                  "gdecks / gall, r<random tiles>, t<threads>, u1 (unpaired copies), z<noise check>, l1 (lockstep), "
-                                 "q<skip when the network is this sure>, m<T> / o<T> (copies' picks at split T: ours / the opponent's)")
+                                 "q<skip when the network is this sure>, m<T> / o<T> (copies' picks at split T: ours / the opponent's), "
+                                 "b1 (bare: nobody plays on in the copies)")
         return cfg
 
 
@@ -613,8 +621,15 @@ class TileSearch:
                     s = rc.draw if w in (None, -1) else rc.win if w == team else rc.loss
                 out[(r[0], r[3])] = s
         finally:
-            for r in runs:
-                r[1].close()
+            pool = getattr(self, "_pool", None) if self.cfg.bare else None
+            if pool is not None and len(runs) > 1:
+                # (bare: closing a copy waits ~1 ms for its engine to end - a fifth of a bare search
+                # one after another; at once here, each copy its own connection)
+                for f in [pool.submit(r[1].close) for r in runs]:
+                    f.result()
+            else:
+                for r in runs:
+                    r[1].close()
         return out
 
     def _play_out(self, runs, ends: list[int], seeds):
@@ -625,6 +640,14 @@ class TileSearch:
         (a copy's move depends only on what it shows and its own draw)."""
         from .infer import ROWS
         live = list(runs)
+        if self.cfg.bare:
+            # (bare: the candidate, then every player waits to the copy's end in one run of the
+            # engine; no moves asked from the network)
+            while live:
+                self._bare_moves(live, ends)
+                self._step_all(live, ends)
+                live = [r for r in live if not r[1].battle.over and r[1].battle.tick < ends[r[0]]]
+            return
 
         def waiting(rs):
             # (copies whose candidate is still to come - __init__, think / lead: its player waits on
@@ -715,13 +738,51 @@ class TileSearch:
                     except Exception:               # noqa: BLE001 (the first error is the one raised)
                         pass
 
-    def _step_all(self, live):
+    def _bare_moves(self, live, ends: list[int]):
+        """A bare copy's moves (cfg.bare): its candidate when its time comes (as in every search: a
+        candidate still to come waits out the thinking time first; no longer legal then, it is
+        dropped - "stale" - and the player waits on), and a wait for every other deciding player."""
+        for r in live:
+            e = r[1]
+            if r[4] is not None and r[4][0] not in r[2] and e._acting(r[4][0]):
+                t, ready, move, began, seen = r[4]
+                m = e._mask(t)
+                if self.cfg.drop_on_play and len(e.battle.played[1 - t]) > seen:
+                    r[4] = None
+                elif e.battle.tick < ready:
+                    r[2][t] = thinking_wait(m, ready - e.battle.tick)
+                else:
+                    r[4] = None
+                    if self.cfg.trim_waits and move < ABILITY:
+                        move = trimmed_wait(m, move, e.battle.tick - began)
+                    if move is not None and m[move]:
+                        r[2][t] = move
+                    elif move is not None:
+                        self.stats["stale"] += 1
+            for t in (0, 1):
+                if t not in r[2] and e._acting(t):
+                    r[2][t] = thinking_wait(e._mask(t), ends[r[0]] - e.battle.tick)
+
+    def _step_all(self, live, ends: list[int] | None = None):
         """Every live copy one step on, with its players' moves (r[2]); no observations made (the
         next round asks for the deciding players' own). With cfg.threads > 1 the copies step at once:
         their engines' round trips overlap (the engine waits let go of Python's lock). Each copy is
-        its own env, battle and engine connection, so the result is the same as one at a time."""
+        its own env, battle and engine connection, so the result is the same as one at a time.
+        ends (a bare search's copies, cfg.bare): once a copy's candidate is in, its step runs straight
+        to the copy's end - nobody decides again, so nothing has to wake anybody: one run of the
+        engine instead of one per event (2026-12-21: 22 steps a copy, each a round trip and a whole
+        state read)."""
         def one(r):
-            r[1].step([r[2].get(0, 0), r[2].get(1, 0)], observe=False)
+            e = r[1]
+            if ends is None or r[4] is not None:
+                e.step([r[2].get(0, 0), r[2].get(1, 0)], observe=False)
+            else:
+                for t in (0, 1):
+                    if e._acting(t):
+                        e._apply(t, r[2].get(t, 0))
+                e.wake_on_events = False
+                e.busy = [max(ends[r[0]], e.battle.tick + 1)] * 2
+                e._advance_and_reward()
             r[2] = {}
         if self.cfg.threads <= 1 or len(live) < 2:
             for r in live:

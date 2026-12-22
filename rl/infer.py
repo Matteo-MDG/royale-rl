@@ -235,9 +235,16 @@ class PolicyServer(threading.Thread):
     # each time (n_copied ~1300-1900 an update, 3-7 s of the server's ~20). A slot took ~220 MB then
     # (each bucket's graph its own memory pool); the 3 slots' ~660 MB plus ~240 is the budget
     # (the card had ~550 MB free with training and an exam running)
-    SLOTS = 3
-    SLOTS_MAX = 8
-    SLOT_BUDGET_MB = 900
+    # 2026-12-20: every start made 8 slots (814-852 MB, ~110 MB each) and rounds still asked for more saved
+    # policies than that (467 answers an update one after another, weights copied in each time, ~2.3 s of
+    # the server's time; 2,942 weight copies into slots). A slot no longer records the 64-row size
+    # (SLOT_BUCKETS): over the 215 updates since 30448 not one of 1,834,683 slot answers needed it (993
+    # needed 32), and it was ~20 MB of each slot's ~110. At least 8 slots now (never fewer than before:
+    # fewer means more copies), more while the total stays within SLOT_BUDGET_MB - lowered 900 -> 860 so
+    # the slots together never hold more than the 852 MB they held before (9 at ~90 MB: 810)
+    SLOTS = 8
+    SLOTS_MAX = 12
+    SLOT_BUDGET_MB = 860
 
     # saved policies kept on the CPU for --saved-on-cpu (~7 MB each in normal memory)
     CPU_CACHE = 32
@@ -407,7 +414,7 @@ class PolicyServer(threading.Thread):
                         before = mb()
                         net = self.make_net().to(self.device).eval()
                         self._one_block(net)
-                        self.slots.append({"net": net, "graphs": self._record_graphs(net), "key": None, "holds": None,
+                        self.slots.append({"net": net, "graphs": self._record_graphs(net, self.SLOT_BUCKETS), "key": None, "holds": None,
                                            "stream": self.torch.cuda.Stream(device=self.device, priority=-1), "last": -1})
                         self.torch.cuda.synchronize(self.device)
                         self.slot_mb.append(round(mb() - before, 1))
@@ -423,6 +430,11 @@ class PolicyServer(threading.Thread):
     # Replaying a graph launches the whole network at once; run op by op, launching its ~50 GPU
     # operations costs more than computing them (measured: 1.15 vs 2.74 ms for 20 observations).
     BUCKETS = (8, 16, 32, 64)
+    # ... and the sizes a saved-policy slot records (see SLOTS): an ask of more rows than its largest goes
+    # the one-after-another way through the spare network, which records them all (BUCKETS). Each size a
+    # slot records adds to its memory (the last restart's slot: 44 MB with 8 rows, 48 with 16, 68 with 32,
+    # 88 with 64). CR_SLOT_BUCKETS="8,16,32,64" records them all again, as before 2026-12-20
+    SLOT_BUCKETS = tuple(sorted(int(x) for x in os.environ.get("CR_SLOT_BUCKETS", "8,16,32").split(",")))
 
     def _amp(self):
         """The network's pass in half precision when self.half (autocast; weights cast on the fly, no
@@ -431,8 +443,9 @@ class PolicyServer(threading.Thread):
             return contextlib.nullcontext()
         return self.torch.autocast("cuda", dtype=self.torch.float16, cache_enabled=False)
 
-    def _record_graphs(self, net) -> dict:
-        """-> batch size -> a recorded graph of `net` (forward pass and sampling)."""
+    def _record_graphs(self, net, buckets=None) -> dict:
+        """-> batch size -> a recorded graph of `net` (forward pass and sampling), for each size in
+        `buckets` (default BUCKETS), smallest first."""
         torch = self.torch
         graphs = {}
         from .env import (CARD_SLOTS, CL_F, FX_F, GRID_C, H, MAX_PLAYS, MAX_SHOTS, MAX_UNITS, N_ACTIONS, N_SCALARS, OPP_KINDS,
@@ -441,7 +454,7 @@ class PolicyServer(threading.Thread):
         shapes = {"grid": ((GRID_C, H, W), torch.float32), "units": ((MAX_UNITS, UNIT_F), torch.float32),
                   "unit_ids": ((MAX_UNITS,), torch.int64), "hand": ((5,), torch.int64), "cycle": ((3,), torch.int64),
                   "opp": ((8,), torch.int64), "scalars": ((N_SCALARS,), torch.float32),
-                  "opp_kind": ((len(OPP_KINDS),), torch.float32), "opp_real": ((8,), torch.int64),
+                  "opp_kind": ((len(OPP_KINDS),), torch.float32), "opp_real": ((8,), torch.int64), "read": ((1,), torch.float32),
                   "plays": ((MAX_PLAYS, PLAY_F), torch.float32), "play_ids": ((MAX_PLAYS,), torch.int64),
                   "unit_fx": ((MAX_UNITS, FX_F), torch.float32), "unit_bits": ((MAX_UNITS, 2), torch.int64),
                   "unit_state": ((MAX_UNITS, US_F), torch.float32),
@@ -461,7 +474,7 @@ class PolicyServer(threading.Thread):
         # lg) stays held, so a later capture doesn't reuse it
         pool = None
         mb0 = torch.cuda.memory_reserved(self.device) if torch.cuda.is_available() else 0
-        for P in self.BUCKETS:
+        for P in sorted(buckets or self.BUCKETS):
             # every input and the mask in one block of memory, on the GPU and pinned on the host, so a
             # batch goes over in one copy instead of one per part (~20). Each copy is a driver call
             # that queues behind the learning step's (run3 16200, py-spy: the per-part copies were
@@ -528,7 +541,7 @@ class PolicyServer(threading.Thread):
         """The inputs into one of `graphs` (batch size -> recorded graph) and its replay queued on
         the current stream, not waited for: -> that graph (_collect reads its answer)."""
         torch = self.torch
-        P = next(p for p in self.BUCKETS if p >= n)
+        P = next(p for p in graphs if p >= n)                 # (graphs: smallest size first)
         gr = graphs[P]
         hn = gr["host_np"]
         with torch.inference_mode():
@@ -754,7 +767,8 @@ class PolicyServer(threading.Thread):
 
     def _fits(self, name, parts) -> bool:
         """Do these observations have the shapes and types the graphs were recorded with?"""
-        gr = (self.graphs[name] if isinstance(name, str) else name)[self.BUCKETS[0]]
+        g = self.graphs[name] if isinstance(name, str) else name
+        gr = g[min(g)]                              # (its smallest size: a slot's sizes need not be BUCKETS)
         v, hn = parts[0][0], gr["host_np"]
         for k in OBS_KEYS:
             if v[k].shape[2:] != hn[k].shape[1:] or v[k].dtype != hn[k].dtype:
@@ -802,7 +816,7 @@ class PolicyServer(threading.Thread):
             parts = [it[2] for it in items]
             n = sum(p[3] for p in parts)
             picked = not (greedy is False or greedy is None)
-            if (picked and key == "play") or n > self.BUCKETS[-1]:
+            if (picked and key == "play") or n > (self.BUCKETS[-1] if key == "play" else self.SLOT_BUCKETS[-1]):
                 rest[(key, greedy)] = items
                 if key != "play":
                     self.timing["saved_big"] += 1
@@ -810,7 +824,7 @@ class PolicyServer(threading.Thread):
                 by_key.setdefault(key, []).append(((key, greedy), items, parts, n))
         units = []
         for key, subs in by_key.items():
-            if len(subs) > 1 and sum(s[3] for s in subs) <= self.BUCKETS[-1]:
+            if len(subs) > 1 and sum(s[3] for s in subs) <= (self.BUCKETS[-1] if key == "play" else self.SLOT_BUCKETS[-1]):
                 units.append((key, subs))
                 self.timing["n_merged"] += 1
             else:                                   # (too many rows for one replay: each pick on its own)

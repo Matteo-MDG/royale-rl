@@ -3755,6 +3755,9 @@ class Encoding(unittest.TestCase):
         server.set_net("play", make().state_dict())
         n = len(server.slots)
         self.assertTrue(server.SLOTS <= n <= server.SLOTS_MAX)
+        self.assertGreaterEqual(n, 8)                   # (never fewer than the 8 every start made before 2026-12-20)
+        self.assertEqual(list(server.slots[0]["graphs"]), sorted(server.SLOT_BUCKETS))
+        print(f"slots: {n}, {sum(server.slot_mb):.0f} MB ({', '.join(f'{x:.0f}' for x in server.slot_mb)})", flush=True)
         self.assertEqual(len(server.slot_mb), n)
         self.assertTrue(n == server.SLOTS or sum(server.slot_mb) <= server.SLOT_BUDGET_MB)
         b = FakeBattle()
@@ -3789,9 +3792,9 @@ class Encoding(unittest.TestCase):
             with server.lock:
                 server._answer_streams({g: groups[g] for g in list(groups)[:n + 1]})
             self.assertEqual(server.slot_copies, copies)                    # (each still in its slot)
-            # one slot's buckets one after another (8, 64, 8 rows: one memory pool between them):
-            # each answer still its network's
-            for rows in (5, 40, 5):
+            # one slot's buckets one after another (every size it records, then 8 again: one memory pool
+            # between them): each answer still its network's
+            for rows in (5, 12, 30, 5):
                 with server.lock:
                     done, _ = server._answer_streams({(keys[0], False): [(0, 0, (views, 0, 0, rows))]})
                 a, lp, val = done[(keys[0], False)]
@@ -3804,6 +3807,22 @@ class Encoding(unittest.TestCase):
                     self.assertAlmostEqual(y, float(logp[x]), places=4)
                 for y in val:
                     self.assertAlmostEqual(y, float(v.reshape(-1)[0]), places=4)
+            # more rows than a slot's largest size: left for the one-after-another way (the spare network,
+            # all sizes), and its answer there still its network's
+            big = server.SLOT_BUCKETS[-1] + 8
+            with server.lock:
+                done, rest = server._answer_streams({(keys[0], False): [(0, 0, (views, 0, 0, big))]})
+            self.assertEqual(list(rest), [(keys[0], False)])
+            (a, lp, val), = server._answer(keys[0], False, [(views, 0, 0, big)])
+            with torch.inference_mode():
+                logits, v = server._net(keys[0])(ob, mk)
+                logp = torch.log_softmax(logits.masked_fill(~mk, -1e9), -1)[0]
+            self.assertEqual(len(a), big)
+            for x, y in zip(a, lp):
+                self.assertTrue(bool(m[x]))
+                self.assertAlmostEqual(y, float(logp[x]), places=4)
+            for y in val:
+                self.assertAlmostEqual(y, float(v.reshape(-1)[0]), places=4)
             server.set_net(keys[0], make().state_dict())                     # new weights: copied again
             with server.lock:
                 server._answer_streams({g: groups[g] for g in list(groups)[:n + 1]})
@@ -6798,6 +6817,67 @@ class BattleCopies(unittest.TestCase):
         for g in got[1:]:
             self.assertEqual(got[0], g)
 
+    def test_bare_search_asks_no_moves(self):
+        """The bare search ("b1", user 2026-12-21): after its candidate nobody plays in the copies and
+        no move is asked from the network - only the tiles to try and each copy's value at its end -
+        while the usual search asks moves all the way. The battle itself is left as it was."""
+        import numpy as np
+        from rl.env import TwoPlayerEnv
+        from rl.search import SearchConfig, TileSearch
+
+        class Client:
+            def __init__(self):
+                self.asks, self.slots, self.sent, self.moves = [], 8, 0, 0
+
+            def send(self, parts, slot=0, greedy=False):
+                self.asks.append(parts)
+                self.sent += 1
+
+            def recv(self):
+                out = []
+                for _, obs, masks, how, *_ in self.asks.pop(0):
+                    acts = []
+                    for m in masks:
+                        legal = np.flatnonzero(m)
+                        if isinstance(how, tuple) and how[0] == "rank":
+                            legal = [a for a in legal if a >= PLAY_BASE] or legal
+                            acts.append(int(legal[min(int(how[2]) * 5, len(legal) - 1)]))
+                        else:
+                            self.moves += how is not True       # (True: a value request, no move wanted)
+                            acts.append(int(legal[-1]))
+                    vals = [float(sum(float(np.asarray(o[k], np.float64).sum()) for k in sorted(o)) % 1.0) for o in obs]
+                    out.append((acts, [0.0] * len(acts), vals))
+                return out
+
+        self.assertTrue(SearchConfig.parse("k3,b1").bare)
+        self.assertFalse(SearchConfig.parse("k3").bare)
+        seen = {}
+        for bare in (False, True):
+            env = TwoPlayerEnv(CARDS)
+            try:
+                env.reset(seed=5, decks=(HOG, HOG))
+                for _ in range(100):
+                    if env._acting(0) and env._mask(0)[PLAY_BASE:].any():
+                        break
+                    env.step([6, 6])
+                mask = env._mask(0)
+                act = int(np.flatnonzero(mask[PLAY_BASE:])[0]) + PLAY_BASE
+                before = _copy_state(env.battle)
+                ts = TileSearch(Client(), "net", SearchConfig(k=3, copies=2, horizon=120, share=1.0, seed=3,
+                                                              keep_rows=True, threads=4, bare=bare),
+                                decks=[HOG.cards, PUMP.cards])
+                ts.choose(env, 0, env._obs(0), mask, act)
+                self.assertEqual(ts.client.asks, [])
+                self.assertEqual(_copy_state(env.battle), before)
+                self.assertEqual(ts.stats["copies"], 2 * len(ts.rows[-1]["cands"]))
+                seen[bare] = (ts.client.moves, ts.client.sent, ts.rows[-1]["scores"])
+            finally:
+                env.close()
+        self.assertEqual(seen[True][0], 0)                  # (bare: not one move asked)
+        self.assertGreater(seen[False][0], 0)               # (the usual search does ask them: a real check)
+        self.assertLess(seen[True][1], seen[False][1])
+        self.assertTrue(all(np.isfinite(seen[True][2])))
+
     def test_search_from_where_the_battle_will_be(self):
         """A search told how long it thinks (TileSearch.think / lead, "+live:...,a1" in rl/exam.py,
         user 2026-12-15): every copy first plays that long on with its player waiting, then plays its
@@ -7576,6 +7656,105 @@ class Mirror(unittest.TestCase):
                 self.assertLess(float(d2), 1e-4)
         finally:
             ClashNet.symmetric, ClashNet.use_core, ClashNet.use_slots = flags
+
+    def test_kept_reading_direction(self):
+        """The kept reading direction (rl.env READ_DIR, --read-dir): in real battles, in every mode, a side's
+        view and its flipped view carry opposite directions, the network reads by them, and its moves are
+        still exactly mirrored; the direction changes only when the mode allows it, and does change; a
+        battle's copy carries it on; "off" leaves it 0 and the network's own rule."""
+        import copy
+        import random
+        import torch
+        import rl.env as E
+        from rl.mirror import mirror_obs, slot_corner
+        from rl.model import ClashNet, mirror_index, masked_dist, to_torch
+        rng = random.Random(3)
+        # the rule alone: exactly minus itself for the mirrored numbers, unchanged when asked again
+        for mode in E.READ_MODES[1:]:
+            for _ in range(2000):
+                s, tw, ln, em = rng.choice((-1, 0, 1)), rng.choice((0.0, rng.uniform(-4, 4))), rng.randint(-8, 8), rng.random() < 0.3
+                n = E.read_next(mode, s, tw, ln, em)
+                self.assertEqual(n, -E.read_next(mode, -s, -tw, -ln, em))
+                self.assertEqual(n, E.read_next(mode, n, tw, ln, em))
+        self.assertEqual([E.read_next("margin", 1, x, 0, False) for x in (-0.4, -0.6)], [1, -1])
+        self.assertEqual([E.read_next("margin", 1, 0.0, x, False) for x in (-3, -4)], [1, -1])
+        self.assertEqual([E.read_next("empty", 1, -3.0, 0, x) for x in (False, True)], [1, -1])
+        self.assertEqual([E.read_next("mix", 1, x, 0, False) for x in (-1.9, -2.1)], [1, -1])
+        self.assertEqual(E.read_next("mix", 1, -0.1, 0, True), -1)
+        self.assertEqual(E.read_next("never", 1, -9.0, -8, True), 1)
+        old, flags = E.READ_DIR, (ClashNet.canonical, ClashNet.use_core, ClashNet.use_slots)
+        turns = {}
+        try:
+            ClashNet.canonical = ClashNet.use_core = ClashNet.use_slots = True
+            torch.manual_seed(3)
+            net = None
+            for mode in E.READ_MODES:
+                E.READ_DIR = mode
+                env = E.TwoPlayerEnv(CARDS)
+                rng, pairs, turns[mode] = random.Random(5), [], 0
+                try:
+                    env.reset(seed=4, decks=(HOG, HOG))
+                    before = list(env.read_dir)
+                    for step in range(400):
+                        for t in (0, 1):
+                            if mode != "off" and before[t] and env.read_dir[t] != before[t]:
+                                turns[mode] += 1
+                        before = list(env.read_dir)
+                        if step % 10 == 0:
+                            for t in (0, 1):
+                                keep, got = list(env.enc.flip), []
+                                for f in (False, True):
+                                    env.enc.flip[t] = f
+                                    got.append((env._obs(t), env._mask(t)))
+                                env.enc.flip[:] = keep
+                                self.assertEqual(float(got[0][0]["read"][0]), -float(got[1][0]["read"][0]))
+                                if mode == "off":
+                                    self.assertEqual(float(got[0][0]["read"][0]), 0.0)
+                                tw, ln = E.read_side(got[0][0])
+                                pairs.append(got)
+                                if net is not None:             # (the same two numbers the network's own rule reads)
+                                    a, b = net._canon_steady(to_torch([got[0][0]]))
+                                    self.assertAlmostEqual(float(a), tw, places=3)
+                                    self.assertEqual(int(b), ln)
+                        masks = env.action_masks()
+                        acts = [rng.choice([i for i, ok in enumerate(m) if ok]) if m.any() and rng.random() < 0.3 else 0 for m in masks]
+                        _, _, done, _ = env.step(tuple(acts))
+                        if done:
+                            break
+                    if mode != "off":
+                        self.assertTrue(any(env.read_dir))
+                        memo = {id(env.battle): env.battle, id(env.cards): env.cards, id(env.pool): env.pool}
+                        twin = copy.deepcopy(env, memo)
+                        self.assertEqual(twin.read_dir, env.read_dir)
+                        self.assertIsNot(twin.read_dir, env.read_dir)
+                finally:
+                    if net is None:
+                        net = ClashNet(len(env.enc.vocab.units), len(env.enc.vocab.cards)).eval()
+                        with torch.no_grad():
+                            for p_ in net.parameters():
+                                p_.add_(0.05 * torch.randn_like(p_))
+                    env.close()
+                ob = [to_torch([g[f][0] for g in pairs]) for f in (0, 1)]
+                mk = [torch.as_tensor(np.stack([g[f][1] for g in pairs])) for f in (0, 1)]
+                r = ob[0]["read"].reshape(-1)
+                fa, ta = net._canon_score(ob[0], mirror_obs(ob[0]))
+                fb, tb = net._canon_score(ob[1], mirror_obs(ob[1]))
+                self.assertTrue(torch.equal(ta, tb))
+                self.assertTrue(bool((fa ^ fb)[~ta].all()))
+                self.assertTrue(torch.equal(fa[r != 0], r[r != 0] > 0))
+                self.assertEqual(bool((r != 0).any()), mode != "off")
+                with torch.no_grad():
+                    (la, va), (lb, vb) = net(ob[0], mk[0]), net(ob[1], mk[1])
+                idx, ok = mirror_index(slot_corner(ob[0]["hand"], ob[0]["cycle"], net.card_corner, net.mirror_card))
+                pa, pb = masked_dist(la, mk[0]).probs, masked_dist(lb, mk[1]).probs
+                here = mk[0] & ok
+                self.assertLess(float((pa - pb.gather(1, idx))[here].abs().max()), 1e-4)
+                self.assertLess(float((va - vb).abs().max()), 1e-4)
+        finally:
+            E.READ_DIR = old
+            ClashNet.canonical, ClashNet.use_core, ClashNet.use_slots = flags
+        self.assertEqual(turns["never"], 0)
+        self.assertGreater(turns["margin"] + turns["mix"] + turns["empty"], 0)
 
     def test_one_pass_symmetric_network(self):
         """The one-pass symmetric network (ClashNet.canonical, train_selfplay --canon): in real battles with

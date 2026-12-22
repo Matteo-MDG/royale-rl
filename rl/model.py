@@ -1075,7 +1075,13 @@ class ClashNet(nn.Module):
         # for the mirror image, so the rule stays exact)
         tw, ln = self._canon_steady(obs)
         flip = torch.where(tw != 0, tw > 0, torch.where(ln != 0, ln > 0, d > 0))
-        return flip, tie & (tw == 0) & (ln == 0)
+        tie = tie & (tw == 0) & (ln == 0)
+        if "read" not in obs:                   # (saved before the direction was kept)
+            return flip, tie
+        # (the battle's kept direction, where it has one: rl/env.py READ_DIR, user 2026-12-21. The mirrored
+        # decision carries the opposite, so of the two exactly one is still read mirrored)
+        r = obs["read"].reshape(-1)
+        return torch.where(r != 0, r > 0, flip), tie & (r == 0)
 
     CANON_TIE = 1e-6                       # (rounding is ~1e-7 of the numbers added up)
     CANON_PLAYS = 8                        # (the newest this many plays' lanes: _canon_steady)

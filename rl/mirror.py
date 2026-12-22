@@ -55,6 +55,8 @@ def mirror_obs(obs: dict) -> dict:
         out["shots"] = _shots(obs["shots"])
     if "plays" in obs:
         out["plays"] = _plays(obs["plays"])
+    if "read" in obs:                           # (which way round it is read: the other)
+        out["read"] = -obs["read"]
     sc = obs["scalars"].clone()
     for a, b in TOWERS:
         sc[..., a], sc[..., b] = obs["scalars"][..., b], obs["scalars"][..., a]

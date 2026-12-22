@@ -113,6 +113,25 @@ FLIP_MODES = ("off", "turn", "random")
 FLIP = os.environ.get("CRFLIP", "off")
 if FLIP not in FLIP_MODES:
     raise ValueError(f"CRFLIP={FLIP!r}: one of {FLIP_MODES}")
+# Which way round the one-pass symmetric network (rl/model.py, --canon) reads the board, kept from decision
+# to decision (user 2026-12-21; until then worked out afresh at each one, with ~2 turns a battle, nearly all
+# mid-fight). The side it goes by is today's (the towers' health left against right, then the newest plays'
+# lanes: read_side); the modes say when a battle's direction may change to it:
+#   "off"     always (as before: obs "read" stays 0 and the network works it out itself)
+#   "margin"  the towers' health differs by more than READ_MARGIN (thousands), or it is level and
+#             READ_PLAYS more of the newest plays went to that side
+#   "empty"   only while nothing but towers stands on the board
+#   "mix"     on an empty board, or once the towers' health differs by more than READ_FAR
+#   "never"   the first direction is kept all battle
+# Every mode is exactly symmetric: a mirrored battle is read the other way at every decision.
+# "margin" unless CRREAD says otherwise (the trainer's --read-dir sets it, for its battles and its exams');
+# "off" was how every network read until update 30695 (the matches between them: watch/read_dir_match.py,
+# watch/read_dir_h2h.py, 2026-12-21)
+READ_MODES = ("off", "margin", "empty", "mix", "never")
+READ_DIR = os.environ.get("CRREAD", "margin")
+if READ_DIR not in READ_MODES:
+    raise ValueError(f"CRREAD={READ_DIR!r}: one of {READ_MODES}")
+READ_MARGIN, READ_PLAYS, READ_FAR = 0.5, 4, 2.0
 CELLS = W * H
 N_SLOTS = 4
 # ticks a wait runs before the player decides again (an event ends it sooner). Any later tick is
@@ -306,10 +325,41 @@ N_STATES = 16                          # unit states (unit_bits[..., 1]): 0 idle
 # "opp_real" (the opponent's real hand, its next card and its cycle, as "hand" + "cycle" are for
 # itself) is the same: the win prediction's only (user 2026-12-10), the policy never reads it. In a
 # search's battle copy it is the opponent's guessed cards there
+# "read": the direction the battle is read in (READ_DIR): +1 mirrored, -1 as it is, 0 not settled (the
+# one-pass symmetric network works it out itself). Not an input: only which way round the others are read
 OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars", "opp_kind", "plays", "play_ids",
             "unit_fx", "unit_bits", "unit_state", "shots", "shot_ids", "card_live", "tower_kind", "deck", "card_level",
-            "opp_real")
+            "opp_real", "read")
 OPP_KINDS = ("heuristic", "random", "self", "snapshot")
+
+
+def read_side(obs: dict) -> tuple:
+    """-> (the towers' health on the left minus the right, thousands, the enemy's counted 1.37 times; of the
+    newest 8 plays whose place is known, those on the left minus those on the right): the two numbers
+    rl/model.py ClashNet._canon_steady picks the reading direction by, from one observation."""
+    g = obs["grid"]
+    d = g[..., :W // 2] - g[..., W // 2:][..., ::-1]
+    p = obs["plays"][:8]
+    known = (p[:, 0] > 0) & (p[:, 4] > 0)
+    x = p[:, 2]
+    return (float(d[3].sum() + 1.37 * d[7].sum()),
+            int(((x < 0.5 - 1e-4) & known).sum()) - int(((x > 0.5 + 1e-4) & known).sum()))
+
+
+def read_next(mode: str, s: int, tw: float, ln: int, empty: bool) -> int:
+    """The reading direction after a decision whose read_side is (tw, ln), from the one before it, s
+    (+1 mirrored, -1 as it is, 0 none yet). read_next(mode, -s, -tw, -ln, empty) is exactly minus it."""
+    sign = lambda x: (x > 0) - (x < 0)                      # noqa: E731
+    want = sign(tw) or sign(ln)
+    if not s or not want:
+        return s or want
+    if mode == "margin":
+        return sign(tw) if abs(tw) > READ_MARGIN else sign(ln) if tw == 0 and abs(ln) >= READ_PLAYS else s
+    if mode == "empty":
+        return want if empty else s
+    if mode == "mix":
+        return want if empty or abs(tw) > READ_FAR else s
+    return s                                                # ("never")
 
 
 def play_action(slot: int, col: int, row: int) -> int:
@@ -907,6 +957,7 @@ class Encoder:
                 play_ids[:len(pids)] = pids
         return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "cycle": cycle, "opp": opp,
                 "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32), "opp_real": self.real_cards(b, 1 - team),
+                "read": np.zeros(1, np.float32),                # (the env's: TwoPlayerEnv._obs)
                 "plays": plays, "play_ids": play_ids, "unit_fx": unit_fx, "unit_bits": unit_bits,
                 "unit_state": unit_state, "shots": shots, "shot_ids": shot_ids,
                 "card_live": self.card_live(b, team, hand, cycle, opp),
@@ -1186,6 +1237,7 @@ def observation_space(enc: Encoder) -> spaces.Dict:
         "scalars": spaces.Box(-np.inf, np.inf, (N_SCALARS,), np.float32),
         "opp_kind": spaces.Box(0, 1, (len(OPP_KINDS),), np.float32),
         "opp_real": spaces.Box(0, len(enc.vocab.cards), (8,), np.int64),
+        "read": spaces.Box(-1, 1, (1,), np.float32),
         "plays": spaces.Box(0, 1, (MAX_PLAYS, PLAY_F), np.float32),
         "play_ids": spaces.Box(0, len(enc.vocab.cards), (MAX_PLAYS,), np.int64),
         "unit_fx": spaces.Box(0, np.inf, (MAX_UNITS, FX_F), np.float32),
@@ -1426,6 +1478,7 @@ class _Base:
             decks = (self.pool.sample(self.rng), self.pool.sample(self.rng))
         self.decks = decks
         self.enc.flip = self.battle_flip()
+        self.read_dir = [0, 0]                 # each side's reading direction, in the arena's left-right (READ_DIR)
         # every card play as (tick, team, hand card, col, row) - replay's form - and whether that
         # is the whole battle (no ability used: replay sends card plays only)
         self.play_log, self.play_log_whole = [], True
@@ -1575,7 +1628,16 @@ class _Base:
                 "plays": [self.play_count[team], self.calm_plays[team], self.play_count[1 - team], self.calm_plays[1 - team]]}
 
     def _obs(self, team):
-        return self.enc.observe(self.battle, team, self.views[team], self.history)
+        obs = self.enc.observe(self.battle, team, self.views[team], self.history)
+        if READ_DIR != "off":
+            # (kept in the arena's left-right, so it doesn't matter which way this side's view is flipped;
+            # asked twice at one moment, the same answer)
+            b, way = self.battle, -1 if self.enc.flip[team] else 1
+            empty = not getattr(b, "effects", None) and all(u.tower for u in b.units)
+            s = read_next(READ_DIR, way * self.read_dir[team], *read_side(obs), empty)
+            self.read_dir[team] = way * s
+            obs["read"][0] = s
+        return obs
 
     def _mask(self, team):
         return self.enc.action_mask(self.battle, team)

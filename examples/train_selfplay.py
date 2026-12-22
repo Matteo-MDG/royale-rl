@@ -131,6 +131,7 @@ CHANGES = {
     # "sym": "Left-right symmetric network: each move scored with its mirror move in the flipped view",
     # (in when --sym 1 goes live: a line on the graphs only for a change that is in)
     "canon": "Exact left-right symmetry in one pass; sleeping Kings show no target, Kings centered in the board picture",
+    "read-margin": "Reading direction kept until the lanes' tower health differs by 500 HP: ~1.3 turns a battle, was ~2",
     "canon-steady": "Reading direction picked by tower health, then recent plays' lanes: flips ~6x a battle, not ~48",
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
     "teachers-off": "Both search teachers off (tiles, wait-or-play): a two-exam test",
@@ -5248,6 +5249,10 @@ def main(argv=None):
                     help="each side's left-right view (rl.env FLIP) in this run's battles and exams: 'random' = red "
                          "turned 180 degrees as in the game and each side flipped again at random each battle "
                          "(stage 8 on, user 2026-12-10); default: CRFLIP, else 'off' (the view to stage 7)")
+    ap.add_argument("--read-dir", default="", choices=("", "off", "margin", "empty", "mix", "never"),
+                    help="when the one-pass symmetric network (--canon) may turn the way it reads the board during a "
+                         "battle (rl.env READ_DIR), in this run's battles and exams; 'off' = worked out afresh at every "
+                         "decision, as to update 30695; default: CRREAD, else 'margin'")
     ap.add_argument("--exam-pick", default="auto",
                     help="how both sides pick their moves in the stage exams: 'auto' = split0.1 from stage 8 on (as the "
                          "AI plays for real: card and tile sharpened, when to act as trained; user 2026-12-12), sampled "
@@ -5319,6 +5324,9 @@ def main(argv=None):
         # (before any battle process starts: they read it as they load rl.env)
         import rl.env
         os.environ["CRFLIP"] = rl.env.FLIP = a.flip
+    if a.read_dir:                      # (likewise)
+        import rl.env
+        os.environ["CRREAD"] = rl.env.READ_DIR = a.read_dir
     # the settings as given (before the run adds its own working values to `a`), logged at start
     settings = {k: v for k, v in vars(a).items() if v is None or isinstance(v, (str, int, float, bool))}
     if str(a.device).startswith("cuda") and torch.cuda.is_available():
