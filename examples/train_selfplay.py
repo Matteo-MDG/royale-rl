@@ -131,6 +131,7 @@ CHANGES = {
     # "sym": "Left-right symmetric network: each move scored with its mirror move in the flipped view",
     # (in when --sym 1 goes live: a line on the graphs only for a change that is in)
     "canon": "Exact left-right symmetry in one pass; sleeping Kings show no target, Kings centered in the board picture",
+    "sk-souls": "Skeleton King's souls counted up to the 10 his ability uses: they read as full at 3",
     "elixir-once": "Elixir fix: a play's cost also stayed locked for 3 s after the card landed; now it is taken once, as in the real game",
     "read-margin": "Reading direction kept until the lanes' tower health differs by 500 HP: ~1.3 turns a battle, was ~2",
     "canon-steady": "Reading direction picked by tower health, then recent plays' lanes: flips ~6x a battle, not ~48",

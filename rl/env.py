@@ -428,7 +428,9 @@ def _java_hash(name: str) -> int:
 # Furnace_EV1_Spawn_Side_Ticker, ...), and so are set-up constants (ranges, decay times)
 UNIT_VARS = {
     "LP_AttackCount": ("count", 7), "InfernoDragon_EV1_AttackCount": ("count", 50),
-    "SkeletonKing_ResurrectCharges": ("count", 3), "giant_evo_attack_amount": ("count", 3),
+    # (his souls: his ability brings out 6 skeletons + 1 a soul, 16 at most, so 10 count; read as full at 3
+    # until 2026-12-22)
+    "SkeletonKing_ResurrectCharges": ("count", 10), "giant_evo_attack_amount": ("count", 3),
     "giant_evo_current_attack_sequence": ("count", 3), "ElectroGiant_EV1_Delevel_Counter": ("count", 5),
     "AngryBarbarian_EV1_attack_sequence": ("count", 3), "MiniPekkaHero_levelStack": ("count", 3),
     "BalloonHero_Skeletrooper_Speed_Rampup": ("count", 80), "MegaKnight_EV1_Do_Uppercut_Counter": ("cycle", 2),

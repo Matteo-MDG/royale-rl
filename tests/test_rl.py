@@ -3170,6 +3170,7 @@ class Encoding(unittest.TestCase):
         from rl.env import TIMED_MAX_MS, UNIT_STATE, US_F, UNIT_VARS, _java_hash, unit_vars
         I = UNIT_STATE.index
         self.assertEqual(UNIT_VARS["BlowdartEvo_Hits"], ("count", 7))
+        self.assertEqual(UNIT_VARS["SkeletonKing_ResurrectCharges"], ("count", 10))     # (6 skeletons + 1 a soul, 16 at most)
         h = _java_hash("BlowdartEvo_Hits")
         out = np.zeros(US_F, np.float32)
         unit_vars(out, ((h, 7),))
@@ -4719,6 +4720,7 @@ class Encoding(unittest.TestCase):
                 card_cost=None, big_card_cost=5, gamma=0.996, lam=0.98, target_kl=None, half=2,
                 measure_every=10 ** 9, _measure_n=0)    # (the Layers numbers: not what this checks, ~9 s on the CPU)
         torch.manual_seed(0)       # (2026-12-16: unseeded, the audit agreement fell to 0.978 once in a full run)
+        np.random.seed(0)          # (2026-12-22: 0.972 once: the update shuffles its rows with numpy's)
         net = ClashNet(len(vocab.units), len(vocab.cards))
         with torch.no_grad():
             for p in net.parameters():
