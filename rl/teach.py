@@ -80,6 +80,8 @@ def rebuild_moment(env, team: int, replay: dict, mask) -> str | None:
     copy = b.state_copy()
     env.battle = copy.attach(port, hide=1 - team)
     b.close()
+    if replay.get("read_dir") is not None:      # (the reading direction it had: kept from the moments before, READ_DIR)
+        env.read_dir = list(replay["read_dir"])
     return None
 
 

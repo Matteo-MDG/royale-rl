@@ -131,6 +131,7 @@ CHANGES = {
     # "sym": "Left-right symmetric network: each move scored with its mirror move in the flipped view",
     # (in when --sym 1 goes live: a line on the graphs only for a change that is in)
     "canon": "Exact left-right symmetry in one pass; sleeping Kings show no target, Kings centered in the board picture",
+    "elixir-once": "Elixir fix: a play's cost also stayed locked for 3 s after the card landed; now it is taken once, as in the real game",
     "read-margin": "Reading direction kept until the lanes' tower health differs by 500 HP: ~1.3 turns a battle, was ~2",
     "canon-steady": "Reading direction picked by tower health, then recent plays' lanes: flips ~6x a battle, not ~48",
     "tower-order": "Princess tower health inputs follow its flipped view (in half of stage 8's battles they were swapped)",
@@ -1083,6 +1084,7 @@ def _rollout(args):
                 _W["teach"].offer(s["env"], me, s["obs"][me], mask[me], mine[0], _W["deck_spec"], version)
                 if mine[0] >= PLAY_BASE and _W["teach"].want_fall is not None and "recent" in s:
                     s["recent"].append((s["env"].battle.tick, s["obs"][me], mask[me], mine[0]))
+                    s.setdefault("ways", {})[s["env"].battle.tick] = list(s["env"].read_dir)
             if s["opp_kind"] in ("heuristic", "random", "royalefish") and acting[op]:
                 t_o = time.perf_counter()
                 moves[op] = s["opp"](s["obs"][op], mask[op], s["info"][op])
@@ -1108,7 +1110,8 @@ def _rollout(args):
                         if pick is not None:
                             _W["teach"].offer_fall(env_, me, pick, {"seed": s["ep_seed"], "decks": s["ep_decks"],
                                                                     "plays": [p for p in env_.play_log if p[0] < pick[0]],
-                                                                    "until": pick[0]}, _W["deck_spec"], version)
+                                                                    "until": pick[0], "read_dir": s.get("ways", {}).get(pick[0])},
+                                                   _W["deck_spec"], version)
             t_step += time.perf_counter() - t_c
             if "writer" in s:
                 s["writer"].frame(s["env"])

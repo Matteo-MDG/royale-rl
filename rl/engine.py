@@ -395,8 +395,8 @@ class EngineBattle:
         # plays sent but not landed yet: the hand keeps the card and the elixir isn't spent until
         # the play goes through, so a pending slot and its cost count as used already
         self.pending: list[list[tuple]] = [[], []]     # (slot, card, cost, until tick)
-        # plays the backend took: their cost is held back from the elixir a player can spend for
-        # HOLD_TICKS after the play, on top of the bar dropping when the card lands
+        # plays the backend took: their cost is held back from the elixir a player can spend until
+        # the card lands (HOLD_TICKS at most), when the bar drops instead
         self.holds: list[list[tuple]] = [[], []]       # (tick sent, cost, slot)
         self.unread: list[list[int]] = [[], []]        # costs of plays sent since the last state read
         # where each play was sent: a spell flying from the king lands there (its target)
@@ -648,7 +648,10 @@ class EngineBattle:
     # ------------------------------------------------------------------ actions
     PENDING_TICKS = 25
     ABILITY_TICKS = 21         # a press's cost leaves the bar this many ticks after it (measured 2026-12-13)
-    HOLD_TICKS = 62            # measured: a play's cost stays held back for ~61 ticks (3 s) after it is sent
+    # a play's cost is held back until it lands, as in the real game. (Until 2026-12-22 it stayed held
+    # ~61 ticks, on top of the bar dropping: the battle program asked the game's check twice, and each
+    # yes held the cost back. Human replays showed it: tests ElixirHold, watch/replay_check.py)
+    HOLD_TICKS = PENDING_TICKS
     FIRST_PLAY_TICK = 90       # plays sent before this tick are dropped by the battle
 
     def _prune(self, team):
@@ -667,15 +670,13 @@ class EngineBattle:
     def free_elixir(self, team: int) -> float:
         """Elixir the backend lets this player spend now. From the game itself when the backend
         reports it (Player.spend: the play command's own check), less plays sent since; otherwise
-        the measured model: the bar, minus plays on their way (the bar drops when they land), minus
-        the plays of the last HOLD_TICKS (held back on top)."""
+        the bar, minus plays on their way (the bar drops when they land)."""
         self._prune(team)
         self.holds[team] = [h for h in self.holds[team] if self.tick - h[0] < self.HOLD_TICKS]
         spend = self.players[team].spend
         if spend is not None:
             return spend - sum(self.unread[team])
-        return (self.players[team].elixir - sum(p[2] for p in self.pending[team])
-                - sum(h[1] for h in self.holds[team]))
+        return self.players[team].elixir - sum(p[2] for p in self.pending[team])
 
     def hold_expiries(self, team: int) -> list[int]:
         """Ticks at which held-back elixir of `team` becomes spendable again (with the game's own

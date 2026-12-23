@@ -4068,6 +4068,7 @@ class Encoding(unittest.TestCase):
         rs.subprocess = types.SimpleNamespace(run=lambda *a, **k: touched.append(a), Popen=lambda *a, **k: touched.append(a))
         rs.trainer_cmd = lambda: touched.append("trainer_cmd")
         with tempfile.TemporaryDirectory() as d:
+            rs.ROOT = Path(d)           # (not the real folder: a paused training's hold file there comes first)
             cf = Path(d) / "cmd.txt"
             cf.write_text("python -I examples/train_selfplay.py --name nothing", encoding="utf-8")
             old = sys.argv
@@ -6418,6 +6419,57 @@ class TwoOfOneChampion(unittest.TestCase):
             self.assertEqual(len(b.abilities[0]), 1)
         finally:
             b.close()
+
+
+@unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
+class ElixirHold(unittest.TestCase):
+    """A play's cost is taken once: held back while the card is on its way, then off the bar. (Until
+    2026-12-22 the battle program held it back twice: 4 elixir stayed locked for 3 s after a 4-cost card.)"""
+
+    def _play(self, b, team, tick_limit=400):
+        while not any(b.slot_ready(team, s) for s in range(4)) and b.tick < tick_limit:
+            b.advance(1)
+        s = next(s for s in range(4) if b.slot_ready(team, s))
+        cost = b.players[team].cost[s]
+        self.assertTrue(b.play(team, s, 6500, 6500 if team == 0 else 25500))
+        return s, cost
+
+    def test_cost_is_taken_once(self):
+        b = BattleCopies._battle()
+        try:
+            for team in (0, 1):
+                for _ in range(3):
+                    _, cost = self._play(b, team, b.tick + 400)
+                    b.advance(2)
+                    pl = b.players[team]
+                    self.assertAlmostEqual(pl.spend, int(pl.elixir) - cost, delta=0)     # on its way
+                    b.advance(b.PENDING_TICKS)
+                    for _ in range(45):                                                  # landed: the bar, at once
+                        pl = b.players[team]
+                        self.assertEqual(pl.spend, int(pl.elixir), (team, b.tick))
+                        b.advance(1)
+        finally:
+            b.close()
+
+    def test_hidden_play_costs_nothing_in_a_copy(self):
+        from rl.engine import backend_tcp
+        if not backend_tcp():
+            self.skipTest("battle copies need the TCP engine host")
+        b = BattleCopies._battle()
+        c = None
+        try:
+            _, cost = self._play(b, 1)
+            b.advance(3)
+            c = b.fork(hide=1)
+            self.assertEqual(c.dropped, 1)
+            c.advance(1)
+            self.assertEqual(c.players[1].spend, int(c.players[1].elixir))
+            b.advance(1)
+            self.assertEqual(b.players[1].spend, int(b.players[1].elixir) - cost)
+        finally:
+            b.close()
+            if c is not None:
+                c.close()
 
 
 @unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
@@ -9547,11 +9599,12 @@ class WithBackend(unittest.TestCase):
                 m = env.action_masks()
                 acts = [bots[t](obs[t], m[t], info[t]) if info[t]["acting"] else WAIT for t in (0, 1)]
                 if info[0]["acting"] and acts[0] >= PLAY_BASE:
-                    mine.append((b.tick, obs[0], m[0], int(acts[0])))
+                    mine.append((b.tick, obs[0], m[0], int(acts[0]), list(env.read_dir)))
                 obs, _, _, info = env.step(acts)
             self.assertGreater(len(mine), 3)
-            tick, ob, mask, act = mine[len(mine) // 2]
-            replay = {"seed": 21, "decks": (HOG, HOG), "plays": [p for p in env.play_log if p[0] < tick], "until": tick}
+            tick, ob, mask, act, way = mine[len(mine) // 2]
+            replay = {"seed": 21, "decks": (HOG, HOG), "plays": [p for p in env.play_log if p[0] < tick], "until": tick,
+                      "read_dir": way}
             shared = shared_objects()
             env2 = unpack_env(pack_env(env), shared)
             self.assertIsNone(rebuild_moment(env2, 0, replay, mask))
