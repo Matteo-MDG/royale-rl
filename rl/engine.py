@@ -420,6 +420,10 @@ class EngineBattle:
         self.dig_target: dict[int, tuple[int, int]] = {}
         # area effect / projectile id -> the tick it was first seen (how long an area has been down)
         self.fx_born: dict[int, int] = {}
+        # what runs out by itself, from the game's own countdowns: object -> (ms left, ms in all; -1 = not told).
+        # A spell area's life, a unit's deploying. (Until 2026-12-24 both were timed from our first look, so what
+        # began during a wait read too new.)
+        self.time_left: dict[int, tuple] = {}
         # unit id -> the tick it was first seen deploying (state 4), while it still is
         self.deploy_from: dict[int, int] = {}
         # cards that left each hand (were played), as both players see it: (tick, card, cost)
@@ -496,6 +500,7 @@ class EngineBattle:
     def _read_state(self, lines=None, tape=None):
         self.unread = [[], []]                  # the run being read took the plays sent before it
         units, flags, validate, effects, status, timers, variables, shots = [], {}, None, [], {}, {}, {}, {}
+        time_left, was = {}, {}
         before, t_before = {u.id: (u.x, u.y) for u in self.units}, self.tick
         fx_before = {e[0]: (e[4], e[5]) for e in self.effects}
         hands = [(list(pl.hand), list(pl.cost), list(pl.levels)) for pl in self.players]
@@ -550,6 +555,10 @@ class EngineBattle:
                 r = [int(v) for v in p[1:23]]
                 r += [-1] * (22 - len(r))            # (an older backend prints fewer)
                 timers[r[0]] = tuple(r[1:])
+            elif p[0] == "B":                    # where a shot (or a unit told of for the first time) was a tick ago
+                was[int(p[1])] = (int(p[2]), int(p[3]))
+            elif p[0] == "E":
+                time_left[int(p[1])] = (int(p[2]), int(p[3]))
             elif p[0] == "K":
                 shots[int(p[1])] = (int(p[2]), int(p[3]), p[4] != "0")
             elif p[0] == "V":
@@ -592,6 +601,7 @@ class EngineBattle:
                     self.played_lvls[t].append(lvls[s] if s < len(lvls) else -1)
         if units:
             dt_fx = max(1, self.tick - t_before)
+            self.time_left = time_left
             # a spell that just left the king tower: its target is where that card was sent
             for e in effects:
                 if e[1] == 4 and e[3].endswith("Spell") and e[0] not in self.fx_target:
@@ -608,7 +618,9 @@ class EngineBattle:
             alive_fx = {e[0] for e in effects}
             self.fx_born = {i: self.fx_born.get(i, self.tick) for i in alive_fx}
             self.fx_target = {i: t for i, t in self.fx_target.items() if i in alive_fx}
-            self.effects = [e + ((e[4] - fx_before[e[0]][0]) / dt_fx, (e[5] - fx_before[e[0]][1]) / dt_fx)
+            # (a shot's movement: its last step, the same however long ago we last looked)
+            self.effects = [e + (float(e[4] - was[e[0]][0]), float(e[5] - was[e[0]][1])) if e[0] in was else
+                            e + ((e[4] - fx_before[e[0]][0]) / dt_fx, (e[5] - fx_before[e[0]][1]) / dt_fx)
                             if e[0] in fx_before else e + (0.0, 0.0) for e in effects]
             self.effects = [e + (self.fx_target.get(e[0]),) for e in self.effects]
             self.shot_to = shots
@@ -638,6 +650,8 @@ class EngineBattle:
             for u in self.units:
                 if u.id in before:
                     u.dx, u.dy = (u.x - before[u.id][0]) / dt, (u.y - before[u.id][1]) / dt
+                elif u.id in was:
+                    u.dx, u.dy = float(u.x - was[u.id][0]), float(u.y - was[u.id][1])
             tower_ids = {tw.id for tw in self.towers}
             for u in self.units:
                 u.tower = u.id in tower_ids

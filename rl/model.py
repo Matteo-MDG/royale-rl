@@ -47,11 +47,14 @@ import torch.nn as nn
 import torch.nn.functional as Fn
 import torch.utils.checkpoint
 
-from .env import (CELLS, FX_F, FX_RESERVED, US_F, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, N_STATES, N_TAG_BITS, OBS_KEYS,  # noqa: F401
+from .env import (ABILITY2, CELLS, FX_F, FX_RESERVED, US_F, GRID_C, H, N_ACTIONS, N_SCALARS, N_SLOTS, N_STATES, N_TAG_BITS, OBS_KEYS,  # noqa: F401
                   OPP_KINDS, PLAY_BASE, PLAY_F, PLAY_F_OLD, RECENT_PLAYS, SAVE_ABILITY, SAVE_BASE, SAVES, UNIT_F, WAIT, W, SHOT_F,
                   CL_F, CLV_F)
 
-N_OTHER = PLAY_BASE                       # the waits, the ability, the save-ups
+# this network's own moves are the game's without ABILITY2 (the second ability button, 2026-12-23): it was made and
+# taught before it. Its answer has that move as never chosen, so it plays exactly as it did
+N_OTHER = PLAY_BASE - 1                   # the waits, the ability, the save-ups
+OWN_SAVE, OWN_SAVE_ABILITY = SAVE_BASE - 1, SAVE_ABILITY - 1
 N_TYPES = N_OTHER + N_SLOTS
 CELL_F = 64                               # per-tile numbers each card scores tiles by (32 until run3 ~11650)
 TILE_SCALE = 32 ** 0.5                    # the scores' scale from the 32 days, kept so the widening changes no play
@@ -719,8 +722,8 @@ class SlotScore(nn.Module):
                           w[:, s0 + SLOT_READY + s, None]], 1) for s in range(N_SLOTS)]
         self.hand.weight.copy_(sum(per) / N_SLOTS)
         pw, pb = net.pi_type.weight, net.pi_type.bias
-        self.base.weight.copy_(torch.stack([pw[N_OTHER:].mean(0), pw[SAVE_BASE:SAVE_BASE + N_SLOTS].mean(0)]))
-        self.base.bias.copy_(torch.stack([pb[N_OTHER:].mean(), pb[SAVE_BASE:SAVE_BASE + N_SLOTS].mean()]))
+        self.base.weight.copy_(torch.stack([pw[N_OTHER:].mean(0), pw[OWN_SAVE:OWN_SAVE + N_SLOTS].mean(0)]))
+        self.base.bias.copy_(torch.stack([pb[N_OTHER:].mean(), pb[OWN_SAVE:OWN_SAVE + N_SLOTS].mean()]))
         nn.init.zeros_(self.score[2].weight)
         nn.init.zeros_(self.score[2].bias)
         self.on.fill_(1.0)
@@ -752,7 +755,7 @@ class ClashNet(nn.Module):
             self.pi_type.bias.zero_()
             self.pi_type.bias[:N_OTHER] = -2.0
             self.pi_type.bias[WAIT] = 3.5
-            self.pi_type.bias[SAVE_BASE:SAVE_BASE + len(SAVES)] = -3.0     # saving up: tried now and then
+            self.pi_type.bias[OWN_SAVE:OWN_SAVE + len(SAVES)] = -3.0     # saving up: tried now and then
         # tile head
         self.cell_ctx = nn.Linear(width, 32)
         # one picker per kind of card (KINDS): its own per-cell features and query. Until run3 ~11650
@@ -868,8 +871,8 @@ class ClashNet(nn.Module):
         never chosen: upgrade_state_dict): no weights and a bias it is tried now and then from
         (ABILITY_SAVE_START); when to use it is learned from there. For the network in training
         only (the trainer calls it once, when its saved state is from before the move)."""
-        self.pi_type.weight[SAVE_ABILITY].zero_()
-        self.pi_type.bias[SAVE_ABILITY] = ABILITY_SAVE_START if bias is None else bias
+        self.pi_type.weight[OWN_SAVE_ABILITY].zero_()
+        self.pi_type.bias[OWN_SAVE_ABILITY] = ABILITY_SAVE_START if bias is None else bias
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         """Also loads a network saved with an older set of save-up actions (run3 before update
@@ -1342,9 +1345,9 @@ class ClashNet(nn.Module):
                 # of the type head's own outputs for each slot; off: the type head's, as without it)
                 s = sl.scores(x, sl.slot_in(h, obs["scalars"].float()))           # [B, 4, 2]
                 use = sl.on > 0.5
-                save = torch.where(use, s[..., 1], t[:, SAVE_BASE:SAVE_BASE + N_SLOTS])
+                save = torch.where(use, s[..., 1], t[:, OWN_SAVE:OWN_SAVE + N_SLOTS])
                 play = torch.where(use, s[..., 0], t[:, N_OTHER:])
-                t = torch.cat([t[:, :SAVE_BASE], save, t[:, SAVE_BASE + N_SLOTS:N_OTHER], play], 1)
+                t = torch.cat([t[:, :OWN_SAVE], save, t[:, OWN_SAVE + N_SLOTS:N_OTHER], play], 1)
             ctx = self.cell_ctx(x)                                                # [B, 32]
             pos = self.tile_pos.pos[None].to(f1.dtype)                            # [1, POS_F, H, W]
             slot_in = torch.cat([x[:, None].expand(-1, N_SLOTS, -1), h[:, :N_SLOTS]], -1)        # [B, 4, width + 16]
@@ -1385,7 +1388,8 @@ class ClashNet(nn.Module):
                 tile = tile.masked_fill(~tm, -1e9)
             tile = Fn.log_softmax(tile, -1)
             play = t[:, N_OTHER:, None] + tile                                    # [B, 4, CELLS]
-            logits = torch.cat([t[:, :N_OTHER], play.reshape(B, N_SLOTS * CELLS)], 1)
+            logits = torch.cat([t[:, :ABILITY2], t.new_full((B, 1), -1e9), t[:, ABILITY2:N_OTHER],
+                                play.reshape(B, N_SLOTS * CELLS)], 1)
             kind = obs.get("opp_kind")
             if kind is None:
                 kind = x.new_zeros(B, len(OPP_KINDS))
@@ -1617,23 +1621,23 @@ def upgrade_state_dict(sd: dict) -> dict:
             if k.endswith("weight"):
                 new = old.new_zeros((pre,) + tuple(old.shape[1:]))
             else:
-                new = old.new_full((pre,), float(old[:SAVE_BASE - 1].min()))     # (not the ability)
-            rest = old[SAVE_BASE:]
+                new = old.new_full((pre,), float(old[:OWN_SAVE - 1].min()))     # (not the ability)
+            rest = old[OWN_SAVE:]
         elif old.shape[0] == n + OLD_SAVES:                     # the fixed save-ups
-            saves = old[SAVE_BASE:SAVE_BASE + OLD_SAVES].mean(0)
+            saves = old[OWN_SAVE:OWN_SAVE + OLD_SAVES].mean(0)
             if k.endswith("bias"):
                 saves = saves + math.log(OLD_SAVES / pre)
             new = saves.unsqueeze(0).expand((pre,) + tuple(saves.shape)).clone()
-            rest = old[SAVE_BASE + OLD_SAVES:]
+            rest = old[OWN_SAVE + OLD_SAVES:]
         elif old.shape[0] == n + pre:                           # all but the ability's save-up
-            new, rest = old[SAVE_BASE:SAVE_BASE + pre], old[SAVE_BASE + pre:]
+            new, rest = old[OWN_SAVE:OWN_SAVE + pre], old[OWN_SAVE + pre:]
         else:
             continue
         if k.endswith("weight"):
             off = old.new_zeros((1,) + tuple(old.shape[1:]))
         else:
             off = old.new_full((1,), ABILITY_SAVE_OFF)
-        out[k] = torch.cat([old[:SAVE_BASE], new, off, rest], 0)
+        out[k] = torch.cat([old[:OWN_SAVE], new, off, rest], 0)
     # from before the tiles' position features: their weights in the tile head's first layer
     # are small random ones (the size of the others), the features zero - so the network plays as
     # before, and both can learn (zero weights on zero features would never move)

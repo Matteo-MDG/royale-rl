@@ -23,7 +23,7 @@ from rl.cards import CardTable  # noqa: E402
 from rl.decks import ARCHETYPES, DeckEntry, to_internal  # noqa: E402
 from rl.engine import Player, Unit, backend_cmd  # noqa: E402
 from rl.env import (CELLS, GRID_C, H, MAX_UNITS, N_ACTIONS, N_SCALARS, UNIT_F, W,  # noqa: E402
-                    ABILITY, IDLE_WAIT, PLAY_BASE, SAVE_BASE, WAIT, WAITS, Encoder, play_action, tile_mask, wait_action)
+                    ABILITY, ABILITY2, IDLE_WAIT, PLAY_BASE, SAVE_BASE, WAIT, WAITS, Encoder, play_action, tile_mask, wait_action)
 
 CARDS = CardTable()
 HOG = DeckEntry(to_internal(CARDS, ARCHETYPES["Hog 2.6 Cycle"]), "archetype", "hog")
@@ -1163,7 +1163,7 @@ class ViewerEffects(unittest.TestCase):
         self.assertEqual(have["Prince"].get("charge_dist"), 0.25)      # (2.5 tiles: ChargeRange x 10)
         # the numbers read from 2026-12-20 on, spot checks (a stop-and-go walker at its real speed)
         cols = json.loads((ROOT / "rl" / "card_stats.json").read_text(encoding="utf-8"))["cols"]
-        self.assertEqual(cols[-1], "act_area_top")
+        self.assertEqual(cols[-1], "spawn_random")
         self.assertEqual(cols[:3], ["hp", "shield", "speed"])        # (new columns only ever go last)
         for n, c, v in (("Giant", "speed", 0.45), ("Giant", "walk_for", 0.128), ("Giant", "stand_for", 0.1),
                         ("electro_dragon_ev1", "chain_endless", 1.0), ("Knight", "finish_wait", 0.25), ("Tesla", "up_time", 0.16),
@@ -1195,7 +1195,15 @@ class ViewerEffects(unittest.TestCase):
                         # evolved Musketeer's 85 x 256 / 100 is 217, not 217.6; the Archer Queen read 1001 for 1000)
                         ("ArcherQueen", "hp", 1.0), ("Miner", "hp", 1.21), ("Knight", "dmg", 0.202), ("Knight", "dps", 0.1685),
                         ("ElectroDragonProjectile", "chain_reach", 0.4), ("Graveyard", "spawn_delay", 0.44),
-                        ("ZapMachine", "load_first", 1.0)):
+                        ("ZapMachine", "load_first", 1.0),
+                        # (2026-12-22, each button pressed in the engine and not, watch/ability_audit.py; the Skeleton
+                        # King's skeletons come up at random spots, Graveyard's in a fixed pattern)
+                        ("SkeletonKingGraveyard", "spawn_n", 0.6), ("SkeletonKingGraveyard", "spawn_min", 0.25),
+                        ("SkeletonKingGraveyard", "spawn_random", 1.0), ("Graveyard_rework", "spawn_random", 0.0),
+                        ("Graveyard_rework", "spawn_min", 0.35), ("Graveyard_rework", "spawn_delay", 0.44),
+                        ("SkeletonKing", "act_spawn_n", 0.6), ("SkeletonKing", "spawn_random", 1.0), ("LittlePrince", "act_spawn_hp", 1.6),
+                        ("MightyMiner", "act_area_dmg", 0.332), ("BalloonHero", "act_spawn_hp", 0.473),
+                        ("MusketeerHero", "act_spawn_hp", 1.536), ("ArcherQueen", "act_self_invis", 0.7), ("GiantBuffer", "ability", 0.0)):
             self.assertAlmostEqual(have[n].get(c, 0.0), v, 4, f"{n} {c}: run python -I tools/make_card_stats.py")
         for n, cols in extra.items():
             for c, v in m.finish(cols).items():       # (as the table stores them: points rounded down)
@@ -2417,7 +2425,7 @@ class Encoding(unittest.TestCase):
         slots holding that kind or that card."""
         import torch
         from rl.env import Vocab
-        from rl.model import CELLS, KINDS, N_OTHER, N_SLOTS, ClashNet, card_kinds, to_torch
+        from rl.model import CELLS, KINDS, N_SLOTS, ClashNet, card_kinds, to_torch
         enc, b, vocab = Encoder(CARDS), FakeBattle(elixir=10.0), Vocab(CARDS)
         obs, mask = to_torch(enc.observe(b, 0)), torch.as_tensor(enc.action_mask(b, 0))[None]
         net = ClashNet(len(vocab.units), len(vocab.cards))
@@ -2436,7 +2444,7 @@ class Encoding(unittest.TestCase):
                 la, _ = net(obs, mask)
                 change()
                 lb, _ = net(obs, mask)
-                pa, pb = la[0, N_OTHER:].reshape(N_SLOTS, CELLS), lb[0, N_OTHER:].reshape(N_SLOTS, CELLS)
+                pa, pb = la[0, PLAY_BASE:].reshape(N_SLOTS, CELLS), lb[0, PLAY_BASE:].reshape(N_SLOTS, CELLS)
                 return [not torch.allclose(pa[i], pb[i], atol=1e-5) for i in range(N_SLOTS)]
             for k in range(len(KINDS)):                       # one kind's picker: that kind's slots
                 self.assertEqual(slots_moved(lambda: net.queries[k].weight.normal_(0, 0.5)),
@@ -4924,7 +4932,8 @@ class Encoding(unittest.TestCase):
         training starts the row with no weights and the starting bias (start_ability_save), and
         the optimizer's history gets a row for it: the press's squared average, no momentum."""
         import torch
-        from rl.env import SAVE_ABILITY, SAVES, Vocab
+        from rl.env import SAVES, Vocab
+        from rl.model import OWN_SAVE_ABILITY as SAVE_ABILITY       # (that network's own rows: one press)
         from rl.model import ABILITY_SAVE_OFF, ABILITY_SAVE_START, N_TYPES, ClashNet, ability_save_missing
         sys.path.insert(0, str(ROOT / "examples"))
         import train_selfplay
@@ -5039,7 +5048,8 @@ class Encoding(unittest.TestCase):
         their average, with saving as a whole as likely as before."""
         import math
         import torch
-        from rl.env import SAVE_ABILITY, SAVE_BASE, SAVES, Vocab
+        from rl.env import SAVES, Vocab
+        from rl.model import OWN_SAVE as SAVE_BASE, OWN_SAVE_ABILITY as SAVE_ABILITY       # (that network's own rows: one press)
         from rl.model import ABILITY_SAVE_OFF, OLD_SAVES, ClashNet
         vocab = Vocab(CARDS)
         net = ClashNet(len(vocab.units), len(vocab.cards))
@@ -6191,7 +6201,104 @@ class Encoding(unittest.TestCase):
         self.assertEqual(N_ACTIONS, PLAY_BASE + 4 * CELLS)
         self.assertEqual(enc.decode(0, wait_action(20)), ("wait", 20))
         self.assertEqual(enc.decode(1, WAIT), ("wait", 10))
-        self.assertEqual(enc.decode(0, ABILITY), ("ability",))
+        self.assertEqual(enc.decode(0, ABILITY), ("ability", 0))
+        self.assertEqual(enc.decode(0, ABILITY2), ("ability", 1))
+        self.assertEqual((ABILITY2, SAVE_BASE), (ABILITY + 1, ABILITY + 2))
+
+    def test_two_ability_buttons(self):
+        """Two different heroes out with both abilities ready: a move for each, and each presses its own (2026-12-23: one
+        move stood for both and the engine picked). With one of them ready it is ABILITY, whichever it is. The network's
+        share for each button comes from that hero's own row: the two swapped on the board, the same chances."""
+        import random
+        from rl.decks import DeckEntry
+        from rl.env import TwoPlayerEnv
+        deck = ["Knight", "Giant", "Skeletons", "Arrows", "Zap", "Archer", "Cannon", "Fireball"]
+        seen = {}
+        for pick in (ABILITY, ABILITY2):
+            env = TwoPlayerEnv(seed=3)
+            e = DeckEntry(list(deck), "t", "", forms={"Knight": "h", "Giant": "h"})
+            env.reset(seed=3, decks=(e, e))
+            b, enc = env.battle, env.enc
+            for _ in range(1500):
+                m = env.action_masks()[0] if env._acting(0) else None
+                if m is not None and m[ABILITY2]:
+                    break
+                move = wait_action(1)
+                if m is not None and b.free_elixir(0) >= 0:
+                    self.assertFalse(m[ABILITY2])
+                    hand, out = b.players[0].hand[:4], {u.name for u in b.units if u.team == 0}
+                    on_way = [c for c in ("Knight", "Giant") if any(c in n for n in out) or any(c == x[1] for x in b.played[0])]
+                    # (the two heroes at the back; the rest only to bring them round)
+                    for s, c in enumerate(hand):
+                        t = np.flatnonzero(m[PLAY_BASE + s * CELLS:PLAY_BASE + (s + 1) * CELLS])
+                        if len(t) and (c in ("Knight", "Giant") and c not in on_way or not {"Knight", "Giant"} - set(on_way) - set(hand) == set() and c not in ("Knight", "Giant")):
+                            move = PLAY_BASE + s * CELLS + int(t[(t // W).argmin()])
+                            break
+                env.step([move, wait_action(1)])
+                if b.over: break
+            self.assertTrue(m is not None and m[ABILITY] and m[ABILITY2], "both heroes never ready at once")
+            two = enc.ability_buttons(b, 0)
+            self.assertEqual([enc.vocab.unit(u.name) for u in two], sorted(enc.vocab.unit(u.name) for u in two))
+            self.assertEqual(len({u.name for u in two}), 2)
+            obs, before = env._obs(0), len(b.abilities[0])
+            env.step([pick, wait_action(1)])
+            self.assertEqual([a[1] for a in b.abilities[0][before:]], [two[pick - ABILITY].name])
+            env.step([wait_action(20), wait_action(20)])
+            left = env.enc.ability_buttons(b, 0)
+            self.assertNotIn(two[pick - ABILITY].name, [u.name for u in left])       # (that one was pressed, not the other)
+            m2 = enc.action_mask(b, 0)
+            self.assertEqual((bool(m2[ABILITY]), bool(m2[ABILITY2])), (len(left) > 0, False))
+            seen[pick] = two[pick - ABILITY].name
+            env.close()
+        self.assertEqual(len(set(seen.values())), 2)
+        # the network's side of it
+        import torch
+        from rl.symnet import SymNet
+        torch.manual_seed(0)
+        net = SymNet(len(enc.vocab.units), len(enc.vocab.cards), "tiny").eval()
+        with torch.no_grad():
+            net.button[-1].weight.normal_(0, 2.0)
+        o = {k: torch.as_tensor(np.asarray(v))[None] for k, v in obs.items()}
+        mk = torch.as_tensor(m)[None]
+        with torch.no_grad(): p = net(o, mk)[0].softmax(1)[0]
+        row = {i: [r for r in range(o["unit_ids"].shape[1]) if o["unit_ids"][0, r] == i and o["units"][0, r, 4] > 0.5] for i in (enc.vocab.unit(n) for n in seen.values())}
+        self.assertTrue(all(len(r) == 1 for r in row.values()), row)
+        self.assertGreater(abs(float(p[ABILITY] - p[ABILITY2])), 1e-6)
+        order = list(range(o["unit_ids"].shape[1])); (a,), (c,) = row.values(); order[a], order[c] = c, a
+        o2 = {k: (v[:, order] if k.startswith("unit") else v) for k, v in o.items()}
+        with torch.no_grad(): p2 = net(o2, mk)[0].softmax(1)[0]
+        self.assertLess(float((p - p2).abs().max()), 1e-5)
+        one = mk.clone(); one[0, ABILITY2] = False
+        with torch.no_grad(): p1 = net(o, one)[0].softmax(1)[0]
+        self.assertAlmostEqual(float(p1[ABILITY]), float(p[ABILITY] + p[ABILITY2]), places=5)
+
+    def test_old_network_never_second_button(self):
+        """run3's design has one press: ABILITY2 is there for it but never chosen, and no other chance moves."""
+        import torch
+        from rl.env import N_ACTIONS
+        from rl.model import N_TYPES
+        self.assertEqual(N_TYPES, PLAY_BASE - 1 + 4)
+        net, o, mk = self._old_net()
+        a, b = mk.clone(), mk.clone()
+        a[:, ABILITY], b[:, ABILITY], a[:, ABILITY2], b[:, ABILITY2] = True, True, False, True
+        with torch.no_grad(): p, q = (net(o, x)[0].masked_fill(~x, -1e30).softmax(1) for x in (a, b))
+        self.assertEqual(p.shape[1], N_ACTIONS)
+        self.assertEqual(float(q[:, ABILITY2].max()), 0.0)
+        self.assertGreater(float(q[:, ABILITY].min()), 0.0)
+        self.assertTrue(torch.equal(p, q))
+
+    @staticmethod
+    def _old_net():
+        import torch
+        from rl.env import TwoPlayerEnv
+        from rl.model import ClashNet
+        env = TwoPlayerEnv(seed=1); env.reset(seed=1)
+        o = {k: torch.as_tensor(np.asarray(v))[None] for k, v in env._obs(0).items()}
+        mk = torch.as_tensor(env.action_masks()[0])[None]
+        torch.manual_seed(0)
+        net = ClashNet(len(env.enc.vocab.units), len(env.enc.vocab.cards)).eval()
+        env.close()
+        return net, o, mk
 
 
 class MovePick(unittest.TestCase):
@@ -6381,6 +6488,44 @@ class TwoOfOneChampion(unittest.TestCase):
         finally:
             b.close()
 
+
+    def test_two_buttons_with_a_mirrored_copy(self):
+        """A hero out and a champion out twice (the second by Mirror): the two buttons are the hero's and the LAST placed
+        champion's, only those two show as ready to the network, and a press reaches exactly the one meant (2026-12-23;
+        every hero and champion: watch/two_buttons_copies.py)."""
+        from rl.engine import EngineBattle, MIRROR
+        fill = ["Zap", "Arrows", "Snowball", "Log", "Fireball"]
+        for press in ("ArcherQueen", "KnightHero"):
+            b = EngineBattle([MIRROR, "ArcherQueen", "Knight"] + fill, fill + ["Rage", "Poison", "Freeze"], seed=7, zones=(),
+                             forms=({"Knight": "h"}, None))
+            try:
+                b._send(["elixir 1"])                 # (both bars kept full)
+                b.advance(b.FIRST_PLAY_TICK + 2)
+                enc = Encoder(CARDS)
+                todo = [("Knight", 15500), ("ArcherQueen", 2500), (MIRROR, 6500)]
+                for _ in range(900):
+                    if not todo and len(enc.ability_buttons(b, 0)) == 2 and sum(u.team == 0 and u.name == "ArcherQueen" for u in b.units) == 2: break
+                    hand = b.players[0].hand[:4]
+                    if todo and todo[0][0] in hand and (todo[0][0] != "ArcherQueen" or MIRROR in hand):
+                        s = hand.index(todo[0][0])
+                        if b.slot_ready(0, s) and b.play(0, s, todo[0][1], 1500): todo.pop(0)
+                    elif todo:
+                        for s, c in enumerate(hand):
+                            if c in fill and b.slot_ready(0, s) and b.play(0, s, 500, 500): break
+                    b.advance(1)
+                queens = sorted((u for u in b.units if u.team == 0 and u.name == "ArcherQueen"), key=lambda u: u.id)
+                self.assertEqual(len(queens), 2)
+                two = enc.ability_buttons(b, 0)
+                self.assertEqual({u.name for u in two}, {"ArcherQueen", "KnightHero"})
+                self.assertIn(queens[1].id, [u.id for u in two])
+                self.assertNotIn(queens[0].id, [u.id for u in two])
+                self.assertEqual({u.id for u in b.units if u.team == 0 and len(u.timers) >= 21 and u.timers[19] == 0}, {u.id for u in two})
+                self.assertTrue(b.use_ability(0, next(u for u in two if u.name == press)))
+                b.advance(b.ABILITY_TICKS + 5)
+                hit = {u.id for u in b.units if u.team == 0 and u.buffs}
+                self.assertEqual(hit, {next(u.id for u in two if u.name == press)})
+            finally:
+                b.close()
 
     def test_press_reaches_a_mirrored_copy(self):
         """A Mirror played right after the champion puts a second one out (one level up): it is the last
@@ -8202,6 +8347,14 @@ class WithBackend(unittest.TestCase):
             obs, _, _, info = env.step([WAIT, play_action(spell[0], 3, 25)])
             while not info[1]["acting"] or len(b.played[1]) == 0:
                 obs, _, _, info = env.step([wait_action(40), WAIT if info[1]["acting"] else 0])
+            # and more with the Log or the Cannon (2026-12-23: 4 were left after the Fireball and no card
+            # costs more, so the test skipped itself on every seed)
+            more = [s for s in range(4) if b.players[1].hand[s] in ("Log", "Cannon") and b.slot_ready(1, s)]
+            if more:
+                n = len(b.played[1])
+                obs, _, _, info = env.step([wait_action(40), play_action(more[0], 9, 8)])
+                while not info[1]["acting"] or len(b.played[1]) == n:
+                    obs, _, _, info = env.step([wait_action(40), WAIT if info[1]["acting"] else 0])
             free0 = b.free_elixir(1)
             between = [c for c in b.players[1].cost[:4] if free0 < c < BANK]
             obs, _, _, info = env.step([wait_action(40), save_action()])
@@ -8211,7 +8364,7 @@ class WithBackend(unittest.TestCase):
             env.close()
             if between:                                             # a card became affordable on the way
                 return
-        self.skipTest("no seed with a Fireball in hand and a card costing between the drained elixir and 9")
+        self.fail("no seed with a Fireball in hand and a card costing between the drained elixir and 9")
 
     def test_ability_save_up(self):
         """Saving up for an ability's elixir in a real battle: with the Little Prince down, his
@@ -9533,6 +9686,40 @@ class WithBackend(unittest.TestCase):
                 self.assertEqual(got[False][2], got[True][2])
         finally:
             env.close()
+
+    def test_timed_by_the_game_not_our_looks(self):
+        """What an observation says must not depend on how long ago the player last looked (2026-12-24: effect areas,
+        deploying troops, shots and new troops were timed or tracked from our first look), and an opponent's ability
+        comes off its counted elixir. (Every list, every input: watch/look_check.py, watch/see_check.py.)"""
+        from rl.engine import EngineBattle
+        from rl.env import FX, Encoder, OpponentView
+        enc = Encoder(CARDS)
+        b = EngineBattle(HOG.cards, HOG.cards, seed=3, zones=())
+        try:
+            b.advance(100)
+            slot = next(s for s, c in enumerate(b.players[0].hand[:4]) if 0 < b.players[0].cost[s] <= b.free_elixir(0) and CARDS.kind(c) != "spell")
+            self.assertTrue(b.play(0, slot, 9000, 9000))
+            b.advance(34)                                                 # (it landed during this one run)
+            new = [u for u in b.units if u.state == 4 and u.team == 0 and not u.tower]
+            self.assertTrue(new)
+            for u in new:
+                self.assertIn(u.id, b.time_left)
+                self.assertLess(b.time_left[u.id][0], 1000)               # (its own countdown, already under way)
+            o = enc.observe(b, 0)
+            left = o["unit_fx"][:, FX.index("deploy_left")]
+            want = min(1.0, b.time_left[new[0].id][0] / enc.fx.deploy.get(new[0].name, 1000))
+            self.assertAlmostEqual(float(left.max()), want, places=5)
+            view = OpponentView(1, b)
+            view.elixir = 6.0
+            b.players[0].elixir = 4.02                                    # (a 2-elixir ability: 6 + a bit of refill - 2)
+            view.update(b, 0.0, 1, 6.0)
+            self.assertAlmostEqual(view.elixir, 4.0, delta=0.1)
+            b.players[0].elixir = 10.0                                    # (a full bar: refill that doesn't fit isn't a spend)
+            view.elixir = 10.0
+            view.update(b, 0.0, 40, 10.0)
+            self.assertEqual(view.elixir, 10.0)
+        finally:
+            b.close()
 
     def test_short_runs_same_battle(self):
         """The recorded battle (train_selfplay --watch) runs the engine at most 4 ticks at a time

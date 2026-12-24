@@ -194,6 +194,9 @@ class Inputs:
         g = [me.elixir / 10, now / 7200, 1.0 if b.tick >= 3600 else 0.0, th[0] / maxk, th[1] / maxp, th[2] / maxp,
              th[3] / maxk, th[4] / maxp, th[5] / maxp, rate / 3] + [0.0] * 15
         G = np.array(g, np.float32)
+        if team == 1:                                  # (the princess towers from its own left and right. Its simulator
+            G[[4, 5, 7, 8]] = G[[5, 4, 8, 7]]          # gives them in the board's order, the wrong way round for the top
+                                                       # side: 486 games, 14 +- 3 points stronger this way, 2026-12-24)
 
         H = np.zeros((8, 3), np.int64)
         hand = list(me.hand[:4]) + [b.decks[team][me.queue[0]] if me.queue else "-"]

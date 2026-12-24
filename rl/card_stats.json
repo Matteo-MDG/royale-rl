@@ -182,7 +182,9 @@
   "ramp_last",
   "trig_hp2",
   "act_area_mid",
-  "act_area_top"
+  "act_area_top",
+  "spawn_min",
+  "spawn_random"
  ],
  "card_cols": [
   "cost",
@@ -383,6 +385,8 @@
   "a_trig_hp2",
   "a_act_area_mid",
   "a_act_area_top",
+  "a_spawn_min",
+  "a_spawn_random",
   "b_hp",
   "b_shield",
   "b_speed",
@@ -563,7 +567,9 @@
   "b_ramp_last",
   "b_trig_hp2",
   "b_act_area_mid",
-  "b_act_area_top"
+  "b_act_area_top",
+  "b_spawn_min",
+  "b_spawn_random"
  ],
  "units": {
   "AOE_goblinstein_ability": {
@@ -713,6 +719,7 @@
    "ability_cast": 0.1866,
    "ability_delay": 0.2,
    "act_self_haste": 1.8,
+   "act_self_invis": 0.7,
    "act_self_slow": 0.25
   },
   "ArcherQueenArrow": {
@@ -1122,7 +1129,10 @@
    "death_dmg": 0.24,
    "death_radius": 0.3,
    "splash_air": 1.0,
-   "finish_wait": 0.25
+   "finish_wait": 0.25,
+   "act_spawn_n": 0.1,
+   "act_spawn_hp": 0.473,
+   "act_spawn_dps": 0.1862
   },
   "BalloonHeroBombExplosion": {
    "is_area": 1.0,
@@ -4120,10 +4130,7 @@
    "melee": 1.0,
    "gnd": 1.0,
    "only_bld": 1.0,
-   "ability": 1.0,
-   "finish_wait": 0.25,
-   "ability_cast": 0.1866,
-   "ability_delay": 0.05
+   "finish_wait": 0.25
   },
   "GiantEvoRage1": {
    "is_area": 1.0,
@@ -5178,7 +5185,9 @@
    "spawn_hp": 0.081,
    "spawn_dps": 0.0745,
    "area_life": 0.9,
-   "spawn_delay": 0.44
+   "spawn_delay": 0.44,
+   "spawn_min": 0.3,
+   "spawn_random": 1.0
   },
   "GraveyardOrb": {
    "is_area": 1.0,
@@ -5187,15 +5196,20 @@
    "spawn_hp": 0.081,
    "spawn_dps": 0.0745,
    "area_life": 18.0,
-   "spawn_delay": 0.4
+   "spawn_delay": 0.4,
+   "spawn_min": 0.3,
+   "spawn_random": 1.0
   },
   "Graveyard_rework": {
    "is_area": 1.0,
    "splash": 0.4,
    "spawn_n": 1.2,
+   "spawn_every": 0.0545,
    "spawn_hp": 0.081,
    "spawn_dps": 0.0745,
-   "area_life": 0.9
+   "area_life": 0.9,
+   "spawn_delay": 0.44,
+   "spawn_min": 0.35
   },
   "Graveyard_rework_Skeleton": {
    "hp": 0.081,
@@ -5634,7 +5648,7 @@
    "finish_wait": 0.25,
    "loop_every": 0.4,
    "loop_first": 0.4,
-   "act_spawn_n": 0.3,
+   "act_spawn_n": 0.1,
    "act_spawn_hp": 0.266,
    "act_area_radius": 0.25,
    "act_slow": 0.3
@@ -6150,6 +6164,9 @@
    "ability_cost": 0.6,
    "ability_cast": 0.1888,
    "ability_delay": 0.05,
+   "act_spawn_n": 0.1,
+   "act_spawn_hp": 1.6,
+   "act_spawn_dps": 0.1941,
    "act_area_dmg": 0.32,
    "act_area_radius": 0.25,
    "act_push": 0.8333,
@@ -6471,7 +6488,9 @@
    "ramp_mid": 0.204,
    "finish_wait": 0.25,
    "ability_cast": 0.1866,
-   "ability_delay": 0.5
+   "ability_delay": 0.5,
+   "act_area_dmg": 0.332,
+   "act_area_radius": 0.3
   },
   "MightyMinerBomb": {
    "bld": 1.0,
@@ -6873,7 +6892,9 @@
    "finish_wait": 0.25,
    "ability_cast": 0.19,
    "ability_delay": 0.2,
-   "act_spawn_n": 0.1
+   "act_spawn_n": 0.1,
+   "act_spawn_hp": 1.536,
+   "act_spawn_dps": 0.297
   },
   "MusketeerProjectile": {
    "is_shot": 1.0,
@@ -8300,17 +8321,25 @@
    "finish_wait": 0.25,
    "ability_cast": 0.1866,
    "ability_delay": 0.5,
+   "act_spawn_n": 0.6,
+   "act_spawn_hp": 0.001,
+   "act_spawn_dps": 0.0745,
    "act_area_radius": 0.35,
-   "act_area_life": 1.0
+   "act_area_life": 1.0,
+   "spawn_min": 0.25,
+   "spawn_random": 1.0
   },
   "SkeletonKingGraveyard": {
    "is_area": 1.0,
    "splash": 0.35,
-   "spawn_n": 4.0,
+   "spawn_n": 0.6,
+   "spawn_every": 0.025,
    "spawn_hp": 0.001,
    "spawn_dps": 0.0745,
    "area_life": 1.0,
-   "spawn_delay": 0.05
+   "spawn_delay": 0.05,
+   "spawn_min": 0.25,
+   "spawn_random": 1.0
   },
   "SkeletonKingSkeleton": {
    "hp": 0.001,
@@ -9951,7 +9980,9 @@
    "splash_air": 1.0,
    "finish_wait": 0.25,
    "ability_cast": 0.19,
-   "ability_delay": 0.2
+   "ability_delay": 0.2,
+   "act_area_dmg": 0.043,
+   "act_area_radius": 0.4
   },
   "Wizard_EV1": {
    "hp": 0.755,
@@ -10451,6 +10482,7 @@
    "a_ability_cast": 0.1866,
    "a_ability_delay": 0.2,
    "a_act_self_haste": 1.8,
+   "a_act_self_invis": 0.7,
    "a_act_self_slow": 0.25
   },
   "Archer_EV1": {
@@ -10789,7 +10821,10 @@
    "a_death_dmg": 0.24,
    "a_death_radius": 0.3,
    "a_splash_air": 1.0,
-   "a_finish_wait": 0.25
+   "a_finish_wait": 0.25,
+   "a_act_spawn_n": 0.1,
+   "a_act_spawn_hp": 0.473,
+   "a_act_spawn_dps": 0.1862
   },
   "BarbLog": {
    "cost": 0.2,
@@ -12696,10 +12731,7 @@
    "a_melee": 1.0,
    "a_gnd": 1.0,
    "a_only_bld": 1.0,
-   "a_ability": 1.0,
-   "a_finish_wait": 0.25,
-   "a_ability_cast": 0.1866,
-   "a_ability_delay": 0.05
+   "a_finish_wait": 0.25
   },
   "GiantBuffer_hero": {
    "cost": 0.4,
@@ -12721,10 +12753,7 @@
    "a_melee": 1.0,
    "a_gnd": 1.0,
    "a_only_bld": 1.0,
-   "a_ability": 1.0,
-   "a_finish_wait": 0.25,
-   "a_ability_cast": 0.1866,
-   "a_ability_delay": 0.05
+   "a_finish_wait": 0.25
   },
   "GiantSkeleton": {
    "cost": 0.6,
@@ -13629,9 +13658,12 @@
    "a_is_area": 1.0,
    "a_splash": 0.4,
    "a_spawn_n": 1.2,
+   "a_spawn_every": 0.0545,
    "a_spawn_hp": 0.081,
    "a_spawn_dps": 0.0745,
-   "a_area_life": 0.9
+   "a_area_life": 0.9,
+   "a_spawn_delay": 0.44,
+   "a_spawn_min": 0.35
   },
   "Graveyard_hero": {
    "cost": 0.5,
@@ -13646,7 +13678,9 @@
    "a_spawn_hp": 0.081,
    "a_spawn_dps": 0.0745,
    "a_area_life": 0.9,
-   "a_spawn_delay": 0.44
+   "a_spawn_delay": 0.44,
+   "a_spawn_min": 0.3,
+   "a_spawn_random": 1.0
   },
   "Heal": {
    "cost": 0.1,
@@ -14055,7 +14089,7 @@
    "a_finish_wait": 0.25,
    "a_loop_every": 0.4,
    "a_loop_first": 0.4,
-   "a_act_spawn_n": 0.3,
+   "a_act_spawn_n": 0.1,
    "a_act_spawn_hp": 0.266,
    "a_act_area_radius": 0.25,
    "a_act_slow": 0.3,
@@ -14380,6 +14414,9 @@
    "a_ability_cost": 0.6,
    "a_ability_cast": 0.1888,
    "a_ability_delay": 0.05,
+   "a_act_spawn_n": 0.1,
+   "a_act_spawn_hp": 1.6,
+   "a_act_spawn_dps": 0.1941,
    "a_act_area_dmg": 0.32,
    "a_act_area_radius": 0.25,
    "a_act_push": 0.8333,
@@ -14699,7 +14736,9 @@
    "a_ramp_mid": 0.204,
    "a_finish_wait": 0.25,
    "a_ability_cast": 0.1866,
-   "a_ability_delay": 0.5
+   "a_ability_delay": 0.5,
+   "a_act_area_dmg": 0.332,
+   "a_act_area_radius": 0.3
   },
   "Miner": {
    "cost": 0.3,
@@ -15224,7 +15263,9 @@
    "a_finish_wait": 0.25,
    "a_ability_cast": 0.19,
    "a_ability_delay": 0.2,
-   "a_act_spawn_n": 0.1
+   "a_act_spawn_n": 0.1,
+   "a_act_spawn_hp": 1.536,
+   "a_act_spawn_dps": 0.297
   },
   "Pekka": {
    "cost": 0.7,
@@ -16357,8 +16398,13 @@
    "a_finish_wait": 0.25,
    "a_ability_cast": 0.1866,
    "a_ability_delay": 0.5,
+   "a_act_spawn_n": 0.6,
+   "a_act_spawn_hp": 0.001,
+   "a_act_spawn_dps": 0.0745,
    "a_act_area_radius": 0.35,
-   "a_act_area_life": 1.0
+   "a_act_area_life": 1.0,
+   "a_spawn_min": 0.25,
+   "a_spawn_random": 1.0
   },
   "SkeletonWarriors": {
    "cost": 0.3,

@@ -53,7 +53,7 @@ sys.path.insert(0, str(ROOT))
 from rl.agents import HeuristicAgent, RandomAgent  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.decks import FAMILIES_FROM, DeckStage, knows_families  # noqa: E402
-from rl.env import (ABILITY, N_ACTIONS, OBS_KEYS, OPP_KINDS, PLAY_BASE, PLAY_F_OLD, RECENT_PLAYS, SAVE_ABILITY, SAVE_BASE, WAIT, RewardConfig,  # noqa: E402
+from rl.env import (ABILITY, ABILITY2, N_ACTIONS, OBS_KEYS, OPP_KINDS, PLAY_BASE, PLAY_F_OLD, RECENT_PLAYS, SAVE_ABILITY, SAVE_BASE, WAIT, RewardConfig,  # noqa: E402
                     TwoPlayerEnv, Vocab)
 from rl.infer import PolicyClient  # noqa: E402
 
@@ -131,6 +131,8 @@ CHANGES = {
     # "sym": "Left-right symmetric network: each move scored with its mirror move in the flipped view",
     # (in when --sym 1 goes live: a line on the graphs only for a change that is in)
     "canon": "Exact left-right symmetry in one pass; sleeping Kings show no target, Kings centered in the board picture",
+    "spawn-spots": "The AI is told Skeleton King's skeletons land at random, 2.5+ tiles out, and what 6 more buttons bring",
+    "game-timers": "Countdowns come from the game itself, and the opponent's elixir count takes off its abilities",
     "sk-souls": "Skeleton King's souls counted up to the 10 his ability uses: they read as full at 3",
     "elixir-once": "Elixir fix: a play's cost also stayed locked for 3 s after the card landed; now it is taken once, as in the real game",
     "read-margin": "Reading direction kept until the lanes' tower health differs by 500 HP: ~1.3 turns a battle, was ~2",
@@ -1073,7 +1075,7 @@ def _rollout(args):
                             s["ab_saves"] = s.get("ab_saves", 0) + 1  # (for an ability's elixir: logged apart too)
                     elif a < ABILITY:
                         s["waits"] = s.get("waits", 0) + 1          # (and how often it just waits: logged)
-                    elif a == ABILITY:
+                    elif a in (ABILITY, ABILITY2):
                         s["presses"] = s.get("presses", 0) + 1      # (its champion's ability: logged)
                     if mask[me][ABILITY]:
                         s["offered"] = s.get("offered", 0) + 1      # (and how often it could press it)
@@ -1572,8 +1574,8 @@ def wait_counts(act, mask) -> dict:
     wait = act < ABILITY
     cnt = lambda sel: torch.bincount(act[sel], minlength=ABILITY)[:ABILITY].tolist()   # noqa: E731
     return {"wait_can": cnt(wait & can), "wait_idle": cnt(wait & ~can), "dec_idle": int((~can).sum()),
-            "dec_play": int((act >= PLAY_BASE).sum()), "dec_ability": int((act == ABILITY).sum()),
-            "dec_save": int(((act > ABILITY) & (act < PLAY_BASE)).sum())}
+            "dec_play": int((act >= PLAY_BASE).sum()), "dec_ability": int(((act == ABILITY) | (act == ABILITY2)).sum()),
+            "dec_save": int(((act > ABILITY2) & (act < PLAY_BASE)).sum())}
 
 
 # where the main process was when a decision was asked for (beside_update)
@@ -1654,8 +1656,8 @@ def gap_probe(net, past, obs, mask, act, old_logp, n: int = GAP_N, tol: float = 
         pair = lambda sel: [int((unexpl & sel).sum()), int(sel.sum())]     # noqa: E731
         can = m[:, PLAY_BASE:].any(1) | m[:, ABILITY]
         ok = ob["opp_kind"]
-        by = {"wait": pair(ac < ABILITY), "save": pair((ac > ABILITY) & (ac < PLAY_BASE)),
-              "ability": pair(ac == ABILITY), "play": pair(ac >= PLAY_BASE), "idle": pair(~can),
+        by = {"wait": pair(ac < ABILITY), "save": pair((ac > ABILITY2) & (ac < PLAY_BASE)),
+              "ability": pair((ac == ABILITY) | (ac == ABILITY2)), "play": pair(ac >= PLAY_BASE), "idle": pair(~can),
               "only_waits": pair(~m[:, ABILITY:].any(1)), "opp_none": pair(ok.sum(1) == 0)}
         for j, name in enumerate(OPP_KINDS):
             by["opp_" + name] = pair(ok[:, j] > 0)
@@ -1961,7 +1963,7 @@ def fit_save_rows(opt, net):
     press's step-size history (the squared average: the same layer, a move as rare; with none its
     first steps would be about 3 times the usual size) and no momentum."""
     from rl.env import SAVES
-    from rl.model import OLD_SAVES
+    from rl.model import OLD_SAVES, OWN_SAVE, OWN_SAVE_ABILITY       # (the type head's own rows)
     for p in net.parameters():
         for k, v in list(opt.state.get(p, {}).items()):
             if not (torch.is_tensor(v) and v.dim() >= 1 and v.shape != p.shape):
@@ -1969,10 +1971,10 @@ def fit_save_rows(opt, net):
             old = {p.shape[0] - len(SAVES): 0, p.shape[0] - len(SAVES) + OLD_SAVES: OLD_SAVES}.get(v.shape[0])
             if old is not None:
                 pad = v.new_zeros((len(SAVES),) + tuple(v.shape[1:]))
-                opt.state[p][k] = torch.cat([v[:SAVE_BASE], pad, v[SAVE_BASE + old:]], 0)
+                opt.state[p][k] = torch.cat([v[:OWN_SAVE], pad, v[OWN_SAVE + old:]], 0)
             elif v.shape[0] == p.shape[0] - 1 and (p is net.pi_type.weight or p is net.pi_type.bias):
                 row = v[ABILITY:ABILITY + 1].clone() if k == "exp_avg_sq" else v.new_zeros((1,) + tuple(v.shape[1:]))
-                opt.state[p][k] = torch.cat([v[:SAVE_ABILITY], row, v[SAVE_ABILITY:]], 0)
+                opt.state[p][k] = torch.cat([v[:OWN_SAVE_ABILITY], row, v[OWN_SAVE_ABILITY:]], 0)
 
 
 def regroup_opt_state(so: dict, layout: list, opt, net) -> dict:
@@ -3155,7 +3157,7 @@ def ppo_update(net, opt, segs, a, n_actions):
             k_ = len(pool_) if share >= 1 else int(round(len(pool_) * share))
             return rng_m.choice(pool_, k_, replace=False) if k_ < len(pool_) else pool_
         if getattr(a, "mirror_on", "plays") == "plays":
-            key_ = (act_np >= _pb) | (act_np == _ab)    # (tile plays and ability presses)
+            key_ = (act_np >= _pb) | (act_np == _ab) | (act_np == _ab + 1)    # (tile plays and ability presses)
             pick_np = draw(np.flatnonzero(key_), mir)
             rest_ = float(getattr(a, "mirror_rest", 0.0) or 0.0)
             if rest_ > 0:
@@ -3545,9 +3547,9 @@ def ppo_update(net, opt, segs, a, n_actions):
                     # (where it places cards, logged only: the first pass, each decision once)
                     sums_place += place_sums(pr_, ob_["hand"], mk_, a, ob_["scalars"], dd_, K + 1)
                     sums_calm += calm_tile_sums(pr_, ob_["hand"], mk_, ob_["units"], net.card_kind)
-                    from rl.env import ABILITY
+                    from rl.env import ABILITY, ABILITY2
                     can = mk_[:, ABILITY].float()
-                    sums_ab += torch.stack([(pr_[:, ABILITY].float() * can).sum(), can.sum()])
+                    sums_ab += torch.stack([(pr_[:, ABILITY:ABILITY2 + 1].float().sum(1) * can).sum(), can.sum()])
                     places = card_chances(pr_, ob_["hand"], mk_, a)
                     places.update(aims)
                 else:
@@ -4435,13 +4437,13 @@ def ability_term(probs, mask, a, deck):
     if not getattr(a, "ability_coef", 0.0) or not getattr(a, "ability_floor", 0.0):
         return probs.new_zeros(()), 0.0
     import torch
-    from rl.env import ABILITY
+    from rl.env import ABILITY, ABILITY2
     lut = a.champ_lut                                   # card id -> champion index, -1 for the rest
     k = int(a.n_champs)
     ci = lut[deck.long()].max(1).values                 # (the deck's champion, -1 for none)
     can = mask[:, ABILITY] & (ci >= 0)
     ci = ci.clamp(min=0)
-    p = probs[:, ABILITY].float() * can
+    p = probs[:, ABILITY:ABILITY2 + 1].float().sum(1) * can
     tot = p.new_zeros(k).index_add(0, ci, p)
     cnt = p.new_zeros(k).index_add(0, ci, can.float())
     judged = cnt >= getattr(a, "ability_min", 3)

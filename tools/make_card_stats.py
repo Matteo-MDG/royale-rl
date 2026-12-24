@@ -139,6 +139,10 @@ COLS = (
     # a scripted area that builds up by hits (the evo Dart Goblin's poison: 64 a second, 128 from its
     # 4th dart on one target, 307 from its 7th): act_area_dmg is the FIRST, these the next and the top
     "act_area_mid", "act_area_top",
+    # (user 2026-12-22) where an area's troops come up: none nearer its middle than this, and whether
+    # each one's spot is drawn at random in the battle (the Skeleton King's; Graveyard's are a fixed
+    # pattern: the same battle run on under four different dice, 2026-12-22)
+    "spawn_min", "spawn_random",
 )
 CARD_OWN = ("cost", "n", "n2", "troop", "building", "spell", "enemy_side", "radius", "spread", "waves", "shots",
             "stagger", "mirror", "champion", "own_troops", "evo", "hero")
@@ -407,6 +411,9 @@ def area_cols(d: Data, name) -> dict:
     up(v, "targets", num(a.get("MaximumTargets")) / 5.0)
     up(v, "spawn_delay", num(a.get("SpawnInitialDelay")) / 5000.0)
     up(v, "hits_biggest", 1.0 if a.get("HitBiggestTargets") else 0.0)
+    if a.get("SpawnCharacter"):
+        up(v, "spawn_min", num(a.get("SpawnMinRadius")) / 10000.0)
+        up(v, "spawn_random", 1.0 if a.get("SpawnRandomizeSequence") else 0.0)
     # who it hits, from its target filter (game_object_filters): an area against enemy troops hits
     # the ground, and the air unless the filter leaves flying things out (Earthquake, The Log's
     # kin). Areas for one's own troops (Rage, Graveyard's spawner), buildings-only ones and ones
@@ -851,7 +858,7 @@ def granted_charge(root: Path = ROOT) -> dict:
 
 FIXES = {
     # its speed-ups (+100% / +200% hit speed after 3 / 6 hits) are its own, not what its hits do
-    "LittlePrince": {"hit_haste": 0, "hit_time": 0},
+    "LittlePrince": {"hit_haste": 0, "hit_time": 0, "act_spawn_n": 0.1, "act_spawn_hp": 1.6, "act_spawn_dps": 0.1941},
     # the evo Witch heals from her skeletons' souls (act_self_heal), not when she lands; she brings
     # out 4 more skeletons every 7 s from 8 s (her ordinary skeletons stay as the base Witch's)
     "Witch_EV1": {"start_heal": 0, "spawn_every": 0.7},
@@ -859,7 +866,21 @@ FIXES = {
     "IceWizardHero_FreezeAeo": {"area_life": 0.5, "hit_time": 0.5},
     # the Skeleton King's graveyard brings out clones: 1 HP (the engine's battles: every one 1 / 1)
     "SkeletonKingSkeleton": {"hp": 0.001},
-    "SkeletonKingGraveyard": {"spawn_hp": 0.001},
+    # (6 of them, and 1 more a soul up to 16, one every 0.25 s; the area's 10 s would fit 40)
+    "SkeletonKingGraveyard": {"spawn_hp": 0.001, "spawn_n": 0.6, "spawn_every": 0.025},
+    # Graveyard's 12 skeletons come from a script: the first after 2.2 s, then one every 0.5-0.6 s, all
+    # 3.5 tiles from the middle
+    "Graveyard_rework": {"spawn_delay": 0.44, "spawn_min": 0.35, "spawn_every": 0.0545},
+    # what these buttons do, seen by pressing each one in the engine and not (watch/ability_audit.py,
+    # 2026-12-22); the rows didn't say it
+    "SkeletonKing": {"act_spawn_n": 0.6, "act_spawn_hp": 0.001, "act_spawn_dps": 0.0745, "spawn_min": 0.25, "spawn_random": 1.0},
+    "MightyMiner": {"act_area_dmg": 0.332, "act_area_radius": 0.3},
+    "BalloonHero": {"act_spawn_n": 0.1, "act_spawn_hp": 0.473, "act_spawn_dps": 0.1862},
+    "MusketeerHero": {"act_spawn_hp": 1.536, "act_spawn_dps": 0.297},
+    "IceWizardHero": {"act_spawn_n": 0.1},
+    "ArcherQueen": {"act_self_invis": 0.7},
+    "WizardHero_air": {"act_area_dmg": 0.043, "act_area_radius": 0.4},             # (each shot's small whirlwind)
+    "GiantBuffer": {"ability": 0, "ability_cast": 0, "ability_delay": 0},       # (the Rune Giant has no button)
     # (staged engine scenes 2026-12-20) the hero Berserker as a bear, 3.5 s: its hits 167 every 0.2 s
     # (102 every 0.6 s before), walking 135 a tick (90) - the form's row had the ordinary numbers
     "BerserkerHero_BearForm": {"dmg": 0.1679, "hit_every": 0.04, "dps": 0.8397, "speed": 1.35},

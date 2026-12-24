@@ -367,7 +367,7 @@ def _judge(env, team: int, obs, mask, a: int, choice, search, confirm: int = 8) 
 
 def _game(g: int) -> dict:
     from .agents import play_match
-    from .env import ABILITY, PLAY_BASE, TICK_MS
+    from .env import ABILITY, ABILITY2, PLAY_BASE, TICK_MS
     from collections import Counter
     seed = BASE_SEED + g
     me = _agent(_X["player"], seed, "player")
@@ -481,7 +481,7 @@ def _game(g: int) -> dict:
                     count["plays"] += 1
                 elif move < ABILITY:
                     count["waits"] += 1
-                elif move == ABILITY:
+                elif move in (ABILITY, ABILITY2):
                     count["ability"] += 1
                 return move
             lstat["late_illegal"] += move is not None    # (no longer legal when ready: a new decision)
@@ -585,7 +585,7 @@ def _game(g: int) -> dict:
             count["plays"] += 1
         elif a < ABILITY:
             count["waits"] += 1
-        elif a == ABILITY:
+        elif a in (ABILITY, ABILITY2):
             count["ability"] += 1               # (a champion's or hero's button pressed)
         return a
 

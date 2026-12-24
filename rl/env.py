@@ -56,6 +56,7 @@ Observation (dict):
 Action (Discrete):
   i < len(WAITS)          wait WAITS[i] ticks, then decide again (sooner if something happens);
                           with no card or ability to use, only the longest (IDLE_WAIT)
+  ABILITY2                press the second button (offered when two different ones are ready)
   ABILITY                 press a champion's or hero's ability button (offered when the game
                           would take the press and its elixir is free)
   SAVE_BASE + slot        save up for hand[slot]: wait until its cost is free to spend
@@ -148,6 +149,11 @@ WAITS = (1, 2, 3, 5, 10, 20, 40)
 # it moved to the 5-tick one within 100 updates (waits 205 -> 360 a battle)
 IDLE_WAIT = len(WAITS) - 1
 ABILITY = len(WAITS)
+# a second button (2026-12-23): with two different champions / heroes out and both ready, ABILITY presses the one
+# whose unit id is lower and ABILITY2 the other (ability_buttons); offered only then - a lone ready button is
+# always ABILITY. Until then one move stood for both and the engine picked. Every move after it is one further on
+# than before; a network without it (rl.model.ClashNet) never chooses it
+ABILITY2 = ABILITY + 1
 # save up to this much elixir free to spend: one decision instead of saying "not yet" every time a
 # card becomes affordable (which is how a player who spends at ~3 elixir never gets to an 8-elixir
 # Golem). It still wakes for anything to answer, and at full elixir
@@ -157,7 +163,7 @@ ABILITY = len(WAITS)
 # ~1940 the saves were to 6, 8 and 10 elixir and every event woke them: they rarely got to 8.)
 BANK = 9
 SAVES = tuple(f"slot{s}" for s in range(N_SLOTS)) + (f"bank{BANK}", "ability")
-SAVE_BASE = ABILITY + 1
+SAVE_BASE = ABILITY2 + 1
 SAVE_BANK = SAVE_BASE + N_SLOTS
 # Saving up for an ability's elixir, as for a card in hand (2026-12-20: until then a press it could
 # not pay for yet had no save-up, only waits to re-check with; user: the cards have one, even the
@@ -446,6 +452,7 @@ UNIT_VARS = {
     "Tombstone_Destroy_Sequence_Started": ("flag", 0), "Tombstone_Champion_Inactive": ("flag", 0),
     "ElectroGiant_EV1_Charge_Reset": ("flag", 0), "MiniPekkaHero_ability_played": ("flag", 0),
     "giant_evo_started_rage": ("flag", 0),
+    "Furnace_EV1_Spawn_Side_Ticker": ("flag", 0),           # (its next spirit comes out on the other side)
     # (not the game's own: our battle program reports the Dart Goblin evo's darts on a unit, from
     # its poison controller on that unit, under this name; the poison is strongest from 7)
     "BlowdartEvo_Hits": ("count", 7),
@@ -627,10 +634,10 @@ class Effects:
                 up("exposed", min(1.0, -ar / 100.0))
         out[I("buffs")] = min(1.0, len(u.buffs) / 4.0)
 
-    def timers(self, out: np.ndarray, u, deploying_ms: float | None) -> None:
+    def timers(self, out: np.ndarray, u, deploying_ms: float | None, left_ms: float | None = None) -> None:
         """Fill out (FX_F,) with unit u's damage ramp (from its attack clock: the game picks the
-        stage by it), its spawner's clock and, while it deploys (for deploying_ms so far), the
-        share of that left."""
+        stage by it), its spawner's clock and, while it deploys (for deploying_ms so far, or
+        left_ms to go by the game's own countdown), the share of that left."""
         if u.enchant >= 0 and u.enchant_n > 0:
             out[FX.index("third_hit")] = min(1.0, (u.enchant + 1) / u.enchant_n)
         if u.incoming > 0 and u.incoming_ms > 0:
@@ -642,7 +649,9 @@ class Effects:
         steps = self.ramp.get(u.name)
         if steps and u.state == 2 and u.clock > 0:
             out[FX.index("ramp")] = min(1.0, u.clock / steps[-1])
-        if deploying_ms is not None:
+        if left_ms is not None:
+            out[FX.index("deploy_left")] = min(1.0, max(0.0, left_ms / (self.deploy.get(u.name, 1000) or 1000)))
+        elif deploying_ms is not None:
             total = self.deploy.get(u.name, 1000) or 1000
             out[FX.index("deploy_left")] = min(1.0, max(0.0, 1.0 - deploying_ms / total))
 
@@ -796,6 +805,7 @@ class Encoder:
         urows = []
         fx, unit_id = self.fx, self.vocab.unit
         fx_born, dig_target = getattr(b, "fx_born", {}), getattr(b, "dig_target", {})
+        time_left = getattr(b, "time_left", {})         # (the game's own countdowns; else timed from our first look)
         deploy_from, level_first = getattr(b, "deploy_from", {}), getattr(b, "level_first", {})
         us_idle_prog, us_idle_left, us_charge, us_level = _US["idle_prog"], _US["idle_left"], _US["charge"], _US["level"]
         us_up, us_down, us_gain, us_loss = _US["level_up"], _US["level_down"], _US["level_gain"], _US["level_loss"]
@@ -811,8 +821,9 @@ class Encoder:
                              + [sx * edx / 100.0, sgn * edy / 100.0, float(kind == 4), float(kind == 3), 0.0])
                 ids[i] = unit_id(name)
                 if kind == 3:                     # an area: how long it has been down, how long it has left
+                    left = time_left.get(u[0])
                     born = fx_born.get(u[0], b.tick)
-                    fx.area(unit_fx[i], name, (b.tick - born) * TICK_MS)
+                    fx.area(unit_fx[i], name, left[1] - left[0] if left else (b.tick - born) * TICK_MS)
                 continue
             # a unit travelling underground (Miner, Goblin Drill): its trail shows (the engine routes
             # it by a bridge, so many targets share the same path), not its target or its HP - to
@@ -850,7 +861,8 @@ class Encoder:
                 if (u.state == 4 or u.spawn >= 0 or u.incoming_ms > 0 or u.enchant >= 0
                         or u.name in fx.ramp):
                     since = deploy_from.get(u.id) if u.state == 4 else None
-                    fx.timers(unit_fx[i], u, None if since is None else (b.tick - since) * TICK_MS)
+                    left = time_left.get(u.id) if u.state == 4 else None
+                    fx.timers(unit_fx[i], u, None if since is None else (b.tick - since) * TICK_MS, left[0] if left else None)
                 if u.timers:
                     unit_timers(unit_state[i], u.timers)
                 if u.variables:
@@ -1051,12 +1063,12 @@ class Encoder:
 
     # ------------------------------------------------------------------ actions
     def decode(self, team: int, action: int):
-        """-> ("wait", ticks) | ("ability",) | ("save", slot, None for the bank or "ability" for an
+        """-> ("wait", ticks) | ("ability", which button: 0 | 1) | ("save", slot, None for the bank or "ability" for an
         ability's elixir) | (slot, x, y): play hand[slot] at (x, y) in arena coordinates now."""
         if action < ABILITY:
             return ("wait", WAITS[max(0, action)])
-        if action == ABILITY:
-            return ("ability",)
+        if action in (ABILITY, ABILITY2):
+            return ("ability", action - ABILITY)
         if action < PLAY_BASE:
             return ("save", None if action == SAVE_BANK else "ability" if action == SAVE_ABILITY else action - SAVE_BASE)
         slot, cell = divmod(action - PLAY_BASE, CELLS)
@@ -1076,6 +1088,14 @@ class Encoder:
             return None
         cost = pl.cost[slot]
         return cost if 0 < cost <= 10 else None
+
+    def ability_buttons(self, b: EngineBattle, team: int) -> list:
+        """The ability buttons `team` can press now: a unit for each different champion / hero, by unit id (as the
+        network finds them on the board: rl.symnet), two at most - ABILITY and ABILITY2."""
+        first = {}
+        for u in b.ability_units(team):
+            first.setdefault(self.vocab.unit(u.name), u)
+        return [first[i] for i in sorted(first)][:2]
 
     @staticmethod
     def ability_save_cost(b: EngineBattle, team: int):
@@ -1196,7 +1216,7 @@ class Encoder:
             mask[:IDLE_WAIT] = False
             return mask
         free = b.free_elixir(team)
-        mask[ABILITY] = bool(b.ability_units(team))     # a champion's / hero's button the game would take now
+        mask[ABILITY:ABILITY + len(self.ability_buttons(b, team))] = True      # the champions' / heroes' buttons the game would take now
         if b.tick >= b.FIRST_PLAY_TICK:
             pl = b.players[team]
             for s in range(N_SLOTS):            # for a card in hand it can't pay for yet
@@ -1286,7 +1306,7 @@ class OpponentView:
     """What one player can know about the other from what it sees, as a player who counts
     would: the cards played so far (in order: the last four are at the back of their cycle, the
     rest of those seen are in their hand) and an elixir count (both start equal, both gain at the
-    rate as this player, each play costs what the card costs, and the drops it sees the opponent
+    rate as this player, each play and each ability costs what it costs, and the drops it sees the opponent
     get from Elixir Collectors and Elixir Golems add what they give)."""
 
     def __init__(self, team: int, b: EngineBattle, cards: CardTable | None = None):
@@ -1309,15 +1329,21 @@ class OpponentView:
         come (a stunned or frozen Collector produces late)."""
         regen = refill(b.tick - dt, b.tick)
         new = b.played[self.opp][self._n[self.opp]:]
-        gained = 0.0
+        gained = spent = 0.0
         if opp_before is not None:
             now = b.players[self.opp].elixir
             jump = now - opp_before + sum(c for _, _, c in new) - regen
             if jump > 0.3 and opp_before < 10:
                 # drops come in 1 and 0.5; one that fills the bar shows only the part that fitted
                 gained = math.ceil(jump * 2 - 1e-6) / 2 if now >= 9.999 else round(jump * 2) / 2
+            # (a champion's or hero's ability costs elixir too: both players see it used and know its price. It is
+            # the drop beyond plays, whole elixir; until 2026-12-24 it was left out, so the count stayed 1-3 too high.
+            # Against a full bar the refill that didn't fit isn't a drop)
+            drop = min(10.0, opp_before + regen) - sum(c for _, _, c in new) - now
+            if drop > 0.3:
+                spent = float(math.ceil(drop - 0.15))
         self.bonus += gained
-        self.elixir = min(10.0, self.elixir + regen + gained)
+        self.elixir = max(0.0, max(min(10.0, self.elixir + regen + gained), spent) - spent)
         for _, card, cost in new:
             if card == MIRROR:                  # it travels like the card it copies
                 last = [c for c in self.order if c != MIRROR]
@@ -1668,9 +1694,11 @@ class _Base:
             self.save_to[team], wait = (target, SAVE_LONG) if target else (None, WAITS[WAIT])
             if target and d[1] not in (None, "ability"):
                 self.save_tier[team] = SAVE_TIERS.get(self._slot_card(team, d[1]), 0)
-        elif d == ("ability",):
+        elif d[0] == "ability":
             self.play_log_whole = False        # (replay sends card plays only: this battle can't be replayed)
-            b.use_ability(team)                # (the first of its abilities the game takes now)
+            ready = self.enc.ability_buttons(b, team)
+            # (one button ready: the first the game takes, as always; two: the one chosen, by its unit)
+            b.use_ability(team, ready[d[1]] if len(ready) > 1 else None)
             wait = 1                           # free to follow up on the next tick
         else:
             slot, x, y = d

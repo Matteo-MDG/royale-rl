@@ -32,10 +32,10 @@ def rows() -> list[dict]:
 
 
 def kind(a: int, hand: list[str]) -> str:
-    from rl.env import ABILITY, CELLS, PLAY_BASE, SAVE_BASE
+    from rl.env import ABILITY, ABILITY2, CELLS, PLAY_BASE, SAVE_BASE
     if a < ABILITY:
         return "wait"
-    if a == ABILITY:
+    if a in (ABILITY, ABILITY2):
         return "ability"
     if SAVE_BASE <= a < PLAY_BASE:
         return "save"

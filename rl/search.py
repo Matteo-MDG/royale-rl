@@ -43,10 +43,10 @@ import random
 import time
 from dataclasses import dataclass
 
-from .env import ABILITY, CELLS, DRAW_ROWS, N_SLOTS, PLAY_BASE, SAVE_BASE
+from .env import ABILITY, ABILITY2, CELLS, DRAW_ROWS, N_SLOTS, PLAY_BASE, SAVE_BASE
 
 # the kinds of move a move-choice search compares (ChoiceSearch): (name, first action, end)
-MOVE_GROUPS = (("wait", 0, ABILITY), ("ability", ABILITY, ABILITY + 1), ("save", SAVE_BASE, PLAY_BASE)) + tuple(
+MOVE_GROUPS = (("wait", 0, ABILITY), ("ability", ABILITY, ABILITY2 + 1), ("save", SAVE_BASE, PLAY_BASE)) + tuple(
     (f"card{s}", PLAY_BASE + s * CELLS, PLAY_BASE + (s + 1) * CELLS) for s in range(N_SLOTS))
 
 
@@ -71,7 +71,7 @@ def choice_worth_searching(mask) -> bool:
     """A decision a move-choice search is spent on: a card or the ability can be used now, besides
     waiting or saving up (2026-12-06 probe: 9 of 12 decisions had only wait vs save up - nothing
     affordable - and those told little apart)."""
-    return bool(mask[ABILITY:ABILITY + 1].any() or mask[PLAY_BASE:].any()) and len(legal_groups(mask)) >= 2
+    return bool(mask[ABILITY:ABILITY2 + 1].any() or mask[PLAY_BASE:].any()) and len(legal_groups(mask)) >= 2
 
 
 @dataclass
