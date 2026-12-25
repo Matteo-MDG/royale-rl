@@ -23,7 +23,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as Fn
 
-from .env import (ABILITY, ABILITY2, CELLS, CL_F, CLV_F, FX_F, N_ACTIONS, N_SCALARS, N_SLOTS, N_STATES, N_TAG_BITS, OPP_KINDS,
+from .env import (ABILITY, ABILITY2, CELLS, CL_F, CLV_F, FX_F, MAX_SHOTS, MAX_UNITS, N_ACTIONS, N_SCALARS, N_SLOTS, N_STATES,
+                  N_TAG_BITS, OPP_KINDS,
                   PLAY_BASE, PLAY_F, RECENT_PLAYS, SAVE_BASE, SAVES, SHOT_F, UNIT_F, UNIT_STATE, US_F, H, W)
 from .mirror import PLAY_WHERE, PLAY_X, SHOT_X, UNIT_X, _cells, mirror_obs, slot_corner
 from .model import SLOT_COST, SLOT_READY, card_corners, far_below, stat_tables
@@ -110,13 +111,16 @@ def mlp(a, b, c):
     return nn.Sequential(nn.Linear(a, b), nn.GELU(), nn.Linear(b, c))
 
 
+WIDENS = ("unit.0.weight", "unit_num.0.weight", "card_num.0.weight")     # the layers that read inputs which may be added to (widen)
+
+
 class SymNet(nn.Module):
     def __init__(self, n_unit_types: int, n_cards: int, size="same"):
         super().__init__()
         wide, layers, heads, c = SIZES[size] if isinstance(size, str) else size
         d = wide // 2
         assert d % heads == 0
-        self.size, self.d, self.c = size, d, c
+        self.size, self.d, self.c = (wide, layers, heads, c), d, c
         for k, v in stat_tables(n_unit_types, n_cards).items():
             self.register_buffer("stats_" + k, v, persistent=False)      # (read from rl/card_stats.json each time)
         cols, own = self.stats_unit.shape[1], self.stats_card_own.shape[1]
@@ -165,6 +169,10 @@ class SymNet(nn.Module):
         self.register_buffer("order_of", torch.tensor([0] * 5 + [1, 2, 3] + [1, 2, 3, 4] + [0] * 4), persistent=False)
         self.register_buffer("score_cols", torch.tensor([i for i in range(N_SCALARS) if not SLOT_COST <= i < SLOT_READY + N_SLOTS]),
                              persistent=False)
+        self.register_buffer("kind_of", torch.tensor([0] * MAX_UNITS + [1] * MAX_SHOTS + [2] * RECENT_PLAYS), persistent=False)
+        # never saves up (1): one of the weights, so that every save, load and copy of a network carries it - as a setting
+        # beside them it was lost wherever only the weights went (the trainer's files, the move server's copies, 2026-12-25)
+        self.register_buffer("saves_off", torch.tensor(0.0))
         corner, self.mirror_card = card_corners(n_cards)
         self.register_buffer("card_corner", corner, persistent=False)
 
@@ -194,8 +202,8 @@ class SymNet(nn.Module):
         uf, uid = both("units"), o["unit_ids"]
         tags = ((o["unit_bits"][..., :1] >> self.shift) & 1).float()
         st = self.state(o["unit_bits"][..., 1].clamp(0, N_STATES - 1))
-        same = torch.cat([unit(uid), o["unit_fx"].float().asinh(), tags, st, o["unit_state"].float()], -1)
-        units = self.unit(torch.cat([pair(same), uf.asinh(), waves(uf[..., UNIT_X:UNIT_X + 2])], -1))
+        same = torch.cat([unit(uid), o["unit_fx"].float().asinh(), tags, st], -1)
+        units = self.unit(torch.cat([pair(same), both("unit_state"), uf.asinh(), waves(uf[..., UNIT_X:UNIT_X + 2])], -1))
         # shots
         sf = both("shots")
         shots = self.shot(torch.cat([pair(unit(o["shot_ids"])), sf.asinh(), waves(sf[..., SHOT_X:SHOT_X + 2])], -1))
@@ -214,9 +222,8 @@ class SymNet(nn.Module):
         col = (xy[..., 0] * W + 1e-4).floor().clamp(0, W - 1).long()
         row = (xy[..., 1] * H + 1e-4).floor().clamp(0, H - 1).long()
         placed = torch.cat([there[:, 17:17 + uid.shape[1] + sf.shape[2]], on[:, :RECENT_PLAYS] & (o["plays"][:, :RECENT_PLAYS, PLAY_WHERE] > 0)], 1)
-        kind = torch.cat([torch.zeros(uid.shape[1], dtype=torch.long), torch.ones(sf.shape[2], dtype=torch.long),
-                          torch.full((RECENT_PLAYS,), 2)]).to(x.device)
-        return x, there, row * W + col, placed, kind
+        assert uid.shape[1] == MAX_UNITS and sf.shape[2] == MAX_SHOTS
+        return x, there, row * W + col, placed, self.kind_of
 
     def _which(self, units, o, mask):
         """units [B, 2, U, d], the units' tokens -> [B, 2]: the log-share of a press each button gets. The buttons are the
@@ -224,10 +231,15 @@ class SymNet(nn.Module):
         (0, -inf as far as the mask goes). Each scored from its own unit, so their order changes nothing."""
         B = units.shape[0]
         out = torch.zeros(B, 2, device=units.device)
-        two = mask[:, ABILITY2].nonzero().squeeze(1) if mask is not None else out.new_zeros(0, dtype=torch.long)
-        if not two.numel():
+        if mask is None:
+            return out
+        # (while playing every decision is worked out and only those with two buttons use it: no waiting for the graphics card
+        # to count them, and the same steps each time, which the move server's recorded graphs need)
+        learn = torch.is_grad_enabled()
+        two = mask[:, ABILITY2].nonzero().squeeze(1) if learn else slice(None)
+        if learn and not two.numel():
             # (nothing to choose, but the layer stays part of the learning step)
-            return out + 0.0 * self.button[-1].bias if torch.is_grad_enabled() else out
+            return out + 0.0 * self.button[-1].bias
         with torch.autocast(units.device.type, enabled=False):
             s = self.button((units[two, 0] + units[two, 1]).float()).squeeze(-1)              # [T, U]
             ids = o["unit_ids"][two]
@@ -239,12 +251,52 @@ class SymNet(nn.Module):
             n = pick.sum(2)
             v = (pick * s[:, None]).sum(2) / n.clamp(min=1)          # (two of one champion out: their average)
             v = torch.where((n > 0).all(1, keepdim=True), v, torch.zeros_like(v))     # (one not among the units shown: no say)
-            return out.index_copy(0, two, Fn.log_softmax(v, 1))
+            v = Fn.log_softmax(v, 1)
+            return out.index_copy(0, two, v) if learn else torch.where(mask[:, ABILITY2, None], v, out)
+
+    @property
+    def no_saves(self) -> bool:
+        """Never saves up (kept with the weights: saves_off)."""
+        return bool(self.saves_off > 0)
+
+    @no_saves.setter
+    def no_saves(self, on):
+        self.saves_off.fill_(float(on))
+
+    def widen(self, name: str, w: torch.Tensor, had: int) -> torch.Tensor:
+        """A first layer's weights (or what the optimizer keeps of them) from before the newest inputs, with zeros put in
+        where those are read; had: how many of the game's numbers a unit had then. The card layer reads its own numbers,
+        those of what it makes and of a second kind it makes in ONE row, so new columns go in the middle too."""
+        want = self.get_parameter(name).shape[1]
+        if w.shape[1] == want:
+            return w
+        cols, own = self.stats_unit.shape[1], self.stats_card_own.shape[1]
+        if name == "unit.0.weight":
+            new = want - w.shape[1]
+            cuts = [(ID_F + FX_F + N_TAG_BITS + 8 + US_F - new, new)]
+        elif name == "unit_num.0.weight":
+            cuts = [(had, cols - had)]
+        else:
+            cuts = [(own + had, cols - had), (own + 2 * had, cols - had)]
+        if w.shape[1] + sum(n for _, n in cuts) != want or any(n < 0 for _, n in cuts):
+            raise ValueError(f"{name}: {w.shape[1]} inputs saved, {want} now, and new columns of the game's numbers don't explain it")
+        out, last = [], 0
+        for at, n in cuts:
+            out += [w[:, last:at], w.new_zeros(len(w), n)]
+            last = at
+        return torch.cat([*out, w[:, last:]], 1)
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        if "saves_off" not in state_dict:
+            raise KeyError("these weights don't say whether the network saves up (saved before 2026-12-25): load the whole "
+                           "file with rl.symnet.from_saved, which takes it from the file")
         # (taught before the second button: both start as likely)
         if "button.0.weight" not in state_dict:
             state_dict = {**state_dict, **{k: v for k, v in self.state_dict().items() if k.startswith("button.")}}
+        # (taught before the newest inputs - the last of UNIT_STATE, the last columns of the game's numbers: they
+        # weigh nothing, so it plays as it did)
+        had = state_dict["unit_num.0.weight"].shape[1]
+        state_dict = {**state_dict, **{k: self.widen(k, state_dict[k], had) for k in WIDENS}}
         return super().load_state_dict(state_dict, strict, assign)
 
     def forward(self, obs: dict, mask: torch.Tensor | None = None):
@@ -252,9 +304,9 @@ class SymNet(nn.Module):
         x, there, tile, placed, kind = self._tokens(o, mirror_obs({**o, "grid": o["scalars"][:, None, None, :1]}))      # (the board picture isn't read)
         N = x.shape[2]
         keep = None
-        if self.trim and torch.is_grad_enabled() or self.trim == "always":
+        if self.short or self.trim and torch.is_grad_enabled() or self.trim == "always":
             # (the empty rows left out: each decision's tokens moved to the front, cut to the fullest's)
-            K = int(there.sum(1).max())
+            K = self.short or int(there.sum(1).max())
             if K < N:
                 keep = torch.argsort((~there).to(torch.uint8), dim=1, stable=True)[:, :K]     # [B, K]
                 x = x.gather(2, keep[:, None, :, None].expand(-1, 2, -1, self.d))
@@ -266,10 +318,10 @@ class SymNet(nn.Module):
             x = x.new_zeros(B, 2, N, self.d).scatter(2, keep[:, None, :, None].expand(-1, 2, -1, self.d), x * there_k[:, None, :, None])
         dec, hand, rest = x[:, :, 0], x[:, :, 1:1 + N_SLOTS], x[:, :, 17:]
         press = self._which(rest[:, :, :o["unit_ids"].shape[1]], o, mask)
-        # the board: everything with a place put on its tile. While learning, only for the decisions that can
+        # the board: everything with a place put on its tile. While learning (or trim "always"), only for the decisions that can
         # place a card now (the others' tile scores are all ruled out: no chance changed, nothing learned)
         c, rows, B0, dec0, hand0 = self.c, None, B, dec, hand
-        if self.trim is True and mask is not None and torch.is_grad_enabled():
+        if mask is not None and (self.trim is True and torch.is_grad_enabled() or self.trim == "always"):
             rows = mask[:, PLAY_BASE:].any(1).nonzero().squeeze(1)
             if not rows.numel():
                 rows = rows.new_zeros(1)
@@ -301,7 +353,12 @@ class SymNet(nn.Module):
             z, hz = both(dec0), both(hand0)
             k, sl = self.kind(z), self.slot(hz)
             # (the press as one choice, shared out over the buttons ready: one ready, it is all of it)
-            logits = torch.cat([k[:, :ABILITY], k[:, ABILITY:ABILITY2] + press, sl[..., 1], k[:, ABILITY2:], (sl[..., 0:1] + t).flatten(1)], 1)
+            # (SAVE_BANK, "save up to 9 elixir", is never chosen: no human lesson held it and the taught AI never picked it, 2026-12-24)
+            logits = torch.cat([k[:, :ABILITY], k[:, ABILITY:ABILITY2] + press, sl[..., 1], k.new_full((B, 1), -1e9), k[:, ABILITY2 + 1:],
+                                (sl[..., 0:1] + t).flatten(1)], 1)
+            # (taught without save-ups: they are offered, never chosen)
+            saves = logits[:, SAVE_BASE:PLAY_BASE]
+            logits = torch.cat([logits[:, :SAVE_BASE], torch.where(self.saves_off > 0, torch.full_like(saves, -1e9), saves), logits[:, PLAY_BASE:]], 1)
             if mask is not None:
                 logits = logits.masked_fill(~mask, -1e9)
             opp = o.get("opp_kind")
@@ -311,7 +368,47 @@ class SymNet(nn.Module):
             v = self.v(torch.cat([z, opp, real], -1)).squeeze(-1)
         return logits, v
 
-    trim = True                                 # (leave the empty rows out while learning; "always": when playing too)
+    # The move server's recorded graphs have fixed sizes: it records each twice, once cut to SHORT rows, used when every decision
+    # asked fits (rows_used; `short` is only set while recording). Of the 129 rows a decision fills 52 on average, 97% at most
+    # 72 (231,331 moments of human games, 2026-12-25)
+    SHORT = 72
+    short = None
+
+    @staticmethod
+    def rows_used(o) -> "np.ndarray":
+        """How many of the network's rows each decision fills (numpy inputs [n, ...]): what `there` counts in forward."""
+        return 1 + sum((o[k] > 0).sum(1) for k in ("hand", "cycle", "opp", "unit_ids")) + (o["shots"][..., 0] > 0).sum(1) \
+            + (o["plays"][:, :RECENT_PLAYS, 0] > 0).sum(1)
+
+    trim = True                                 # (leave the empty rows and the boards nobody can play on out while learning;
+                                                # "always": without gradients too)
+
+
+def is_sym(sd: dict) -> bool:
+    """Are these weights a SymNet's (else rl.model.ClashNet's)?"""
+    return "spot" in sd and "ctx.weight" in sd
+
+
+def size_of(sd: dict) -> tuple:
+    """(width, layers, heads, board channels) of saved SymNet weights, read from the weights themselves (SIZES says the heads,
+    which no weight shows)."""
+    wide, c = 2 * sd["norm.weight"].shape[0], sd["spot"].shape[0]
+    layers = len({k.split(".")[1] for k in sd if k.startswith("blocks.")})
+    for z in SIZES.values():
+        if (z[0], z[1], z[3]) == (wide, layers, c):
+            return z
+    raise ValueError(f"no size in rl.symnet.SIZES is {wide} wide with {layers} layers and {c} board channels")
+
+
+def from_saved(st: dict) -> SymNet:
+    """The network of a saved file (watch/human_teach.py: net, size, no_saves; the trainer's: net), as it was taught to play."""
+    sd, off = st["net"], bool(st.get("no_saves", False))
+    if "saves_off" not in sd and "size" not in st:      # (human_teach.py's files say "size"; those from before "no_saves" save up)
+        raise KeyError("nothing here says whether this network saves up: give the whole saved file, not only its weights")
+    net = SymNet(sd["unit_emb.weight"].shape[0] - 1, sd["card_emb.weight"].shape[0] - 1, size_of(sd))
+    net.load_state_dict({"saves_off": torch.tensor(0.0), **sd})
+    net.no_saves = off or net.no_saves          # (human_teach.py says it beside the weights)
+    return net
 
 
 assert ABILITY2 == ABILITY + 1 == SAVE_BASE - 1 and PLAY_BASE == SAVE_BASE + len(SAVES) and N_ACTIONS == PLAY_BASE + N_SLOTS * CELLS

@@ -184,7 +184,9 @@
   "act_area_mid",
   "act_area_top",
   "spawn_min",
-  "spawn_random"
+  "spawn_random",
+  "brings_air",
+  "fresh_first"
  ],
  "card_cols": [
   "cost",
@@ -387,6 +389,8 @@
   "a_act_area_top",
   "a_spawn_min",
   "a_spawn_random",
+  "a_brings_air",
+  "a_fresh_first",
   "b_hp",
   "b_shield",
   "b_speed",
@@ -569,13 +573,18 @@
   "b_act_area_mid",
   "b_act_area_top",
   "b_spawn_min",
-  "b_spawn_random"
+  "b_spawn_random",
+  "b_brings_air",
+  "b_fresh_first"
  ],
  "units": {
   "AOE_goblinstein_ability": {
    "is_area": 1.0,
    "dmg": 0.094,
-   "area_life": 20.0
+   "gnd": 1.0,
+   "air": 1.0,
+   "area_life": 20.0,
+   "splash_air": 1.0
   },
   "AirBowProjectile": {
    "is_shot": 1.0,
@@ -1334,6 +1343,8 @@
   "BarbarianRage": {
    "is_area": 1.0,
    "dmg": 0.179,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 0.7429,
    "hit_haste": 0.3,
@@ -1355,6 +1366,8 @@
   "BarbarianRageEvoAeO": {
    "is_area": 1.0,
    "dmg": 0.179,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 0.7429,
    "hit_haste": 0.3,
@@ -1871,6 +1884,8 @@
   "BoostAOE_TrickOrTreat_Bomb": {
    "is_area": 1.0,
    "dmg": 1.024,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "push": 0.6667,
    "area_life": 2.2,
@@ -1902,6 +1917,8 @@
   "BoostAOE_TrickOrTreat_Skeletons": {
    "is_area": 1.0,
    "dmg": 20.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 1.0,
    "hit_curse": 1.0,
@@ -1970,6 +1987,8 @@
   "BoostRageBottle": {
    "is_area": 1.0,
    "dmg": 0.179,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 0.7429,
    "hit_haste": 0.3,
@@ -1981,6 +2000,8 @@
   "BoostRageBottle_Battleground": {
    "is_area": 1.0,
    "dmg": 0.179,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 0.7429,
    "hit_haste": 0.3,
@@ -2230,6 +2251,8 @@
   },
   "Cannon_EV1_barrage_aeo_JULIO": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.2,
    "push": 0.3333,
    "tower_cut": 0.77,
@@ -2240,6 +2263,8 @@
   },
   "Cannon_EV1_barrage_aeo_fast": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.2,
    "push": 0.3333,
    "tower_cut": 0.77,
@@ -2250,6 +2275,8 @@
   },
   "Cannon_EV1_barrage_aeo_slow": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.2,
    "push": 0.3333,
    "tower_cut": 0.77,
@@ -2328,7 +2355,8 @@
    "deploy": 0.2,
    "death_n": 0.1,
    "death_hp": 1.0,
-   "death_dps": 0.1941
+   "death_dps": 0.1941,
+   "brings_air": 1.0
   },
   "CapturableSparky": {
    "hp": 2.56,
@@ -2778,7 +2806,8 @@
    "death_dps": 0.0683,
    "death_spread": 0.05,
    "spawn_spread": 0.15,
-   "finish_wait": 0.25
+   "finish_wait": 0.25,
+   "brings_air": 1.0
   },
   "DartBarrell": {
    "hp": 0.614,
@@ -2840,7 +2869,8 @@
    "deploy": 0.2,
    "death_n": 0.3,
    "death_hp": 1.295,
-   "death_dps": 0.1126
+   "death_dps": 0.1126,
+   "brings_air": 1.0
   },
   "DummyKingTower": {
    "bld": 1.0
@@ -2870,6 +2900,7 @@
   "DummySpawnLittlePrinceGuard": {
    "is_area": 1.0,
    "dmg": 0.32,
+   "gnd": 1.0,
    "splash": 0.25,
    "push": 0.8333,
    "spawn_n": 0.1,
@@ -2985,6 +3016,7 @@
    "only_bld": 1.0,
    "reflect_dmg": 0.192,
    "reflect_radius": 0.2,
+   "splash_air": 1.0,
    "reflect_tower": 0.097,
    "reflect_stop": 0.1,
    "finish_wait": 0.25,
@@ -3382,6 +3414,8 @@
   },
   "Event_Global_Freeze_Setup": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 4.0,
    "hit_stop": 1.0,
    "hit_time": 0.6,
@@ -3769,7 +3803,8 @@
    "spawn_dps": 0.7168,
    "death_n": 0.1,
    "death_hp": 0.215,
-   "death_dps": 0.7168
+   "death_dps": 0.7168,
+   "brings_air": 1.0
   },
   "FishBoat": {
    "hp": 2.56,
@@ -3862,7 +3897,8 @@
    "spawn_hp": 0.215,
    "spawn_dps": 0.7168,
    "finish_wait": 0.25,
-   "loop_every": 0.24
+   "loop_every": 0.24,
+   "brings_air": 1.0
   },
   "Furnace_EV1_Spawn_Spirit_Projectile": {
    "is_shot": 1.0,
@@ -3873,7 +3909,8 @@
    "homing": 1.0,
    "spawn_n": 0.1,
    "spawn_hp": 0.215,
-   "spawn_dps": 0.7168
+   "spawn_dps": 0.7168,
+   "brings_air": 1.0
   },
   "Furnace_Evolution_Projectile": {
    "is_shot": 1.0,
@@ -3912,7 +3949,8 @@
    "loop_first": 0.195,
    "act_spawn_n": 0.1,
    "act_spawn_hp": 0.215,
-   "act_spawn_dps": 0.7168
+   "act_spawn_dps": 0.7168,
+   "brings_air": 1.0
   },
   "Ghost": {
    "hp": 1.152,
@@ -4285,7 +4323,8 @@
    "spawn_dps": 0.472,
    "act_spawn_n": 1.0,
    "act_spawn_hp": 5.12,
-   "act_spawn_dps": 0.472
+   "act_spawn_dps": 0.472,
+   "brings_air": 1.0
   },
   "Gift_Delivery_Projectile": {
    "is_shot": 1.0,
@@ -4470,12 +4509,15 @@
   },
   "GoblinCurse": {
    "is_area": 1.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "hit_slow": 0.15,
    "hit_dot": 0.0358,
    "hit_curse": 1.0,
    "hit_time": 0.01,
-   "area_life": 0.6
+   "area_life": 0.6,
+   "splash_air": 1.0
   },
   "GoblinCurseBase": {
    "is_area": 1.0,
@@ -4487,7 +4529,8 @@
    "hit_curse": 1.0,
    "hit_time": 0.01,
    "area_life": 0.6,
-   "area_every": 0.01
+   "area_every": 0.01,
+   "splash_air": 1.0
   },
   "GoblinCurseGoblin": {
    "hp": 0.202,
@@ -4697,7 +4740,8 @@
    "spawn_spread": 0.09,
    "walk_for": 0.128,
    "stand_for": 0.1,
-   "finish_wait": 0.25
+   "finish_wait": 0.25,
+   "brings_air": 1.0
   },
   "GoblinGiant_EV1": {
    "hp": 3.11,
@@ -4729,7 +4773,8 @@
    "loop_every": 0.22,
    "act_spawn_n": 0.1,
    "act_spawn_hp": 0.202,
-   "act_spawn_dps": 0.114
+   "act_spawn_dps": 0.114,
+   "brings_air": 1.0
   },
   "GoblinHero": {
    "hp": 0.202,
@@ -4791,7 +4836,8 @@
    "spawn_dps": 0.0512,
    "death_n": 0.1,
    "death_hp": 0.133,
-   "death_dps": 0.0512
+   "death_dps": 0.0512,
+   "brings_air": 1.0
   },
   "GoblinHut_Rework": {
    "hp": 1.18,
@@ -4805,7 +4851,8 @@
    "spawn_dps": 0.0512,
    "death_n": 0.1,
    "death_hp": 0.133,
-   "death_dps": 0.0512
+   "death_dps": 0.0512,
+   "brings_air": 1.0
   },
   "GoblinHut_Rework_SpearGoblin": {
    "hp": 0.133,
@@ -4880,6 +4927,8 @@
   "GoblinMorphAOEFriend": {
    "is_area": 1.0,
    "dmg": 20.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.4,
    "tower_cut": 1.0,
    "hit_curse": 1.0,
@@ -4935,7 +4984,8 @@
    "death_hp": 1.121,
    "death_dps": 0.3072,
    "death_spread": 0.15,
-   "finish_wait": 0.25
+   "finish_wait": 0.25,
+   "brings_air": 1.0
   },
   "GoblinProjectile": {
    "is_shot": 1.0,
@@ -5116,7 +5166,6 @@
    "sight": 0.75,
    "melee": 1.0,
    "gnd": 1.0,
-   "air": 1.0,
    "only_bld": 1.0,
    "death_n": 0.2,
    "death_hp": 1.039,
@@ -5158,7 +5207,6 @@
    "sight": 0.7,
    "melee": 1.0,
    "gnd": 1.0,
-   "air": 1.0,
    "only_bld": 1.0,
    "death_dmg": 0.099,
    "death_radius": 0.2,
@@ -5407,7 +5455,6 @@
    "sight": 0.7,
    "melee": 1.0,
    "gnd": 1.0,
-   "air": 1.0,
    "only_bld": 1.0,
    "death_dmg": 0.084,
    "death_radius": 0.2,
@@ -5442,7 +5489,6 @@
    "sight": 0.7,
    "melee": 1.0,
    "gnd": 1.0,
-   "air": 1.0,
    "only_bld": 1.0,
    "ability": 1.0,
    "ability_cost": 0.4,
@@ -5488,7 +5534,8 @@
    "hit_slow": 0.3,
    "hit_time": 0.2,
    "area_life": 0.3,
-   "area_every": 0.01
+   "area_every": 0.01,
+   "splash_air": 1.0
   },
   "IceSpirits": {
    "hp": 0.215,
@@ -6073,7 +6120,6 @@
    "range": 0.35,
    "sight": 0.55,
    "gnd": 1.0,
-   "air": 1.0,
    "only_bld": 1.0,
    "shot_speed": 0.2,
    "homing": 1.0,
@@ -6083,7 +6129,8 @@
    "death_spread": 0.25,
    "death_spawn_push": 1.0,
    "finish_wait": 0.25,
-   "no_soul": 1.0
+   "no_soul": 1.0,
+   "brings_air": 1.0
   },
   "LavaHoundProjectile": {
    "is_shot": 1.0,
@@ -6485,6 +6532,7 @@
    "digs": 1.0,
    "ability": 1.0,
    "ability_cost": 0.2,
+   "splash_air": 1.0,
    "ramp_mid": 0.204,
    "finish_wait": 0.25,
    "ability_cast": 0.1866,
@@ -6727,6 +6775,8 @@
   "Morph_SkeletonsFriend_AOE": {
    "is_area": 1.0,
    "dmg": 20.0,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 1.0,
    "hit_curse": 1.0,
@@ -6894,7 +6944,8 @@
    "ability_delay": 0.2,
    "act_spawn_n": 0.1,
    "act_spawn_hp": 1.536,
-   "act_spawn_dps": 0.297
+   "act_spawn_dps": 0.297,
+   "brings_air": 1.0
   },
   "MusketeerProjectile": {
    "is_shot": 1.0,
@@ -6988,7 +7039,8 @@
    "spawn_dps": 0.297,
    "act_spawn_n": 0.1,
    "act_spawn_hp": 1.536,
-   "act_spawn_dps": 0.297
+   "act_spawn_dps": 0.297,
+   "brings_air": 1.0
   },
   "MysteryBuff_AxeManProjectile": {
    "is_shot": 1.0,
@@ -7148,7 +7200,8 @@
    "spawn_hp": 1.052,
    "spawn_dps": 0.2176,
    "spawn_fly": 1.0,
-   "no_soul": 1.0
+   "no_soul": 1.0,
+   "brings_air": 1.0
   },
   "PhoenixFireball": {
    "is_shot": 1.0,
@@ -7537,6 +7590,8 @@
   "Rage": {
    "is_area": 1.0,
    "dmg": 0.179,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 0.7429,
    "hit_haste": 0.3,
@@ -7594,6 +7649,8 @@
   "RageBarbarianDummyForSpawn": {
    "is_area": 1.0,
    "dmg": 0.179,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 0.7429,
    "hit_haste": 0.3,
@@ -7604,6 +7661,8 @@
   "RageBarbarianEvoDummyForSpawn": {
    "is_area": 1.0,
    "dmg": 0.179,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 0.7429,
    "hit_haste": 0.3,
@@ -7705,7 +7764,8 @@
    "spawn_dps": 0.0954,
    "charge_dist": 0.25,
    "jump_speed": 0.16,
-   "finish_wait": 0.25
+   "finish_wait": 0.25,
+   "brings_air": 1.0
   },
   "RamRider": {
    "hp": 0.593,
@@ -7728,7 +7788,8 @@
    "hit_time": 0.2,
    "finish_wait": 0.25,
    "no_soul": 1.0,
-   "act_slow": 0.7
+   "act_slow": 0.7,
+   "fresh_first": 1.0
   },
   "RamRiderBola": {
    "is_shot": 1.0,
@@ -7962,9 +8023,6 @@
    "splash": 0.025,
    "shot_speed": 0.5,
    "homing": 1.0,
-   "hit_stop": 1.0,
-   "hit_time": 0.35,
-   "splash_air": 1.0,
    "walk_for": 0.128,
    "stand_for": 0.1,
    "finish_wait": 0.25,
@@ -8240,6 +8298,7 @@
    "sight": 0.77,
    "only_bld": 1.0,
    "kamikaze": 1.0,
+   "splash_air": 1.0,
    "kamikaze_time": 0.1,
    "no_soul": 1.0,
    "trig_hp": 0.75,
@@ -8535,7 +8594,8 @@
    "death_dps": 0.0512,
    "death_deploy": 0.14,
    "finish_wait": 0.25,
-   "no_soul": 1.0
+   "no_soul": 1.0,
+   "brings_air": 1.0
   },
   "SpearGoblinGiantProjectile": {
    "is_shot": 1.0,
@@ -8567,7 +8627,8 @@
    "death_dps": 0.0512,
    "death_deploy": 0.14,
    "finish_wait": 0.25,
-   "no_soul": 1.0
+   "no_soul": 1.0,
+   "brings_air": 1.0
   },
   "SpearGoblinParty": {
    "hp": 0.133,
@@ -8797,7 +8858,6 @@
    "sight": 0.7,
    "melee": 1.0,
    "gnd": 1.0,
-   "air": 1.0,
    "only_bld": 1.0,
    "death_dmg": 0.184,
    "death_radius": 4.0,
@@ -8857,7 +8917,6 @@
    "range": 0.35,
    "sight": 0.55,
    "gnd": 1.0,
-   "air": 1.0,
    "only_bld": 1.0,
    "shot_speed": 0.2,
    "homing": 1.0,
@@ -8888,7 +8947,6 @@
    "range": 0.35,
    "sight": 0.55,
    "gnd": 1.0,
-   "air": 1.0,
    "only_bld": 1.0,
    "shot_speed": 0.2,
    "homing": 1.0,
@@ -8898,7 +8956,8 @@
    "death_spread": 0.2,
    "death_spawn_push": 1.0,
    "finish_wait": 0.25,
-   "no_soul": 1.0
+   "no_soul": 1.0,
+   "brings_air": 1.0
   },
   "SuperMiniPekka": {
    "hp": 3.328,
@@ -9059,6 +9118,7 @@
    "hides": 1.0,
    "start_radius": 0.0001,
    "start_stop": 1.0,
+   "splash_air": 1.0,
    "hide_time": 0.16,
    "up_time": 0.16,
    "finish_wait": 0.25,
@@ -9075,7 +9135,8 @@
    "hit_dot": 0.1485,
    "hit_time": 0.05,
    "area_life": 0.15,
-   "area_every": 0.01
+   "area_every": 0.01,
+   "splash_air": 1.0
   },
   "ThreeMusketeer": {
    "hp": 0.721,
@@ -9459,6 +9520,8 @@
   "TriWizardSpawn": {
    "is_area": 1.0,
    "dmg": 0.192,
+   "gnd": 1.0,
+   "air": 1.0,
    "splash": 0.3,
    "tower_cut": 1.0,
    "hit_stop": 1.0,
@@ -9468,7 +9531,8 @@
    "spawn_hp": 0.755,
    "spawn_dps": 0.2176,
    "area_life": 0.05,
-   "splash_air": 1.0
+   "splash_air": 1.0,
+   "brings_air": 1.0
   },
   "TrickOrTreat_Bomb_AOE": {
    "is_area": 1.0,
@@ -9598,6 +9662,7 @@
    "hit_time": 0.2,
    "area_life": 0.14,
    "area_every": 0.05,
+   "splash_air": 1.0,
    "hits_biggest": 1.0
   },
   "VoodooHog": {
@@ -10305,6 +10370,7 @@
    "ability": 1.0,
    "ability_cost": 0.4,
    "start_dmg": 0.094,
+   "splash_air": 1.0,
    "finish_wait": 0.25,
    "ability_cast": 0.1866,
    "ability_delay": 0.05,
@@ -11736,7 +11802,8 @@
    "a_death_dps": 0.0683,
    "a_death_spread": 0.05,
    "a_spawn_spread": 0.15,
-   "a_finish_wait": 0.25
+   "a_finish_wait": 0.25,
+   "a_brings_air": 1.0
   },
   "DarkWitch_hero": {
    "cost": 0.4,
@@ -11767,7 +11834,8 @@
    "a_death_dps": 0.0683,
    "a_death_spread": 0.05,
    "a_spawn_spread": 0.15,
-   "a_finish_wait": 0.25
+   "a_finish_wait": 0.25,
+   "a_brings_air": 1.0
   },
   "DartBarrell": {
    "cost": 0.4,
@@ -11977,6 +12045,7 @@
    "a_only_bld": 1.0,
    "a_reflect_dmg": 0.192,
    "a_reflect_radius": 0.2,
+   "a_splash_air": 1.0,
    "a_reflect_tower": 0.097,
    "a_reflect_stop": 0.1,
    "a_finish_wait": 0.25,
@@ -12464,7 +12533,8 @@
    "a_loop_first": 0.195,
    "a_act_spawn_n": 0.1,
    "a_act_spawn_hp": 0.215,
-   "a_act_spawn_dps": 0.7168
+   "a_act_spawn_dps": 0.7168,
+   "a_brings_air": 1.0
   },
   "FirespiritHut_EV1": {
    "cost": 0.4,
@@ -12489,7 +12559,8 @@
    "a_spawn_hp": 0.215,
    "a_spawn_dps": 0.7168,
    "a_finish_wait": 0.25,
-   "a_loop_every": 0.24
+   "a_loop_every": 0.24,
+   "a_brings_air": 1.0
   },
   "FirespiritHut_hero": {
    "cost": 0.4,
@@ -12518,7 +12589,8 @@
    "a_loop_first": 0.195,
    "a_act_spawn_n": 0.1,
    "a_act_spawn_hp": 0.215,
-   "a_act_spawn_dps": 0.7168
+   "a_act_spawn_dps": 0.7168,
+   "a_brings_air": 1.0
   },
   "Fisherman": {
    "cost": 0.3,
@@ -12987,12 +13059,15 @@
    "enemy_side": 1.0,
    "radius": 0.3,
    "a_is_area": 1.0,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.3,
    "a_hit_slow": 0.15,
    "a_hit_dot": 0.0358,
    "a_hit_curse": 1.0,
    "a_hit_time": 0.01,
-   "a_area_life": 0.6
+   "a_area_life": 0.6,
+   "a_splash_air": 1.0
   },
   "GoblinCurse_hero": {
    "cost": 0.2,
@@ -13002,12 +13077,15 @@
    "radius": 0.3,
    "hero": 1.0,
    "a_is_area": 1.0,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.3,
    "a_hit_slow": 0.15,
    "a_hit_dot": 0.0358,
    "a_hit_curse": 1.0,
    "a_hit_time": 0.01,
-   "a_area_life": 0.6
+   "a_area_life": 0.6,
+   "a_splash_air": 1.0
   },
   "GoblinDemolisher": {
    "cost": 0.4,
@@ -13245,7 +13323,8 @@
    "a_spawn_spread": 0.09,
    "a_walk_for": 0.128,
    "a_stand_for": 0.1,
-   "a_finish_wait": 0.25
+   "a_finish_wait": 0.25,
+   "a_brings_air": 1.0
   },
   "GoblinGiant_EV1": {
    "cost": 0.6,
@@ -13281,7 +13360,8 @@
    "a_loop_every": 0.22,
    "a_act_spawn_n": 0.1,
    "a_act_spawn_hp": 0.202,
-   "a_act_spawn_dps": 0.114
+   "a_act_spawn_dps": 0.114,
+   "a_brings_air": 1.0
   },
   "GoblinGiant_hero": {
    "cost": 0.6,
@@ -13313,7 +13393,8 @@
    "a_spawn_spread": 0.09,
    "a_walk_for": 0.128,
    "a_stand_for": 0.1,
-   "a_finish_wait": 0.25
+   "a_finish_wait": 0.25,
+   "a_brings_air": 1.0
   },
   "GoblinHut": {
    "cost": 0.4,
@@ -13330,7 +13411,8 @@
    "a_spawn_dps": 0.0512,
    "a_death_n": 0.1,
    "a_death_hp": 0.133,
-   "a_death_dps": 0.0512
+   "a_death_dps": 0.0512,
+   "a_brings_air": 1.0
   },
   "GoblinHut_hero": {
    "cost": 0.4,
@@ -13348,7 +13430,8 @@
    "a_spawn_dps": 0.0512,
    "a_death_n": 0.1,
    "a_death_hp": 0.133,
-   "a_death_dps": 0.0512
+   "a_death_dps": 0.0512,
+   "a_brings_air": 1.0
   },
   "GoblinMachine": {
    "cost": 0.5,
@@ -13420,7 +13503,8 @@
    "a_death_hp": 1.121,
    "a_death_dps": 0.3072,
    "a_death_spread": 0.15,
-   "a_finish_wait": 0.25
+   "a_finish_wait": 0.25,
+   "a_brings_air": 1.0
   },
   "GoblinPartyRocket": {
    "cost": 0.5,
@@ -13537,6 +13621,7 @@
    "b_ability": 1.0,
    "b_ability_cost": 0.4,
    "b_start_dmg": 0.094,
+   "b_splash_air": 1.0,
    "b_finish_wait": 0.25,
    "b_ability_cast": 0.1866,
    "b_ability_delay": 0.05,
@@ -13591,7 +13676,6 @@
    "a_sight": 0.75,
    "a_melee": 1.0,
    "a_gnd": 1.0,
-   "a_air": 1.0,
    "a_only_bld": 1.0,
    "a_death_n": 0.2,
    "a_death_hp": 1.039,
@@ -13630,7 +13714,6 @@
    "a_sight": 0.75,
    "a_melee": 1.0,
    "a_gnd": 1.0,
-   "a_air": 1.0,
    "a_only_bld": 1.0,
    "a_death_n": 0.2,
    "a_death_hp": 1.039,
@@ -13886,7 +13969,6 @@
    "a_sight": 0.7,
    "a_melee": 1.0,
    "a_gnd": 1.0,
-   "a_air": 1.0,
    "a_only_bld": 1.0,
    "a_death_dmg": 0.084,
    "a_death_radius": 0.2,
@@ -13917,7 +13999,6 @@
    "a_sight": 0.7,
    "a_melee": 1.0,
    "a_gnd": 1.0,
-   "a_air": 1.0,
    "a_only_bld": 1.0,
    "a_ability": 1.0,
    "a_ability_cost": 0.4,
@@ -14308,7 +14389,6 @@
    "a_range": 0.35,
    "a_sight": 0.55,
    "a_gnd": 1.0,
-   "a_air": 1.0,
    "a_only_bld": 1.0,
    "a_shot_speed": 0.2,
    "a_homing": 1.0,
@@ -14318,7 +14398,8 @@
    "a_death_spread": 0.25,
    "a_death_spawn_push": 1.0,
    "a_finish_wait": 0.25,
-   "a_no_soul": 1.0
+   "a_no_soul": 1.0,
+   "a_brings_air": 1.0
   },
   "LavaHound_hero": {
    "cost": 0.7,
@@ -14339,7 +14420,6 @@
    "a_range": 0.35,
    "a_sight": 0.55,
    "a_gnd": 1.0,
-   "a_air": 1.0,
    "a_only_bld": 1.0,
    "a_shot_speed": 0.2,
    "a_homing": 1.0,
@@ -14349,7 +14429,8 @@
    "a_death_spread": 0.25,
    "a_death_spawn_push": 1.0,
    "a_finish_wait": 0.25,
-   "a_no_soul": 1.0
+   "a_no_soul": 1.0,
+   "a_brings_air": 1.0
   },
   "Lightning": {
    "cost": 0.6,
@@ -14733,6 +14814,7 @@
    "a_digs": 1.0,
    "a_ability": 1.0,
    "a_ability_cost": 0.2,
+   "a_splash_air": 1.0,
    "a_ramp_mid": 0.204,
    "a_finish_wait": 0.25,
    "a_ability_cast": 0.1866,
@@ -15265,7 +15347,8 @@
    "a_ability_delay": 0.2,
    "a_act_spawn_n": 0.1,
    "a_act_spawn_hp": 1.536,
-   "a_act_spawn_dps": 0.297
+   "a_act_spawn_dps": 0.297,
+   "a_brings_air": 1.0
   },
   "Pekka": {
    "cost": 0.7,
@@ -15585,6 +15668,8 @@
    "a_bld": 1.0,
    "a_deploy": 0.1,
    "a_dmg": 0.179,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.3,
    "a_hit_haste": 0.3,
    "a_hit_time": 0.45,
@@ -15720,7 +15805,9 @@
    "a_spawn_dps": 0.0954,
    "a_charge_dist": 0.25,
    "a_jump_speed": 0.16,
-   "a_finish_wait": 0.25
+   "a_finish_wait": 0.25,
+   "a_brings_air": 1.0,
+   "a_fresh_first": 1.0
   },
   "RamRider_hero": {
    "cost": 0.5,
@@ -15750,7 +15837,9 @@
    "a_spawn_dps": 0.0954,
    "a_charge_dist": 0.25,
    "a_jump_speed": 0.16,
-   "a_finish_wait": 0.25
+   "a_finish_wait": 0.25,
+   "a_brings_air": 1.0,
+   "a_fresh_first": 1.0
   },
   "Rascals": {
    "cost": 0.5,
@@ -15962,9 +16051,6 @@
    "a_splash": 0.025,
    "a_shot_speed": 0.5,
    "a_homing": 1.0,
-   "a_hit_stop": 1.0,
-   "a_hit_time": 0.35,
-   "a_splash_air": 1.0,
    "a_walk_for": 0.128,
    "a_stand_for": 0.1,
    "a_finish_wait": 0.25,
@@ -16290,6 +16376,7 @@
    "a_sight": 0.77,
    "a_only_bld": 1.0,
    "a_kamikaze": 1.0,
+   "a_splash_air": 1.0,
    "a_kamikaze_time": 0.1,
    "a_no_soul": 1.0,
    "a_trig_hp": 0.75,
@@ -16761,7 +16848,6 @@
    "a_sight": 0.7,
    "a_melee": 1.0,
    "a_gnd": 1.0,
-   "a_air": 1.0,
    "a_only_bld": 1.0,
    "a_death_dmg": 0.184,
    "a_death_radius": 4.0,
@@ -16814,7 +16900,6 @@
    "a_range": 0.35,
    "a_sight": 0.55,
    "a_gnd": 1.0,
-   "a_air": 1.0,
    "a_only_bld": 1.0,
    "a_shot_speed": 0.2,
    "a_homing": 1.0,
@@ -16968,6 +17053,7 @@
    "a_hides": 1.0,
    "a_start_radius": 0.0001,
    "a_start_stop": 1.0,
+   "a_splash_air": 1.0,
    "a_hide_time": 0.16,
    "a_up_time": 0.16,
    "a_finish_wait": 0.25,
@@ -17134,6 +17220,8 @@
    "radius": 0.01,
    "a_is_area": 1.0,
    "a_dmg": 0.192,
+   "a_gnd": 1.0,
+   "a_air": 1.0,
    "a_splash": 0.3,
    "a_tower_cut": 1.0,
    "a_hit_stop": 1.0,
@@ -17143,7 +17231,8 @@
    "a_spawn_hp": 0.755,
    "a_spawn_dps": 0.2176,
    "a_area_life": 0.05,
-   "a_splash_air": 1.0
+   "a_splash_air": 1.0,
+   "a_brings_air": 1.0
   },
   "Valkyrie": {
    "cost": 0.4,
@@ -17240,6 +17329,7 @@
    "a_hit_time": 0.2,
    "a_area_life": 0.14,
    "a_area_every": 0.05,
+   "a_splash_air": 1.0,
    "a_hits_biggest": 1.0
   },
   "Vines_hero": {
@@ -17259,6 +17349,7 @@
    "a_hit_time": 0.2,
    "a_area_life": 0.14,
    "a_area_every": 0.05,
+   "a_splash_air": 1.0,
    "a_hits_biggest": 1.0
   },
   "Wallbreakers": {

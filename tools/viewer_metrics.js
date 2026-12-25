@@ -8,6 +8,10 @@
       "Stage 1.5's score: 200 battles against the rule-based bot, both sides with the same deck (one of 4 archetypes), so it measures play rather than deck strength. Pick a deck to see its own score and mark."},
     {key: "exam2", exam: "heuristic", decks: "archetypes", starts: "2", label: "Exam vs heuristic, 4 decks", fmt: v => pct(v), desc:
       "Stage 2's score: 200 battles against the rule-based bot, each side with one of 4 archetypes. Each pairing's mark allows for the matchup; it passes at the average, with each deck at its own mark less a margin for luck."},
+    {key: "exam_human", exam: "frozen", vs: "human_copy", decks: "families:", n: 27, label: "Exam vs the human-taught AI", fmt: v => pct(v), desc:
+      "Each snapshot against the human-taught AI it started from: every family against every family once a side (1458 games), both playing as for real. Above 50% it is better than its start. Passes when the last 3 exams average the dashed line."},
+    {key: "held_exam", yard: "score", log: "held_exam", optional: true, label: "— on decks it never trains with", fmt: v => pct(v), desc:
+      "The same opponent, on real players' decks kept out of its training. Rising with the exam: it gets better at the game, not just at the decks it practices."},
     {key: "exam8", exam: "frozen", vs: "stage7", decks: "families:", n: 27, starts: "8", label: "Exam vs its stage 7 self", fmt: v => pct(v), desc:
       "Stage 8's score against its frozen stage 7 self (snapshot {snap8}): every family against every family once a side (1458 games), both sides playing as for real. Passes when the last 3 exams average the dashed line, every family meets its mark once and the Bot check holds."},
     {key: "exam7", exam: "frozen", vs: "stage6", decks: "families:", n: 27, starts: "7", label: "Exam vs its stage 6 self", fmt: v => pct(v), desc:
@@ -41,11 +45,12 @@
     {key: "win_vs_random", col: 2, until: "0.5", label: "Wins vs random bot", avg: 20, fmt: v => pct(v), desc:
       "Training battles against the random bot (stage 0.5): only a few per update and different " +
       "every time, so noisier than the exam."},
-    {key: "win_vs_heuristic", col: 2, starts: "1", label: "Wins vs heuristic", avg: 20, fmt: v => pct(v), desc:
+    {key: "win_vs_heuristic", col: 2, optional: true, starts: "1", label: "Wins vs heuristic", avg: 20, fmt: v => pct(v), desc:
       "Training battles against the rule-based bot (stage 1): only a few per update and different " +
       "every time, so noisier than the exam."},
-    {key: "win_vs_frozen", col: 2, starts: "3", only: ["3", "6", "7", "8"], label: "Wins vs its frozen self", avg: 20, fmt: v => pct(v), desc:
-      "Training battles against its frozen earlier self (stage 3: snapshot {snap3}; stage 6: {snap6}; stage 7: {snap7}; stage 8: {snap8}), {share:stage} of the " +
+    {key: "win_vs_frozen", col: 2, starts: "3", only: ["3", "6", "7", "8", "run5:1"], label: "Wins vs its frozen self",
+     stageLabel: {"run5:1": "Wins vs the human-taught AI"}, avg: 20, fmt: v => pct(v), desc:
+      "Training battles against its frozen earlier self (stage 3: snapshot {snap3}; stage 6: {snap6}; stage 7: {snap7}; stage 8: {snap8}; run5: the human-taught AI it started from), {share:stage} of the " +
       "battles now: few per update, so noisier than the exam."},
     {key: "win_vs_snapshot", col: 2, label: "Wins vs old selves", avg: 20, fmt: v => pct(v), desc:
       "Battles against earlier saved versions of itself. Above 50% means it beats its past self, " +
@@ -61,16 +66,19 @@
      "training), the checks a stage pass needs, and its wins in training against each kind of opponent."],
   ["Learning", [
     {key: "ent_choice", label: "Choice entropy", avg: 10, fmt: v => v.toFixed(2), desc:
-      "How spread out its choices are between waiting and each card (0 = always the same). Below the floor (dashed line) training pushes it up, so it can't lock into one habit. Falling slowly is normal."},
+      "How spread out its choices are between waiting and each card (0 = always the same). With a floor (dashed line) training pushes it up below it, so it can't lock into one habit. Falling slowly is normal."},
     {key: "entropy", col: 2, label: "Entropy (all moves)", avg: 10, fmt: v => v.toFixed(2), desc:
       "The same over every possible move, tiles included (0 = always the same move, up to ~7.7). Not " +
       "rewarded any more: rewarding this one made run2 spam cheap cards on scattered tiles."},
+    // (run5's hold to the human copy: rl/learn.py)
+    {key: "hold_far", optional: true, sub: true, goalKey: "hold_target", lineName: "Allowed", label: "Distance from human play", avg: 10, fmt: v => v.toFixed(3), desc:
+      "How far its choices have moved from the human-taught AI it started from (0 = the same): the furthest of its three parts, under the graph. Past the dashed line the pull back grows, well under it the pull eases."},
     {key: "calm_one_tile", col: 2, optional: true, label: "Empty-board troops on one tile", avg: 20, fmt: v => pct(v), desc:
       "On an empty board (mostly a battle's first play), how much of a troop card's placement goes to its likeliest tile: 100% = always one tile. Measured only; the push is on the next graph. Snapshot checks: 82% beside the King Tower at 11550, 92% at 14350."},
     {key: "cards_low", col: 2, optional: true, label: "Cards under the floor", avg: 10, fmt: v => v.toFixed(1), desc:
       "How many of its cards it plays less often than the card floor. Those are pushed back up so it keeps trying them; above it, wins alone decide. Falling toward 0 is good."},
     {key: "calm_shared_tile", optional: true, line: 0.5, lineName: "Pushed down above", label: "Empty-board troops on the busiest tile", avg: 20, fmt: v => pct(v), desc:
-      "On an empty board, the share of all troop placement on the single busiest tile. Above the dashed line training pushes that tile down (the tile only, not whether or what to play); each card can keep its own spot."},
+      "On an empty board, the share of all troop placement on the single busiest tile. With a dashed line, training pushes that tile down above it (the tile only, not whether or what to play); each card can keep its own spot."},
     // (lane defense, both lanes pooled - user 2026-12-14: the network is exactly left-right symmetric
     // from 28048, so "Plays on its left lane" sat at 50% by design and the left/right defense graphs
     // matched; they were 95% left / 53% right before, from its old left-lane habit)
@@ -108,7 +116,7 @@
     // (the two as shares, user 2026-12-09; the KL and policy loss graphs go once these are logged)
     // (no line under it: the Gradient size graph folded in 2026-12-11, then its push shares dropped too, user
     // "i dont think i will really need to know that info")
-    {key: "move_change", col: 2, optional: true, label: "Update size", avg: 10, fmt: v => pct(v), desc:
+    {key: "move_change", optional: true, label: "Update size", avg: 10, fmt: v => pct(v), desc:
       "How much one update changed its behavior: how far each move's chance moved on average (10%: " +
       "40% became 36% or 44%). Small on purpose; near 0: it stopped learning."},
     {key: "kl0", gone: "move_change", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
@@ -161,7 +169,7 @@
     {key: "use_cycle", col: 2, optional: true, label: "Its own card cycle", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without its own cycle: the cards it played last, which come back to its hand after the next " +
       "one. Its own hand isn't hidden: it needs that to play."},
-    {key: "use_own_deck", col: 2, optional: true, label: "Its own deck", avg: 20, fmt: v => pct(v), desc:
+    {key: "use_own_deck", optional: true, label: "Its own deck", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without knowing its whole deck (all 8 cards, not their order) from the start of the battle. Starts at 0% and grows as it learns to use it."},
     {key: "use_card_stats", col: 2, optional: true, label: "Card numbers", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the game's numbers for each card (cost, its units and their numbers, a spell's damage and radius), wherever a card appears. Starts at 0% and grows as it learns to use them."},
@@ -198,7 +206,7 @@
       "How often a battle it chose a normal wait: keep its elixir and decide again within 2 s, or sooner if something happens."},
     // (the save-ups for a champion's or hero's ability are counted here too: a move of their own from
     // 2026-12-20, with no graph or line of their own - user, the same day)
-    {key: "saves", optional: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:
+    {key: "saves", optional: true, onlyIfAny: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:
       "How often a battle it chose to save up: for a card it can't pay for yet, to 9 elixir for a push, or for a champion's or hero's ability. While saving only threats wake it, so saving for a Golem is one decision."},
     {key: "refused", onlyIfAny: true, label: "Refused plays", sum: true, fmt: v => v.toFixed(0), bad: v => v > 0, desc:
       "Plays the game rejected, all run. Must stay 0: anything else means the AI was offered a " +

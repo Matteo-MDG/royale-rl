@@ -1,0 +1,497 @@
+"""The symmetrical network (rl/symnet.py) in training: loading and saving, the move server beside the old kind, the
+learning step, the hold to the human copy, the win-estimate-first start, and the human decks (run5, 2026-12-25)."""
+import copy
+import json
+import random
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "examples"), str(ROOT / "tests")]
+
+import torch  # noqa: E402
+
+import train_selfplay as ts  # noqa: E402
+from rl.cards import CardTable  # noqa: E402
+from rl.engine import Unit  # noqa: E402
+from rl.env import N_ACTIONS, OBS_KEYS, PLAY_BASE, SAVE_BASE, WAIT, Encoder  # noqa: E402
+from rl.model import masked_dist  # noqa: E402
+from rl.nets import alike, ids, is_sym, load, net_for  # noqa: E402
+from rl.symnet import SymNet  # noqa: E402
+
+ts.torch = torch
+CARDS = CardTable()
+ENC = Encoder(CARDS)
+NAMES = [c for c in CARDS.playable_cards() if CARDS.placement(c) != "spell"]
+
+
+def rows(n: int, seed: int = 0):
+    """n made-up situations: (observations, legal moves), each stacked [n, ...]."""
+    from test_rl import FakeBattle
+    rng, obs, masks = random.Random(seed), [], []
+    for i in range(n):
+        b = FakeBattle(hand=("Knight", "Fireball", "Archer", "Cannon"), elixir=rng.choice((1.0, 3.0, 7.0, 10.0)))
+        b.units = list(b.towers) + [Unit(5000010 + j, rng.randrange(2), rng.choice(("Knight", "Minion", "Archer")),
+                                         rng.randrange(500, 17500), rng.randrange(1000, 31000), rng.randrange(50, 600), 600)
+                                    for j in range(rng.randrange(1, 9))]
+        for t in b.towers[1:3] + b.towers[4:]:
+            t.hp = rng.randrange(1, 3000)
+        obs.append(ENC.observe(b, i % 2))
+        masks.append(ENC.action_mask(b, i % 2))
+    return {k: np.stack([o[k] for o in obs]) for k in OBS_KEYS}, np.stack(masks)
+
+
+def tiny(seed: int = 0, no_saves: bool = True) -> SymNet:
+    torch.manual_seed(seed)
+    net = SymNet(*ids(), "tiny").eval()
+    with torch.no_grad():                       # (a new network is nearly even on every move: made to have opinions)
+        for p in net.parameters():
+            p.add_(0.05 * torch.randn_like(p))
+        net.unit_emb.weight[0] = net.card_emb.weight[0] = net.real_emb.weight[0] = 0
+    net.no_saves = no_saves
+    return net
+
+
+def tens(obs, dev="cpu"):
+    return {k: torch.as_tensor(v, device=dev).float() if v.dtype == np.float16 else torch.as_tensor(v, device=dev) for k, v in obs.items()}
+
+
+def fewer_columns(net, had: int) -> dict:
+    """The weights of `net` as if taught when a unit had `had` of the game's numbers (the newest columns taken out)."""
+    sd, cols, own = net.state_dict(), net.stats_unit.shape[1], net.stats_card_own.shape[1]
+    a, w = own + cols, sd["card_num.0.weight"]
+    return {**sd, "unit_num.0.weight": sd["unit_num.0.weight"][:, :had],
+            "card_num.0.weight": torch.cat([w[:, :own + had], w[:, a:a + had]], 1)}
+
+
+class NewInputs(unittest.TestCase):
+    """Columns added to the game's numbers (2026-12-25: what a card brings hits air; the Ram Rider's snare rule)."""
+
+    def test_new_columns_change_nothing(self):
+        """A network from before them plays exactly as it did: its card layer reads own + first kind + second kind in one
+        row, so the zeros go in the middle too, and every old weight still reads the number it was taught on."""
+        now, had = tiny(2), tiny(2).stats_unit.shape[1] - 2
+        cols, own = had + 2, now.stats_card_own.shape[1]
+        old = fewer_columns(now, had)
+        new = SymNet(*ids(), "tiny").eval()
+        new.load_state_dict(old)
+        w, was = new.card_num[0].weight, now.card_num[0].weight
+        self.assertFalse(bool(w[:, own + had:own + cols].any()) or bool(w[:, own + cols + had:].any()) or bool(new.unit_num[0].weight[:, had:].any()))
+        self.assertTrue(torch.equal(w[:, :own + had], was[:, :own + had]) and torch.equal(w[:, own + cols:own + cols + had], was[:, own + cols:own + cols + had]))
+        # the same as the network of then: the one that knew those columns, with nothing in them
+        bare = tiny(2)
+        for k, at in (("stats_unit", had), ("stats_card_a", had), ("stats_card_b", had)):
+            self.assertTrue(k == "stats_card_b" or bool(getattr(now, k)[:, at:].any()), k)      # (the new columns do say something)
+            getattr(bare, k)[:, at:] = 0
+        obs, mask = rows(16, 5)
+        with torch.no_grad():
+            a, b = (n(tens(obs), torch.as_tensor(mask)) for n in (new, bare))
+        ok = torch.as_tensor(mask)
+        self.assertLess(float((a[0] - b[0])[ok].abs().max()), 1e-5)
+        self.assertLess(float((a[1] - b[1]).abs().max()), 1e-5)
+        self.assertGreater(float((now.unit_num(now.stats_unit) - new.unit_num(new.stats_unit)).abs().max()), 1e-4)
+        # what the optimizer keeps goes in the same places; a size nothing explains is refused, never guessed
+        self.assertTrue(torch.equal(new.widen("card_num.0.weight", old["card_num.0.weight"], had), w))
+        with self.assertRaises(ValueError):
+            new.widen("card_num.0.weight", old["card_num.0.weight"][:, 1:], had)
+
+    def test_taught_ais_play_as_before(self):
+        """Both human-taught AIs, with the network cut back to the columns they were taught on and with the new ones."""
+        import rl.model as M
+        found = [p for p in (ROOT / "experiments" / d / "half_buttons.pt" for d in ("run5_teach_ns", "run5_teach")) if p.exists()]
+        if not found:
+            self.skipTest("the taught AIs are not on this machine")
+        raw, new = json.loads(M.STATS_FILE.read_text(encoding="utf-8")), ("brings_air", "fresh_first")
+        drop = lambda c: c in new or c[2:] in new                             # noqa: E731
+        old = {**raw, "cols": [c for c in raw["cols"] if not drop(c)], "card_cols": [c for c in raw["card_cols"] if not drop(c)],
+               **{p: {n: {c: v for c, v in r.items() if not drop(c)} for n, r in raw[p].items()} for p in ("units", "cards")}}
+        obs, mask = rows(24, 9)
+        file = M.STATS_FILE
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "old.json").write_text(json.dumps(old), encoding="utf-8")
+            for p in found:
+                got = []
+                for table in (Path(td) / "old.json", file):
+                    try:
+                        M.STATS_FILE = table
+                        with torch.no_grad():
+                            got.append(load(p)(tens(obs), torch.as_tensor(mask)))
+                    finally:
+                        M.STATS_FILE = file
+                ok = torch.as_tensor(mask)
+                self.assertLess(float((got[0][0] - got[1][0])[ok].abs().max()), 1e-5, p)
+                self.assertLess(float((got[0][1] - got[1][1]).abs().max()), 1e-5, p)
+
+
+def segments(net, n=48, seed=0, pieces=3):
+    """A made-up batch played by `net`: its own moves and chances, results at random."""
+    obs, mask = rows(n, seed)
+    torch.manual_seed(seed)
+    with torch.no_grad():
+        logits, val = net(tens(obs), torch.as_tensor(mask))
+        d = masked_dist(logits, torch.as_tensor(mask))
+        act = d.sample()
+        lp = d.log_prob(act)
+    rng, out, k = np.random.default_rng(seed), [], n // pieces
+    for i in range(0, n, k):
+        s = slice(i, i + k)
+        done = np.zeros(k, bool)
+        done[-1] = True
+        out.append({"obs": {q: v[s] for q, v in obs.items()}, "act": act.numpy()[s], "logp": lp.numpy()[s], "val": val.numpy()[s],
+                    "rew": np.where(done, rng.choice((-1.0, 1.0)), 0.0).astype(np.float32), "done": done, "last_val": 0.0,
+                    "mask": np.stack([np.packbits(m) for m in mask[s]]), "t_ms": np.arange(k, dtype=np.int64) * 1000, "t_end": k * 1000,
+                    "deck": ["Hog 2.6 Cycle" if j % 2 else "Human decks" for j in range(k)]})
+    return out
+
+
+def settings(**kw):
+    return types.SimpleNamespace(**{**dict(epochs=2, minibatch=16, micro=0, clip=0.2, vf=0.5, gamma=0.996, lam=0.98, target_kl=0.0, half=0,
+                                           batch_on_host=1, measure_every=1, hold=0.0, places={}, lr=1e-3), **kw})
+
+
+def learn(net, segs, a, lr=1e-3, updates=1, adam=True):
+    """adam=False: plain steps, for comparing two ways of working out the same step (Adam's first steps are the learning
+    rate's size however small the gradient, so it blows a rounding difference up to a whole step)."""
+    np.random.seed(0)
+    torch.manual_seed(0)
+    opt = torch.optim.Adam(net.parameters(), lr=lr) if adam else torch.optim.SGD(net.parameters(), lr=lr)
+    for _ in range(updates):
+        out = ts.sym_update(net, opt, segs, a, N_ACTIONS)
+    return out
+
+
+def ts_kinds(net):
+    from rl.model import card_kinds
+    return card_kinds(net.card_emb.weight.shape[0] - 1)
+
+
+class Files(unittest.TestCase):
+    def test_what_a_file_says_is_kept(self):
+        """Size and never saving up come through every way a network is saved: human_teach.py's files, bare weights (the
+        move server's copies), snapshots and the trainer's file; and through a second save of the loaded one."""
+        for off in (False, True):
+            net = tiny(1, off)
+            sd = net.state_dict()
+            old = {k: v for k, v in sd.items() if k != "saves_off"}
+            for st in (sd, {"net": sd}, {"net": sd, "iteration": 3, "opt": {}}, {"net": old, "size": "tiny", "no_saves": off}):
+                with tempfile.TemporaryDirectory() as tmp:
+                    torch.save(st, Path(tmp) / "a.pt")
+                    got = load(Path(tmp) / "a.pt")
+                self.assertTrue(is_sym(st) and alike(net, got))
+                self.assertEqual((got.no_saves, got.size), (off, net.size))
+                self.assertTrue(all(torch.equal(v, got.state_dict()[k]) for k, v in sd.items()))
+        with self.assertRaises(KeyError):           # (nothing says whether it saves up: refused, not guessed)
+            net_for({"net": old})
+        with self.assertRaises(KeyError):
+            tiny().load_state_dict(old)
+
+    def test_no_saves_plays_none(self):
+        obs, mask = rows(8)
+        self.assertTrue(mask[:, SAVE_BASE:PLAY_BASE].any())
+        for off in (True, False):
+            with torch.no_grad():
+                p = masked_dist(tiny(0, off)(tens(obs), torch.as_tensor(mask))[0], torch.as_tensor(mask)).probs[:, SAVE_BASE:PLAY_BASE].sum()
+            self.assertEqual(float(p) == 0.0, off)
+
+    def test_sides_are_the_same(self):
+        """A situation flipped left-right gets the flipped moves with the same chances and the same win estimate."""
+        from rl.mirror import corner_table, mirror_act, mirror_mask, mirror_obs, slot_corner
+        from rl.engine import MIRROR
+        obs, mask = rows(12, 5)
+        o, m, net = tens(obs), torch.as_tensor(mask), tiny(2)
+        corner = slot_corner(o["hand"], o["cycle"], corner_table(ENC.vocab, CARDS), ENC.vocab.card_id.get(MIRROR, 0))
+        fm = mirror_mask(m, corner)
+        with torch.no_grad():
+            (a, va), (b, vb) = net(o, m), net(mirror_obs(o), fm)
+        pa, pb = masked_dist(a, m).probs, masked_dist(b, fm).probs
+        self.assertLess(float((va - vb).abs().max()), 1e-4)
+        n = 0
+        for act in range(N_ACTIONS):
+            to, ok = mirror_act(torch.full((len(m),), act), corner)
+            for i in torch.nonzero(m[:, act] & ok)[:, 0].tolist():
+                self.assertAlmostEqual(float(pa[i, act]), float(pb[i, int(to[i])]), places=4)
+                n += 1
+        self.assertGreater(n, 1000)
+
+
+class Server(unittest.TestCase):
+    """The two kinds of network in one move server: each answer is what its own network gives."""
+
+    def check(self, dev, play_old=False):
+        from rl.env import Vocab
+        from rl.infer import PolicyServer
+        from rl.model import ClashNet
+        vocab = Vocab(CARDS)
+        obs, mask = rows(6, 7)
+        torch.manual_seed(9)
+        old, new, other = ClashNet(len(vocab.units), len(vocab.cards)).eval(), tiny(3), tiny(4, False)
+        self.assertLessEqual(int(SymNet.rows_used(obs).max()), SymNet.SHORT)         # (the cut-down graph's case)
+        play = old if play_old else new
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = {str(Path(tmp) / f"{n}.pt"): net for n, net in (("old", old), ("new", new), ("other", other))}
+            for p, net in paths.items():
+                torch.save({"net": net.state_dict()}, p)
+            server = PolicyServer(lambda: [], lambda: copy.deepcopy(play).cpu(), device=dev)
+            server.set_net("play", play.state_dict())
+            views = {k: v[None] for k, v in obs.items()} | {"mask": mask[None]}
+            nets = {"play": play, **paths}
+            groups = {(k, False): [(0, 0, (views, 0, 0, 6))] for k in nets}
+            with server.lock:
+                done, rest = server._answer_streams(groups) if dev == "cuda" else ({}, groups)
+            for g in rest:
+                done[g] = server._answer(*g, [it[2] for it in rest[g]])[0]
+        for (k, _), got in done.items():
+            a, lp, val = got
+            net = copy.deepcopy(nets[k]).to(dev)
+            with torch.no_grad():
+                logits, v = net(tens(obs, dev), torch.as_tensor(mask, device=dev))
+                want = torch.log_softmax(logits.float().cpu().masked_fill(~torch.as_tensor(mask), -1e9), 1)
+            for i in range(6):
+                self.assertTrue(mask[i][a[i]])
+                self.assertAlmostEqual(float(lp[i]), float(want[i, a[i]]), places=3, msg=f"{k} on {dev}")
+                self.assertAlmostEqual(float(val[i]), float(v[i]), places=3, msg=f"{k} on {dev}")
+        self.assertEqual(len(done), 4)
+
+    def test_both_kinds_cpu(self):
+        self.check("cpu")
+        self.check("cpu", play_old=True)
+
+    def test_both_kinds_gpu(self):
+        if not torch.cuda.is_available():
+            self.skipTest("needs a GPU (the tests usually run without one: CUDA_VISIBLE_DEVICES=-1)")
+        self.check("cuda")
+        self.check("cuda", play_old=True)
+
+
+class LearningStep(unittest.TestCase):
+    def test_pieces_make_the_same_step(self):
+        """--micro: a minibatch in pieces gives the step it gives whole."""
+        start, segs = tiny(0), segments(tiny(0))
+        got = []
+        for micro in (0, 5):
+            net = copy.deepcopy(start)
+            a = settings(micro=micro, hold=0.1, _hold_net=tiny(8), _hold_strength=0.5)
+            out = learn(net, segs, a, lr=0.1, adam=False)
+            got.append((net.state_dict(), out, a._times))
+        for k, v in got[0][0].items():
+            self.assertLess(float((v - got[1][0][k]).abs().max()), 2e-5, k)
+        self.assertGreater(max(float((v - start.state_dict()[k]).abs().max()) for k, v in got[0][0].items()), 1e-4)
+        for nums, _, by_deck in (got[0][1], got[1][1]):
+            json.dumps([nums, by_deck, got[0][2], got[1][2]])           # (they go into the log as they are)
+        for x, y in zip(got[0][1][0][:6], got[1][1][0][:6]):
+            self.assertAlmostEqual(float(x), float(y), places=3)
+        for k in ("hold_what", "hold_card", "hold_tile", "win_err", "move_change"):
+            self.assertAlmostEqual(got[0][2][k], got[1][2][k], places=3, msg=k)
+
+    def test_same_step_as_the_old_learning_step(self):
+        """With nothing extra on, sym_update steps as ppo_update does (the same losses, shuffles and clip)."""
+        segs, start = segments(tiny(0)), tiny(0)
+        one, two = copy.deepcopy(start), copy.deepcopy(start)
+        learn(one, segs, settings(minibatch=48, epochs=3), lr=0.1, adam=False)
+        np.random.seed(0)
+        torch.manual_seed(0)
+        a = settings(minibatch=48, epochs=3, ent=0.0, ent_floor=None, card_coef=0.0, card_floor=0.0, save_coef=0.0, save_floor=0.0,
+                     big_floor_coef=0.0, xbow_coef=0.0, xbow_floor=0.0, xbow_id=None, card_cost=None, big_card_cost=5, target_kl=None)
+        two.card_kind = ts_kinds(two)           # (the old network keeps this table itself)
+        ts.ppo_update(two, torch.optim.SGD(two.parameters(), lr=0.1), segs, a, N_ACTIONS)
+        for k, v in one.state_dict().items():
+            self.assertLess(float((v - two.state_dict()[k]).abs().max()), 2e-5, k)
+
+    def test_the_batch_is_moved_not_copied(self):
+        """The trainer's own batch (_own_batch) is taken apart as it is learned, and holds no board picture: the same step."""
+        segs, start = segments(tiny(0)), tiny(0)
+        mine = [{**s, "obs": {k: v for k, v in s["obs"].items() if k != "grid"}} for s in segs]
+        one, two = copy.deepcopy(start), copy.deepcopy(start)
+        learn(one, segs, settings())
+        learn(two, mine, settings(_own_batch=True))
+        for k, v in one.state_dict().items():
+            self.assertTrue(torch.equal(v, two.state_dict()[k]), k)
+        self.assertFalse(any(s["obs"] for s in mine))                       # (nothing held twice)
+        self.assertTrue(all(len(s["obs"]) == len(OBS_KEYS) for s in segs))   # (others' batches are left alone)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows' memory promises")
+    def test_room_for_the_learning_step(self):
+        """The block held between updates counts as promised, is given back whole, and a block too big is refused quietly."""
+        from rl.room import Room, free_gb
+        room, t = Room(0.4, 0.1), []
+        for _ in range(5):                      # (other programs take and give memory meanwhile: the best of 5)
+            a = free_gb()
+            self.assertTrue(room.hold() and room.at)
+            b = free_gb()
+            room.drop()
+            t.append(((a - b), (free_gb() - b)))
+        self.assertIsNone(room.at)
+        self.assertTrue(any(abs(x - 0.4) < 0.1 and abs(y - 0.4) < 0.1 for x, y in t), t)
+        self.assertFalse(Room(1e5).hold())
+
+    def test_it_learns_what_wins(self):
+        """A move that always went well is played more after a few updates, one that went badly less."""
+        net = tiny(0)
+        segs = segments(net, 48)
+        for s in segs:
+            won = np.arange(len(s["act"])) % 2 == 0
+            s["rew"], s["done"], s["val"] = np.where(won, 1.0, -1.0).astype(np.float32), np.ones(len(won), bool), np.zeros(len(won), np.float32)
+        obs = {k: np.concatenate([s["obs"][k] for s in segs]) for k in OBS_KEYS}
+        mask = np.concatenate([np.unpackbits(s["mask"], axis=1)[:, :N_ACTIONS] for s in segs]).astype(bool)
+        act = torch.as_tensor(np.concatenate([s["act"] for s in segs]))
+        won = torch.as_tensor(np.concatenate([s["rew"] for s in segs]) > 0)
+        lp = lambda: masked_dist(net(tens(obs), torch.as_tensor(mask))[0], torch.as_tensor(mask)).log_prob(act).detach()     # noqa: E731
+        before = lp()
+        learn(net, segs, settings(), updates=4)
+        d = lp() - before
+        self.assertGreater(float(d[won].mean()), 0.01)
+        self.assertLess(float(d[~won].mean()), -0.01)
+
+    def test_value_first(self):
+        """While only the win estimate learns no move's chance changes at all; afterwards every weight learns again."""
+        net, segs = tiny(0), segments(tiny(0))
+        obs, mask = rows(10, 3)
+        look = lambda: [x.detach().clone() for x in net(tens(obs), torch.as_tensor(mask))]        # noqa: E731
+        p0, v0 = look()
+        a = settings(_value_first=True, hold=0.1, _hold_net=tiny(0), _hold_strength=0.03)
+        learn(net, segs, a, updates=3)
+        p1, v1 = look()
+        self.assertTrue(torch.equal(p0, p1))
+        self.assertGreater(float((v0 - v1).abs().max()), 1e-3)
+        self.assertEqual(a._times["value_first"], 1)
+        self.assertEqual(a._hold_strength, 0.03)
+        a._value_first = False
+        learn(net, segs, a)
+        self.assertTrue(all(p.requires_grad for p in net.parameters()))
+        self.assertFalse(torch.equal(p1, look()[0]))
+
+    def test_half_check_takes_half_a_piece(self):
+        """The half-precision check works in full precision too: on a whole piece it took 2.3 GB, twice the learning itself,
+        and the 4 GB card spilled over (2026-12-25: updates 95 s, the comparison with the human copy 60 s of it)."""
+        seen, real = [], ts.half_check
+        try:
+            ts.half_check = lambda net, sc, ob, mask, *x, **k: seen.append(len(mask)) or {"finite": True, "grad_cos": 1.0}
+            learn(tiny(0), segments(tiny(0)), settings(half=2, half_audit=1, micro=10), updates=2)
+        finally:
+            ts.half_check = real
+        self.assertEqual(seen, [5, 5])
+
+    def test_half_precision_on_the_gpu(self):
+        if not torch.cuda.is_available():
+            self.skipTest("needs a GPU (the tests usually run without one: CUDA_VISIBLE_DEVICES=-1)")
+        segs = segments(tiny(0))
+        got = []
+        for half in (0, 1):
+            net = tiny(0).cuda()
+            a = settings(half=half, micro=7, hold=0.1, _hold_net=tiny(8).cuda(), _hold_strength=0.5)
+            learn(net, segs, a, updates=2)
+            got.append(torch.cat([p.detach().flatten().cpu() - q.flatten() for p, q in zip(net.parameters(), tiny(0).parameters())]).detach())
+        self.assertEqual(a._times["half_on"], 1)
+        self.assertGreater(a._times["half_audit"], 0.95)
+        self.assertGreater(float(torch.nn.functional.cosine_similarity(got[0], got[1], dim=0)), 0.9)
+
+
+class Hold(unittest.TestCase):
+    def test_kl_adds_up(self):
+        """The hold's parts are the whole KL between the two networks' moves: what + P(card) x (card + tile)."""
+        from rl.learn import choice_logs, hold_kl
+        obs, mask = rows(10, 1)
+        o, m = tens(obs), torch.as_tensor(mask)
+        with torch.no_grad():
+            la, lb = tiny(1)(o, m)[0], tiny(2)(o, m)[0]
+        p, q = torch.log_softmax(la, 1), torch.log_softmax(lb, 1)
+        whole = (p.exp() * (p - q)).sum(1)
+        for i in range(len(m)):
+            total, some = 0.0, m[i:i + 1]
+            card = p[i, PLAY_BASE:].view(4, -1).exp().sum(1)
+            legal = torch.nonzero(m[i, PLAY_BASE:].view(4, -1).any(1))[:, 0].tolist()
+            for s in legal or [None]:
+                act = torch.tensor([WAIT if s is None else PLAY_BASE + s * (N_ACTIONS - PLAY_BASE) // 4])
+                kl, on = hold_kl(choice_logs(la[i:i + 1], act), choice_logs(lb[i:i + 1], act), act, some)
+                if s is not None:
+                    total += float(card[s] * kl[0, 2])
+            total += float(kl[0, 0] + card.sum() * kl[0, 1])
+            self.assertAlmostEqual(total, float(whole[i]), places=4)
+            self.assertEqual(on[0].tolist(), [True, bool(legal), bool(legal)])
+
+    def test_it_holds(self):
+        """The stronger the hold, the nearer the AI stays to the human copy; and its strength follows how far it is."""
+        from rl.learn import STRENGTH_MAX, STRENGTH_MIN, next_strength
+        segs, far = segments(tiny(0)), []
+        for strength in (0.0, 3.0):
+            net = tiny(0)
+            a = settings(hold=0.1, _hold_net=tiny(0))
+            for _ in range(6):
+                a._hold_strength = strength
+                learn(net, segs, a, lr=3e-3)
+            far.append(a._times["hold_what"] + a._times["hold_card"] + a._times["hold_tile"])
+        self.assertLess(far[1], 0.6 * far[0])
+        self.assertEqual(next_strength(0.1, (0.01, 0.16, 0.0), 0.1), 0.2)
+        self.assertEqual(next_strength(0.1, (0.01, 0.06, 0.0), 0.1), 0.05)
+        self.assertEqual(next_strength(0.1, (0.01, 0.10, 0.0), 0.1), 0.1)
+        self.assertEqual(next_strength(STRENGTH_MAX, (9, 9, 9), 0.1), STRENGTH_MAX)
+        self.assertEqual(next_strength(STRENGTH_MIN, (0, 0, 0), 0.1), STRENGTH_MIN)
+
+
+class HumanDecks(unittest.TestCase):
+    def test_lists(self):
+        """Every human deck is one the game allows; the held-back ones are ~5%, none of them ours or trained on."""
+        from rl.decks import HUMAN_CAP, LISTS, human_decks, special_slots_ok, to_internal, tower_row
+        train, held, every = (human_decks(CARDS, w) for w in ("train", "held", "all"))
+        of = lambda ds: {frozenset(d.cards) for d in ds}                       # noqa: E731
+        self.assertEqual(len(every), len(of(every)))
+        self.assertGreater(len(every), 5000)
+        self.assertEqual(of(train) | of(held), of(every))
+        self.assertFalse(of(train) & of(held))
+        self.assertFalse(of(held) & {frozenset(to_internal(CARDS, c)) for c in LISTS.values()})
+        self.assertTrue(0.04 < len(held) / len(every) < 0.06)
+        for d in every:
+            tower_row(d.tower)
+            self.assertTrue(special_slots_ok(CARDS, d.cards, [c for c, m in d.forms.items() if m == "e"], [c for c, m in d.forms.items() if m == "h"]))
+        w = [d.weight for d in train]
+        self.assertEqual(max(w), HUMAN_CAP)
+        self.assertLess(sum(sorted(w)[-50:]) / sum(w), 0.15)
+
+    def test_share_of_battles(self):
+        """--human-share: that share of the battles is between two human decks, none held back; the rest are the stage's
+        families; and an exam's fixed games never have any."""
+        from rl.decks import HUMAN_LABEL, DeckStage, human_decks
+        from rl.exam import draw_decks
+        held = {frozenset(d.cards) for d in human_decks(CARDS, "held")}
+        st = DeckStage.parse("families", CARDS)
+        plain = [draw_decks(st, g, g % 2, True) for g in range(50)]
+        st.human = (DeckStage.parse("human:train", CARDS), 0.75)
+        rng, n = random.Random(0), 0
+        for i in range(2000):
+            a, b = st.sample(rng, i % 2)
+            self.assertEqual(a.label == HUMAN_LABEL, b.label == HUMAN_LABEL)
+            n += a.label == HUMAN_LABEL
+            self.assertFalse({frozenset(a.cards), frozenset(b.cards)} & held)
+        self.assertTrue(0.70 < n / 2000 < 0.80)
+        self.assertEqual(plain, [draw_decks(st, g, g % 2, True) for g in range(50)])
+        only = DeckStage.parse("human:held", CARDS)
+        self.assertTrue(all(frozenset(d.cards) in held for g in range(100) for d in draw_decks(only, g, g % 2)))
+
+
+class Start(unittest.TestCase):
+    def test_refused_settings(self):
+        """A setting the symmetrical network's learning step doesn't do is refused, not ignored: each loss the old step has
+        a setting for is on sym_refuses' list."""
+        a = ts.make_parser().parse_args([])
+        self.assertEqual(ts.sym_refuses(a), [])
+        for name in ("ent", "card_floor", "ability_floor", "calm_tile_coef", "save_floor", "big_floor_coef", "xbow_floor", "spell_aim_coef",
+                     "mirror", "sym", "canon", "agree", "teach", "aux_damage", "aux_dealt", "aux_next", "aux_where", "aux_when",
+                     "graph_learn", "core", "new_layer_boost"):
+            b = copy.copy(a)
+            self.assertTrue(hasattr(b, name), name)
+            setattr(b, name, 7)
+            self.assertEqual(ts.sym_refuses(b), ["--" + name.replace("_", "-")])
+
+    def test_deck_changes_are_run3s(self):
+        from rl.decks import DECK_CHANGES, changes_in
+        self.assertEqual(changes_in("run3"), DECK_CHANGES)
+        self.assertEqual(changes_in("run5"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

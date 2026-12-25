@@ -86,7 +86,11 @@ class Decks(unittest.TestCase):
             self.assertIn(sum(1 for n in held if champion in LISTS[n]), (1, 2, 3, 4), champion)
         for name, knows in (("runs/snapshots/run3_stage7_passed_snap025450.pt", True), ("snap_021550.pt", True),
                             ("runs/snapshots/run3_stage6_passed_snap021500.pt", False), ("snap_021500.pt", False),
-                            ("C:\\runs\\run3\\snap_025650.pt", True), ("heuristic", False)):
+                            ("C:\\runs\\run3\\snap_025650.pt", True), ("heuristic", False),
+                            ("runs/snapshots/run2_failed_final_update1269.pt", False), ("runs/run3/snap_000100.pt", False),
+                            ("runs/snapshots/stage4_best_snap_011550.pt", False), ("runs/run5/snap_000100.pt", True),
+                            ("C:\\runs\\run5\\snap_021000.pt", True), ("runs/snapshots/run5_stage1_passed_snap000200.pt", True),
+                            ("runs/snapshots/run5_start_human_taught.pt", True), ("experiments/run5_teach/half_buttons.pt", True)):
             self.assertIs(knows_families(name), knows, name)
 
     def test_family_stage_draws(self):

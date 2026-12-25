@@ -305,7 +305,7 @@ class PolicyServer(threading.Thread):
         # putting the inputs together, "obs" the observations answered, "rows" with the padding)
         self.timing = {"rounds": 0, "requests": 0, "groups": 0, "read": 0.0, "answer": 0.0, "send": 0.0,
                        "n_play": 0, "s_play": 0.0, "n_spare": 0, "s_spare": 0.0, "n_copied": 0, "s_copied": 0.0,
-                       "n_plain": 0, "s_plain": 0.0, "fill": 0.0, "obs": 0, "rows": 0, "n_picked": 0, "n_pieces": 0,
+                       "n_plain": 0, "s_plain": 0.0, "n_other": 0, "n_short": 0, "fill": 0.0, "obs": 0, "rows": 0, "n_picked": 0, "n_pieces": 0,
                        "n_cpu": 0, "s_cpu": 0.0, "obs_cpu": 0}      # (--saved-on-cpu: passes, their seconds, observations)
         self.timing_print = bool(os.environ.get("CRTIMING"))
         # the saved-policy slots (prepare): each {"net", "graphs", "stream", "key", "holds", "last"};
@@ -522,9 +522,25 @@ class PolicyServer(threading.Thread):
                 with torch.cuda.graph(g, pool=pool, stream=cap, capture_error_mode="thread_local"):
                     out = body()
                 pool = g.pool()
+                # (a network that can leave its empty rows out, rl.symnet: the same pass cut to SHORT rows, for when they fit;
+                # the same inputs and memory)
+                short = None
+                if getattr(net, "SHORT", None):
+                    net.short = net.SHORT
+                    try:
+                        with torch.cuda.stream(cap):
+                            for _ in range(3):
+                                body()
+                        torch.cuda.current_stream().wait_stream(cap)
+                        gs = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(gs, pool=pool, stream=cap, capture_error_mode="thread_local"):
+                            outs = body()
+                    finally:
+                        net.short = None
+                    short = {"g": gs, "out": outs[:3], "lg": outs[3], "rows": net.SHORT, "used": net.rows_used}
             self.bucket_mb[P] = round((torch.cuda.memory_reserved(self.device) - mb0) / 2**20, 1)
             graphs[P] = {"g": g, "in": st, "m": st_m, "u": st_u, "d": st_d, "dev_b": dev_b, "host_b": host_b, "host_np": host_np,
-                         "out": out[:3], "lg": out[3]}
+                         "out": out[:3], "lg": out[3], "short": short}
         return graphs
 
     def _answer_graph(self, name, parts, n):
@@ -556,6 +572,10 @@ class PolicyServer(threading.Thread):
             self.timing["rows"] += P
             gr["dev_b"].copy_(gr["host_b"], non_blocking=True)      # (all the parts at once)
             gr["u"].uniform_()
+            sh = gr["short"]
+            if sh is not None and int(sh["used"]({k: hn[k][:n] for k in OBS_KEYS}).max()) <= sh["rows"]:
+                gr = {**gr, "g": sh["g"], "out": sh["out"], "lg": sh["lg"]}
+                self.timing["n_short"] += 1
             gr["g"].replay()
         return gr
 
@@ -638,14 +658,31 @@ class PolicyServer(threading.Thread):
         self.spare_key, self.spare_holds = key, net
         self.spare_copies += 1
 
+    def _saved(self, key: str):
+        """The network of a saved AI's file, on the CPU: of this server's own make when it is of that kind (so that its
+        weights fit the recorded networks), else as its file says it is (rl.nets: run3's AIs beside run5's)."""
+        from .nets import alike, is_sym, net_for, weights
+        st = self.torch.load(key, map_location="cpu", weights_only=False)
+        net = self.make_net()
+        if is_sym(st) or is_sym(net.state_dict()):
+            own = net
+            net = net_for(st)
+            net.__dict__["_other_kind"] = not alike(net, own)
+        else:                                       # (both rl.model.ClashNet)
+            net.load_state_dict(weights(st))
+        return net
+
+    @staticmethod
+    def _other(net) -> bool:
+        """Has this network other layers than the server's own (_saved)? It can't be copied into the networks the graphs were
+        recorded on, so it answers by itself."""
+        return net.__dict__.get("_other_kind", False)
+
     def _net(self, key: str):
         net = self.nets.get(key)
         if net is None:
-            st = self.torch.load(key, map_location="cpu", weights_only=False)
-            net = self.make_net()
-            net.load_state_dict(st["net"] if isinstance(st, dict) and "net" in st else st)
-            net = net.to(self.device).eval()
-            if self.spare is not None and "_block" in self.spare.__dict__:
+            net = self._saved(key).to(self.device).eval()
+            if self.spare is not None and "_block" in self.spare.__dict__ and not self._other(net):
                 self._one_block(net)
             self._settle()                          # (on the GPU in full before the server's stream reads it)
             self.nets[key] = net
@@ -675,10 +712,7 @@ class PolicyServer(threading.Thread):
             if net is not None:
                 self.cpu_nets.move_to_end(key)
                 return net
-        st = self.torch.load(key, map_location="cpu", weights_only=False)
-        net = self.make_net()
-        net.load_state_dict(st["net"] if isinstance(st, dict) and "net" in st else st)
-        net = net.to("cpu").eval()
+        net = self._saved(key).to("cpu").eval()
         with self.cpu_lock:
             net = self.cpu_nets.setdefault(key, net)
             while len(self.cpu_nets) > self.CPU_CACHE:
@@ -837,7 +871,7 @@ class PolicyServer(threading.Thread):
                     plan.append(((key, subs), parts, n, self.graphs["play"], self.stream, None, None))
                 else:
                     rest.update({s[0]: s[1] for s in subs})
-            elif self._fits(self.slots[0]["graphs"], parts):
+            elif self._fits(self.slots[0]["graphs"], parts) and not self._other(self._net(key)):
                 want.append(((key, subs), parts, n, self._net(key)))
             else:
                 rest.update({s[0]: s[1] for s in subs})
@@ -908,7 +942,9 @@ class PolicyServer(threading.Thread):
         # went this way; the rest - mostly the searches' forced candidate picks, ~9 per search -
         # went the plain way, op by op on the default stream behind the learning step's work:
         # ~50 ms each, 12-17 s of the server's ~31 s per update with 4 search teachers (run3 24600)
-        if name in self.graphs and self._fits(name, parts):
+        with self.lock:
+            other = name == "spare" and self._other(self._net(key))
+        if name in self.graphs and not other and self._fits(name, parts):
             with self.lock:
                 # (a saved policy is loaded on the default stream, like everything that takes GPU memory)
                 src = self._net(key) if name == "spare" else None
@@ -942,6 +978,7 @@ class PolicyServer(threading.Thread):
             return out
         t_g = time.perf_counter()
         self.timing["n_plain"] += 1
+        self.timing["n_other"] += other             # (a saved AI of the other kind)
         with self.lock, torch.inference_mode():
             net = self._net(key)
             ob = {k: torch.as_tensor(np.concatenate([v[k][s, i:i + n] for v, s, i, n in parts]), device=self.device)

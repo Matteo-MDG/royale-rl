@@ -1292,7 +1292,11 @@ let METRICS = /*METRICS*/[];          // (tools/viewer_metrics.js: viewer.py fil
 let METRICS_VER = "__METRICS_VER__";
 const pct = v => (100 * v).toFixed(1) + "%";
 // what each curriculum stage is (examples/train_selfplay.py --stages)
-const STAGE_EXAM = {"0.5": "exam_random", "1": "exam", "1.5": "exam15", "2": "exam2", "3": "exam3", "4": "exam4", "5": "exam5", "6": "exam6", "7": "exam7", "8": "exam8"};   // each stage's exam graph (--stages)
+const STAGE_EXAM = {"0.5": "exam_random", "1": "exam", "1.5": "exam15", "2": "exam2", "3": "exam3", "4": "exam4", "5": "exam5", "6": "exam6", "7": "exam7", "8": "exam8", "run5:1": "exam_human"};   // each stage's exam graph (--stages)
+const HUMAN = "Human decks";                    // (the battles between real players' decks: rl.decks.HUMAN_LABEL)
+// the stages of run5 on count from 1 again (user 2026-12-25): in these tables and in a graph's `only` they are
+// "run5:1"..., so run3's stage graphs and texts can't show for them, nor theirs for run3
+const stageKey = (run, stage) => stage && +((/^run(\d+)/.exec(run || "") || [])[1] || 0) > 3 ? "run5:" + stage : stage;
 const STAGE_LINE = "#e0a526";                   // the line on every graph where a stage began
 // the points of a graph where a stage began: [{i: its first point, stage}]. A point is an update's
 // row (.it) or an exam (its snapshot snap_N is saved after update N-1)
@@ -1357,6 +1361,9 @@ const STAGE_TEXT = {
   "8": "self-play on the 27 deck families with champions (118 real lists, 19 holding one), from the stage 7 AI " +
        "(snapshot {snap8}, moved on from by hand), which plays every list; each side's view flipped left-right at random; " +
        "done once the last 3 exams beat that frozen AI by the matchup marks while it still beats the bot (Bot check)",
+  "run5:1": "self-play from an AI taught on human games, held close to how it plays; {share:human_share} of its battles " +
+       "are between real players' decks, the rest between our 27 families; done once the last 3 exams average the pass mark " +
+       "against the human-taught AI it started from",
 };
 // {snapN} in the texts above and the graphs' descriptions: the snapshot stage N's frozen opponent
 // is now (the trainer's notes, d.frozen; a stage that began again plays a new winner), else the one
@@ -1366,7 +1373,7 @@ const FROZEN_TPL = [];
 // (also {share:KIND}: that opponent's share of the training battles now, from the newest logged
 // "opponents" mix, e.g. "self:0.5,stage:0.2,heuristic:0.05,snapshot:0.25" - never typed in, user 2026-12-17)
 const hasTpl = t => t.includes("{snap") || t.includes("{share:");
-function fillFrozen(fz, opp) {
+function fillFrozen(fz, opp, humanShare) {
   if (!FROZEN_TPL.length) {
     for (const k of Object.keys(STAGE_TEXT)) if (hasTpl(STAGE_TEXT[k])) FROZEN_TPL.push([STAGE_TEXT, k, STAGE_TEXT[k]]);
     for (const [, ms] of METRICS) for (const m of ms)
@@ -1374,13 +1381,14 @@ function fillFrozen(fz, opp) {
   }
   const mix = Object.fromEntries(String(opp || "").split(",").map(p => p.split(":")).filter(p => p.length === 2)
                                  .map(([k, v]) => [k.trim(), parseFloat(v)]));
+  if (humanShare > 0) mix.human_share = humanShare;      // (--human-share, from the run's settings)
   const share = kind => Number.isFinite(mix[kind]) ? `${+(mix[kind] * 100).toFixed(1)}%` : "a share";
   for (const [o, k, t] of FROZEN_TPL)
     o[k] = t.replace(/\{snap([\d.]+)\}/g, (_, st) => String((fz && fz[st]) ?? FROZEN_FIRST[st] ?? "?"))
             .replace(/\{share:(\w+)\}/g, (_, kind) => share(kind));
 }
 // the self-play stages' frozen opponent: the AI as it passed the stage before
-const FROZEN_FOE = {"3": "its frozen stage 2 self", "6": "its frozen stage 5 self", "7": "its frozen stage 6 self", "8": "its frozen stage 7 self"};
+const FROZEN_FOE = {"3": "its frozen stage 2 self", "6": "its frozen stage 5 self", "7": "its frozen stage 6 self", "8": "its frozen stage 7 self", "run5:1": "the human-taught AI it started from"};
 // an exam result (or the exam in progress) belongs to graph m when its opponent and decks match
 // (a saved AI as the opponent, a .pt path: "frozen")
 const oppKind = o => /\.pt$/.test(o || "") ? "frozen" : (o || "heuristic").split("@")[0];
@@ -1786,7 +1794,7 @@ function renderLists(rows, deck, stageStarts, events, familyLists, pairWindow) {
     : lists.length ? `Its wins with each list of the family, ` + (all ? "in all its whole battles (every list meets the same opponents), " : "against its frozen self, ") +
                      `each over the last 20 updates' battles, ` +
                      `or further back until it has ${MIN_BATTLES} battles.`
-    : "No lists known for this deck.", !deck || !lists.length);
+    : deck === HUMAN ? "Thousands of real players' decks, counted together." : "No lists known for this deck.", !deck || !lists.length);
   // (each list's share of the family's battles, by the name: as drawn now once training weights the
   // lists inside a family - --list-focus, logged as list_weights - else the share of its battles it
   // got over the last --pair-window updates, the window those weights are judged on)
@@ -1864,7 +1872,7 @@ function renderChamps(rows, deck, stageStarts, events, deckCards, listCards, cha
   sectionNote("champ", !deck ? "Pick a deck above to see how often it presses its champions' abilities."
     : list.length ? "How many times per battle it presses each champion's ability, in battles with a list that holds " +
                     `the champion, each over the last 20 updates' battles, or further back until it has ${MIN_BATTLES} battles.`
-    : "None of this deck's lists has a champion.", !deck || !list.length);
+    : deck === HUMAN ? "Only measured for our own families." : "None of this deck's lists has a champion.", !deck || !list.length);
   const at = (r, c) => { const b = deckB(r, deck); return b && b.champ && b.champ[c]; };
   dynRows("champRows", "h", "champs|" + deck + "|" + list.join("|"), list.map(c => {
     const h = holders(c);
@@ -2156,7 +2164,7 @@ async function pollStats(cached) {
     };
     if (!d.run) return;                                   // the viewer's own battles: no run to show
     $("trainCol").hidden = false;
-    fillFrozen(d.frozen, ((d.rows || []).findLast(r => r.opponents) || {}).opponents);
+    fillFrozen(d.frozen, ((d.rows || []).findLast(r => r.opponents) || {}).opponents, d.human_share);
     if (!trainBuilt) buildTrain();
     $("trainName").textContent = "· " + d.run;
     // (wt_moves: the share of the workers' time spent waiting for their moves, from worker_time)
@@ -2174,7 +2182,7 @@ async function pollStats(cached) {
     const recent = rows.slice(-20).filter(r => r.steps && r.sps);
     const perUpdate = recent.length ? recent.reduce((a, r) => a + r.steps / r.sps, 0) / recent.length : 0;
     const mins = n => perUpdate ? ` (~${Math.max(1, Math.round(n * perUpdate / 60))} min)` : "";
-    const stage = last && last.stage;
+    const stageNo = last && last.stage, stage = stageKey(d.run, stageNo);      // (stageNo: as the run calls it)
     const clock = s => new Date(s * 1000).toLocaleTimeString("en-US", {hour: "numeric", minute: "2-digit", hour12: true});
     // when the next exam result should come: the exam in progress at its pace so far (rl/exam.py
     // writes how far it is), else (no exam running: waiting for the next snapshot, saved every
@@ -2236,7 +2244,7 @@ async function pollStats(cached) {
     // reads rl/decks.py, again whenever it changes), so a deck's graph follows a change to its list
     for (const [, ms] of METRICS) for (const m of ms)
       if (m.card) m.cardDecks = Object.keys(d.deck_cards || {}).filter(k => d.deck_cards[k].includes(m.card) ||
-                                                                        (+stage >= 7 && ((d.family_cards || {})[k] || []).includes(m.card)));
+                                                                        (!(+stage < 7) && ((d.family_cards || {})[k] || []).includes(m.card)));
     // (the families' other cards ride along with the decks' own for the card and spell graphs)
     if (d.deck_cards) Object.defineProperty(d.deck_cards, "_more", {value: d.family_cards || {}, enumerable: false, configurable: true});
     // drawn in the page's own order (buildTrain: Battles right after Progress; Matchups and Cards
@@ -2266,8 +2274,14 @@ async function pollStats(cached) {
       if (!await breather()) return;
       let v, ser, goal = m.line, note = "", what = "", wait, lineName = m.line !== undefined ? m.lineName || "Needs" : undefined, tagText = "";
       const subText = [];                     // (m.sub: the line under the graph, its parts)
-      // (the run's own cap, once it logs it; until then the default it runs with)
-      if (m.key === "calm_shared_tile" && last && typeof last.calm_tile_cap === "number") goal = last.calm_tile_cap;
+      // (the run's own cap: logged only while the push is on, so no line without it)
+      if (m.key === "calm_shared_tile") goal = last && typeof last.calm_tile_cap === "number" ? last.calm_tile_cap : undefined;
+      if (m.goalKey) goal = last && last[m.goalKey] > 0 ? last[m.goalKey] : undefined;     // (a line the run logs)
+      if (m.key === "hold_far") {             // (its parts, and how hard the pull is now)
+        const w = k => avgOf(rows, k, 1), f = x => typeof x === "number" ? x.toFixed(3) : "–";
+        if (typeof w("hold_far") === "number")
+          subText.push(`play or wait ${f(w("hold_what"))}`, `card ${f(w("hold_card"))}`, `spot ${f(w("hold_tile"))}`, `pull ${+w("hold_strength").toFixed(3)}`);
+      }
       const deck = pick;
       let split = false;                   // (a deck is picked and this graph shows it alone)
       let noChamp = false;                 // (ability_presses with a family none of whose lists has a champion: hidden)
@@ -2310,8 +2324,9 @@ async function pollStats(cached) {
                    `situations; none right after a roll back.`
                  : " (None yet: tools/drift_watch.py measures it beside training.)";
       } else if (m.yard) {
-        // its matches against full-strength RoyaleFish, one point per snapshot played (rf_exam.jsonl)
-        const yx = d.rf_exam || [], e = yx[yx.length - 1];
+        // its matches apart from the stage's exams, one point per snapshot played: against full-strength
+        // RoyaleFish (rf_exam.jsonl), or m.log's (held_exam.jsonl: the held-back human decks)
+        const file = m.log || "rf_exam", yx = d[file] || [], e = yx[yx.length - 1];
         v = e ? e[m.yard] : null;
         ser = {ys: yx.map(x => x[m.yard]), xs: yx};
         what = "Match of ";
@@ -2321,15 +2336,15 @@ async function pollStats(cached) {
         // writes it into exam_now.json) and when it should end, at the pace seen since the page saw it
         // start (it plays only while no stage exam runs, so its pace takes the exams in); else when
         // the next one starts (every rf_exam_every updates, from the log's settings)
-        const nxEl = $("mn_" + m.key), y = d.exam_now && d.exam_now.yardstick;
+        const nxEl = $("mn_" + m.key), y0 = d.exam_now && d.exam_now.yardstick, y = y0 && (y0.log || "rf_exam.jsonl") === file + ".jsonl" ? y0 : null;
         let txt = "";
         if (y && y.games) {
-          const sn = +((String(y.player).match(/snap_0*(\d+)/) || [])[1] || 0), seen = yardSeen.get(sn);
-          if (!seen || y.done < seen.done) yardSeen.set(sn, {done: y.done, at: d.now});
-          const s0 = yardSeen.get(sn), rate = d.now - s0.at > 120 && y.done > s0.done ? (y.done - s0.done) / (d.now - s0.at) : 0;
+          const sn = +((String(y.player).match(/snap_0*(\d+)/) || [])[1] || 0), seen = yardSeen.get(file + sn);
+          if (!seen || y.done < seen.done) yardSeen.set(file + sn, {done: y.done, at: d.now});
+          const s0 = yardSeen.get(file + sn), rate = d.now - s0.at > 120 && y.done > s0.done ? (y.done - s0.done) / (d.now - s0.at) : 0;
           txt = `Snapshot ${sn}: ${y.done}/${y.games} battles in` + (rate ? ` · result ~${clock(d.now + (y.games - y.done) / rate)}` : "");
-        } else if (last && perUpdate && (d.rf_exam_every || 0) > 0 && d.training !== false) {
-          const ev = d.rf_exam_every, at = Math.ceil((last.it + 2) / ev) * ev;
+        } else if (last && perUpdate && (d[file + "_every"] || 0) > 0 && d.training !== false) {
+          const ev = d[file + "_every"], at = Math.ceil((last.it + 2) / ev) * ev;
           txt = `Next match: snapshot ${at}, from ~${clock(d.now + (at - last.it - 1) * perUpdate)}`;
         }
         nxEl.hidden = !txt; nxEl.textContent = txt;
@@ -2373,9 +2388,12 @@ async function pollStats(cached) {
           let each = (last && last.pass_each) || (/\||archetypes/.test(m.decks || "") ? 0.8 : null);
           if (each && typeof each === "object") each = each[deck];
           if (each) { goal = each; lineName = `${dn(deck)} needs`; }
+          else if (m.n) { goal = undefined; lineName = undefined; }      // (a stage with no mark for each deck: run5's)
           // a deck needs its line in just one of the last few exams: its best of them, under the name
           if (over && dx.length) {
-            tagText = `best of last ${over}: ${pct(Math.max(...ser.ys.slice(-over)))}`;
+            const lastN = ser.ys.slice(-over);
+            tagText = each || !m.n ? `best of last ${over}: ${pct(Math.max(...lastN))}`
+                                   : `last ${over} averaged: ${pct(lastN.reduce((s, y) => s + y, 0) / lastN.length)}`;
           }
           split = true;
         }
@@ -2470,7 +2488,7 @@ async function pollStats(cached) {
         const pre = deck + " vs ";
         let n = 0;
         for (const r of rows) {
-          if (r.stage !== stage || (r.pair_bot === undefined && r.vs_bot === undefined)) continue;
+          if (r.stage !== stageNo || (r.pair_bot === undefined && r.vs_bot === undefined)) continue;
           const add = (row, sgn) => {
             for (const [k, [w, c]] of Object.entries(row.pair_bot || {})) {
               if (!k.startsWith(pre)) continue;
@@ -2643,6 +2661,7 @@ async function pollStats(cached) {
       const shared = !!deck && !split;
       m._allOnly = shared;
       const el = $("mv_" + m.key), nameEl = el.closest(".metric").querySelector(".name");
+      if (m.stageLabel) nameEl.firstChild.nodeValue = m.stageLabel[stage] || m.label;     // (another name in some stages)
       if (shared) nameEl.dataset.tag = "all decks";
       else if (tagText) nameEl.dataset.tag = tagText;
       else delete nameEl.dataset.tag;
@@ -2651,9 +2670,10 @@ async function pollStats(cached) {
       el.closest(".metric").hidden = other ||       // (another deck's card while a deck is picked)
         staleKey(rows, m, d.stopped) ||                        // (a number training stopped logging: its feature was removed)
         // (the full-strength RoyaleFish match once the run has it off - --rf-exam-every 0 - and none is playing)
-        !!(m.yard && !(d.rf_exam_every > 0) && !(d.exam_now && d.exam_now.yardstick && d.exam_now.yardstick.games)) ||
+        !!(m.yard && !(d[(m.log || "rf_exam") + "_every"] > 0) && !(d.exam_now && d.exam_now.yardstick && d.exam_now.yardstick.games &&
+                      (d.exam_now.yardstick.log || "rf_exam.jsonl") === (m.log || "rf_exam") + ".jsonl")) ||
         shared ||                                   // (one number for all decks: on All decks only)
-        !!(m.until && stage && +stage > +m.until) ||
+        !!(m.until && stage && !(+stage <= +m.until)) ||
         !!(m.only && stage && !m.only.includes(String(stage))) ||      // (graphs of some stages only: the self-play ones)
         // nor another stage's exam: only the current stage's is in use (run3 spent a while in
         // stage 2 before moving back to 1.5, so stage 2's has old points). A stage the viewer has no
@@ -2686,9 +2706,9 @@ async function pollStats(cached) {
     // a section with no graph showing (Win conditions and Buildings with All decks, Buildings with
     // Golem Beatdown picked): its title stays, with a line saying why, as Matchups and Cards played do
     const STUB = {
-      "Win conditions": d => d ? `None measured for ${dn(d)}'s cards yet.`
+      "Win conditions": d => d === HUMAN ? "Only measured for our own families." : d ? `None measured for ${dn(d)}'s cards yet.`
                                : "Pick a deck above to see where it places its win conditions.",
-      "Buildings": d => d ? `${dn(d)} has no defensive building.`
+      "Buildings": d => d === HUMAN ? "Only measured for our own families." : d ? `${dn(d)} has no defensive building.`
                           : "Pick a deck above to see where and when it plays its defensive buildings.",
     };
     METRICS.forEach(([group, ms], gi) => {
@@ -2708,11 +2728,11 @@ async function pollStats(cached) {
     // snapshot passed the stage before, with its score (the note of that pass)
     if (stage) {
       const notes = d.notes || [];
-      const began = notes.filter(n => n.stage === stage).pop();
+      const began = notes.filter(n => n.stage === stageNo).pop();
       const pass = notes.filter(n => n.passed).pop();
       const m = pass && String(pass.note).match(/\((snap_0*(\d+))\.pt: ([\d.]+%)/);
       const since = began ? `Began ${esc(ampm(began.time))} · ${(t.updates - began.after_update).toLocaleString()} updates ago` +
-        (m && pass.passed !== stage ? `, after stage ${esc(pass.passed)} was passed by the snapshot from update ${+m[2]} (${esc(m[3])})` : "")
+        (m && pass.passed !== stageNo ? `, after stage ${esc(pass.passed)} was passed by the snapshot from update ${+m[2]} (${esc(m[3])})` : "")
         : "";
       // who it plays in training now: the newest update's mix (logged as "stage:0.7,self:0.2,..."),
       // "stage" being the stage's own opponent
@@ -2722,9 +2742,10 @@ async function pollStats(cached) {
                    royalefish: "RoyaleFish, held back"};
       const mixNow = String((last && last.opponents) || "").split(",").map(x => x.split(":")).filter(x => x.length === 2 && +x[1] > 0)
         .sort((a, b) => +b[1] - +a[1]).map(([k, w]) => `<b>${Math.round(+w * 100)}%</b> ${esc(WHO[k] || k)}`).join(" · ");
-      $("trainStage").innerHTML = `<b>Stage ${esc(stage)}</b> · ${esc(STAGE_TEXT[stage] || "")}` +
-                                  (STAGE_EXAM[stage] ? "" : `<div class="since">The viewer has no exam graph for stage ${esc(stage)} yet.</div>`) +
+      $("trainStage").innerHTML = `<b>Stage ${esc(stageNo)}</b> · ${esc(STAGE_TEXT[stage] || "")}` +
+                                  (STAGE_EXAM[stage] ? "" : `<div class="since">The viewer has no exam graph for stage ${esc(stageNo)} yet.</div>`) +
                                   (mixNow ? `<div class="since">Training battles now: ${mixNow}</div>` : "") +
+                                  (last && last.value_first ? `<div class="since">Only the win estimate learns for now: how it plays doesn't change yet.</div>` : "") +
                                   (since ? `<div class="since">${since}</div>` : "");
     }
     $("trainNote").hidden = true;         // (said in the stage box)

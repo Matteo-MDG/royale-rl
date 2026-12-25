@@ -36,7 +36,7 @@ sys.path.insert(0, str(ROOT))
 # threads (a policy played on the CPU) are left alone.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-from rl.decks import ARCHETYPES, DECK_CHANGES, to_internal, validate  # noqa: E402
+from rl.decks import ARCHETYPES, DECK_CHANGES, changes_in, to_internal, validate  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.replay import display_names  # noqa: E402
 
@@ -416,6 +416,9 @@ class RunStats:
                "lr": lambda a, b: f"Learning rate {a:g} → {b:g}" + (" (smaller, steadier steps)" if b < a else " (bigger steps)"),
                "pair_window": lambda a, b: f"Pairing shares and the bot check judged on the last {a} → {b} updates",
                "stage_opponents": lambda a, b: _mixes_line(a, b),
+               "hold": lambda a, b: (f"May move from human play: {a:g} → {b:g}" if b else "Hold to human play off"),
+               "human_share": lambda a, b: f"Battles between decks people play: {a:.0%} → {b:.0%}",
+               "value_first": lambda a, b: f"First updates for the win estimate alone: {a} → {b}",
                "mirror": lambda a, b: ("Mirror training off" if not b else "Mirror training on" if not a
                                        else f"Mirror training: {a:.0%} → {b:.0%} of the chosen decisions")}
     # settings added with no CHANGES entry: a line when one first appears turned on (2026-12-11:
@@ -436,6 +439,9 @@ class RunStats:
                                           # for its 2 -> 0 drew on 2026-12-14 and the user asked why)
                      # measuring only: what is saved or measured beside training, never what it learns
                      # ("--dump-rows 10 -> 120" drew a line on 2026-12-17 and the user asked why)
+                     "held_exam_every", "held_exam_games",
+                     "start_from",    # (a new run's first weights: nothing once it has begun)
+                     "micro",         # (the learning batch's pieces: the same step, less memory)
                      "dump_rows", "dump_dir", "dump_max_gb", "measure_every"}
     # CHANGES entries that only made training faster (same moves, same learning): no line (user
     # 2026-12-05: lines are for changes to what the AI sees, does or learns)
@@ -721,10 +727,10 @@ class RunStats:
         return sorted(k for k, rows in self.by_key.items() if rows and rows[-1][0][0] < first)
 
     def version(self) -> str:
-        """Which state of the run's logs (log.jsonl, exam.jsonl, drift.jsonl, rf_exam.jsonl) a snapshot shows:
+        """Which state of the run's logs (log.jsonl, exam.jsonl, drift.jsonl, rf_exam.jsonl, held_exam.jsonl) a snapshot shows:
         their sizes."""
         out = []
-        for name in ("log.jsonl", "exam.jsonl", "drift.jsonl", "rf_exam.jsonl"):
+        for name in ("log.jsonl", "exam.jsonl", "drift.jsonl", "rf_exam.jsonl", "held_exam.jsonl"):
             try:
                 out.append(str((self.folder / name).stat().st_size))
             except OSError:
@@ -781,36 +787,22 @@ class RunStats:
             except OSError:
                 pass
             drift.sort(key=lambda e: str(e.get("player")))
-            # its matches against full-strength RoyaleFish (training's --rf-exam-every, rl.exam.yardstick)
-            yard = []
-            try:
-                for ln in (self.folder / "rf_exam.jsonl").read_text(encoding="utf-8").splitlines():
-                    try:
-                        e = json.loads(ln)
-                    except ValueError:
-                        continue
-                    m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
-                    if m and isinstance(e.get("score"), (int, float)):
-                        row = {k: e.get(k) for k in ("player", "games", "score", "ci95", "time")}
-                        row["it"] = int(m.group(1)) - 1         # (its update: the same span as the other graphs)
-                        if row["it"] in self.at:
-                            row["at_s"], row["at_battles"] = self.at[row["it"]]
-                        yard.append(row)
-            except OSError:
-                pass
-            yard.sort(key=lambda e: e["it"])
+            # its matches apart from the stage's exams (rl.exam.yardstick): against full-strength RoyaleFish
+            # (--rf-exam-every), and on the held-back human decks (--held-exam-every)
+            yard, held = self._matches("rf_exam.jsonl"), self._matches("held_exam.jsonl")
             log = self.folder / "log.jsonl"
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
             return {"run": self.folder.name, "training": training_running(self.folder.name),
                     **self._rows_for(since, token), "seq": self.count, "token": self.token,
-                    "keep": self.KEEP, "stopped": self._stopped(), "totals": self.totals, "exam": exam, "drift": drift, "rf_exam": yard,
+                    "keep": self.KEEP, "stopped": self._stopped(), "totals": self.totals, "exam": exam, "drift": drift, "rf_exam": yard, "held_exam": held,
                     "stage_starts": self.stage_starts, "frozen": self.frozen, "events": self._events(), "deck_cards": decks_now()["cards"],
                     "family_cards": decks_now()["family_cards"], "family_lists": decks_now()["family_lists"],
                     "family_list_cards": decks_now()["family_list_cards"],
                     "family_names": decks_now()["family_names"], "list_names": decks_now()["list_names"],
                     "champions": decks_now()["champions"],
-                    "deck_eras": [u for u, _, _ in decks_now()["changes"]],
+                    # (the updates are run3's: another run has no deck eras)
+                    "deck_eras": [u for u, _, _ in (decks_now()["changes"] if changes_in(self.folder.name) else [])],
                     # each learning rate's stretch and the average update size / clipped share it gave
                     "lr_periods": [{"from": p["from"], "to": p["to"], "lr": p["lr"], "n": p["n"],
                                     "kl": p["kl"] / p["n"] if p["n"] else None,
@@ -824,8 +816,31 @@ class RunStats:
                     "snapshot_every": ((self._start_prev or {}).get("settings") or {}).get("snapshot_every"),
                     # how often the RoyaleFish match runs (its last start), for that graph's counter
                     "rf_exam_every": ((self._start_prev or {}).get("settings") or {}).get("rf_exam_every"),
+                    "human_share": ((self._start_prev or {}).get("settings") or {}).get("human_share"),
+                    "held_exam_every": ((self._start_prev or {}).get("settings") or {}).get("held_exam_every"),
                     "newest_snap": self.newest_snap(),
                     "started": started, "updated": updated, "now": time.time()}
+
+    def _matches(self, name: str) -> list:
+        """A run's matches apart from its stage exams (rl.exam.yardstick's `name`.jsonl), oldest snapshot first."""
+        out = []
+        try:
+            lines = (self.folder / name).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return out
+        for ln in lines:
+            try:
+                e = json.loads(ln)
+            except ValueError:
+                continue
+            m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
+            if m and isinstance(e.get("score"), (int, float)):
+                row = {k: e.get(k) for k in ("player", "games", "score", "ci95", "time")}
+                row["it"] = int(m.group(1)) - 1         # (its update: the same span as the other graphs)
+                if row["it"] in self.at:
+                    row["at_s"], row["at_battles"] = self.at[row["it"]]
+                out.append(row)
+        return sorted(out, key=lambda e: e["it"])
 
     def kept_numbers(self, idx: dict) -> dict:
         """The battle list's numbers as the totals count battles: training numbers each battle by all

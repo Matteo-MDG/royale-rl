@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import torch
 
-from .env import CELLS, N_SLOTS, PLAY_BASE, H, W
+from .env import CELLS, N_SLOTS, PLAY_BASE, UNIT_STATE, H, W
 
 # where the left-right numbers are in each row (rl/env.py Encoder.observe)
 UNIT_X, UNIT_ON, UNIT_DX = 0, 9, (17, 20)        # x, "a unit or spell is here", target / motion dx
+STATE_DX = tuple(i for i, n in enumerate(UNIT_STATE) if n.endswith("_dx"))      # "unit_state": to its next spots dx
 SHOT_X, SHOT_ON, SHOT_DX = 1, 0, (4, 6)          # x, "a shot is here", motion / to-target dx
 PLAY_X, PLAY_WHERE = 2, 4                        # x, "where it was played is known"
 TOWERS = ((6, 7), (9, 10))                       # scalars: own / enemy princess towers (view left, right)
@@ -51,6 +52,10 @@ def mirror_obs(obs: dict) -> dict:
     out["grid"] = torch.flip(obs["grid"], dims=[-1])
     if "units" in obs:                          # (each part only where the observation has it)
         out["units"] = _units(obs["units"])
+    if "unit_state" in obs:
+        out["unit_state"] = obs["unit_state"].clone()
+        for k in STATE_DX:
+            out["unit_state"][..., k] = -obs["unit_state"][..., k]
     if "shots" in obs:
         out["shots"] = _shots(obs["shots"])
     if "plays" in obs:

@@ -27,7 +27,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FILES = ("tests/test_rl.py", "tests/test_decks.py", "tests/test_search_lessons.py")
+FILES = ("tests/test_rl.py", "tests/test_decks.py", "tests/test_search_lessons.py", "tests/test_run5.py")
 TIMES = ROOT / "tests" / ".durations.json"
 DURATION = re.compile(r"^\s*([\d.]+)s\s+\S+\s+\((?:__main__\.)?([\w.]+)\)")
 

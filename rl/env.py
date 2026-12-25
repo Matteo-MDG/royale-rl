@@ -98,7 +98,7 @@ from gymnasium import spaces
 
 from .cards import CardTable, can_hit, spell_reach
 from .decks import DeckPool, tower_row
-from .engine import ARENA_H, ARENA_W, MIRROR, TOWER_PLAIN, EngineBattle
+from .engine import ARENA_H, ARENA_W, MIRROR, TOWER_PLAIN, EngineBattle, drill_moves
 
 W, H = 18, 32
 TILE = 1000
@@ -283,7 +283,11 @@ UNIT_STATE = ("rep_left", "rep_share", "timed_left", "timed_share", "quest", "qu
               # (from ~15000; ~14900 compared with its side's King Tower);
               # "level_gain" / "level_loss" (~15000): levels gained / lost since it came on the board
               # (the pancakes, the de-level), /3
-              "level", "level_up", "level_down", "level_gain", "level_loss")
+              "level", "level_up", "level_down", "level_gain", "level_loss",
+              # (2026-12-24, user) the evolved Goblin Drill, from when it first came up: where it comes up next ("next_on" 1, and how
+              # far left-right / up-down that is from where it is, as a target's) and the time after ("last_..."). They follow from
+              # its first spot (rl/engine.py drill_path), so both players are told; its first spot, never before it is up
+              "next_on", "next_dx", "next_dy", "last_on", "last_dx", "last_dy")
 US_F = len(UNIT_STATE)
 # shots in flight that don't follow their target (obs "shots" / "shot_ids": a Mortar's shell, a
 # Bowler's rock, a Magic Archer's arrow, a Princess's arrows...): they land where they were aimed,
@@ -807,6 +811,7 @@ class Encoder:
         fx_born, dig_target = getattr(b, "fx_born", {}), getattr(b, "dig_target", {})
         time_left = getattr(b, "time_left", {})         # (the game's own countdowns; else timed from our first look)
         deploy_from, level_first = getattr(b, "deploy_from", {}), getattr(b, "level_first", {})
+        drill_next = getattr(b, "drill_next", {})
         us_idle_prog, us_idle_left, us_charge, us_level = _US["idle_prog"], _US["idle_left"], _US["charge"], _US["level"]
         us_up, us_down, us_gain, us_loss = _US["level_up"], _US["level_down"], _US["level_gain"], _US["level_loss"]
         for i, (_, _, u, vy, own) in enumerate(rows[:MAX_UNITS]):
@@ -882,6 +887,10 @@ class Encoder:
                     first = level_first.get(u.id, lv)
                     unit_state[i, us_gain] = min(1.0, max(0, lv - first) / 3.0)
                     unit_state[i, us_loss] = min(1.0, max(0, first - lv) / 3.0)
+            to = drill_next.get(u.id)
+            if to:                                # an evolved Goblin Drill: the spots left (underground too: it follows from the first)
+                for (tx, ty), k in zip(to[drill_moves(u.timers):], (_US["next_on"], _US["last_on"])):
+                    unit_state[i, k:k + 3] = 1.0, sx * (tx - u.x) / ARENA_W, sgn * (ty - u.y) / ARENA_H
         if urows:
             units[:len(urows)] = urows
         vx = lambda x: (ARENA_W - x if flipped else x) / ARENA_W
@@ -1264,7 +1273,7 @@ def observation_space(enc: Encoder) -> spaces.Dict:
         "play_ids": spaces.Box(0, len(enc.vocab.cards), (MAX_PLAYS,), np.int64),
         "unit_fx": spaces.Box(0, np.inf, (MAX_UNITS, FX_F), np.float32),
         "unit_bits": spaces.Box(0, np.iinfo(np.int64).max, (MAX_UNITS, 2), np.int64),
-        "unit_state": spaces.Box(0, 1, (MAX_UNITS, US_F), np.float32),
+        "unit_state": spaces.Box(-1, 1, (MAX_UNITS, US_F), np.float32),
         "shots": spaces.Box(-np.inf, np.inf, (MAX_SHOTS, SHOT_F), np.float32),
         "shot_ids": spaces.Box(0, N_UNIT_IDS, (MAX_SHOTS,), np.int64),
         "card_live": spaces.Box(0, 1, (CARD_SLOTS, CL_F), np.float32),

@@ -143,6 +143,13 @@ COLS = (
     # each one's spot is drawn at random in the battle (the Skeleton King's; Graveyard's are a fixed
     # pattern: the same battle run on under four different dice, 2026-12-22)
     "spawn_min", "spawn_random",
+    # (user 2026-12-25) something it brings out - alive, by a scripted move or when it dies - attacks flying
+    # units (the Ram Rider's rider, the Goblin Giant's and Goblin Hut's Spear Goblins, the Night Witch's
+    # bats, the Lava Hound's pups): its own "air" is only about its own attack
+    "brings_air",
+    # goes for the nearest target WITHOUT its own effect on it, and for one that has it only when all do
+    # (the Ram Rider's snare; on her card too, whose own unit is the ram)
+    "fresh_first",
 )
 CARD_OWN = ("cost", "n", "n2", "troop", "building", "spell", "enemy_side", "radius", "spread", "waves", "shots",
             "stagger", "mirror", "champion", "own_troops", "evo", "hero")
@@ -230,7 +237,7 @@ def child_fx(d: Data, name, count=1.0) -> dict:
     if not c:
         return {}
     v = unit_cols(d, c, depth=3)
-    return {"spawn_n": count / 10.0, "spawn_hp": v.get("hp", 0.0), "spawn_dps": v.get("dps", 0.0)}
+    return {"spawn_n": count / 10.0, "spawn_hp": v.get("hp", 0.0), "spawn_dps": v.get("dps", 0.0), "spawn_air": v.get("air", 0.0)}
 
 
 ACTION_LINKS = ("SubActions", "NextAction", "ActionToExecute", "OnActivateAction", "Actions", "OnTrueAction",
@@ -264,6 +271,8 @@ def action_fx(d: Data, a, depth=0, seen=()) -> dict:
         up(out, "heal", num(a.get("Value")) * LEVEL / 1000.0)
     for k in ("PushBackDamage", "TetherDamage", "StrongDamage"):
         up(out, "dmg", num(a.get(k)) * LEVEL / 1000.0)
+    if num(a.get("TetherDamage")):                       # (Goblinstein's ability: who its tether hurts)
+        reach(d, a.get("TetherDamageTargets"), out)
     for k in ("PushBackStrength", "PushbackStrength"):
         up(out, "push", num(a.get(k)) / 3000.0)
     up(out, "radius", num(a.get("PushBackRadius")) / 10000.0)
@@ -298,6 +307,15 @@ def action_fx(d: Data, a, depth=0, seen=()) -> dict:
     return out
 
 
+def reach(d: Data, name, out: dict) -> None:
+    """hits_gnd / hits_air from a target filter: it is against enemy troops; the air unless it leaves flying ones out."""
+    f = d.row("game_object_filters", name)
+    if f.get("MatchTeamEnemy") and f.get("MatchTypeCharacters"):
+        out["hits_gnd"] = 1.0
+        if "Flying" not in (f.get("Filters") or []):
+            out["hits_air"] = 1.0
+
+
 def area_fx(d: Data, name, depth=0) -> dict:
     """What a spell area does to those in it."""
     a = d.row("area_effect_objects", name)
@@ -308,10 +326,8 @@ def area_fx(d: Data, name, depth=0) -> dict:
     up(out, "dmg", num(dmg) * LEVEL / 1000.0)
     # ("hits_air": it does something to enemy flying units: its target filter is against enemy
     # troops and doesn't leave flying ones out)
-    f = d.row("game_object_filters", a.get("Filter"))
-    if (num(dmg) or a.get("Buff")) and f.get("MatchTeamEnemy") and f.get("MatchTypeCharacters") \
-            and "Flying" not in (f.get("Filters") or []):
-        out["hits_air"] = 1.0
+    if num(dmg) or a.get("Buff"):
+        reach(d, a.get("Filter"), out)
     if isinstance(dmg, dict) and num(dmg) and "TowerDamage" in dmg:
         up(out, "tower_cut", 1.0 - num(dmg, "TowerDamage") / num(dmg))
     up(out, "radius", num(a.get("Radius")) / 10000.0)
@@ -330,7 +346,10 @@ def area_fx(d: Data, name, depth=0) -> dict:
         merge(out, child_fx(d, a["SpawnCharacter"], max(1.0, life / every) if every > 0 else 1.0))
     for k in ("OnStartingAction", "OnHitAction", "OnHitSelfAction", "OnLifeTimeEndAction"):
         if a.get(k):
-            merge(out, action_fx(d, a[k], depth + 1))
+            does = action_fx(d, a[k], depth + 1)
+            if k == "OnHitAction" and any(does.get(x) for x in ("dmg", "dot", "slow", "stop", "pull", "curse")):
+                reach(d, a.get("Filter"), out)           # (its harm is in the action: Goblin Curse)
+            merge(out, does)
     return out
 
 
@@ -343,6 +362,8 @@ def shot_fx(d: Data, name, depth=0) -> dict:
     up(out, "dmg", num(p.get("Damage")) * LEVEL / 1000.0)
     if (num(p.get("Damage")) or p.get("TargetBuff")) and p.get("Radius") and p.get("AoeToAir"):
         out["hits_air"] = 1.0                                # (a splash that reaches flying units)
+    if (num(p.get("Damage")) or p.get("TargetBuff")) and p.get("Radius") and p.get("AoeToGround"):
+        out["hits_gnd"] = 1.0
     up(out, "tower_cut", -num(p.get("CrownTowerDamagePercent")) / 100.0)
     up(out, "radius", max(num(p.get("Radius")), num(p.get("ProjectileRadius"))) / 10000.0)
     up(out, "push", num(p.get("Pushback")) / 3000.0)
@@ -391,6 +412,7 @@ def shot_cols(d: Data, name) -> dict:
         up(v, "roll", num(roll.get("ProjectileRange")) / 10000.0)
         roll = d.row("projectiles", roll.get("SpawnProjectile")) if roll.get("SpawnProjectile") else {}
     up(v, "splash_air", fx.get("hits_air", 0.0))
+    up(v, "brings_air", fx.get("spawn_air", 0.0))
     put_fx(v, fx, "hit_", ("stop", "slow", "dot", "heal", "pull", "haste", "curse", "clone", "time"))
     put_fx(v, fx, "", ("spawn_n", "spawn_hp", "spawn_dps"))
     return v
@@ -422,7 +444,12 @@ def area_cols(d: Data, name) -> dict:
     if f.get("MatchTeamEnemy") and f.get("MatchTypeCharacters"):
         up(v, "gnd", 1.0)
         up(v, "air", 0.0 if "Flying" in (f.get("Filters") or []) else 1.0)
+    # (2026-12-25, watch/air_check.py: an area whose own filter is a dummy and that starts the real one by
+    # an action - Goblin Curse, Rage's damage, the evo Cannon's bombs, Goblinstein's tether - said neither)
+    up(v, "gnd", fx.get("hits_gnd", 0.0))
+    up(v, "air", fx.get("hits_air", 0.0))
     up(v, "splash_air", fx.get("hits_air", 0.0))
+    up(v, "brings_air", fx.get("spawn_air", 0.0))
     put_fx(v, fx, "hit_", ("stop", "slow", "dot", "heal", "pull", "haste", "curse", "clone", "time"))
     put_fx(v, fx, "", ("spawn_n", "spawn_hp", "spawn_dps"))
     return v
@@ -513,7 +540,10 @@ def unit_cols(d: Data, c: dict, depth=0) -> dict:
         up(v, "min_range", num(c.get("MinimumRange")) / 10000.0)
         up(v, "melee", 1.0 if not shots and num(c.get("Range")) <= 2000 else 0.0)
         up(v, "gnd", 1.0 if c.get("AttacksGround") else 0.0)
-        up(v, "air", 1.0 if c.get("AttacksAir") else 0.0)
+        # (Golem, Ice Golem, Lava Hound: their file says AttacksAir, but they only go for buildings)
+        up(v, "air", 1.0 if c.get("AttacksAir") and not c.get("TargetOnlyBuildings") else 0.0)
+        up(v, "fresh_first", 1.0 if c.get("IgnoreTargetsWithBuff") and c.get("DeprioritizeTargetsWithBuff") and any(
+            (d.row("projectiles", x) or {}).get("TargetBuff") == c["IgnoreTargetsWithBuff"] for x in shots) else 0.0)
         up(v, "splash", max(num(c.get("AreaDamageRadius")) / 10000.0, fx.get("radius", 0.0)))
         up(v, "around_self", 1.0 if c.get("SelfAsAoeCenter") else 0.0)
         up(v, "shots", n_shots / 10.0 if n_shots > 1 else 0.0)
@@ -621,9 +651,11 @@ def unit_cols(d: Data, c: dict, depth=0) -> dict:
         up(v, "spawn_fly", 1.0 if d.row("characters", c["SpawnCharacter"]).get("FlyingHeight") else 0.0)
         up(v, "spawn_every", num(c.get("SpawnPauseTime")) / 10000.0)
         up(v, "spawn_first", num(c.get("SpawnStartTime")) / 10000.0)
+        up(v, "brings_air", kid.get("spawn_air", 0.0))
     elif start.get("spawn_n"):                               # (brought out by its own actions: the Goblin Hut)
         put_fx(v, start, "", ("spawn_n", "spawn_hp", "spawn_dps"))
         up(v, "spawn_every", start.get("every", 0.0))
+    up(v, "brings_air", start.get("spawn_air", 0.0))
     # when it lands
     up(v, "start_push", num(c.get("SpawnPushback")) / 3000.0)
     up(v, "start_radius", num(c.get("SpawnPushbackRadius")) / 10000.0)
@@ -643,13 +675,15 @@ def unit_cols(d: Data, c: dict, depth=0) -> dict:
             v["death_n"] = v.get("death_n", 0.0) + n / 10.0
             up(v, "death_hp", kv.get("hp", 0.0))
             up(v, "death_dps", kv.get("dps", 0.0))
+            up(v, "brings_air", kv.get("air", 0.0))
         else:                                                # (a bomb: what it leaves when it goes off)
             merge(death, unit_death(d, kid, depth + 1), sum_keys=())
     merge(death, unit_death(d, c, depth), sum_keys=())
     put_fx(v, death, "death_", ("dmg", "radius", "slow", "stop", "haste", "push"))
+    up(v, "brings_air", death.get("spawn_air", 0.0))
     # any of its splash reaches flying units: its own splash attack, its shots' or on-hit areas,
     # what it does landing, what its death leaves (2026-12-05)
-    own_splash = attacks and num(c.get("AreaDamageRadius")) and c.get("AttacksAir")
+    own_splash = attacks and num(c.get("AreaDamageRadius")) and v.get("air")
     up(v, "splash_air", 1.0 if own_splash or fx.get("hits_air") or start.get("hits_air") or death.get("hits_air") else 0.0)
     return v
 
@@ -739,7 +773,11 @@ def card_cols(d: Data, table: str, row: dict, units: dict | None = None) -> dict
             death = unit_death(d, c)
             if death:
                 cols = {**cols, **{"hit_" + k: death[k] for k in ("stop", "slow", "dot", "heal", "haste", "time") if death.get(k)},
-                        "splash": death.get("radius", 0.0), "dmg": max(cols.get("dmg", 0.0), death.get("dmg", 0.0))}
+                        "splash": death.get("radius", 0.0), "dmg": max(cols.get("dmg", 0.0), death.get("dmg", 0.0)),
+                        "gnd": max(cols.get("gnd", 0.0), death.get("hits_gnd", 0.0)), "air": max(cols.get("air", 0.0), death.get("hits_air", 0.0))}
+        rider = d.row("characters", name).get("SpawnCharacter")
+        if units and rider in units and units[rider].get("fresh_first"):       # (the Ram Rider: the ram's rider has it)
+            cols["fresh_first"] = units[rider]["fresh_first"]
         up(v, nk, count / 15.0)
         for k, x in cols.items():
             if x:
@@ -857,6 +895,11 @@ def granted_charge(root: Path = ROOT) -> dict:
 
 
 FIXES = {
+    # what the engine shows of the air (watch/air_check.py, 2026-12-25): the Mighty Miner's bomb and the evo
+    # Electro Giant's pulse hurt a flyer; the evo Royal Giant's push doesn't, and his hits freeze nothing
+    # (a "Freeze" left in his file that the game doesn't use)
+    "ElectroGiant_EV1": {"splash_air": 1.0},
+    "RoyalGiant_EV1": {"splash_air": 0, "hit_stop": 0, "hit_time": 0},
     # its speed-ups (+100% / +200% hit speed after 3 / 6 hits) are its own, not what its hits do
     "LittlePrince": {"hit_haste": 0, "hit_time": 0, "act_spawn_n": 0.1, "act_spawn_hp": 1.6, "act_spawn_dps": 0.1941},
     # the evo Witch heals from her skeletons' souls (act_self_heal), not when she lands; she brings
@@ -874,9 +917,9 @@ FIXES = {
     # what these buttons do, seen by pressing each one in the engine and not (watch/ability_audit.py,
     # 2026-12-22); the rows didn't say it
     "SkeletonKing": {"act_spawn_n": 0.6, "act_spawn_hp": 0.001, "act_spawn_dps": 0.0745, "spawn_min": 0.25, "spawn_random": 1.0},
-    "MightyMiner": {"act_area_dmg": 0.332, "act_area_radius": 0.3},
+    "MightyMiner": {"act_area_dmg": 0.332, "act_area_radius": 0.3, "splash_air": 1.0},
     "BalloonHero": {"act_spawn_n": 0.1, "act_spawn_hp": 0.473, "act_spawn_dps": 0.1862},
-    "MusketeerHero": {"act_spawn_hp": 1.536, "act_spawn_dps": 0.297},
+    "MusketeerHero": {"brings_air": 1.0, "act_spawn_hp": 1.536, "act_spawn_dps": 0.297},
     "IceWizardHero": {"act_spawn_n": 0.1},
     "ArcherQueen": {"act_self_invis": 0.7},
     "WizardHero_air": {"act_area_dmg": 0.043, "act_area_radius": 0.4},             # (each shot's small whirlwind)
@@ -904,6 +947,7 @@ def scripted_moves(units: dict, root: Path = ROOT) -> dict:
     import tomllib
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import make_effects as me
+    me.ROOT = root
     allbuffs = me.all_buffs()
     L = LEVEL / 1000.0
     OTHERS = {"OnHitAction", "OnHitTargetAction", "TargetBuff", "Buff", "InstigatorAction", "ActionOnTargets",
@@ -988,6 +1032,7 @@ def scripted_moves(units: dict, root: Path = ROOT) -> dict:
                             spawned[id(o)] = max(1.0, num(o.get("Count"))) / 10.0      # (once per action)
                             up(v, "act_spawn_hp", s.get("hp", 0.0))
                             up(v, "act_spawn_dps", s.get("dps", 0.0))
+                            up(v, "brings_air", s.get("air", 0.0))
                         elif ct == "ActionGhostEvoSpawnSummon":
                             for k in ("LeftSummonType", "RightSummonType"):
                                 s = units.get(o.get(k), {})
@@ -1082,6 +1127,8 @@ def scripted_moves(units: dict, root: Path = ROOT) -> dict:
                         # (an aura that follows the unit and gives its own side and the other side
                         # buffs: the evo Baby Dragon's wind)
                         up(v, "act_area_dmg", a.get("dmg", 0.0))
+                        if a.get("dmg") and a.get("splash_air"):
+                            v["splash_air"] = 1.0
                         up(v, "act_area_radius", max(a.get("splash", 0.0), num(o.get("MaxRadius")) / 10000.0))
                         up(v, "act_push", a.get("push", 0.0))
                     elif osect == "SELFBUFF":
@@ -1175,12 +1222,12 @@ def main() -> None:
         if hp_scale and cols.get("hp"):
             cols["hp"] *= hp_scale / LEVEL
         units[n] = clean(cols, COLS)
-    for n, cols in {**action_damage(), **granted_charge(), **chain_attacks()}.items():
+    for n, cols in {**action_damage(root), **granted_charge(root), **chain_attacks(root)}.items():
         if n in units:
             units[n] = clean({**units[n], **cols}, COLS)
-    for n, cols in scripted_moves(units).items():
+    for n, cols in scripted_moves(units, root).items():
         units[n] = clean({**units[n], **cols}, COLS)
-    for n, cols in staged_areas(units).items():
+    for n, cols in staged_areas(units, root).items():
         units[n] = clean({**units[n], **cols}, COLS)
     # values the field rules got wrong, put right by hand (2026-12-20 audit, each checked in the game
     # files or the engine's battles): a buff a unit gives ITSELF read as one its hits give others, and

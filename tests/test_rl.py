@@ -1163,7 +1163,7 @@ class ViewerEffects(unittest.TestCase):
         self.assertEqual(have["Prince"].get("charge_dist"), 0.25)      # (2.5 tiles: ChargeRange x 10)
         # the numbers read from 2026-12-20 on, spot checks (a stop-and-go walker at its real speed)
         cols = json.loads((ROOT / "rl" / "card_stats.json").read_text(encoding="utf-8"))["cols"]
-        self.assertEqual(cols[-1], "spawn_random")
+        self.assertEqual(cols[-2:], ["brings_air", "fresh_first"])
         self.assertEqual(cols[:3], ["hp", "shield", "speed"])        # (new columns only ever go last)
         for n, c, v in (("Giant", "speed", 0.45), ("Giant", "walk_for", 0.128), ("Giant", "stand_for", 0.1),
                         ("electro_dragon_ev1", "chain_endless", 1.0), ("Knight", "finish_wait", 0.25), ("Tesla", "up_time", 0.16),
@@ -1203,7 +1203,17 @@ class ViewerEffects(unittest.TestCase):
                         ("Graveyard_rework", "spawn_min", 0.35), ("Graveyard_rework", "spawn_delay", 0.44),
                         ("SkeletonKing", "act_spawn_n", 0.6), ("SkeletonKing", "spawn_random", 1.0), ("LittlePrince", "act_spawn_hp", 1.6),
                         ("MightyMiner", "act_area_dmg", 0.332), ("BalloonHero", "act_spawn_hp", 0.473),
-                        ("MusketeerHero", "act_spawn_hp", 1.536), ("ArcherQueen", "act_self_invis", 0.7), ("GiantBuffer", "ability", 0.0)):
+                        ("MusketeerHero", "act_spawn_hp", 1.536), ("ArcherQueen", "act_self_invis", 0.7), ("GiantBuffer", "ability", 0.0),
+                        # (2026-12-25, every card played under a flyer in the engine, watch/air_check.py)
+                        ("GoblinCurse", "air", 1.0), ("GoblinCurse", "gnd", 1.0), ("Golem", "air", 0.0), ("Golem", "splash_air", 1.0),
+                        ("Golemite", "air", 0.0), ("IceGolemite", "air", 0.0), ("IceGolemite", "splash_air", 1.0), ("IceGolemiteHero", "air", 0.0),
+                        ("LavaHound", "air", 0.0), ("LavaHound", "brings_air", 1.0), ("Ram", "brings_air", 1.0), ("GoblinGiant", "brings_air", 1.0),
+                        ("GoblinHut_Rework", "brings_air", 1.0), ("DarkWitch", "brings_air", 1.0), ("Furnace_rework", "brings_air", 1.0),
+                        ("MusketeerHero", "brings_air", 1.0), ("Witch", "brings_air", 0.0), ("Tombstone", "brings_air", 0.0),
+                        ("Cannon_EV1_barrage_aeo_fast", "air", 1.0), ("AOE_goblinstein_ability", "air", 1.0), ("SkeletonBalloon_EV1", "splash_air", 1.0),
+                        ("MightyMiner", "splash_air", 1.0), ("ElectroGiant_EV1", "splash_air", 1.0), ("RoyalGiant_EV1", "splash_air", 0.0),
+                        ("RoyalGiant_EV1", "hit_stop", 0.0), ("Rage", "air", 1.0), ("Earthquake", "air", 0.0),
+                        ("RamRider", "fresh_first", 1.0), ("RamRider", "air", 1.0), ("Ram", "fresh_first", 0.0), ("IceWizard", "fresh_first", 0.0)):
             self.assertAlmostEqual(have[n].get(c, 0.0), v, 4, f"{n} {c}: run python -I tools/make_card_stats.py")
         for n, cols in extra.items():
             for c, v in m.finish(cols).items():       # (as the table stores them: points rounded down)
@@ -1227,8 +1237,8 @@ class ViewerEffects(unittest.TestCase):
                     continue
                 lead = r.get("SummonCharacter") or next((x for x in r.get("SummonCharactersList") or [] if isinstance(x, str) and x), None)
                 u = table["units"].get(lead)
-                if u and any(abs((row.get("a_" + k) or 0) - (u.get(k) or 0)) > 1e-4 for k in table["cols"]):
-                    apart.append(name)
+                if u and any(abs((row.get("a_" + k) or 0) - (u.get(k) or 0)) > 1e-4 for k in table["cols"] if k != "fresh_first"):
+                    apart.append(name)                       # (fresh_first: the Ram Rider's card says it of the ram's rider)
         self.assertEqual(apart, [], "card rows that differ from their unit's row: run python -I tools/make_card_stats.py")
 
     def test_viewer_marks_helper_areas_and_draws_boxes(self):
@@ -1272,6 +1282,33 @@ class ViewerStages(unittest.TestCase):
                     self.assertIn(f'vs: "stage{won.group(1)}"', metrics[stage_exam[stage]])
                     for key in ("vs_bot", "win_vs_frozen"):
                         self.assertIn(stage, only(key), f"viewer.html {key} only: [...]")
+
+
+    def test_run5_stages_known_to_the_viewer(self):
+        """run5's stages count from 1 again (user 2026-12-25): the viewer keeps them as "run5:1"... Each needs its
+        exam graph, text and opponent, and none of run3's stage graphs may show for it (they hide by a stage
+        number, which "run5:1" isn't)."""
+        import json
+        import re
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay
+        html = viewer_page()
+        self.assertIn('> 3 ? "run5:" + stage : stage;', html)
+        stage_exam = json.loads(re.search(r"const STAGE_EXAM = (\{.*?\});", html).group(1))
+        metrics = {m.group(1): m.group(0) for m in re.finditer(r'\{key: "(\w+)"[^\n]*', html)}
+        for part in train_selfplay.expand_stages("run5").split(","):
+            stage = "run5:" + part.split("=", 1)[0]
+            with self.subTest(stage=stage):
+                graph = metrics[stage_exam[stage]]
+                self.assertIn('vs: "human_copy"', graph)
+                self.assertEqual(html.count(f'"{stage}": '), 4)      # STAGE_EXAM, STAGE_TEXT, FROZEN_FOE, the wins graph's name
+                self.assertIn(stage, metrics["win_vs_frozen"])
+                self.assertNotIn(stage, metrics["vs_bot"])
+        self.assertIn("!(+stage <= +m.until)", html)
+        from rl.decks import HUMAN_LABEL
+        self.assertIn(f'const HUMAN = "{HUMAN_LABEL}";', html)
+        for key in ("hold_far", "held_exam"):                       # (hidden for a run without them)
+            self.assertIn("optional: true", metrics[key])
 
 
 class ViewerPerDeckSections(unittest.TestCase):
@@ -3381,7 +3418,7 @@ class Encoding(unittest.TestCase):
             net.unit_state.net[-1].weight.normal_(0, 0.05)               # (the timers layer already in use)
         old = {k: v.clone() for k, v in net.state_dict().items()
                if not k.startswith(("shots.", "card_live.", "tower_kind.", "own_deck.", "card_level."))}
-        n_new = 8                                                        # idle_prog, idle_left, charge, level x5
+        n_new = 14                                                       # idle_prog, idle_left, charge, level x5, next_* / last_* x6
         old["unit_state.net.0.weight"] = old["unit_state.net.0.weight"][:, :-n_new]
         net2 = ClashNet(len(vocab.units), len(vocab.cards))
         net2.load_state_dict(old)
@@ -3593,13 +3630,14 @@ class Encoding(unittest.TestCase):
                 q.weight.normal_(0, 0.5)
             net.unit_state.net[-1].weight.normal_(0, 0.05)
         old = {k_: v.clone() for k_, v in net.state_dict().items() if not k_.startswith(("own_deck.", "card_level."))}
-        old["unit_state.net.0.weight"] = old["unit_state.net.0.weight"][:, :-5]
+        n_new = 11                                                       # level x5, next_* / last_* x6
+        old["unit_state.net.0.weight"] = old["unit_state.net.0.weight"][:, :-n_new]
         net2 = ClashNet(len(vocab.units), len(vocab.cards))
         net2.load_state_dict(old)
         self.assertEqual(net2.added_layers, ["own_deck", "card_level"])
         plain = {**o, "deck": np.zeros_like(o["deck"]), "card_level": np.zeros_like(o["card_level"]),
                  "unit_state": o["unit_state"].copy()}
-        plain["unit_state"][:, -5:] = 0.0
+        plain["unit_state"][:, -n_new:] = 0.0
         tp, ts = to_torch(plain), to_torch(o)
         with torch.no_grad():
             la, va = net2(tp, mask)
@@ -3616,7 +3654,7 @@ class Encoding(unittest.TestCase):
             self.assertFalse(torch.allclose(la, le, atol=1e-4))
             self.assertTrue(torch.equal(net2(tp, mask)[0], la))          # one level for all: exactly nothing
             net2.card_level.out.weight.zero_()
-            net2.unit_state.net[0].weight[:, -5:].normal_(0, 0.5)
+            net2.unit_state.net[0].weight[:, -n_new:].normal_(0, 0.5)
             ld, _ = net2(ts, mask)
             self.assertFalse(torch.allclose(la, ld, atol=1e-4))
         self.assertFalse(bool(torch.isnan(lc).any() or torch.isnan(ld).any()))
@@ -6271,6 +6309,111 @@ class Encoding(unittest.TestCase):
         one = mk.clone(); one[0, ABILITY2] = False
         with torch.no_grad(): p1 = net(o, one)[0].softmax(1)[0]
         self.assertAlmostEqual(float(p1[ABILITY]), float(p[ABILITY] + p[ABILITY2]), places=5)
+
+    def test_old_helpers_off_and_named(self):
+        """The old run's pushes, shares and bots are off unless asked for, and a start with one on that isn't named is
+        refused (2026-12-24: seven were on by default). Every setting is either a helper's or on the plain list: a new one
+        fails here until someone says which."""
+        import subprocess
+        sys.path.insert(0, str(ROOT / "examples"))
+        import train_selfplay as T
+        ap = T.make_parser()
+        a = ap.parse_args([])
+        self.assertEqual([n for n, on in T.HELPERS if on(a)], [])
+        turn_on = {"ent": "--ent 0.01", "card-floor": "--card-floor 0.01", "ability-floor": "--ability-floor 0.02", "calm-tile": "--calm-tile-coef 0.1",
+                   "save-floor": "--save-floor 0.1", "save-floors": "--save-floors Golem:0.06", "big-floors": "--big-floor-coef 0.01",
+                   "place-floors": "--place-floors x:0.1", "xbow-floor": "--xbow-floor 0.1", "spell-aim": "--spell-aim-coef 0.1", "big-damage": "--big-damage 1",
+                   "tower-damage": "--tower-damage 0.1", "deck-focus": "--deck-focus 1", "pair-shares": "--pair-min-share 0.01", "list-focus": "--list-focus 2",
+                   "snapshot-focus": "--snapshot-focus 2", "new-layer-boost": "--new-layer-boost 5", "still-boost": "--still-boost a,b", "mirror": "--mirror 1",
+                   "sym": "--sym 1", "canon": "--canon 1", "agree": "--agree 1", "teach": "--teach 1", "real-starts": "--real-start-share 0.1",
+                   "loss-starts": "--loss-start-share 0.1", "bot-guard": "--bot-guard 0.75", "bot": "--opponents self:0.9,heuristic:0.1",
+                   "royalefish": "--stage-opponents 7=self:0.9,royalefish:0.1"}
+        self.assertEqual(set(turn_on), {n for n, _ in T.HELPERS})
+        for name, flags in turn_on.items():
+            self.assertEqual(T.helpers_on(ap.parse_args(flags.split())), [name])
+            self.assertEqual(T.helpers_on(ap.parse_args(flags.split() + ["--allow-helpers", name])), [])
+        with self.assertRaises(SystemExit): T.helpers_on(ap.parse_args(["--allow-helpers", "cam-tile"]))
+        self.assertEqual([T.bot_stage(a, o) for o in ("heuristic", "random@0.2", "runs/x/snap_1.pt")], [True, True, False])
+        self.assertFalse(T.bot_stage(ap.parse_args(["--allow-helpers", "bot"]), "heuristic"))
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "examples" / "train_selfplay.py"), "--name", "never_starts", "--smoke", "--calm-tile-coef", "0.1"],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 2, r.stderr[-300:]); self.assertIn("helpers are on: calm-tile", r.stderr)
+        self.assertFalse((ROOT / "runs" / "never_starts").exists())
+        known = set((ROOT / "tests" / "trainer_settings.txt").read_text(encoding="utf-8").split())
+        now = {x.dest for x in ap._actions}
+        self.assertEqual(now - known, set(), "new settings: a helper for HELPERS, or plain? then add them to tests/trainer_settings.txt")
+
+    def test_evo_drill_next_spots(self):
+        """The evolved Goblin Drill's next two spots: the game's rule, shown to both players from when it is first up (never before),
+        gone as it takes them, turned with the view, weighing nothing in a network taught without them (2026-12-24)."""
+        import torch
+        from rl.engine import drill_path
+        from rl.env import ARENA_H, ARENA_W, UNDERGROUND, UNIT_STATE, US_F
+        from rl.mirror import mirror_obs
+        from rl.symnet import ID_F, SymNet
+        # real ones (human games: watch/drill_moves.py)
+        red, blue = [(9000, 29000), (3500, 25500), (14500, 25500)], [(9000, 3000), (3500, 6500), (14500, 6500)]
+        self.assertEqual(drill_path(14000, 23000, red, red[0]), ((17000, 25000), (15000, 28000)))
+        self.assertEqual(drill_path(1000, 6000, blue, blue[0]), ((3000, 9000), (6000, 7000)))
+        self.assertEqual(drill_path(15000, 9000, red, red[0]), ((15000, 9000), (15000, 9000)))
+        for t in red[1:] + blue[1:]:                                 # left and right, blue and red: the same rule
+            for x, y in ((t[0] - 2500, t[1] + 1500), (t[0] + 500, t[1] - 2500), (t[0] + 2500, t[1] + 2500)):
+                tw = red if t in red else blue
+                a = drill_path(x, y, tw, tw[0]); self.assertEqual(a[1], (2 * t[0] - x, 2 * t[1] - y))       # (the third: opposite the first)
+                self.assertEqual(drill_path(ARENA_W - x, y, tw, tw[0]), tuple((ARENA_W - p, q) for p, q in a))
+        enc, I = Encoder(CARDS), UNIT_STATE.index
+        b = FakeBattle()
+        used = lambda n: (-1,) * 16 + (n, 5, -1)                                                                # noqa: E731
+        u = Unit(70, 0, "GoblinDrill_EV1", 14000, 23000, 1000, 1000, state=0); u.timers = used(1); b.units = list(b.units) + [u]
+        rows = lambda o: [r for r in range(len(o["unit_ids"])) if o["unit_ids"][r] == enc.vocab.unit("GoblinDrill_EV1")]          # noqa: E731
+        self.assertFalse(any(enc.observe(b, t)["unit_state"][rows(enc.observe(b, t))[0], I("next_on"):].any() for t in (0, 1)))   # (not known: nothing)
+        b.drill_next = {70: drill_path(14000, 23000, red, red[0])}
+        for n, state, left in ((1, 0, 2), (2, UNDERGROUND, 2), (3, 0, 1), (4, UNDERGROUND, 1), (5, 0, 0)):
+            u.timers, u.state = used(n), state
+            for t in (0, 1):
+                for flip in (False, True):
+                    enc.flip = [flip, flip]; o = enc.observe(b, t); s = o["unit_state"][rows(o)[0], I("next_on"):]
+                    sx, sy = -1 if flip else 1, 1 if t == 0 else -1
+                    want = [v for p in b.drill_next[70][2 - left:] for v in (1.0, sx * (p[0] - u.x) / ARENA_W, sy * (p[1] - u.y) / ARENA_H)]
+                    np.testing.assert_allclose(s, want + [0.0] * (6 - len(want)), atol=1e-6)
+        enc.flip = [False, False]; u.timers, u.state = used(1), 0; o = enc.observe(b, 0); enc.flip = [True, True]; f = enc.observe(b, 0); enc.flip = [False, False]
+        tt = lambda x: {k: torch.as_tensor(np.asarray(v))[None] for k, v in x.items()}                          # noqa: E731
+        self.assertTrue(torch.allclose(mirror_obs(tt(o))["unit_state"], tt(f)["unit_state"], atol=1e-6))
+        # a network taught before them plays exactly as it did, whatever they say
+        torch.manual_seed(3); net = SymNet(len(enc.vocab.units), len(enc.vocab.cards), "tiny").eval(); sd = net.state_dict()
+        with torch.no_grad():
+            for m in (net.kind[-1], net.slot[-1]): m.weight.normal_(0, 1.0)
+        from rl.env import FX_F, N_TAG_BITS
+        at = ID_F + FX_F + N_TAG_BITS + 8 + US_F - 6; w = sd["unit.0.weight"]
+        old = {**sd, "unit.0.weight": torch.cat([w[:, :at], w[:, at + 6:]], 1)}
+        net2 = SymNet(len(enc.vocab.units), len(enc.vocab.cards), "tiny").eval(); net2.load_state_dict(old)
+        self.assertFalse(bool(net2.unit[0].weight[:, at:at + 6].any())); self.assertTrue(torch.equal(net2.unit[0].weight[:, at + 6:], w[:, at + 6:]))
+        bare = {**o, "unit_state": o["unit_state"].copy()}; bare["unit_state"][:, I("next_on"):] = 0
+        mk = torch.as_tensor(enc.action_mask(b, 0))[None]
+        with torch.no_grad():
+            self.assertTrue(torch.equal(net2(tt(o), mk)[0], net2(tt(bare), mk)[0])); self.assertFalse(torch.equal(net(tt(o), mk)[0], net(tt(bare), mk)[0]))
+            p, q = net(tt(o), None)[0].softmax(1)[0], net(tt(f), None)[0].softmax(1)[0]
+        self.assertLess(float((p[:PLAY_BASE] - q[:PLAY_BASE]).abs().max()), 1e-5)          # (and the mirrored view: the same choice)
+
+    def test_symnet_never_saves_to_nine(self):
+        """'Save up to 9 elixir' is offered by the game code but never chosen by the new network; no other chance moves."""
+        import torch
+        from rl.env import SAVE_ABILITY, SAVE_BANK, TwoPlayerEnv
+        from rl.symnet import SymNet
+        torch.manual_seed(0)
+        enc = Encoder(CardTable()); net = SymNet(len(enc.vocab.units), len(enc.vocab.cards), "tiny").eval()
+        with torch.no_grad(): net.kind[-1].bias.normal_(0, 2.0)
+        env = TwoPlayerEnv(CardTable()); obs, _ = env.reset(seed=1)
+        o = {k: torch.as_tensor(np.asarray(v))[None] for k, v in obs[0].items()}; env.close()
+        on = torch.zeros(1, N_ACTIONS, dtype=torch.bool); on[0, :SAVE_ABILITY + 1] = True; off = on.clone(); off[0, SAVE_BANK] = False
+        with torch.no_grad(): p, q = (net(o, m)[0].softmax(1)[0] for m in (on, off))
+        self.assertEqual(float(p[SAVE_BANK]), 0.0); self.assertTrue(bool((p[SAVE_BASE:SAVE_BANK] > 0).all()) and float(p[SAVE_ABILITY]) > 0)
+        self.assertLess(float((p - q).abs().max()), 1e-7)
+        # taught without save-ups: none chosen, whatever is offered, and loaded back that way
+        from rl.symnet import from_saved
+        st = {"net": net.state_dict(), "size": "tiny"}; w = on.clone(); w[0, SAVE_BASE:SAVE_ABILITY + 1] = False
+        with torch.no_grad(): a, b, c = from_saved({**st, "no_saves": True}).eval()(o, on)[0].softmax(1)[0], net(o, w)[0].softmax(1)[0], from_saved(st).eval()(o, on)[0].softmax(1)[0]
+        self.assertEqual(float(a[SAVE_BASE:SAVE_ABILITY + 1].sum()), 0.0); self.assertLess(float((a - b).abs().max()), 1e-6); self.assertTrue(torch.equal(c, p))
 
     def test_old_network_never_second_button(self):
         """run3's design has one press: ABILITY2 is there for it but never chosen, and no other chance moves."""

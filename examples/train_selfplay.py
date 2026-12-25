@@ -52,9 +52,10 @@ sys.path.insert(0, str(ROOT))
 # imports it in main().
 from rl.agents import HeuristicAgent, RandomAgent  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
-from rl.decks import FAMILIES_FROM, DeckStage, knows_families  # noqa: E402
+from rl.decks import DeckStage, knows_families  # noqa: E402
 from rl.env import (ABILITY, ABILITY2, N_ACTIONS, OBS_KEYS, OPP_KINDS, PLAY_BASE, PLAY_F_OLD, RECENT_PLAYS, SAVE_ABILITY, SAVE_BASE, WAIT, RewardConfig,  # noqa: E402
                     TwoPlayerEnv, Vocab)
+from rl import room as memory  # noqa: E402
 from rl.infer import PolicyClient  # noqa: E402
 
 torch = None                # PyTorch, imported by main()
@@ -132,6 +133,7 @@ CHANGES = {
     # (in when --sym 1 goes live: a line on the graphs only for a change that is in)
     "canon": "Exact left-right symmetry in one pass; sleeping Kings show no target, Kings centered in the board picture",
     "spawn-spots": "The AI is told Skeleton King's skeletons land at random, 2.5+ tiles out, and what 6 more buttons bring",
+    "drill-spots": "Evolved Goblin Drill: the two spots it comes up at next, once it is up",
     "game-timers": "Countdowns come from the game itself, and the opponent's elixir count takes off its abilities",
     "sk-souls": "Skeleton King's souls counted up to the 10 his ability uses: they read as full at 3",
     "elixir-once": "Elixir fix: a play's cost also stayed locked for 3 s after the card landed; now it is taken once, as in the real game",
@@ -846,7 +848,7 @@ def _new_episode(s, league, mix):
     if opp[0] == "snapshot" and _W.get("since") is not None:
         # (older than the stage, and than the families: a stage 7 snapshot in stage 8 plays every list)
         m = re.search(r"snap_0*(\d+)", str(opp[1]))
-        old = bool(m) and int(m.group(1)) - 1 < min(_W["since"], FAMILIES_FROM)
+        old = bool(m) and int(m.group(1)) - 1 < _W["since"] and not knows_families(opp[1])
     decks = _W["stage"].sample(_W["rng"], s["side"], frozen=old)
     real, loss, start = _W.get("real"), _W.get("loss"), None
     s["loss_start"] = False
@@ -976,6 +978,14 @@ def _rollout(args):
     if len(more) > 8:
         # (--list-focus: how often each list is drawn inside its family for the AI's deck; None: evenly)
         _W["stage"].list_weights = more[8]
+    if len(more) > 10 and more[10]:
+        # (--human-share: this share of the battles between decks people play)
+        if "human" not in _W:
+            from rl.decks import DeckStage
+            _W["human"] = DeckStage.parse("human:train", _W["data"])
+        _W["stage"].human = (_W["human"], float(more[10]))
+    if len(more) > 11:
+        _W["keep"] = more[11]                   # (the inputs its network learns from: the symmetrical one has no board picture)
     if len(more) > 9:
         _W["snap_weights"] = more[9]            # (--snapshot-focus: {snapshot path: share}; None: the league evenly)
     if len(more) > 6:
@@ -995,7 +1005,7 @@ def _rollout(args):
     for s in slots:
         if s["obs"] is None:
             _new_episode(s, league, mix)
-        s["buf"] = {k: [] for k in OBS_KEYS}
+        s["buf"] = {k: [] for k in _W.get("keep", OBS_KEYS)}
         s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck", "wall", "dmg", "dealt", "nxt",
                                      "nwhere", "nwhen")}
         s["dmg_wait"] = []                      # (--aux-damage: this segment's decisions waiting for their target)
@@ -1121,7 +1131,7 @@ def _rollout(args):
             tr = s["traj"]
             if mine is not None:
                 a, lp, v = mine
-                for k in OBS_KEYS:
+                for k in s["buf"]:
                     x = s["obs"][me][k]
                     s["buf"][k].append(x.astype(np.float16) if x.dtype == np.float32 else x)
                 tr["act"].append(a); tr["logp"].append(lp); tr["val"].append(v)
@@ -1741,7 +1751,9 @@ def _input_use(net, obs, mask, n: int, act=None) -> dict:
             dp, dh = float(d[grp].mean()), float(d[~grp].mean())
             parts.append((dp, dh))                  # (one per number, in the order they go into out)
             return round(w_play * dp + (1 - w_play) * dh, 5)
-        out["use_board"] = moved(run({**ob, "grid": zero("grid").contiguous(memory_format=torch.channels_last)}))
+        from rl.symnet import SymNet
+        if not isinstance(net, SymNet):                      # (which doesn't read the board picture)
+            out["use_board"] = moved(run({**ob, "grid": zero("grid").contiguous(memory_format=torch.channels_last)}))
         out["use_units"] = moved(run({**ob, "units": zero("units"), "unit_ids": zero("unit_ids")}))
         out["use_cards"] = moved(run({**ob, "opp": zero("opp"), "cycle": zero("cycle")}))
         out["use_opp_cards"] = moved(run({**ob, "opp": zero("opp")}))
@@ -1827,13 +1839,14 @@ def _input_use(net, obs, mask, n: int, act=None) -> dict:
                     mod.out.weight.data.copy_(keep_w)
                     mod.out.bias.data.copy_(keep_b)
         tp = getattr(net, "tile_pos", None)
+        tp = tp.pos if tp is not None else getattr(net, "spot", None)            # (SymNet's: the same thing)
         if tp is not None:
-            keep = tp.pos.data.clone()
-            tp.pos.data.zero_()
+            keep = tp.data.clone()
+            tp.data.zero_()
             try:
                 out["use_tilepos"] = moved(run(ob))
             finally:
-                tp.pos.data.copy_(keep)
+                tp.data.copy_(keep)
     if grp is not None and len(parts) == len(out):
         names = [k[4:] if k.startswith("use_") else k for k in out]
         out["layers_play"] = {k: round(dp, 4) for k, (dp, _) in zip(names, parts)}
@@ -3799,6 +3812,342 @@ def ppo_update(net, opt, segs, a, n_actions):
             float(np.mean(xb)) if xb else -1.0, plc), n, by_deck
 
 
+def sym_update(net, opt, segs, a, n_actions):
+    """ppo_update for the symmetrical network (rl.symnet.SymNet, run5): the same PPO on the same batch - win part, win
+    estimate, --clip, --target-kl, --half with its audit - without the old run's helpers, side predictions and mirror
+    lessons (the start refuses those), and with:
+    - each minibatch learned in pieces of --micro decisions, one step for all of them: the same step, in less memory
+    - --hold: a penalty for moving away from the human copy (a._hold_net, rl.learn), its strength set by how far it is
+    - --value-first: only the win estimate learns (a._value_first, set by the caller)
+    Returns what ppo_update does; the numbers for the log go into a._times the same way."""
+    from rl.env import CELLS
+    from rl.learn import PARTS, choice_logs, hold_kl, next_strength, value_only
+    from rl.model import card_kinds, masked_dist
+    dev = next(net.parameters()).device
+    cuda = dev.type == "cuda"
+    t_lap = [time.perf_counter()]
+
+    def lap() -> float:
+        if cuda:
+            torch.cuda.synchronize()
+        now = time.perf_counter()
+        t_lap[0], d = now, now - t_lap[0]
+        return d
+    fuse_opt(opt)
+    first_only = bool(getattr(a, "_value_first", False))
+    value_only(net, first_only)
+    # the observations stay in normal memory (--batch-on-host 0: on the device); the board picture isn't read by this network
+    keys = [k for k in OBS_KEYS if k != "grid"]
+    # (the trainer's batch is moved here, not copied: PC memory ran out and the run crashed, 2026-12-25. Nothing reads it after)
+    get = dict.pop if getattr(a, "_own_batch", False) else dict.__getitem__
+    raw = {k: np.concatenate([get(s["obs"], k) for s in segs]) for k in keys}
+    used = net.rows_used(raw)                       # (how many of its rows each decision fills)
+    on_host = cuda and int(getattr(a, "batch_on_host", 1) or 0)
+    obs = {k: HostRows(torch.as_tensor(v), dev) if on_host else torch.as_tensor(v, device=dev) for k, v in raw.items()}
+    act = torch.as_tensor(np.concatenate([s["act"] for s in segs]), device=dev).long()
+    old_logp = torch.as_tensor(np.concatenate([s["logp"] for s in segs]), device=dev).float()
+    mask = torch.as_tensor(np.unpackbits(np.concatenate([s["mask"] for s in segs]), axis=1)[:, :n_actions].astype(bool), device=dev)
+    advs, rets = zip(*(gae(s["rew"], s["val"], s["done"], s["last_val"], s["t_ms"], s["t_end"], a.gamma, a.lam) for s in segs))
+    adv, ret = np.concatenate(advs), np.concatenate(rets)
+    adv = (adv - adv.mean()) / float(adv.std() + 1e-8)
+    adv, ret = torch.as_tensor(adv, device=dev).float(), torch.as_tensor(ret, device=dev).float()
+    n = len(act)
+    obs["grid"] = torch.zeros(1, 1, 1, 1, device=dev).expand(n, 1, 1, 1)
+    full = lambda v: v.float() if v.dtype == torch.float16 else v                # noqa: E731
+    rows = lambda ix: {k: full(obs[k][ix]) for k in OBS_KEYS}                    # noqa: E731
+    piece = int(getattr(a, "micro", 0) or 0) or a.minibatch
+    decks = sorted({x for s in segs for x in s.get("deck", ()) if x})
+    K = len(decks)
+    at = {d: i for i, d in enumerate(decks)}
+    did = torch.as_tensor(np.concatenate([[at.get(x, K) for x in s["deck"]] if s.get("deck") else np.full(len(s["act"]), K)
+                                          for s in segs]).astype(np.int64), device=dev)
+    if getattr(a, "_card_kind", None) is None:
+        a._card_kind = card_kinds(net.card_emb.weight.shape[0] - 1).to(dev)
+
+    # --- half precision, checked as in ppo_update: nothing is learned from a signal it got wrong
+    half = bool(getattr(a, "half", 0)) and (cuda or a.half == 2) and not getattr(a, "_half_off", False)
+
+    def compare(ix, reps):
+        ob = rows(ix)
+        x = (ob, mask[ix], act[ix], old_logp[ix], adv[ix], ret[ix], a)
+        try:
+            chk = half_check(net, a._scaler, *x, reps)
+        except Exception as e:                      # noqa: BLE001 (full precision still works)
+            chk = {"finite": False, "error": f"{type(e).__name__}: {e}"[:200]}
+        ok = bool(chk.get("finite")) and chk.get("grad_cos", 0.0) >= HALF_COS
+        if chk.get("finite") and not ok:            # (no further off than full precision is from itself a step away?)
+            lrs = {id(p): g["lr"] for g in opt.param_groups for p in g["params"]}
+            try:
+                chk["full_nudged"] = step_nudge_cos(net, *x, lrs, live=chk.get("live"))
+            except Exception as e:                  # noqa: BLE001
+                chk["full_nudged"] = f"{type(e).__name__}: {e}"[:120]
+            near = chk["full_nudged"]
+            if isinstance(near, list) and near and chk["grad_cos"] >= min(near) - KINK_MARGIN:
+                ok = chk["kink"] = True
+        chk.pop("live", None)
+        opt.zero_grad()
+        return ok, chk
+    if half:
+        first = getattr(a, "_scaler", None) is None
+        if first:
+            a._scaler, a._half_updates = torch.amp.GradScaler(dev.type), -1
+        a._half_updates += 1
+        every = int(getattr(a, "half_audit", 1) or 0)
+        if first or every and a._half_updates % every == 0:
+            # (half a piece: in full precision a whole one took 2.3 GB, twice what the learning itself needs, and with the
+            # move server's 1.1 GB that filled the 4 GB card, 2026-12-25)
+            half, chk = compare(torch.randperm(n, device=dev)[:min(n, max(1, piece // 2), HALF_AUDIT_ROWS)], 3 if first else 1)
+            a._half_audit = chk.get("grad_cos")
+            if first or not half or chk.get("kink"):
+                a._half_check = chk
+                print(f"half precision {'check' if first else 'audit'}: {chk}" + ("" if half else " -> this update in full precision"), flush=True)
+            if not half and not every:
+                a._half_off = True                  # (nothing would check the next ones)
+    scaler = a._scaler if half else None
+    amp = lambda: torch.autocast(dev.type, dtype=torch.float16, enabled=half)    # noqa: E731
+
+    def read(chunks):
+        """(indexes, observations on the device) of each chunk; the next ones are gathered by a helper thread meanwhile."""
+        if not on_host:
+            for ch in chunks:
+                ix = torch.as_tensor(ch, device=dev)
+                yield ix, {k: obs[k][ix] for k in keys}
+            return
+
+        def take(ch):
+            ix = torch.from_numpy(ch.astype(np.int64))
+            return {k: obs[k].t.index_select(0, ix).pin_memory() for k in keys}
+        ex = ahead_pool()
+        futs = [ex.submit(take, ch) for ch in chunks[:2]]
+        try:
+            for j, ch in enumerate(chunks):
+                if j + 2 < len(chunks):
+                    futs.append(ex.submit(take, chunks[j + 2]))
+                yield torch.as_tensor(ch, device=dev), {k: v.to(dev, non_blocking=True) for k, v in futs[j].result().items()}
+                futs[j] = None
+        finally:                                    # (nothing may still read this batch once the pass is left)
+            for f in futs:
+                if f is not None and not f.cancel():
+                    f.result()
+
+    # --- the human copy's own chances on this batch, once (~2.4 KB a decision, on the device)
+    hold_t = float(getattr(a, "hold", 0.0) or 0.0)
+    hold_net = getattr(a, "_hold_net", None)
+    hold = hold_t > 0 and hold_net is not None and not first_only
+    ref = None
+    if hold:
+        # (in the learning step's own pieces and precision, the shortest situations together, read ahead as there. ~5 s for
+        # 25,000 decisions alone; ~4x that while the move server has the GPU busy, whatever the pieces' size, 2026-12-25)
+        hold_net.trim, order = "always", np.argsort(used, kind="stable")
+        for ix, ob_all in read([order[i:i + a.minibatch] for i in range(0, n, a.minibatch)]):
+            for i in range(0, len(ix), piece):
+                j = ix[i:i + piece]
+                with torch.no_grad(), amp():
+                    logs = choice_logs(hold_net({k: full(v[i:i + piece]) for k, v in ob_all.items()}, mask[j])[0], act[j])
+                if ref is None:
+                    ref = [x.new_empty(n, x.shape[1]) for x in logs]
+                for to, x in zip(ref, logs):
+                    to.index_copy_(0, j, x)
+        strength = float(a._hold_strength)
+    t_prep = lap()
+
+    # --- measured only, as in ppo_update: the waits, and how far this network is from the one that played the batch
+    probe = {}
+    try:
+        probe.update(wait_counts(act, mask))
+        past = a.__dict__.setdefault("_past_nets", collections.deque(maxlen=GAP_VERSIONS))
+        a._gap_n = getattr(a, "_gap_n", -1) + 1
+        if (a._gap_n < 6 or a._gap_n % 2 == 0) and not getattr(a, "_gap_off", False):
+            if past and getattr(a, "_gap_net", None) is None:
+                a._gap_net = copy.deepcopy(net)
+            when = None
+            if all("wall" in s for s in segs):
+                when = torch.as_tensor(beside_update(np.concatenate([s["wall"] for s in segs]), getattr(a, "_batch_times", None),
+                                                     getattr(a, "_upd_marks", None)), device=dev)
+            probe.update(gap_probe(net, past, obs, mask, act, old_logp, spare=getattr(a, "_gap_net", None), when=when,
+                                   t_ms=torch.as_tensor(np.concatenate([s["t_ms"] for s in segs]), device=dev)))
+        past.appendleft({k: v.detach().to("cpu", copy=True) for k, v in net.state_dict().items()})
+    except Exception as e:                          # noqa: BLE001 (a measurement must never stop training)
+        a._gap_off = f"{type(e).__name__}: {e}"[:200]
+        print(f"gap probe off ({a._gap_off})", file=sys.stderr, flush=True)
+    if getattr(a, "_gap_off", False):
+        probe["gap_off"] = str(a._gap_off)
+    t_probe = lap()
+    m_prep = time.time() - t_probe
+
+    def minibatches():
+        """One pass: (the decisions' indexes, their observations on the device). Within a minibatch the decisions stand by how
+        many rows they fill, so a piece of short ones is short."""
+        perm = np.random.permutation(n)
+        chunks = [perm[i:i + a.minibatch] for i in range(0, n, a.minibatch)]
+        return read([ch[np.argsort(used[ch], kind="stable")] for ch in chunks])
+
+    zeros = lambda *s: torch.zeros(*s, device=dev)                               # noqa: E731
+    sums_all, sums_first, sums_more = zeros(5, K + 1), zeros(3, K + 1), zeros(3, K + 1)
+    sums_place = zeros(len(getattr(a, "places", None) or {}), 2, K + 1)
+    sums_calm, sums_ab, v_sum = zeros(2 + CELLS), zeros(2), zeros(4)
+    h_sum = zeros(2, 2, len(PARTS))                 # (the hold: [KL sum, decisions] by pass (first, later) and part)
+    g_sums = zeros(2, 5)
+    grad_parts_now = (getattr(a, "_measure_n", -1) + 1) % max(1, getattr(a, "measure_every", 1)) == 0
+    grad_parts = win_split = None
+    stats, too_far = [], False
+    for epoch in range(a.epochs):
+        if too_far:
+            break
+        for ix, ob_all in minibatches():
+            M = len(ix)
+            opt.zero_grad()
+            got = zeros(6)                          # (sums over the minibatch: pg, vl, ent, kl, clipped, choice entropy)
+            if hold:
+                ref_mb = [x[ix] for x in ref]
+                m_ = mask[ix][:, PLAY_BASE:].any(1)
+                parts_n = torch.stack([m_.new_full((), M, dtype=torch.float32), m_.sum().float(),
+                                       (act[ix] >= PLAY_BASE).sum().float()]).clamp(min=1)
+            for i in range(0, M, piece):
+                j = ix[i:i + piece]
+                mk, ac, ad = mask[j], act[j], adv[j]
+                ob = {k: full(v[i:i + piece]) for k, v in ob_all.items()}
+                with amp():
+                    logits, v = net(ob, mk)
+                logits, v = logits.float(), v.float()
+                d = masked_dist(logits, mk)
+                logp = d.log_prob(ac)
+                ratio = torch.exp((logp - old_logp[j]).clamp(max=20.0)).detach()
+                pg_each, vl_each = ppo_pg(logp, old_logp[j], ad, a.clip), 0.5 * (v - ret[j]).pow(2)
+                vf = a.vf * vl_each.sum() / M
+                win = pg_each.sum() / M
+                h_loss = None
+                if hold:
+                    kl3, on3 = hold_kl([x[i:i + piece] for x in ref_mb], choice_logs(logits, ac), ac, mk)
+                    h_loss = strength * (kl3.sum(0) / parts_n).sum()
+                    h_sum[min(epoch, 1)] += torch.stack([kl3.detach().sum(0), on3.float().sum(0)])
+                loss = vf if first_only else win + vf + (h_loss if hold else 0.0)
+                if grad_parts_now and grad_parts is None and epoch == 0 and not first_only:
+                    try:
+                        sc = scaler.get_scale() if half else 1.0
+                        grad_parts = grad_by_part(net, {"win": win, "value": vf, **({"hold": h_loss} if hold else {})}, sc)
+                        w_parts, win_split = win_split_parts(logp, old_logp[j], ad, ac, d.probs, a.clip, M)
+                        win_split.update(grad_by_part(net, w_parts, sc))
+                    except Exception as e:          # noqa: BLE001
+                        grad_parts, win_split = {"off": f"{type(e).__name__}: {e}"[:120]}, None
+                (scaler.scale(loss) if half else loss).backward()
+                with torch.no_grad():
+                    pr, dd, one = d.probs, did[j], torch.ones_like(ad)
+                    ent, ch = d.entropy(), choice_entropy(d.probs)
+                    kl, cl = old_logp[j] - logp, ((ratio - 1).abs() > a.clip).float()
+                    got += torch.stack([x.sum() for x in (pg_each, vl_each, ent, kl, cl, ch)])
+                    sums_all.index_add_(1, dd, torch.stack([ent, ch, vl_each, pg_each, one]))
+                    if epoch == 0:
+                        sums_first.index_add_(1, dd, torch.stack([kl, cl, one]))
+                        sums_more[0].index_add_(0, dd, (ratio - 1).abs())
+                        vt = ret[j]
+                        v_sum += torch.stack([(v - vt).pow(2).sum(), one.sum(), vt.sum(), vt.pow(2).sum()])
+                        sums_place += place_sums(pr, ob["hand"], mk, a, ob["scalars"], dd, K + 1)
+                        sums_calm += calm_tile_sums(pr, ob["hand"], mk, ob["units"], a._card_kind)
+                        can = mk[:, ABILITY].float()
+                        sums_ab += torch.stack([(pr[:, ABILITY:ABILITY2 + 1].float().sum(1) * can).sum(), can.sum()])
+                    else:
+                        sums_more[1].index_add_(0, dd, ad.abs() * ((ratio - 1) * ad > 0).float())
+                        sums_more[2].index_add_(0, dd, ad.abs())
+            learn = [p for p in net.parameters() if p.grad is not None]
+            if half:
+                scaler.unscale_(opt)
+            gnorm = torch.nn.utils.clip_grad_norm_(learn, 0.5)
+            if half:
+                scaler.step(opt)
+                scaler.update()
+            else:
+                opt.step()
+            with torch.no_grad():
+                fin = torch.isfinite(gnorm)
+                gz = torch.where(fin, gnorm.float(), zeros(()))
+                gs = g_sums[min(epoch, 1)]
+                gs[1] = torch.maximum(gs[1], gz)
+                gs += torch.stack([gz, zeros(()), (gz > 0.5).float(), fin.float(), (~fin).float()])
+            stats.append(got / M)
+            if epoch > 0 and a.target_kl and not first_only and float(got[3] / M) > a.target_kl:
+                too_far = True
+                break
+    t_learn = lap()
+    a._upd_marks = (m_prep, time.time())
+    every = max(1, getattr(a, "measure_every", 1))
+    a._measure_n = getattr(a, "_measure_n", -1) + 1
+    a._attn_effect = a._input_use = None
+    if a._measure_n % every == 0:
+        if cuda:
+            torch.cuda.empty_cache()                # (the learning passes' spare memory back first: see ppo_update)
+        try:
+            a._input_use = input_use(net, obs, mask, act=act)
+        except RuntimeError as e:
+            if not gpu_out_of_memory(e):
+                raise
+            if cuda:
+                torch.cuda.empty_cache()
+            print(f"measuring passes skipped this update: GPU out of memory ({str(e).splitlines()[0][:120]})", flush=True)
+    per_pass = (n + a.minibatch - 1) // a.minibatch
+    a._times = {"prep_s": round(t_prep, 2), "learn_s": round(t_learn, 2), "measure_s": round(lap(), 2), "measure_every": every,
+                "probe_s": round(t_probe, 2), "passes": round(len(stats) / max(1, per_pass), 2), "stopped_early": int(too_far), **probe}
+    for (tot, top, over, cnt, bad), nm in zip(g_sums.tolist(), ("grad0", "grad1")):
+        if cnt:
+            a._times |= {nm: round(tot / cnt, 4), nm + "_max": round(top, 4), nm + "_clipped": round(over / cnt, 4)}
+        if bad:
+            a._times[nm + "_overflow"] = int(bad)
+    if grad_parts:
+        a._times["grad_parts"] = grad_parts
+    if win_split:
+        a._times["win_split"] = win_split
+    sq, cnt, tot, tot2 = v_sum.tolist()
+    var = tot2 / cnt - (tot / cnt) ** 2
+    a._times |= {"win_err": round((sq / cnt) ** 0.5, 4), "win_r2": round(1 - sq / cnt / var, 4) if var > 0 else None}
+    if first_only:
+        a._times["value_first"] = 1
+    if hold_t > 0 and hold_net is not None:
+        a._times["hold_target"] = hold_t
+    if hold:
+        # (measured on the first pass, before most of this update's own steps; the strength for the next one from all passes)
+        first_kl = (h_sum[0, 0] / h_sum[0, 1].clamp(min=1)).tolist()
+        all_kl = (h_sum.sum(0)[0] / h_sum.sum(0)[1].clamp(min=1)).tolist()
+        a._times |= {f"hold_{p}": round(x, 5) for p, x in zip(PARTS, first_kl)}
+        a._times["hold_far"] = round(max(first_kl), 5)           # (the furthest part: what the strength goes by)
+        a._times["hold_strength"] = round(strength, 4)
+        a._hold_strength = next_strength(strength, all_kl, hold_t)
+    if getattr(a, "half", 0):
+        a._times["half_on"] = int(half)
+        if half:
+            a._times["half_scale"] = scaler.get_scale()
+        for k in ("_half_check", "_half_audit"):
+            if getattr(a, k, None) is not None:
+                a._times[k[1:]] = getattr(a, k)
+                setattr(a, k, None)
+    p_ab, n_ab = sums_ab.tolist()
+    a._ability = {"ability_chance": round(p_ab / n_ab, 5), "ability_n": int(n_ab)} if n_ab else {}
+    a._times.update(a._ability)
+    # --- the numbers ppo_update hands back
+    st = torch.stack(stats).cpu().numpy()
+    first, mean = st[:min(len(st), per_pass)].mean(0).tolist(), st.mean(0).tolist()       # (plain numbers: the log's)
+    sa, sf, sm = sums_all.cpu().numpy(), sums_first.cpu().numpy(), sums_more.cpu().numpy()
+    a._times["move_change"] = round(float(sm[0].sum() / sf[2].sum()), 4)
+    a._times["pg_right"] = round(float(sm[1].sum() / sm[2].sum()), 4) if sm[2].sum() else None
+    by_deck = {dk: {"ent_choice": round(float(sa[1, i] / sa[4, i]), 3), "entropy": round(float(sa[0, i] / sa[4, i]), 3),
+                    "vf": round(float(sa[2, i] / sa[4, i]), 4), "pg": round(float(sa[3, i] / sa[4, i]), 4),
+                    "kl0": round(float(sf[0, i] / sf[2, i]), 5), "clip0": round(float(sf[1, i] / sf[2, i]), 4), "n": int(sf[2, i]),
+                    "move_change": round(float(sm[0, i] / sf[2, i]), 4),
+                    "pg_right": round(float(sm[1, i] / sm[2, i]), 4) if sm[2, i] else None}
+               for i, dk in enumerate(decks) if sa[4, i]}
+    plc, sc_, sp = {}, sums_calm.cpu().numpy(), sums_place.cpu().numpy()
+    if sc_[1] >= 5:
+        plc |= {"calm_one_tile": float(sc_[0] / sc_[1]), "calm_shared_tile": float(sc_[2:].max() / sc_[1])}
+    for j, name in enumerate(getattr(a, "places", None) or {}):
+        if sp[j, 1].sum():
+            plc[name] = float(sp[j, 0].sum() / sp[j, 1].sum())
+        for i, dk in enumerate(decks):
+            if sp[j, 1, i] >= 5 and dk in by_deck:
+                by_deck[dk].setdefault("places", {})[name] = round(float(sp[j, 0, i] / sp[j, 1, i]), 4)
+            if sp[j, 1, i] > 0 and dk in by_deck:
+                by_deck[dk].setdefault("place_n", {})[name] = [round(float(sp[j, 0, i]), 3), round(float(sp[j, 1, i]), 3)]
+    return (mean[0], mean[1], mean[2], first[3], first[4], mean[5], 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, plc), n, by_deck
+
+
 # the cards counted by what was on their half when played (rl/env.py ROLE_CARDS): log key prefix
 ROLE_KEYS = {"Pekka": "pekka", "MegaKnight": "mk", "ThreeMusketeers": "musk3"}
 
@@ -4659,7 +5008,13 @@ STAGE_SETS = ("with-1.5", "with-3", "with-4", "with-5", "with-6", "with-7", "wit
 
 
 def expand_stages(spec: str) -> str:
-    """A --stages shorthand ("with-5", "with-6"...) as the full curriculum; any other spec as it is."""
+    """A --stages shorthand ("run5", "with-5", "with-6"...) as the full curriculum; any other spec as it is."""
+    if spec == "run5":
+        # (run5's own stages count from 1 again, user 2026-12-25; the viewer keeps each run's apart. The first: all the
+        # deck families against the AI taught on human games it started from; its mark is
+        # that AI's exam score to average, with --matchup-mirror 0 --deck-pass 0: no mark for each deck)
+        from rl.decks import FAMILIES
+        return "1=human:0.6;families:" + "|".join(FAMILIES)
     if spec not in STAGE_SETS:
         return spec
     four = "Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0"
@@ -4741,11 +5096,62 @@ def stage_start_snapshot(run: Path, left: str, entered: int) -> Path | None:
     return w if m and int(m.group(1)) >= entered else None
 
 
-def main(argv=None):
+# Pushes, extra shares and opponents made for run3, which learned to play from nothing. All off unless
+# named (user 2026-12-24: the new run starts from human play; several of these were on by default, so
+# leaving them out of a command left them on). (name, whether these settings turn it on)
+HELPERS = (
+    ("ent", lambda a: a.ent > 0), ("card-floor", lambda a: a.card_floor > 0), ("ability-floor", lambda a: a.ability_floor > 0),
+    ("calm-tile", lambda a: a.calm_tile_coef > 0), ("save-floor", lambda a: a.save_floor > 0),
+    ("save-floors", lambda a: bool(a.save_floors)), ("big-floors", lambda a: a.big_floor_coef > 0),
+    ("place-floors", lambda a: bool(a.place_floors)), ("xbow-floor", lambda a: a.xbow_floor > 0),
+    ("spell-aim", lambda a: a.spell_aim_coef > 0), ("big-damage", lambda a: a.big_damage > 0),
+    ("tower-damage", lambda a: a.tower_damage != 0), ("deck-focus", lambda a: a.deck_focus > 0),
+    ("pair-shares", lambda a: a.pair_min_share > 0), ("list-focus", lambda a: a.list_focus > 0),
+    ("snapshot-focus", lambda a: a.snapshot_focus > 0), ("new-layer-boost", lambda a: a.new_layer_boost != 1),
+    ("still-boost", lambda a: bool(a.still_boost)), ("mirror", lambda a: a.mirror > 0), ("sym", lambda a: a.sym > 0),
+    ("canon", lambda a: a.canon > 0), ("agree", lambda a: a.agree > 0), ("teach", lambda a: a.teach > 0),
+    ("real-starts", lambda a: a.real_start_share > 0), ("loss-starts", lambda a: a.loss_start_share > 0),
+    ("bot-guard", lambda a: a.bot_guard > 0),
+    ("bot", lambda a: bool(re.search(r"\b(heuristic|random)\b", f"{a.opponents};{a.stage_opponents}"))),
+    ("royalefish", lambda a: "royalefish" in f"{a.opponents};{a.stage_opponents}"))
+
+
+def helpers_on(a) -> list:
+    """The HELPERS these settings turn on that --allow-helpers doesn't name."""
+    ok = {x.strip() for x in a.allow_helpers.split(",") if x.strip()}
+    unknown = ok - {n for n, _ in HELPERS} - {"all"}
+    if unknown:
+        raise SystemExit(f"--allow-helpers: no such helper: {sorted(unknown)} (they are: {', '.join(n for n, _ in HELPERS)})")
+    return [] if "all" in ok else [n for n, on in HELPERS if on(a) and n not in ok]
+
+
+def bot_stage(a, opponent) -> bool:
+    """Whether a stage's own opponent is a bot nobody allowed (the 'stage' share of the battles plays it)."""
+    ok = {x.strip() for x in a.allow_helpers.split(",")}
+    return str(opponent).startswith(("heuristic", "random")) and not ok & {"all", "bot"}
+
+
+def sym_refuses(a) -> list:
+    """What these settings ask for that the symmetrical network's learning step (sym_update) doesn't do: refused at the
+    start, or a setting would be on in the log and do nothing."""
+    ask = {"--ent": a.ent > 0, "--card-floor": a.card_floor > 0, "--ability-floor": a.ability_floor > 0,
+           "--calm-tile-coef": a.calm_tile_coef > 0, "--save-floor": a.save_floor > 0, "--save-floors": bool(a.save_floors),
+           "--big-floor-coef": a.big_floor_coef > 0, "--place-floors": bool(a.place_floors), "--xbow-floor": a.xbow_floor > 0,
+           "--spell-aim-coef": a.spell_aim_coef > 0, "--new-layer-boost": a.new_layer_boost != 1, "--still-boost": bool(a.still_boost),
+           "--mirror": a.mirror > 0, "--sym": bool(a.sym), "--canon": bool(a.canon), "--agree": a.agree > 0, "--teach": a.teach > 0,
+           "--core": bool(a.core), "--aux-damage": a.aux_damage > 0, "--aux-dealt": a.aux_dealt > 0, "--aux-next": a.aux_next > 0,
+           "--aux-where": a.aux_where > 0, "--aux-when": a.aux_when > 0, "--graph-learn": bool(a.graph_learn)}
+    return [k for k, on in ask.items() if on]
+
+
+def make_parser():
     global torch
     import torch as _torch
     torch = _torch
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--allow-helpers", default="",
+                    help="the old run's helpers (HELPERS) this run may use, name,... or 'all'; training refuses to start with "
+                         "one on that isn't named here")
     ap.add_argument("--name", default="selfplay")
     ap.add_argument("--workers", type=int, default=max(1, mp.cpu_count() - 2))
     ap.add_argument("--steps", type=int, default=1536,
@@ -4855,7 +5261,7 @@ def main(argv=None):
                          "settle_where_when), from the same decision vector (0: off, no such output)")
     ap.add_argument("--aux-when", type=float, default=0.0,
                     help="weight of the guess how soon the opponent plays next (WHEN_EDGES_MS bins), the same way")
-    ap.add_argument("--ent", type=float, default=0.01,
+    ap.add_argument("--ent", type=float, default=0.0,
                     help="strength of the bonus for varied choices (wait / which card, not the tile), which only "
                          "pushes below --ent-floor (see entropy_term). 0 = off")
     ap.add_argument("--ent-floor", default="0.4", type=lambda s: None if s.lower() in ("none", "off") else float(s),
@@ -4881,7 +5287,7 @@ def main(argv=None):
                     help="troops played on an empty board: the most any one tile may hold of them all, pooled "
                          "over the minibatch's troop cards (calm_shared_tile); above it that tile is pushed down "
                          "(see calm_tile_term). Each card may still keep a tile of its own (user 2026-12-03)")
-    ap.add_argument("--calm-tile-coef", type=float, default=0.1, help="strength of that push (0 = off)")
+    ap.add_argument("--calm-tile-coef", type=float, default=0.0, help="strength of that push (0 = off)")
     ap.add_argument("--card-floor-by-deck", type=int, default=1,
                     help="1: the card floor judges each card of each deck on that deck's decisions (a card one deck "
                          "neglects is pushed up there; user 2026-12-02); 0: each card over all decks' decisions "
@@ -4921,7 +5327,7 @@ def main(argv=None):
     ap.add_argument("--place-floor-coef", type=float, default=0.02, help="their push while on")
     ap.add_argument("--place-floor-until", type=int, default=6750, help="full push until this update...")
     ap.add_argument("--place-floor-fade", type=int, default=200, help="...then fading to 0 over this many updates")
-    ap.add_argument("--pair-min-share", type=float, default=0.04,
+    ap.add_argument("--pair-min-share", type=float, default=0.0,
                     help="with --matchup-mirror: training battles are drawn by pairing (AI's deck, opponent's deck), "
                          "each at least this share, the rest by how far the pairing's recent results against the "
                          "stage's bot are below its own mark (see pair_shares). 0 = by the AI's deck only. (Was 0.02 "
@@ -4938,7 +5344,7 @@ def main(argv=None):
     ap.add_argument("--pair-focus", type=float, default=2.0,
                     help="the pairing shares' weight is the gap below the mark to this power (1: in proportion, as "
                          "until update ~9500, when it was --deck-focus; 2: the furthest behind pull harder)")
-    ap.add_argument("--new-layer-boost", type=float, default=5.0,
+    ap.add_argument("--new-layer-boost", type=float, default=1.0,
                     help="a layer added to the trained network switched off (rl.model.ADDED_LAYERS) learns at this "
                          "many times --lr for --new-layer-boost-for updates from when it went in, then back to 1x over "
                          "--new-layer-taper updates (layer_boost). 1 = off. (User OK 2026-12-01 for the units on "
@@ -5015,15 +5421,13 @@ def main(argv=None):
                          "exam, as until update ~9400). With 8 decks an AI truly at every goal had all eight above "
                          "their marks in one exam about half the time (simulated 2026-12-01: passes 38%% -> 53%% of "
                          "exams at goal, 2%% -> 3%% four points under; user OK)")
-    ap.add_argument("--stage-opponents", default="3=stage:0.2,heuristic:0.2,self:0.5,snapshot:0.1;"
-                                                 "6=stage:0.2,heuristic:0.2,self:0.5,snapshot:0.1;"
-                                                 "7=self:0.4,stage:0.2,heuristic:0.15,royalefish:0.15,snapshot:0.1",
+    ap.add_argument("--stage-opponents", default="",
                     help="league mixes for chosen stages, NAME=kind:weight,...;NAME=... (as --opponents, which the "
                          "other stages keep). Stages 3 and 6 (self-play): 20%% the stage before's winner frozen "
                          "('stage'), 20%% the heuristic bot (so what beats it isn't forgotten), 50%% itself, 10%% its "
                          "recent snapshots. Stage 7 (the deck families): 45%% itself, 20%% the stage 6 winner frozen, 15%% "
                          "the bot, 10%% RoyaleFish held back (with --royalefish; else itself), 10%% its snapshots")
-    ap.add_argument("--bot-guard", type=float, default=0.75,
+    ap.add_argument("--bot-guard", type=float, default=0.0,
                     help="in a stage whose opponent is a frozen AI (stages 3, 6), an exam passes only while the AI "
                          "also still beats the heuristic bot this often in its training battles (the last --pair-window "
                          "updates, each pairing that had any counted equally, as the exam scores; logged as vs_bot). "
@@ -5048,7 +5452,7 @@ def main(argv=None):
     ap.add_argument("--spell-aim-tower-hp", type=float, default=1000,
                     help="for the spell-aim floor, an enemy tower counts as a target only at this much HP or less "
                          "(about a third of a princess tower); otherwise only enemy troops and buildings do"),
-    ap.add_argument("--deck-focus", type=float, default=1.0,
+    ap.add_argument("--deck-focus", type=float, default=0.0,
                     help="in a stage with several decks, give the decks furthest below --deck-pass (on recent "
                          "exams) more of the training battles: by the gap raised to this power (1: in proportion "
                          "to the gap; 2: twice as far behind, four times the share - run3 ~4261-4380 had 2, "
@@ -5147,6 +5551,24 @@ def main(argv=None):
                          "(each pass of an update uses each once)")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--minibatch", type=int, default=1024)
+    ap.add_argument("--micro", type=int, default=256,
+                    help="the symmetrical network: a minibatch is learned in pieces of this many decisions, one step for all "
+                         "of them (the same step, in less GPU memory)")
+    ap.add_argument("--start-from", default="",
+                    help="a new run's first weights: a saved AI (watch/human_teach.py's, or a snapshot). Copied to the run's "
+                         "human_copy.pt, which --hold and a stage against 'human' use. Nothing once the run has a trainer.pt")
+    ap.add_argument("--hold", type=float, default=0.0,
+                    help="how far the AI may move from the human copy it started from (rl/learn.py): the average KL of its "
+                         "choices the hold aims at, 0 = no hold. Its strength doubles or halves after each update to keep there")
+    ap.add_argument("--value-first", type=int, default=0,
+                    help="a new run's first this many updates teach only the win estimate; its moves stay as they are")
+    ap.add_argument("--human-share", type=float, default=0.0,
+                    help="this share of the training battles is between decks people play (rl/human_decks.json, as often as "
+                         "they do; 1 in 20 kept out for --held-exam-every), the rest between the stage's own decks")
+    ap.add_argument("--held-exam-every", type=int, default=0,
+                    help="a snapshot saved at a multiple of this many updates also plays the human copy on the decks people "
+                         "play that training never uses (held_exam.jsonl; 0: never)")
+    ap.add_argument("--held-exam-games", type=int, default=400)
     ap.add_argument("--dump-rows", type=int, default=0,
                     help="measuring only: save this many randomly picked decisions of each rollout piece every update "
                          "(what the AI saw, its move, the battle's result) to --dump-dir, for tools/ceiling_test.py; 0: off")
@@ -5325,7 +5747,14 @@ def main(argv=None):
                          "on this run's GPU network server (0 = off, and the stages then never move on)")
     ap.add_argument("--exam-games", type=int, default=200)
     ap.add_argument("--smoke", action="store_true", help="2 workers, 2 tiny iterations")
+    return ap
+
+
+def main(argv=None):
+    ap = make_parser()
     a = ap.parse_args(argv)
+    if helpers_on(a):
+        ap.error(f"the old run's helpers are on: {', '.join(helpers_on(a))}. Turn them off, or name the ones meant in --allow-helpers")
     if a.flip:
         # (before any battle process starts: they read it as they load rl.env)
         import rl.env
@@ -5391,6 +5820,7 @@ def main(argv=None):
     a.champ_lut = torch.full((len(vocab.cards),), -1, dtype=torch.long, device=a.device)   # (the ability floor)
     a.champ_lut[torch.tensor(_cids, dtype=torch.long, device=a.device)] = torch.arange(len(_cids), device=a.device)
     a.n_champs = len(_cids)
+    a.n_card_ids = len(vocab.cards)
     a._half_dump = run / "half_check_fail.pt"                      # (a minibatch that fails --half's check is saved here)
     a.spell_kernels = spell_kernels(vocab, a.device)          # (the spell-aim floor, and its logged shares)
     a.card_save_ids = {vocab.card_id[c]: float(f) for c, f in (kv.split(":") for kv in a.save_floors.split(",") if kv)
@@ -5400,8 +5830,22 @@ def main(argv=None):
     a.place_coef_now = 0.0
     # the attention core (--core): built in before the optimizer's groups are made, so it learns; a
     # run whose saved network has one keeps it (its own move server and exams build it the same way)
-    saved_keys = (set(torch.load(run / "trainer.pt", map_location="cpu", weights_only=False)["net"])
-                  if (run / "trainer.pt").exists() and not a.smoke else set())
+    from rl.nets import is_sym, net_for, weights
+    resume = (run / "trainer.pt").exists() and not a.smoke
+    first = torch.load(run / "trainer.pt" if resume else a.start_from, map_location="cpu", weights_only=False) if resume or a.start_from else None
+    saved_keys = set(weights(first)) if first is not None else set()
+    sym_net = first is not None and is_sym(first)       # (rl.symnet.SymNet: run5 on)
+    human = run / "human_copy.pt"
+    if sym_net:
+        if sym_refuses(a):
+            ap.error(f"the symmetrical network has no {', '.join(sym_refuses(a))}: leave them out")
+        if not resume and a.start_from:
+            save_atomic({"net": net_for(first).state_dict(), "from": str(a.start_from)}, human)
+    elif a.hold > 0 or a.value_first > 0 or a.start_from:
+        ap.error("--hold, --value-first and --start-from are for the symmetrical network (rl/symnet.py)")
+    if (a.hold > 0 or a.held_exam_every > 0) and not human.exists():
+        ap.error(f"--hold and --held-exam-every need the human copy, {human}: the run began without --start-from")
+    make_net = (lambda: net_for(first)) if sym_net else (lambda: _make_net(vocab))      # (every network of this run's kind)
     if a.core or any(k.startswith("core.") for k in saved_keys):
         from rl.model import ClashNet
         ClashNet.use_core = True
@@ -5410,7 +5854,7 @@ def main(argv=None):
     if any(k.startswith("slots.") for k in saved_keys):
         from rl.model import ClashNet
         ClashNet.use_slots = True
-    if a.opp_real or any(k.startswith("opp_real.") for k in saved_keys):
+    if not sym_net and a.opp_real or any(k.startswith("opp_real.") for k in saved_keys):
         from rl.model import ClashNet
         ClashNet.use_opp_real = True    # (the win prediction sees the opponent's real cards: rl.model.OppReal)
     if a.aux_damage > 0:                # (--aux-damage: the damage-taken prediction built in before the optimizer's groups)
@@ -5431,11 +5875,18 @@ def main(argv=None):
     if a.aux_where > 0 or a.aux_when > 0:   # (--aux-where / --aux-when: where and when it comes, the same way)
         from rl.model import ClashNet
         ClashNet.use_where, ClashNet.use_when = a.aux_where > 0, a.aux_when > 0
-    net = _make_net(vocab).to(a.device)
+    net = make_net().to(a.device)
+    learn = sym_update if sym_net else ppo_update
+    a._own_batch = True                         # (each batch is learned once and dropped: sym_update may take it apart)
+    a._hold_net = None
+    if a.hold > 0:
+        from rl.learn import STRENGTH_MIN
+        a._hold_net = net_for(torch.load(human, map_location="cpu", weights_only=False)).to(a.device).requires_grad_(False)
+        a._hold_strength = STRENGTH_MIN
     # parameter groups: the network, then each layer that can be added switched off (ADDED_LAYERS),
     # which learns faster for a while after it goes in (layer_boost)
     from rl.model import ADDED_LAYERS
-    added = [n for n in ADDED_LAYERS if getattr(net, n, None) is not None]
+    added = [n for n in ADDED_LAYERS if getattr(net, n, None) is not None] if not sym_net else []
     in_added = {id(p) for n in added for p in getattr(net, n).parameters()}
     # (fused on the GPU: one call for every weight, and with --half its skip of a step with a number
     # gone wrong is decided on the GPU, where the plain one read it back every minibatch; same maths)
@@ -5461,8 +5912,10 @@ def main(argv=None):
     for item in a.stages.split(","):
         name, rest = item.split("=", 1)
         rest, _, decks = rest.partition(";")
-        opp, score = rest.split(":")
+        opp, score = rest.rsplit(":", 1)
         decks = decks.strip() or a.decks
+        if opp.strip() == "human":                  # (the AI this run started from, kept as it was)
+            opp = str(human)
         if opp.strip().startswith("winner@"):
             winner_of[len(stages)] = opp.strip().split("@", 1)[1]
             opp = str(stage_winner(run, winner_of[len(stages)]))
@@ -5480,6 +5933,8 @@ def main(argv=None):
         """--sym on or off as this start asks, whatever the loaded weights were saved with (their sym_on);
         on, at update `it` the blend sym_on rises from 0 at its first update to 1 after --sym-ramp
         (layer_born["sym"]: kept with the run). Without `it`: the loaded blend kept."""
+        if sym_net:
+            return                          # (symmetrical by its layers: nothing to switch)
         net.canonical = bool(a.canon)       # (--canon: on or off at once, whatever the weights were saved with)
         net.canon_on.fill_(1.0 if a.canon else 0.0)
         net.symmetric = bool(a.sym)
@@ -5500,8 +5955,14 @@ def main(argv=None):
         # as when it was first added. Loaded straight into `net` it kept what it had learned
         # since (trainer.pt's, loaded above), beside a network it never trained with (run3
         # 2026-12-02: the play history, added at 12390, on the roll back to snap_012250)
+        snap_sd = weights(snap)
+        if sym_net:                             # (one layout, nothing added on the way)
+            net.load_state_dict(net_for(snap).state_dict())
+            opt.state.clear()
+            set_lrs(at)
+            snap_at = re.search(r"snap_?(\d+)", Path(path).name)
+            return int(snap_at.group(1)) if snap_at else None
         fresh = _make_net(vocab)
-        snap_sd = snap["net"] if isinstance(snap, dict) and "net" in snap else snap
         fresh.load_state_dict(snap_sd)
         if ability_save_missing(snap_sd):       # (a snapshot from before the ability's save-up: started as at its first start)
             fresh.start_ability_save()
@@ -5524,17 +5985,20 @@ def main(argv=None):
         sym_as_asked(at)
         return int(snap_at.group(1)) if snap_at else None
 
+    value_until = [a.value_first]       # (--value-first: the first update that teaches the moves too; kept in trainer.pt)
     stage_roll = [None]                 # (--stage-start-roll-back done at this start / due in the run: the snapshot)
     if ckpt.exists() and not a.smoke:
         st = torch.load(ckpt, map_location="cpu", weights_only=False)
         net.load_state_dict(st["net"])          # (adds the save-up rows to a network from before them)
         forms_copied = False
-        if ability_save_missing(st["net"]):
+        if sym_net:
+            pass                                # (nothing was ever added to it on the way)
+        elif ability_save_missing(st["net"]):
             # the ability's save-up, new with this start: tried now and then from the first update
             # (a saved opponent from before it never chooses it: rl.model.upgrade_state_dict)
             net.start_ability_save()
             print("new move, an ability's save-up: switched on for the network in training", flush=True)
-        if float(net.form_ids) == 0:
+        if not sym_net and float(net.form_ids) == 0:
             # the evo / hero forms' learned ids from their base form's, once (saved opponents keep theirs)
             n_forms = net.copy_form_ids(form_id_pairs(vocab))
             forms_copied = True                 # (their momentum dropped once the optimizer's history is in: below)
@@ -5546,8 +6010,11 @@ def main(argv=None):
                            if any(k.startswith(n + ".") for k in st["net"])})
         for n in getattr(net, "added_layers", []):
             layer_born[n] = st["iteration"] + 1
+        value_until[0] = st.get("value_until", 0)
+        if a.hold > 0 and st.get("hold_strength"):
+            a._hold_strength = float(st["hold_strength"])
         so, layout = st["opt"], st.get("opt_layout")
-        if "cells.0.0.weight" not in st["net"]:
+        if not sym_net and "cells.0.0.weight" not in st["net"]:
             # saved before the tile pickers per kind (run3 ~11650): the parameters' layout changed,
             # so their running averages can't be matched up - the optimizer starts fresh
             print("network layout changed (tile pickers per kind): the optimizer's history starts fresh", flush=True)
@@ -5557,8 +6024,12 @@ def main(argv=None):
         set_lrs(st["iteration"] + 1)    # (the saved state carries the old rates: --lr given now wins)
         # the tile head's first layer got the position features' inputs (the last columns): no
         # history for those either
-        for p in net.parameters():
+        for name, p in net.named_parameters():
             for k, v in list(opt.state.get(p, {}).items()):
+                if sym_net:                     # (inputs added since it was saved: no history for them, where they are read)
+                    if torch.is_tensor(v) and v.dim() == 2 and v.shape != p.shape:
+                        opt.state[p][k] = net.widen(name, v, st["net"]["unit_num.0.weight"].shape[1])
+                    continue
                 # (and a card / unit numbers layer saved when the data had fewer columns: 2 dimensions)
                 if (torch.is_tensor(v) and v.dim() in (2, 4) and v.shape != p.shape and v.shape[0] == p.shape[0]
                         and v.shape[1] < p.shape[1]):
@@ -5566,9 +6037,10 @@ def main(argv=None):
                     opt.state[p][k] = torch.cat([v, pad], 1)
                 # (and the trunk saved with the side input, one column more: that column's history dropped)
                 elif (torch.is_tensor(v) and v.dim() == 2 and v.shape[0] == p.shape[0] and v.shape[1] == p.shape[1] + 1
-                      and p is net.trunk[0].weight):
+                      and not sym_net and p is net.trunk[0].weight):
                     opt.state[p][k] = v[:, :p.shape[1]].contiguous()
-        fit_save_rows(opt, net)
+        if not sym_net:
+            fit_save_rows(opt, net)
         if forms_copied:
             fresh_rows(opt, net.unit_emb.weight, [f for f, _ in form_id_pairs(vocab)])
         start = st["iteration"] + 1
@@ -5657,6 +6129,8 @@ def main(argv=None):
         return m
 
     mix = mix_for(cur["stage"])
+    if bot_stage(a, stages[cur["stage"]][1]):
+        raise SystemExit(f"stage {stages[cur['stage']][0]} is against a bot ({stages[cur['stage']][1]}): name 'bot' in --allow-helpers if that is meant")
     print(f"stage {stages[cur['stage']][0]}: against {opp_text(stages[cur['stage']][1])} until a snapshot's exam "
           f"reaches {stages[cur['stage']][2]:.0%}; decks {stages[cur['stage']][3]}", flush=True)
     reward_kw = {"tower_damage": a.tower_damage}
@@ -5899,7 +6373,7 @@ def main(argv=None):
     if getattr(a, "slot_budget_mb", 0) > 0:
         PolicyServer.SLOT_BUDGET_MB = a.slot_budget_mb
     server = PolicyServer(lambda: pool.infer_connections() + exam_pipes + [t["iconn"] for t in teachers],
-                          lambda: _make_net(vocab), device=a.device, cpu_saved=a.saved_on_cpu)
+                          make_net, device=a.device, cpu_saved=a.saved_on_cpu)
     server.start()
     rf_server, rf_served, rf_half_said = None, [0], [False]
     # (--real-start-rf: RoyaleFish's handicap [share of its plays waited out, the update it last
@@ -6009,10 +6483,21 @@ def main(argv=None):
             return yardstick(run, exam_pipes, exam_stop, "royalefish:" + a.real_start_rf, f"vs:{names}/{names}",
                              a.rf_exam_games, a.exam_workers, a.rf_exam_every, first=cur["since"])
 
+        def held_exam():
+            # --held-exam-every: a snapshot against the human copy on the decks people play that training never uses
+            if not a.held_exam_every:
+                return False
+            from rl.exam import HELD_LOG, yardstick
+            return yardstick(run, exam_pipes, exam_stop, str(human), "human:held", a.held_exam_games, a.exam_workers,
+                             a.held_exam_every, log=HELD_LOG, pick=exam_pick_now())
+
         def exam_pick_now():
-            # --exam-pick: "auto" = as the AI plays for real from stage 8 on, sampled before
+            # --exam-pick: "auto" = as the AI plays for real from run3's stage 8 on, sampled before; run5's stages
+            # count from 1 again and always play as for real
             if a.exam_pick != "auto":
                 return "" if a.exam_pick in ("t1", "sample") else a.exam_pick
+            if sym_net:
+                return "split0.1"
             try:
                 return "split0.1" if float(stages[cur["stage"]][0]) >= 8 else ""
             except ValueError:
@@ -6025,7 +6510,7 @@ def main(argv=None):
                 try:
                     watch_run(run, exam_pipes, exam_stop, decks_now, a.exam_games, a.exam_workers, report=report,
                               opponent=lambda: stages[cur["stage"]][1], since=lambda: cur["since"],
-                              balanced=balanced_now, between=rf_yardstick, pick=exam_pick_now)
+                              balanced=balanced_now, between=lambda: rf_yardstick() or held_exam(), pick=exam_pick_now)
                 except Exception as e:          # noqa: BLE001
                     # Ctrl+C reaches the exam's battle programs too: when training is stopping, a
                     # battle that died with it isn't a problem
@@ -6097,9 +6582,9 @@ def main(argv=None):
                 self_from = max(self_from, start)
         # a pairing counts its battles only from the last change to either deck's list (rl.decks.
         # DECK_CHANGES: the battles before were played with other cards; user 2026-12-01)
-        from rl.decks import DECK_CHANGES
+        from rl.decks import changes_in
         changed_at: dict = {}
-        for u, before, renames in DECK_CHANGES:
+        for u, before, renames in changes_in(run.name):
             for lb in list(before) + list(renames.values()):
                 lb = renames.get(lb, lb)
                 changed_at[lb] = max(changed_at.get(lb, 0), u)
@@ -6192,9 +6677,9 @@ def main(argv=None):
     from collections import deque
     pair_window: deque = deque(maxlen=max(1, a.pair_window))
     # (a pairing's battles count only from the last change to either deck's list: rl.decks.DECK_CHANGES)
-    from rl.decks import DECK_CHANGES as _changes
+    from rl.decks import changes_in
     list_from: dict = {}
-    for u, before, renames in _changes:
+    for u, before, renames in changes_in(run.name):
         for lb in list(before) + list(renames.values()):
             lb = renames.get(lb, lb)
             list_from[lb] = max(list_from.get(lb, 0), u)
@@ -6369,7 +6854,8 @@ def main(argv=None):
                      pair_weights_now(), rf_hc[0] if rf_on else None,
                      (loss_back[0], loss_back[0] + loss_back[1]) if loss_on else None, cur["since"],
                      (loss_back_rf[0], loss_back_rf[0] + loss_back_rf[1]) if loss_on else None,
-                     list_weights_now(), snap_weights_now()))
+                     list_weights_now(), snap_weights_now(), a.human_share,
+                     tuple(k for k in OBS_KEYS if k != "grid") if sym_net else OBS_KEYS))
         return True
 
     def batch(pending, it):
@@ -6391,8 +6877,10 @@ def main(argv=None):
         named = dict(net.named_parameters())
         _STILL["w"] = [(named[n], still_places(named[n], ix)) for n, ix in still[0]["idx"].items() if n in named]
 
+    room = memory.Room()                        # (memory kept free for the learning step: rl/room.py)
     try:
         pending = collect(start) if a.overlap else None
+        room.hold()
         t_prev = time.time()
         t1_prev = None                          # when the batch before was in (and this one handed out: overlap)
         srv_prev: dict = {}                     # the move server's counters at the last update (rl/infer.py timing)
@@ -6423,6 +6911,7 @@ def main(argv=None):
                 pending = collect(it + 1)       # the next batch plays with the weights from before this update
             if not segs:                        # (only if every worker's battles broke)
                 continue
+            a._value_first = it < value_until[0]
             a.place_coef_now = place_coef(it)       # (the temporary placement floors' push now)
             # a layer for a feature not in play yet (evolutions, tower troops, mixed levels: its input
             # all 0 in every battle) can't learn: its boost waits, starting from the first update whose
@@ -6477,8 +6966,13 @@ def main(argv=None):
                     dump_rows(segs, it, a)
                 except Exception as e:          # noqa: BLE001
                     print(f"dump-rows: update {it} skipped: {e!r}", file=sys.stderr, flush=True)
+            room.drop()
             (pg, vl, ent, kl0, clip0, ent_choice, floor_on, cards_low, save_on, big_save_low, big_play_low, xb_share, places), n, deck_learn = \
-                ppo_update(net, opt, segs, a, n_actions)
+                learn(net, opt, segs, a, n_actions)
+            segs = res = None                   # (or it stays in memory until the next batch is in)
+            pc_free = memory.free_gb()          # (at its fullest: the learning step's memory isn't handed back yet)
+            if pc_free is not None and pc_free < memory.LOW_GB:
+                print(f"LOW MEMORY: the PC has only {pc_free} GB left to give; at zero the run crashes. Close programs.", flush=True)
             for _, x in teach_labels:
                 x["fresh"] = False
             gpu_cache = None
@@ -6495,16 +6989,18 @@ def main(argv=None):
                 gpu_live = round(torch.cuda.memory_allocated() / 2**20)
                 gpu_peak = round(torch.cuda.max_memory_allocated() / 2**20)
                 torch.cuda.reset_peak_memory_stats()
+            if not room.hold():
+                print("LOW MEMORY: no room for the next learning step, even with a bigger page file. Close programs.", flush=True)
             t2 = time.time()
             row = {"it": it, "steps": n, "sps": round(n / (t2 - (t_prev if a.overlap else t0))),
-                   "wait_s": round(t1 - t0, 2), "update_s": round(t2 - t1, 2),
+                   "wait_s": round(t1 - t0, 2), "update_s": round(t2 - t1, 2), "pc_free_gb": pc_free,
                    **({"gpu_cache_mb": gpu_cache, "gpu_live_mb": gpu_live, "gpu_peak_mb": gpu_peak}
                       if gpu_cache is not None else {}),
                    "pg": round(pg, 4), "vf": round(vl, 4), "entropy": round(ent, 3),
                    "ent_choice": round(ent_choice, 3), "floor_on": round(floor_on, 3),
                    **({"save_floor": a.save_floor, "save_on": round(save_on, 3)} if a.save_floor and a.save_coef else {}),
                    "lam": a.lam, "opponents": mix_text(), "save_kind": "card+bank9", "steps_per_worker": a.steps,
-                   "net": "unit-attn",              # the network's layout (the viewer marks a change)
+                   "net": "symmetrical" if sym_net else "unit-attn",              # the network's layout (the viewer marks a change)
                    **({"big_w": round(big_weight(it), 4)} if a.big_damage else {}),
                    **({"big_floors": f"save {a.big_save_floor} play {a.big_play_floor}",
                        "big_save_low": round(big_save_low, 2), "big_play_low": round(big_play_low, 2)}
@@ -6909,14 +7405,15 @@ def main(argv=None):
             if a.eval_every and (it + 1) % a.eval_every == 0:
                 from rl.agents import evaluate
                 from rl.model import TorchAgent
-                eval_net = _make_net(vocab)
+                eval_net = make_net()
                 eval_net.load_state_dict(cpu_state())
                 res = evaluate(TorchAgent(eval_net, greedy=False), HeuristicAgent(seed=it), games=a.eval_games, seed=10_000 + it,
                                env=eval_env, stage=stage)
                 row["eval_vs_heuristic"] = res["win_rate"]
             check_stage(it)
             save_atomic({"net": cpu_state(), "opt": opt.state_dict(), "opt_layout": opt_layout(opt, net),
-                         "layer_born": layer_born, "still": still[0], "iteration": it,
+                         "layer_born": layer_born, "still": still[0], "iteration": it, "value_until": value_until[0],
+                         "hold_strength": a._hold_strength if a.hold > 0 else None,
                          "stage": cur["stage"], "stage_name": stages[cur["stage"]][0], "stage_since": cur["since"],
                          "rolled_back": rolled_back, "moved_to": moved_to}, ckpt)
             print(json.dumps(row), flush=True)

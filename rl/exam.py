@@ -814,17 +814,19 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
 
 
 YARD_LOG = "rf_exam.jsonl"
+HELD_LOG = "held_exam.jsonl"            # (on the human decks training never uses: rl.decks "human:held")
 
 
 def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, workers: int, every: int,
-              first: int = 0, chunk: int = 40) -> bool:
+              first: int = 0, chunk: int = 40, log: str = YARD_LOG, pick: str = "") -> bool:
     """A match apart from the stage's exams, to measure against something outside the run: the
     newest snapshot of a run saved at a multiple of `every` updates (from update `first`) that
-    rf_exam.jsonl doesn't have yet plays `opponent` ("royalefish:<model>") on `decks` ("vs:its
+    `log` (rf_exam.jsonl) doesn't have yet plays `opponent` ("royalefish:<model>") on `decks` ("vs:its
     decks/the opponent's", every pairing once a side). At most `chunk` battles a call (the match
     goes on at the next call, from exam_partial_rf/ - as after a restart), so a new snapshot's
     stage exam never waits for more than those -> whether any were played. While it runs
-    exam_now.json still says the stage's exams are waiting (it isn't one), with the match's progress."""
+    exam_now.json still says the stage's exams are waiting (it isn't one), with the match's progress. pick: as
+    watch_run's, for both sides."""
     import json
     import re
     from pathlib import Path
@@ -832,35 +834,37 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
     if every <= 0 or stop.is_set():
         return False
     no = lambda p: int(re.search(r"snap_0*(\d+)", p.name).group(1))    # noqa: E731
-    log = run / YARD_LOG
-    done = set()
-    for ln in (log.read_text(encoding="utf-8").splitlines() if log.exists() else []):
+    at = lambda who: f"{who}@{pick}" if pick and str(who).endswith(".pt") else str(who)     # noqa: E731
+    kept, done = run / log, set()
+    for ln in (kept.read_text(encoding="utf-8").splitlines() if kept.exists() else []):
         try:
             done.add(Path(json.loads(ln)["player"]).name)
         except (ValueError, KeyError):
             pass
     todo = [s for s in sorted(run.glob("snap_*.pt"), reverse=True)
             if no(s) % every == 0 and no(s) - 1 >= first and s.name not in done]
-    pdir = run / "exam_partial_rf"
+    pdir = run / ("exam_partial_rf" if log == YARD_LOG else "exam_partial_" + log.split("_")[0])
     if not todo:
         return False
     snap = todo[0]
-    partial = pdir / (snap.stem + "_" + partial_key(str(snap), opponent, decks, games, True, YARD_FILES) + ".jsonl")
+    partial = pdir / (snap.stem + "_" + partial_key(at(snap), at(opponent), decks, games, True, YARD_FILES) + ".jsonl")
     for f in (list(pdir.glob("*.jsonl")) if pdir.exists() else []):
         if f.name != partial.name:
             f.unlink(missing_ok=True)
     clock = {"started": time.time()}
-    tell = lambda n: _progress(run, {"waiting": True, "yardstick": {"player": snap.name, "games": games, "done": n,  # noqa: E731
+    tell = lambda n: _progress(run, {"waiting": True, "yardstick": {"player": snap.name, "games": games, "done": n, "log": log,  # noqa: E731
                                                                     "started": clock["started"]}})
     try:
-        res = exam(str(snap), opponent, decks, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=True,
+        res = exam(at(snap), at(opponent), decks, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=decks.startswith("vs:"),
                    partial=partial, clock=clock, limit=chunk)
     except ExamStopped:
         return False
     if res is None:                             # (more of it left: on at the next call)
         return True
     res["seconds"] = round(time.time() - clock["started"])
-    record(res, run, YARD_LOG)
+    if pick:
+        res.update(player=str(snap), opponent=opponent, pick=pick)
+    record(res, run, log)
     partial.unlink(missing_ok=True)
     return True
 
@@ -891,7 +895,11 @@ def _policy_server(player, opponent, iconns):
     from .env import Vocab
     from .infer import PolicyServer
     from .model import ClashNet
+    from .nets import is_sym, net_for
     vocab = Vocab(CardTable())
+    make = lambda: ClashNet(len(vocab.units), len(vocab.cards))         # noqa: E731
+    sym = None                              # (the first player that is a rl.symnet.SymNet: the server is made for its kind,
+    #                                         and one of the other kind answers by itself: rl.infer PolicyServer._other)
     # a saved policy with the attention core (rl.model.Core): every network of the server gets one
     # (a policy without it then plays with a zero core: the same moves), so the copies line up
     for spec in (player, opponent):
@@ -899,6 +907,9 @@ def _policy_server(player, opponent, iconns):
         if path.endswith(".pt") and os.path.exists(path):
             st = torch.load(path, map_location="cpu", weights_only=False)
             keys = st.get("net", st) if isinstance(st, dict) else st
+            if is_sym(st):
+                sym = sym or st
+                continue
             if any(k.startswith("core.") for k in keys):
                 ClashNet.use_core = True
             if any(k.startswith("slots.") for k in keys):      # (the shared slot scorer: likewise, off for one without)
@@ -907,7 +918,7 @@ def _policy_server(player, opponent, iconns):
                 ClashNet.symmetric = True                          # reads both halves, sym_on picks the answer)
             if "canon_on" in keys and float(keys["canon_on"]) > 0:   # (the one-pass symmetric network: every
                 ClashNet.canonical = True                              # network turns, canon_on picks the answer)
-    server = PolicyServer(lambda: iconns, lambda: ClashNet(len(vocab.units), len(vocab.cards)),
+    server = PolicyServer(lambda: iconns, make if sym is None else lambda: net_for(sym),
                           device="cuda" if torch.cuda.is_available() else "cpu")
     server.prepare()                        # the saved policy's moves through a recorded graph
     server.start()

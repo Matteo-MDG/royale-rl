@@ -319,6 +319,35 @@ TIMES = {"engine": 0.0, "parse": 0.0}
 _ATTACH_POOL = None                 # (EngineBattle.fork_many's threads, made on first use)
 
 
+# The evolved Goblin Drill (2026-12-24, user: once it is up beside a crown tower, where it comes up next follows from how it works).
+# The game's own rule (ActionGoblinDrillEvoRelocate): 20 spots in a ring round the enemy tower it stands beside, half-tile cells from
+# the tower's; at 66% and at 33% health it goes 5 spots on (a quarter turn), the way whose next spot is further from the enemy king;
+# beside no tower it comes up where it was. Checked on 176 resurfacings of human games: watch/drill_rule.py
+DRILL = "GoblinDrill_EV1"
+DRILL_RING = ((-5, 5), (-5, 3), (-5, 1), (-5, -1), (-5, -3), (-5, -5), (-3, -5), (-1, -5), (1, -5), (3, -5), (5, -5), (5, -3), (5, -1),
+              (5, 1), (5, 3), (5, 5), (3, 5), (1, 5), (-1, 5), (-3, 5))
+
+
+def drill_path(x: int, y: int, towers, king) -> tuple:
+    """((x, y), (x, y)): where an evolved Drill first up at (x, y) comes up at 66% and at 33% health. towers: the (x, y) of the enemy
+    towers standing, king: the enemy king's."""
+    cx, cy = x // 500, y // 500
+    for tx, ty in towers:
+        tx, ty = tx // 500, ty // 500
+        if (cx - tx, cy - ty) in DRILL_RING:
+            i = DRILL_RING.index((cx - tx, cy - ty))
+            at = lambda j: (tx + DRILL_RING[j % 20][0], ty + DRILL_RING[j % 20][1])                               # noqa: E731
+            far = lambda p: (p[0] - king[0] // 500) ** 2 + (p[1] - king[1] // 500) ** 2                           # noqa: E731
+            step = -5 if far(at(i + 5)) < far(at(i - 5)) else 5
+            return tuple((500 * a, 500 * b) for a, b in (at(i + step), at(i + 2 * step)))
+    return (x, y), (x, y)
+
+
+def drill_moves(timers) -> int:
+    """How many of its two moves an evolved Drill has finished (the game's count: 1 up, 2 going under, 3 up again, 4, 5)."""
+    return max(0, (timers[16] if len(timers) > 16 else -1) - 1) // 2
+
+
 class EngineBattle:
     """One battle in one backend process. decks are 8 card names each, in cycle order."""
 
@@ -418,6 +447,9 @@ class EngineBattle:
         # a mirrored Miner / Goblin Drill shows where it will come up (its effect does in the game):
         # unit id underground -> (x, y)
         self.dig_target: dict[int, tuple[int, int]] = {}
+        # each evolved Goblin Drill's next two spots (drill_path), by unit id, from when it first came up; where each side last sent one
+        self.drill_next: dict[int, tuple] = {}
+        self.drill_sent: list = [None, None]
         # area effect / projectile id -> the tick it was first seen (how long an area has been down)
         self.fx_born: dict[int, int] = {}
         # what runs out by itself, from the game's own countdowns: object -> (ms left, ms in all; -1 = not told).
@@ -634,6 +666,9 @@ class EngineBattle:
                 # above or below it was levelled up or down in the battle)
                 self.base_level = [self.towers[3 * t].level if len(self.towers) > 3 * t else -1 for t in (0, 1)]
             alive = {u.id: u for u in units}
+            for u in units:
+                if u.name == DRILL and u.id not in self.drill_next:
+                    self._new_drill(u, alive)
             for tw in self.towers:
                 tw.tower = True
                 if tw.id in alive:
@@ -711,6 +746,24 @@ class EngineBattle:
         cost = pl.cost[slot] if slot < len(pl.cost) else 0
         return 0 <= cost <= self.free_elixir(team)
 
+    def _new_drill(self, u: Unit, alive: dict):
+        """An evolved Drill seen for the first time: its next spots. Seen after a long wait it may have moved already (the game
+        counts its moves): then its first spot is worked back from where it is, of two possible ones the one its card was sent to."""
+        foe = [tw for tw in self.towers if tw.team != u.team]
+        if not foe:
+            return
+        king, up = max(foe, key=lambda t: t.max_hp), [(t.x, t.y) for t in foe if t.id in alive and alive[t.id].hp > 0]
+        path = lambda p: drill_path(*p, up, (king.x, king.y))                                                   # noqa: E731
+        here, done = (u.x, u.y), drill_moves(u.timers)
+        first = here
+        if done:
+            ring = [(500 * (tx // 500 + a), 500 * (ty // 500 + b)) for tx, ty in up for a, b in DRILL_RING]
+            can = [p for p in ring if path(p)[min(done, 2) - 1] == here]
+            to = self.drill_sent[u.team]
+            if can:
+                first = min(can, key=lambda p: abs(p[0] - to[0]) + abs(p[1] - to[1])) if to else can[0]
+        self.drill_next[u.id] = path(first)
+
     def play(self, team: int, slot: int, x: int, y: int) -> bool:
         """Queue hand[slot] at (x, y) for the current tick; False when it can't be played now."""
         pl = self.players[team]
@@ -721,6 +774,8 @@ class EngineBattle:
         card = pl.hand[slot]
         real = self.mirrored(team) if card == MIRROR else card
         self.sent[team] = [e for e in self.sent[team] if self.tick - e[0] < 60] +             [(self.tick, real, min(max(int(x), 0), ARENA_W - 1), min(max(int(y), 0), ARENA_H - 1), card == MIRROR)]
+        if real == "GoblinDrill":
+            self.drill_sent[team] = self.sent[team][-1][2:4]
         self.first_sent[team].setdefault(card, self.sent[team][-1][:4])     # (a Mirror under its own name)
         self.holds[team].append((self.tick, cost, slot))
         self.unread[team].append(cost)

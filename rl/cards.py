@@ -87,8 +87,10 @@ def spell_reach(name: str) -> dict | None:
         for n, c in raw.items():
             if not isinstance(c, dict) or not c.get("spell") or c.get("own_troops") or not any(c.get(k) for k in _HITS):
                 continue
-            # (no target kind given: both, for an area or shot aimed at the enemy (Goblin Curse); none
-            # for the rest (Rage: a buff for its own troops, its small damage aside))
+            # (a bottle thrown for its own troops, its small damage aside, is no spell aimed at the enemy: Rage)
+            if not (c.get("a_is_area") or c.get("a_is_shot")) and c.get("a_hit_haste"):
+                continue
+            # (no target kind given: both, for an area or shot aimed at the enemy; none for the rest)
             both = not (c.get("a_gnd") or c.get("a_air"))
             if both and not (c.get("a_is_area") or c.get("a_is_shot")):
                 continue

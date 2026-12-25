@@ -245,11 +245,21 @@ FAMILIES_FROM = 21530
 
 
 def knows_families(who) -> bool:
-    """Whether a saved AI trained on the deck families, by its file's name (snap_025450.pt,
-    run3_stage7_passed_snap025450.pt: saved after update 25449): from FAMILIES_FROM on."""
+    """Whether a saved AI knows the deck families, by its file's name (snap_025450.pt,
+    run3_stage7_passed_snap025450.pt: saved after update 25449): from FAMILIES_FROM on. That number is
+    run3's: a later run's AIs (runs/run5/..., run5_...) and a file with no update number (one taught on
+    human games) know them all. (2026-12-25: these were taken for old ones, so an AI-against-AI match
+    gave one side 20 of the 27 decks.) No saved AI ("heuristic"): False."""
     import re
-    m = re.search(r"snap_?0*(\d+)", str(who).replace("\\", "/").rsplit("/", 1)[-1])
-    return bool(m) and int(m.group(1)) - 1 >= FAMILIES_FROM
+    path = str(who).replace("\\", "/")
+    name = path.rsplit("/", 1)[-1]
+    if not name.endswith(".pt"):
+        return False
+    run = re.search(r"(?:^|/)run(\d+)", path[:-len(name)] if not re.match(r"run\d", name) else name)
+    if run and int(run.group(1)) > 3:
+        return True
+    m = re.search(r"(?:snap_?|update_?)0*(\d+)", name)
+    return not m or int(m.group(1)) - 1 >= FAMILIES_FROM
 
 
 # family -> {list name: cards}, the main list first
@@ -345,6 +355,13 @@ DECK_CHANGES = [
             "Hog EQ": ["Hog Rider", "Earthquake", "Valkyrie", "Archers", "Skeletons", "Inferno Tower", "Barbarian Barrel", "Giant Snowball"]},
      {"WB Miner Poison": "Miner WB"}),
 ]
+
+
+def changes_in(run: str) -> list:
+    """DECK_CHANGES for a run by its name: their update numbers are run3's, so a later run (run5) has none."""
+    import re
+    m = re.match(r"run(\d+)", str(run))
+    return [] if m and int(m.group(1)) > 3 else DECK_CHANGES
 
 
 def deck_era(update: int) -> int:
@@ -713,6 +730,34 @@ class DeckPool:
         return {s: len(v) for s, v in self.entries.items()} | {"mix": self.mix}
 
 
+HUMAN_LABEL = "Human decks"             # (what results are kept by: one line for all of them)
+HUMAN_CAP = 300                         # a deck is drawn as often as it was played, counted up to this many times
+
+
+def held_back(cards) -> bool:
+    """Is this human deck (internal names) kept out of training, for the exam on decks it never trained on? One in 20, by
+    the cards alone, so the same ones whatever the list holds; never one of our own lists' decks (LISTS)."""
+    import hashlib
+    return int(hashlib.sha1("|".join(sorted(cards)).encode()).hexdigest(), 16) % 20 == 0
+
+
+def human_decks(data, which: str = "all") -> list:
+    """The decks of rl/human_decks.json (tools/human_decks.py) as DeckEntry's, .weight how often each is drawn. which:
+    "train", "held" (held_back, and not one of our own lists) or "all"."""
+    if which not in ("train", "held", "all"):
+        raise DeckError(f"human:{which}: train, held or all")
+    d = json.loads((Path(__file__).with_name("human_decks.json")).read_text(encoding="utf-8"))
+    ours = {frozenset(to_internal(data, cards)) for cards in LISTS.values()}
+    out = []
+    for n, at, marks, tower in d["decks"]:
+        cards = [d["cards"][i] for i in at]
+        if which != "all" and (held_back(cards) and frozenset(cards) not in ours) != (which == "held"):
+            continue
+        out.append(DeckEntry(validate(data, cards), "human", HUMAN_LABEL, weight=float(min(n, HUMAN_CAP)), tower=d["towers"][tower],
+                             forms={c: m for c, m in zip(cards, marks) if m != "-"}))
+    return out
+
+
 @dataclass
 class DeckStage:
     """Which decks a curriculum stage plays: DeckStage.parse(spec, data).sample(rng) -> (deck0, deck1)
@@ -731,6 +776,8 @@ class DeckStage:
                                    An opponent from before these lists (sample(frozen=True): a
                                    saved AI older than stage 7, see knows_families) is given
                                    the main list of one of the 20 archetypes, the decks it knows
+      "human:train"                each side draws a deck people play (human_decks), as often as they do;
+      "human:held"                 those kept out of training; "human:all"
     """
     spec: str
     decks: list[DeckEntry] = field(default_factory=list)
@@ -748,6 +795,10 @@ class DeckStage:
     # side's deck} (train_selfplay --list-focus); None or a family left out: its lists alike
     list_weights: dict | None = None
     _rest: tuple = (None, [])        # (the families the pairing shares leave out as an opponent's: see sample)
+    # "human": the draw's weights added up; training only, "families": (a "human" stage, the share of the battles whose
+    # decks both come from it instead: train_selfplay --human-share)
+    drawn: list | None = None
+    human: tuple | None = None
 
     @classmethod
     def parse(cls, spec: str, data) -> "DeckStage":
@@ -756,6 +807,10 @@ class DeckStage:
         known = lists_at(int(era)) if era else LISTS       # (any family list by its name; none named: the 20 archetypes)
         if kind == "pool":
             return cls(spec)
+        if kind == "human":
+            from itertools import accumulate
+            decks = human_decks(data, rest.strip() or "all")
+            return cls(spec, decks, drawn=list(accumulate(d.weight for d in decks)))
         if kind == "families":
             labels = [x.strip() for x in rest.split("|") if x.strip()] or list(FAMILIES)
             missing = [lb for lb in labels if lb not in FAMILIES]
@@ -766,7 +821,7 @@ class DeckStage:
             return cls(spec, decks, lists=lists, mains=[d for d in decks if d.label in ARCHETYPES])
         if kind not in ("mirror", "archetypes", "vs"):
             raise DeckError(f"unknown deck stage {spec!r} "
-                            "(pool | mirror:NAMES | archetypes[:NAMES] | vs:NAMES/NAMES | families[:NAMES])")
+                            "(pool | mirror:NAMES | archetypes[:NAMES] | vs:NAMES/NAMES | families[:NAMES] | human:train|held|all)")
 
         def entries(part):
             labels = [s.strip() for s in part.split("|") if s.strip()] or list(ARCHETYPES)
@@ -787,6 +842,10 @@ class DeckStage:
         apart). frozen ("families"): the opponent is from before these lists (see the top)."""
         if not self.decks:
             return None
+        if self.drawn:
+            return tuple(rng.choices(self.decks, cum_weights=self.drawn, k=2))
+        if self.human and not frozen and rng.random() < self.human[1]:
+            return self.human[0].sample(rng)
         if self.lists:
             if self.pair_weights:
                 mine, other, _ = rng.choices(self.pair_weights, weights=[w for _, _, w in self.pair_weights])[0]
