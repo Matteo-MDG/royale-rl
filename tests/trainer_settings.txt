@@ -22,6 +22,7 @@ bot_guard
 bot_mirror_min
 bot_mirror_prior
 bot_mirror_weight
+both_sides
 calm_tile_cap
 calm_tile_coef
 canon
@@ -123,6 +124,7 @@ save_floor
 save_floors
 saved_on_cpu
 seed
+skip_forced
 slot_budget_mb
 smoke
 snapshot_every

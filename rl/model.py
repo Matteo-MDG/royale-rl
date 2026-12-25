@@ -1129,7 +1129,7 @@ class ClashNet(nn.Module):
         lg = lg.float()
         idx, ok = mirror_index(cor)
         out = torch.where(flip[:, None], torch.where(ok, lg.gather(1, idx), -1e9), lg)
-        if self.last_where is not None and self.last_where.shape[0] == len(flip):
+        if torch.is_grad_enabled() and self.last_where is not None:      # (worked out only then: else it is an earlier pass's)
             w = self.last_where                 # (6 areas, 3 * lane + depth: the lanes swap; a tie: the mean)
             sw = torch.cat([w[:, 3:], w[:, :3]], 1)
             self.last_where = torch.where(tie[:, None], 0.5 * (w + sw), torch.where(flip[:, None], sw, w))

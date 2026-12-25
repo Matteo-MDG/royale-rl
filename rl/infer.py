@@ -39,7 +39,7 @@ from multiprocessing import shared_memory
 
 import numpy as np
 
-from .env import OBS_KEYS
+from .env import OBS_KEYS, PLAY_BASE, SAVE_BASE
 
 ROWS = 4                        # observations a slot holds (a request has at most 3: two players + a snapshot)
 
@@ -93,6 +93,14 @@ class PolicyClient:
         # the requests out, oldest first: None for one the server answers, else the number of
         # (empty) parts of one answered here (see send)
         self.pending: deque = deque()
+        self.never_saves: set = set()   # the networks known never to save up (the server says so with an answer: see _flush)
+
+    def forced(self, key: str, mask) -> int | None:
+        """The only move network `key` can make here, None when it has a choice. Save-ups don't count for one that never saves up."""
+        at = np.flatnonzero(mask)
+        if len(at) > 1 and key in self.never_saves:
+            at = at[(at < SAVE_BASE) | (at >= PLAY_BASE)]
+        return int(at[0]) if len(at) == 1 else None
 
     def _setup(self, obs, mask):
         spec = ([(k, tuple(obs[k].shape), obs[k].dtype.str) for k in OBS_KEYS] + [("mask", tuple(mask.shape), "|b1")]
@@ -146,6 +154,9 @@ class PolicyClient:
         if here is not None:
             return [([], [], []) for _ in range(here)]
         r = self.conn.recv()
+        while isinstance(r, tuple) and r and r[0] == "never saves":     # (comes before an answer)
+            self.never_saves.update(r[1])
+            r = self.conn.recv()
         if isinstance(r, tuple) and r and r[0] == "error":
             raise RuntimeError(f"the policy server failed: {r[1]}")
         return [x if x is not None else ([], [], []) for x in r]
@@ -196,6 +207,9 @@ class RemoteAgent:
         self.client, self.key, self.greedy = client, key, greedy
 
     def __call__(self, obs, mask, info):
+        a = self.client.forced(self.key, mask)
+        if a is not None:                           # (the only move there is: nothing to ask)
+            return a
         return int(self.client.policy(self.key, [obs], [mask], self.greedy)[0][0])
 
 
@@ -281,6 +295,8 @@ class PolicyServer(threading.Thread):
                                    f"training (2026-12-13: an update took 544 s). Run this on the CPU "
                                    f"(CUDA_VISIBLE_DEVICES=-1), in a restart gap, or set CR_GPU_SHARE=1 to share anyway")
         self.nets: OrderedDict = OrderedDict()
+        self.never_saves: set = set()           # the networks (keys) that never save up (rl.symnet), and which each
+        self.told: dict = {}                    # worker has been told of (_tell): they then leave out moments with one move
         # "play" / "spare" -> batch size -> a recorded CUDA graph (see _record_graphs)
         self.graphs: dict = {}
         # moves worked out in half precision on the GPU (user 2026-12-16, a speed test; ROYALE_SERVE_HALF=1):
@@ -343,6 +359,7 @@ class PolicyServer(threading.Thread):
             if net is None:
                 net = self.nets[key] = self.make_net().to(self.device).eval()
             net.load_state_dict(state_dict)
+            self._note_saves(key, net)
             with self.cpu_lock:
                 self.cpu_nets.pop(key, None)                    # (a CPU copy would have the old weights)
             if net is self.spare_holds:
@@ -429,12 +446,14 @@ class PolicyServer(threading.Thread):
     # Batch sizes with a recorded graph of "play": a request batch is padded up to the next one.
     # Replaying a graph launches the whole network at once; run op by op, launching its ~50 GPU
     # operations costs more than computing them (measured: 1.15 vs 2.74 ms for 20 observations).
-    BUCKETS = (8, 16, 32, 64)
+    # Every size costs the same per row (run5's network, 2026-12-25: 0.19-0.21 ms a row from 16 rows to 128), so padding is
+    # wasted work: 4, 24 and 48 since then (31,000 positions an update were padded to 52,000)
+    BUCKETS = (4, 8, 16, 24, 32, 48, 64)
     # ... and the sizes a saved-policy slot records (see SLOTS): an ask of more rows than its largest goes
     # the one-after-another way through the spare network, which records them all (BUCKETS). Each size a
     # slot records adds to its memory (the last restart's slot: 44 MB with 8 rows, 48 with 16, 68 with 32,
     # 88 with 64). CR_SLOT_BUCKETS="8,16,32,64" records them all again, as before 2026-12-20
-    SLOT_BUCKETS = tuple(sorted(int(x) for x in os.environ.get("CR_SLOT_BUCKETS", "8,16,32").split(",")))
+    SLOT_BUCKETS = tuple(sorted(int(x) for x in os.environ.get("CR_SLOT_BUCKETS", "4,8,16,32").split(",")))
 
     def _amp(self):
         """The network's pass in half precision when self.half (autocast; weights cast on the fly, no
@@ -682,6 +701,7 @@ class PolicyServer(threading.Thread):
         net = self.nets.get(key)
         if net is None:
             net = self._saved(key).to(self.device).eval()
+            self._note_saves(key, net)
             if self.spare is not None and "_block" in self.spare.__dict__ and not self._other(net):
                 self._one_block(net)
             self._settle()                          # (on the GPU in full before the server's stream reads it)
@@ -713,6 +733,7 @@ class PolicyServer(threading.Thread):
                 self.cpu_nets.move_to_end(key)
                 return net
         net = self._saved(key).to("cpu").eval()
+        self._note_saves(key, net)
         with self.cpu_lock:
             net = self.cpu_nets.setdefault(key, net)
             while len(self.cpu_nets) > self.CPU_CACHE:
@@ -778,12 +799,27 @@ class PolicyServer(threading.Thread):
                 j0 += n
                 entry["left"] -= 1
 
+    def _note_saves(self, key, net):
+        """Remember whether network `key` never saves up."""
+        if getattr(net, "no_saves", False):
+            self.never_saves.add(key)
+        elif key in self.never_saves:
+            raise RuntimeError(f"network {key} never saved up and now does: the workers were told otherwise")
+
+    def _tell(self, c):
+        """Before an answer to pipe c: the networks that never save up which it hasn't been told of."""
+        new = self.never_saves - self.told.setdefault(c, set())
+        if new:
+            c.send(("never saves", sorted(new)))
+            self.told[c] |= new
+
     def _flush(self):
         """Send every request whose answers are all in, each pipe's in the order asked."""
         for c, q in list(self.outq.items()):
             while q and q[0]["left"] <= 0:
                 e = q.popleft()
                 try:
+                    self._tell(c)
                     c.send(("error", e["err"]) if e["err"] else e["ans"])
                 except (OSError, ValueError):
                     pass
@@ -792,6 +828,7 @@ class PolicyServer(threading.Thread):
 
     def _forget(self, c):
         self.outq.pop(c, None)
+        self.told.pop(c, None)
         sh = self.shared.pop(c, None)
         if sh is not None:
             try:
@@ -1114,6 +1151,7 @@ class PolicyServer(threading.Thread):
             else:
                 for r, (c, _) in enumerate(reqs):
                     try:
+                        self._tell(c)
                         c.send(("error", failed[r]) if r in failed else answers[r])
                     except (OSError, ValueError):
                         pass

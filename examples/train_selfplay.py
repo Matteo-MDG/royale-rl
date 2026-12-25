@@ -953,6 +953,68 @@ def _policy(key, obs_list, mask_list):
     return _W["client"].policy(key, obs_list, mask_list)
 
 
+def _new_record() -> dict:
+    """An empty recording of one player's decisions (_record)."""
+    return {"buf": {k: [] for k in _W.get("keep", OBS_KEYS)},
+            "traj": {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck", "wall", "dmg", "dealt", "nxt",
+                                     "nwhere", "nwhen")},
+            "dmg_wait": [],                     # (--aux-damage: this segment's decisions waiting for their target)
+            "dealt_wait": [],                   # (--aux-dealt: the same, for the opponent's towers)
+            "nxt_wait": [],                     # (--aux-next: and for the opponent's next play)
+            "ww_wait": []}                      # (--aux-where / --aux-when: and for where and when it comes)
+
+
+def _record(s, rec, me, mine, mask, r, done, ninfo, pre):
+    """One battle step of slot s into player me's recording rec. mine: its decision (move, log-probability, value), None when
+    it had none (waiting out a wait, or a forced one); pre: the battle's tick, cards and ability presses of both sides as the
+    decision saw them."""
+    op, tr, b_ = 1 - me, rec["traj"], s["env"].battle
+    if mine is not None:
+        a, lp, v = mine
+        for k in rec["buf"]:
+            x = s["obs"][me][k]
+            rec["buf"][k].append(x.astype(np.float16) if x.dtype == np.float32 else x)
+        tr["act"].append(a); tr["logp"].append(lp); tr["val"].append(v)
+        tr["t_ms"].append(s["info"][me]["t_ms"])        # battle time of this decision
+        tr["wall"].append(s.get("asked_wall", 0.0))
+        dk = s["env"].decks[me]
+        tr["deck"].append(dk.label or dk.source)            # (its learning numbers per deck)
+        tr["rew"].append(r[me] + rec.pop("carry", 0.0)); tr["done"].append(done)
+        tr["mask"].append(np.packbits(mask[me]))
+        tr["dmg"].append(float("nan"))
+        rec["dmg_wait"].append((len(tr["dmg"]) - 1, s["info"][me]["t_ms"], float(s["obs"][me]["scalars"][11])))
+        tr["dealt"].append(float("nan"))
+        rec["dealt_wait"].append((len(tr["dealt"]) - 1, s["info"][me]["t_ms"], float(s["obs"][me]["scalars"][12])))
+        tr["nxt"].append(-1)            # (recorded whether --aux-next is on or not: a few list steps)
+        rec["nxt_wait"].append((len(tr["nxt"]) - 1, pre[0], pre[1][op]))
+        tr["nwhere"].append(-1); tr["nwhen"].append(-1)     # (recorded either way, as nxt)
+        rec["ww_wait"].append((len(tr["nwhen"]) - 1, pre[0], pre[1][op], pre[2][op]))
+    elif tr["rew"] and not tr["done"][-1]:
+        # while the learner waits, what comes in belongs to its last decision
+        tr["rew"][-1] += r[me]
+        tr["done"][-1] = done
+    else:                               # (none yet in this battle: its first decision's)
+        rec["carry"] = rec.get("carry", 0.0) + r[me]
+    crashed = done and b_.crashed
+    if crashed:
+        for k in ("dmg_wait", "dealt_wait", "nxt_wait", "ww_wait"):
+            rec[k] = []
+    if rec["dmg_wait"]:                 # (--aux-damage: the waiting decisions whose 30 s are up)
+        settle_dmg(rec["dmg_wait"], tr["dmg"], ninfo[me]["t_ms"], b_.tower_fraction(me) if b_.towers else 0.0, final=done)
+    if rec["dealt_wait"]:               # (--aux-dealt: the same, the opponent's towers)
+        settle_dmg(rec["dealt_wait"], tr["dealt"], ninfo[me]["t_ms"], b_.tower_fraction(op) if b_.towers else 0.0, final=done)
+    if rec["nxt_wait"]:                 # (--aux-next: the waiting decisions whose answer is in)
+        cid = s["env"].enc.vocab.card_id
+        settle_next(rec["nxt_wait"], tr["nxt"], b_.played[op], b_.tick, lambda c: cid.get(c, -1), final=done)
+    if rec["ww_wait"]:                  # (--aux-where / --aux-when: the same)
+        enc_ = s["env"].enc
+        settle_where_when(rec["ww_wait"], tr["nwhere"], tr["nwhen"], b_.played[op], b_.sent[op], b_.tick,
+                          lambda x, y: where_class(enc_.view_x(me, x), enc_.view_y(me, y)), final=done,
+                          presses=getattr(b_, "abilities", [[], []])[op])
+    if done:
+        rec.pop("carry", None)
+
+
 def _rollout(args):
     version, league, mix, n_steps, battles, *more = args
     slots = _W["slots"]
@@ -986,6 +1048,7 @@ def _rollout(args):
         _W["stage"].human = (_W["human"], float(more[10]))
     if len(more) > 11:
         _W["keep"] = more[11]                   # (the inputs its network learns from: the symmetrical one has no board picture)
+    both, skip = (bool(x) for x in more[12]) if len(more) > 12 else (False, False)     # (--both-sides, --skip-forced)
     if len(more) > 9:
         _W["snap_weights"] = more[9]            # (--snapshot-focus: {snapshot path: share}; None: the league evenly)
     if len(more) > 6:
@@ -1005,20 +1068,18 @@ def _rollout(args):
     for s in slots:
         if s["obs"] is None:
             _new_episode(s, league, mix)
-        s["buf"] = {k: [] for k in _W.get("keep", OBS_KEYS)}
-        s["traj"] = {k: [] for k in ("act", "logp", "val", "rew", "done", "mask", "t_ms", "deck", "wall", "dmg", "dealt", "nxt",
-                                     "nwhere", "nwhen")}
-        s["dmg_wait"] = []                      # (--aux-damage: this segment's decisions waiting for their target)
-        s["dealt_wait"] = []                    # (--aux-dealt: the same, for the opponent's towers)
-        s["nxt_wait"] = []                      # (--aux-next: and for the opponent's next play)
-        s["ww_wait"] = []                       # (--aux-where / --aux-when: and for where and when it comes)
+        carry = [x.get("carry") for x in s.get("recs", ())]
+        s["recs"] = [_new_record(), _new_record()]          # (its own decisions; --both-sides: the other side's)
+        for rec, c in zip(s["recs"], carry):
+            if c is not None:
+                rec["carry"] = c
     finished, crashed = [], 0
     client = _W["client"]
     t_ask, t_all = [0.0], time.perf_counter()
     from rl import engine as _eng
     spent = lambda: (_eng.TIMES["engine"], _eng.TIMES["parse"], _OBS_T["obs"])      # noqa: E731
     base = spent()
-    t_x = {"mask": 0.0, "bot": 0.0, "new": 0.0, "new_in": [0.0, 0.0, 0.0]}
+    t_x = {"forced": 0, "mask": 0.0, "bot": 0.0, "new": 0.0, "new_in": [0.0, 0.0, 0.0]}
 
     def ask(i):
         """Send the request for battle i's next moves (answered in order; see the loop below):
@@ -1035,6 +1096,14 @@ def _rollout(args):
         s["obs"][op]["opp_kind"] = _ONE_HOT["self"] if s["opp_kind"] == "self" else _ONE_HOT[None]
         play = [t for t in (me, op) if acting[t] and (t == me or s["opp_kind"] == "self")]
         snap = [op] if s["opp_kind"] in ("snapshot", "frozen") and acting[op] else []
+        forced = {}
+        if skip:                        # (--skip-forced: the only move there is needs no network, and teaches nothing)
+            for t in play + snap:
+                a = client.forced("play" if t in play else s["opp"], mask[t])
+                if a is not None:
+                    forced[t] = a
+            play, snap = [t for t in play if t not in forced], [t for t in snap if t not in forced]
+            t_x["forced"] += len(forced)
         parts = [("play", [_as_kept(s["obs"][t]) for t in play], [mask[t] for t in play])]
         if snap:
             parts.append((s["opp"], [s["obs"][op]], [mask[op]]))
@@ -1045,7 +1114,7 @@ def _rollout(args):
         else:
             asked_free.append(i)        # nothing to ask (only the bot moves, or nobody): it can step now
         t_ask[0] += time.perf_counter() - t_s
-        s["asked"] = (mask, acting, play, snap)
+        s["asked"] = (mask, acting, play, snap, forced)
         s["asked_wall"] = time.time()   # (measured only: when it was asked, see beside_update)
 
     # Pipelined: every battle has its next step asked for at all times - a request out at the move
@@ -1071,12 +1140,15 @@ def _rollout(args):
                 (pa, pl, pv), *rest = client.recv()
                 t_wait += time.perf_counter() - t_a
             s = slots[i]
-            mask, acting, play, snap = s.pop("asked")
+            mask, acting, play, snap, forced = s.pop("asked")
             me, op = s["side"], 1 - s["side"]
             moves = [WAIT, WAIT]
-            mine = None
+            for t, a in forced.items():
+                moves[t] = a
+            mine, got = None, {}
             for t, a, lp, v in zip(play, pa, pl, pv):
                 moves[t] = a
+                got[t] = (a, lp, v)
                 if t == me:
                     mine = (a, lp, v)
                     if SAVE_BASE <= a < PLAY_BASE:
@@ -1104,8 +1176,8 @@ def _rollout(args):
                 t_x["bot"] += time.perf_counter() - t_o
             t_c = time.perf_counter()
             b_ = s["env"].battle
-            pre = (b_.tick, len(b_.played[op]))     # (--aux-next: the battle as this decision saw it)
-            n_ab = len(getattr(b_, "abilities", [[], []])[op])   # (and its ability presses: --aux-where / --aux-when)
+            # (--aux-next: the battle as this decision saw it, and its ability presses: --aux-where / --aux-when)
+            pre = (b_.tick, [len(x) for x in b_.played], [len(x) for x in getattr(b_, "abilities", [[], []])])
             nobs, r, done, ninfo = s["env"].step(tuple(moves))
             s["big"] = s.get("big", 0.0) + s["env"].last_big[me]       # (logged)
             if "loss" in _W and "fell" not in s and s["env"].battle.crowns()[op]:
@@ -1128,64 +1200,11 @@ def _rollout(args):
             t_step += time.perf_counter() - t_c
             if "writer" in s:
                 s["writer"].frame(s["env"])
-            tr = s["traj"]
-            if mine is not None:
-                a, lp, v = mine
-                for k in s["buf"]:
-                    x = s["obs"][me][k]
-                    s["buf"][k].append(x.astype(np.float16) if x.dtype == np.float32 else x)
-                tr["act"].append(a); tr["logp"].append(lp); tr["val"].append(v)
-                tr["t_ms"].append(s["info"][me]["t_ms"])        # battle time of this decision
-                tr["wall"].append(s.get("asked_wall", 0.0))
-                dk = s["env"].decks[me]
-                tr["deck"].append(dk.label or dk.source)            # (its learning numbers per deck)
-                tr["rew"].append(r[me] + s.pop("carry", 0.0)); tr["done"].append(done)
-                tr["mask"].append(np.packbits(mask[me]))
-                tr["dmg"].append(float("nan"))
-                s["dmg_wait"].append((len(tr["dmg"]) - 1, s["info"][me]["t_ms"], float(s["obs"][me]["scalars"][11])))
-                tr["dealt"].append(float("nan"))
-                s["dealt_wait"].append((len(tr["dealt"]) - 1, s["info"][me]["t_ms"], float(s["obs"][me]["scalars"][12])))
-                tr["nxt"].append(-1)            # (recorded whether --aux-next is on or not: a few list steps)
-                s["nxt_wait"].append((len(tr["nxt"]) - 1, *pre))
-                tr["nwhere"].append(-1); tr["nwhen"].append(-1)     # (recorded either way, as nxt)
-                s["ww_wait"].append((len(tr["nwhen"]) - 1, *pre, n_ab))
-            elif tr["rew"]:
-                # while the learner waits, what comes in belongs to its last decision
-                tr["rew"][-1] += r[me]
-                tr["done"][-1] = tr["done"][-1] or done
-            else:
-                s["carry"] = s.get("carry", 0.0) + r[me]
+            for t, rec in zip((me, op), s["recs"]):
+                # (its own decisions; with --both-sides, in a battle against itself, the other side's too, a recording of its own)
+                if t == me or both and s["opp_kind"] == "self":
+                    _record(s, rec, t, got.get(t), mask, r, done, ninfo, pre)
             s["ep_ret"] += r[me]
-            if s["dmg_wait"]:                   # (--aux-damage: the waiting decisions whose 30 s are up)
-                b_ = s["env"].battle
-                if done and b_.crashed:
-                    s["dmg_wait"] = []
-                else:
-                    settle_dmg(s["dmg_wait"], tr["dmg"], ninfo[me]["t_ms"], b_.tower_fraction(me) if b_.towers else 0.0,
-                               final=done)
-            if s["dealt_wait"]:                 # (--aux-dealt: the same, the opponent's towers)
-                b_ = s["env"].battle
-                if done and b_.crashed:
-                    s["dealt_wait"] = []
-                else:
-                    settle_dmg(s["dealt_wait"], tr["dealt"], ninfo[me]["t_ms"],
-                               b_.tower_fraction(1 - me) if b_.towers else 0.0, final=done)
-            if s["nxt_wait"]:                   # (--aux-next: the waiting decisions whose answer is in)
-                b_ = s["env"].battle
-                if done and b_.crashed:
-                    s["nxt_wait"] = []
-                else:
-                    cid = s["env"].enc.vocab.card_id
-                    settle_next(s["nxt_wait"], tr["nxt"], b_.played[op], b_.tick, lambda c: cid.get(c, -1), final=done)
-            if s["ww_wait"]:                    # (--aux-where / --aux-when: the same)
-                b_ = s["env"].battle
-                if done and b_.crashed:
-                    s["ww_wait"] = []
-                else:
-                    enc_ = s["env"].enc
-                    settle_where_when(s["ww_wait"], tr["nwhere"], tr["nwhen"], b_.played[op], b_.sent[op], b_.tick,
-                                      lambda x, y: where_class(enc_.view_x(me, x), enc_.view_y(me, y)), final=done,
-                                      presses=getattr(b_, "abilities", [[], []])[op])
             if done:
                 b = s["env"].battle
                 if b.crashed:
@@ -1252,7 +1271,6 @@ def _rollout(args):
                         _W["loss"]["rf_pool" if rf_ else "pool"].append(
                             {"seed": s["ep_seed"], "decks": s["ep_decks"], "side": me, "opp": "royalefish" if rf_ else s["opp"],
                              "plays": list(env_.play_log), "ticks": b.tick, "fell": s.get("fell")})
-                s.pop("carry", None)
                 if "writer" in s:
                     s["writer"].end_battle(s["env"])
                 t_n, in0 = time.perf_counter(), spent()
@@ -1273,25 +1291,26 @@ def _rollout(args):
         print(f"worker {_W['wid']}: waiting for moves {t_wait:.1f} s, battles {t_step:.1f} s, sending "
               f"{t_ask[0]:.1f} s, all {time.perf_counter() - t_all:.1f} s", file=sys.stderr, flush=True)
     t_a = time.perf_counter()
-    _, _, last_v = _policy("play", [s["obs"][s["side"]] for s in slots], [s["env"].action_masks()[s["side"]] for s in slots])
+    # each recording's win estimate where it is cut off (none needed when its last battle is over)
+    ends = [(j_, i_, s["side"] ^ i_, rec) for j_, s in enumerate(slots) for i_, rec in enumerate(s["recs"]) if rec["traj"]["act"]]
+    open_ = [(j_, t) for j_, _, t, rec in ends if not rec["traj"]["done"][-1]]
+    masks_ = {j_: slots[j_]["env"].action_masks() for j_, _ in open_}
+    last_v = dict(zip(open_, _policy("play", [slots[j_]["obs"][t] for j_, t in open_], [masks_[j_][t] for j_, t in open_])[2]))
     t_wait += time.perf_counter() - t_a
     segs = []
-    for j_, (s, lv) in enumerate(zip(slots, last_v)):
-        tr = s.pop("traj")
-        if not tr["act"]:            # the learner waited through the whole segment
-            s.pop("buf")
-            continue
-        segs.append({"obs": {k: np.stack(v) for k, v in s.pop("buf").items()}, "act": np.array(tr["act"]),
+    for j_, i_, t, rec in ends:          # (a player that waited through the whole segment has none)
+        tr, buf = rec["traj"], rec["buf"]
+        segs.append({"obs": {k: np.stack(buf.pop(k)) for k in list(buf)}, "act": np.array(tr["act"]),
                      "logp": np.array(tr["logp"]), "val": np.array(tr["val"], np.float32),
                      "rew": np.array(tr["rew"], np.float32), "done": np.array(tr["done"]),
-                     "mask": np.stack(tr["mask"]), "last_val": float(lv),
-                     "t_ms": np.array(tr["t_ms"], np.int64), "t_end": int(s["info"][s["side"]]["t_ms"]),
+                     "mask": np.stack(tr["mask"]), "last_val": float(last_v.get((j_, t), 0.0)),
+                     "t_ms": np.array(tr["t_ms"], np.int64), "t_end": int(slots[j_]["info"][t]["t_ms"]),
                      "deck": tr["deck"], "wall": np.array(tr["wall"], np.float64),
                      "dmg": np.array(tr["dmg"], np.float32), "dealt": np.array(tr["dealt"], np.float32),
                      "nxt": np.array(tr["nxt"], np.int16),
                      "nwhere": np.array(tr["nwhere"], np.int8), "nwhen": np.array(tr["nwhen"], np.int8),
-                     # (which worker slot played it: measuring only, --dump-rows follows a battle by it)
-                     "sid": int(_W.get("wid") or 0) * 1000 + j_})
+                     # (which worker slot played it: measuring only, --dump-rows follows a battle by it; the other side's + 500)
+                     "sid": int(_W.get("wid") or 0) * 1000 + 500 * i_ + j_})
     # where this worker's time went (WORKER_PARTS; seconds): the steps' battle-program, reading and
     # observation time, less what starting new battles took of them
     eng, par, ob = (x - b - n for x, b, n in zip(spent(), base, t_x["new_in"]))
@@ -1299,6 +1318,7 @@ def _rollout(args):
              "mask": t_x["mask"], "bot": t_x["bot"], "send": t_ask[0], "new": t_x["new"]}
     times["other"] = max(0.0, time.perf_counter() - t_all - sum(times.values()))
     times["ship"], times["idle"] = _W.pop("ship", 0.0), _W.pop("idle", 0.0)      # (since its last batch)
+    times["forced"] = t_x["forced"]     # (--skip-forced: moments with one possible move, how many)
     if "teach" in _W:                   # (--teach: situations handed over, failed, seconds; in "other" above)
         tl = _W["teach"]
         times["teach"] = (tl.sent, tl.failed, tl.seconds)
@@ -5565,6 +5585,11 @@ def make_parser():
     ap.add_argument("--human-share", type=float, default=0.0,
                     help="this share of the training battles is between decks people play (rl/human_decks.json, as often as "
                          "they do; 1 in 20 kept out for --held-exam-every), the rest between the stage's own decks")
+    ap.add_argument("--both-sides", type=int, default=0,
+                    help="1: learn from both sides of the battles against itself (the other side's moves are worked out anyway)")
+    ap.add_argument("--skip-forced", type=int, default=0,
+                    help="1: a moment with only one possible move (nothing to play or press) isn't asked of the network or learned "
+                         "from; what comes in meanwhile counts for the decision before")
     ap.add_argument("--held-exam-every", type=int, default=0,
                     help="a snapshot saved at a multiple of this many updates also plays the human copy on the decks people "
                          "play that training never uses (held_exam.jsonl; 0: never)")
@@ -6855,7 +6880,7 @@ def main(argv=None):
                      (loss_back[0], loss_back[0] + loss_back[1]) if loss_on else None, cur["since"],
                      (loss_back_rf[0], loss_back_rf[0] + loss_back_rf[1]) if loss_on else None,
                      list_weights_now(), snap_weights_now(), a.human_share,
-                     tuple(k for k in OBS_KEYS if k != "grid") if sym_net else OBS_KEYS))
+                     tuple(k for k in OBS_KEYS if k != "grid") if sym_net else OBS_KEYS, (a.both_sides, a.skip_forced)))
         return True
 
     def batch(pending, it):
@@ -6901,6 +6926,7 @@ def main(argv=None):
             eps = [e for r in res for e in r[1]]
             crashed = sum(r[2] for r in res)
             worker_time = time_shares([r[3] if len(r) > 3 else None for r in res])
+            forced_n = sum((r[3] or {}).get("forced", 0) for r in res if len(r) > 3)
             battles_done[0] += len(eps)
             t1 = time.time()
             # (measured only: what ran beside this batch while it was played, see beside_update)
@@ -7067,6 +7093,8 @@ def main(argv=None):
             row["after_s"] = round(t0 - t_prev, 2)
             if worker_time:
                 row["worker_time"] = worker_time
+            if forced_n:
+                row["forced"] = forced_n        # (--skip-forced: moments with one possible move, not asked or learned from)
             srv_now = dict(getattr(server, "timing", None) or {})
             if srv_now.get("rounds", 0) > srv_prev.get("rounds", 0) and t2 > t_prev:
                 srv_d = {k: srv_now[k] - srv_prev.get(k, 0) for k in srv_now}

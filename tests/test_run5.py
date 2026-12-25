@@ -7,6 +7,7 @@ import sys
 import tempfile
 import types
 import unittest
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -20,10 +21,12 @@ import train_selfplay as ts  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.engine import Unit  # noqa: E402
 from rl.env import N_ACTIONS, OBS_KEYS, PLAY_BASE, SAVE_BASE, WAIT, Encoder  # noqa: E402
+from rl.infer import PolicyClient  # noqa: E402
 from rl.model import masked_dist  # noqa: E402
 from rl.nets import alike, ids, is_sym, load, net_for  # noqa: E402
 from rl.symnet import SymNet  # noqa: E402
 
+from test_rl import HAVE_BACKEND  # noqa: E402
 ts.torch = torch
 CARDS = CardTable()
 ENC = Encoder(CARDS)
@@ -257,6 +260,30 @@ class Server(unittest.TestCase):
                 self.assertAlmostEqual(float(val[i]), float(v[i]), places=3, msg=f"{k} on {dev}")
         self.assertEqual(len(done), 4)
 
+    def test_workers_hear_which_never_save(self):
+        """A worker learns with its first answer which networks never save up; only for those does a save-up not count as a choice."""
+        import multiprocessing as mp
+        from rl.infer import PolicyServer
+        obs, mask = rows(1, 7)
+        one, m = {k: v[0] for k, v in obs.items()}, np.zeros(N_ACTIONS, bool)
+        m[[WAIT, SAVE_BASE]] = True
+        for never in (True, False):
+            mine, theirs = mp.Pipe()
+            server = PolicyServer(lambda: [theirs], lambda: tiny(3, never), device="cpu")       # noqa: B023
+            server.set_net("play", tiny(3, never).state_dict())
+            server.start()
+            c = PolicyClient(mine)
+            try:
+                self.assertIsNone(c.forced("play", m))
+                self.assertEqual(len(c.policy("play", [one], [mask[0]])[0]), 1)
+                self.assertEqual(c.forced("play", m), WAIT if never else None)
+                self.assertIsNone(c.forced("old.pt", m))
+                self.assertIsNone(c.forced("play", mask[0]))
+            finally:
+                server.stop()
+                server.join(5)
+                c.close()
+
     def test_both_kinds_cpu(self):
         self.check("cpu")
         self.check("cpu", play_old=True)
@@ -266,6 +293,116 @@ class Server(unittest.TestCase):
             self.skipTest("needs a GPU (the tests usually run without one: CUDA_VISIBLE_DEVICES=-1)")
         self.check("cuda")
         self.check("cuda", play_old=True)
+
+
+class Picks:
+    """A stand-in for the move server's client: the same situation always gets the same move, and a "win estimate" of its own."""
+
+    def __init__(self, never_saves=()):
+        self.never_saves, self.out, self.conn, self.asked = set(never_saves), [], types.SimpleNamespace(poll=lambda: True), []
+
+    forced = PolicyClient.forced
+
+    def pick(self, key, obs, mask):
+        m = mask.copy()
+        m[SAVE_BASE:PLAY_BASE] = False                          # (as a network that never saves up)
+        at = np.flatnonzero(m)
+        code = zlib.crc32(obs["scalars"].tobytes() + obs["units"].tobytes() + obs["hand"].tobytes())
+        plays = at[at >= PLAY_BASE]
+        a = plays[code // 7 % len(plays)] if len(plays) and code % 3 == 0 else at[code // 7 % min(len(at), 7)]
+        self.asked.append((key, len(at)))
+        return int(a), -1.0, code % 1000 / 1000
+
+    def policy(self, key, obs, masks, greedy=False):
+        x = [self.pick(key, o, m) for o, m in zip(obs, masks)]
+        return tuple(map(list, zip(*x))) if x else ([], [], [])
+
+    def send(self, parts, slot=0):
+        self.out.append([self.policy(k, o, m) for k, o, m in parts])
+
+    def recv(self):
+        return self.out.pop(0)
+
+
+@unittest.skipUnless(HAVE_BACKEND, "no battle backend configured (ROYALE_BATTLE_CMD / rl/backend_local.json)")
+class Recording(unittest.TestCase):
+    """--both-sides and --skip-forced (2026-12-25) on real battles: the same battles are played, and what each side's
+    recording says is what happened to that side."""
+
+    def play(self, both, skip, mix, steps=(260, 700)):
+        from rl.env import RewardConfig
+        old = dict(ts._W)
+        ts._W.clear()
+        try:
+            ts._worker_init(1, 5, dict(RewardConfig().__dict__), 1, "families")
+            c = ts._W["client"] = Picks({"play", "old.pt"})
+            segs, ended, waits = [], [], 0
+            for n in steps:                 # (two pieces: battles go on from one into the next)
+                s, f, crashed, times = ts._rollout((1, ["old.pt"], mix, n, 0, None, 0.0, None, None, None, None, None, None, None, None,
+                                                    0.0, OBS_KEYS, (both, skip)))
+                self.assertEqual(crashed, 0)
+                segs.append(s); ended += f; waits += times["forced"]
+            return segs, ended, waits, c
+        finally:
+            for s in ts._W.get("slots", []):
+                s["env"].close()
+            ts._W.clear()
+            ts._W.update(old)
+
+    def test_same_battles_right_rewards(self):
+        mix = {"self": 1.0}
+        plain, b0, n0, _ = self.play(False, False, mix)
+        full, b1, n1, c = self.play(True, True, mix)
+        self.assertGreater(len(b0), 0, "no battle ended: play longer")
+        self.assertEqual([(b["ticks"], b["won"], b["plays"], b["deck"]) for b in b0], [(b["ticks"], b["won"], b["plays"], b["deck"]) for b in b1])
+        self.assertEqual(n0, 0)
+        self.assertGreater(n1, 50)
+        # (only the win estimates where the two pieces are cut off, at most one a side)
+        self.assertLessEqual(sum(n == 1 for _, n in c.asked), 4, "a moment with one possible move was asked")
+        for a, b in zip(plain, full):
+            self.assertEqual((len(a), len(b)), (1, 2))          # (one battle at a time: its own recording, and the other side's)
+            mine = [x for x in b if x["sid"] % 1000 < 500][0]
+            masks = np.unpackbits(a[0]["mask"], axis=1)[:, :N_ACTIONS].astype(bool)
+            masks[:, SAVE_BASE:PLAY_BASE] = False
+            choice = masks.sum(1) > 1
+            for k in ("act", "val", "t_ms", "mask"):
+                np.testing.assert_array_equal(np.asarray(a[0][k])[choice], np.asarray(mine[k]), err_msg=k)
+            for k in OBS_KEYS:
+                np.testing.assert_array_equal(a[0]["obs"][k][choice], mine["obs"][k], err_msg=k)
+            self.assertAlmostEqual(float(a[0]["rew"].sum()), float(mine["rew"].sum()), 4)
+            self.assertEqual(int(a[0]["done"].sum()), int(mine["done"].sum()))
+        # what one side wins the other loses, battle by battle, and each battle's result is on that battle's last decision
+        sides = [[np.concatenate([x[k] for s in full for x in s if (x["sid"] % 1000 >= 500) == o]) for k in ("rew", "done", "t_ms")]
+                 for o in (False, True)]
+        got = []
+        for rew, done, _ in sides:
+            at = np.flatnonzero(done)
+            self.assertEqual(len(at), len(b1))
+            got.append([float(x.sum()) for x in np.split(rew, at + 1)[:len(at)]])
+        for x, y, b in zip(*got, b1):
+            self.assertAlmostEqual(x, b["ret"], 4)
+            self.assertAlmostEqual(x, -y, 4)
+
+    def test_a_result_stays_in_its_battle(self):
+        """What comes in while a player has no decision counts for its last one of the same battle; before its first one of a
+        battle it waits for that one, and never goes to the battle before."""
+        from unittest import mock
+        b = types.SimpleNamespace(crashed=False, towers=[], played=[[], []], sent=[[], []], tick=0)
+        env = types.SimpleNamespace(battle=b, decks=[types.SimpleNamespace(label="x", source="")] * 2, enc=ENC)
+        s = {"env": env, "info": [{"t_ms": 0}] * 2, "obs": [{"scalars": np.zeros(20)}] * 2}
+        with mock.patch.dict(ts._W, {"keep": ()}):
+            rec = ts._new_record()
+        mask, pre = np.ones((2, N_ACTIONS), bool), (0, [0, 0], [0, 0])
+        step = lambda mine, r, done=False: ts._record(s, rec, 1, (0, 0.0, 0.0) if mine else None, mask, (-r, r), done, s["info"], pre)   # noqa: E731
+        step(True, 0.0); step(False, 0.25); step(False, 1.0, True)          # (ends while it waits)
+        step(False, 0.5); step(True, 0.125); step(True, -1.0, True)         # (the next one begins with a wait)
+        self.assertEqual(rec["traj"]["rew"], [1.25, 0.625, -1.0])
+        self.assertEqual(rec["traj"]["done"], [True, False, True])
+
+    def test_other_opponents_are_not_recorded(self):
+        full, ended, n, c = self.play(True, True, {"snapshot": 1.0}, steps=(200,))
+        self.assertEqual(len(full[0]), 1)
+        self.assertTrue(any(k == "old.pt" for k, _ in c.asked))
 
 
 class LearningStep(unittest.TestCase):
@@ -445,6 +582,9 @@ class HumanDecks(unittest.TestCase):
         self.assertFalse(of(train) & of(held))
         self.assertFalse(of(held) & {frozenset(to_internal(CARDS, c)) for c in LISTS.values()})
         self.assertTrue(0.04 < len(held) / len(every) < 0.06)
+        most = max(len(set(h.cards) & o) for h in held for o in [*of(every), *(frozenset(to_internal(CARDS, c)) for c in LISTS.values())]
+                   if o != frozenset(h.cards))
+        self.assertLessEqual(most, 5)            # (unlike every other deck, trained on or not)
         for d in every:
             tower_row(d.tower)
             self.assertTrue(special_slots_ok(CARDS, d.cards, [c for c, m in d.forms.items() if m == "e"], [c for c, m in d.forms.items() if m == "h"]))

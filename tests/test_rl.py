@@ -2239,8 +2239,10 @@ class Encoding(unittest.TestCase):
         self.assertTrue(torch.allclose(grads[True][0][ok], grads[False][0][ok], atol=1e-4))
         # (the gradients also within 1e-4 of their size: float32 rounding, which the trimmed and full
         # passes do in other orders, grows with depth - with the third layer, core3, one weight of
-        # ~1M was 1.3e-4 apart at 2.77 with 4 CPU threads, 2026-12-13)
-        self.assertTrue(torch.allclose(grads[True][1], grads[False][1], atol=1e-4, rtol=1e-4))
+        # ~1M was 1.3e-4 apart at 2.77 with 4 CPU threads, 2026-12-13; sums of large parts round by the large parts'
+        # size, so the bound goes by the largest gradient, ~450: 1.2e-4 apart at 0.3 with 4 threads, 2026-12-25)
+        most = float(grads[False][1].abs().max())
+        self.assertLess(float((grads[True][1] - grads[False][1]).abs().max()), 2e-6 * max(most, 50.0))
         self.assertGreater(float(grads[True][1].abs().sum()), 0)
 
     def test_learning_without_the_empty_unit_and_play_rows(self):

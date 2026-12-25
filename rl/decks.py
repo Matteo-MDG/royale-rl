@@ -734,24 +734,17 @@ HUMAN_LABEL = "Human decks"             # (what results are kept by: one line fo
 HUMAN_CAP = 300                         # a deck is drawn as often as it was played, counted up to this many times
 
 
-def held_back(cards) -> bool:
-    """Is this human deck (internal names) kept out of training, for the exam on decks it never trained on? One in 20, by
-    the cards alone, so the same ones whatever the list holds; never one of our own lists' decks (LISTS)."""
-    import hashlib
-    return int(hashlib.sha1("|".join(sorted(cards)).encode()).hexdigest(), 16) % 20 == 0
-
-
 def human_decks(data, which: str = "all") -> list:
     """The decks of rl/human_decks.json (tools/human_decks.py) as DeckEntry's, .weight how often each is drawn. which:
-    "train", "held" (held_back, and not one of our own lists) or "all"."""
+    "train", "held" (the 5% kept out of training for the second exam, each unlike every other deck: tools/human_decks.py
+    hold_back) or "all"."""
     if which not in ("train", "held", "all"):
         raise DeckError(f"human:{which}: train, held or all")
     d = json.loads((Path(__file__).with_name("human_decks.json")).read_text(encoding="utf-8"))
-    ours = {frozenset(to_internal(data, cards)) for cards in LISTS.values()}
     out = []
-    for n, at, marks, tower in d["decks"]:
+    for n, at, marks, tower, held in d["decks"]:
         cards = [d["cards"][i] for i in at]
-        if which != "all" and (held_back(cards) and frozenset(cards) not in ours) != (which == "held"):
+        if which != "all" and bool(held) != (which == "held"):
             continue
         out.append(DeckEntry(validate(data, cards), "human", HUMAN_LABEL, weight=float(min(n, HUMAN_CAP)), tower=d["towers"][tower],
                              forms={c: m for c, m in zip(cards, marks) if m != "-"}))
