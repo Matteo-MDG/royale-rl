@@ -1256,6 +1256,12 @@ class ViewerEffects(unittest.TestCase):
         self.assertIn('"box": BOX, "marker": MARK', src)
 
 
+def viewer_stage_sets() -> dict:
+    sys.path.insert(0, str(ROOT / "tools"))
+    import viewer
+    return viewer._STAGE_SETS
+
+
 class ViewerStages(unittest.TestCase):
     """Every stage the trainer has (its largest --stages set) has its entries in the viewer: an exam
     graph, a stage text, and for a stage against a frozen winner its opponent's name and the Bot check
@@ -1275,6 +1281,8 @@ class ViewerStages(unittest.TestCase):
         only = lambda key: set(json.loads(re.search(r'only: (\[[^\]]*\])', metrics[key]).group(1)))  # noqa: E731
         sets = set(re.findall(r'"(with-[\d.]+)":', (ROOT / "tools" / "viewer.py").read_text(encoding="utf-8")))
         self.assertEqual(sets, set(train_selfplay.STAGE_SETS), "tools/viewer.py _STAGE_SETS")
+        for name, stages in viewer_stage_sets().items():
+            self.assertEqual([p.split("=", 1)[0] for p in train_selfplay.expand_stages(name).split(",")], stages, name)
         for part in train_selfplay.expand_stages(train_selfplay.STAGE_SETS[-1]).split(","):
             stage, spec = part.split("=", 1)
             with self.subTest(stage=stage):
@@ -1301,11 +1309,13 @@ class ViewerStages(unittest.TestCase):
         self.assertIn('> 3 ? "run5:" + stage : stage;', html)
         stage_exam = json.loads(re.search(r"const STAGE_EXAM = (\{.*?\});", html).group(1))
         metrics = {m.group(1): m.group(0) for m in re.finditer(r'\{key: "(\w+)"[^\n]*', html)}
-        for part in train_selfplay.expand_stages("run5").split(","):
-            stage = "run5:" + part.split("=", 1)[0]
+        newest = [s for s in viewer_stage_sets() if s.startswith("run5")][-1]
+        for part in train_selfplay.expand_stages(newest).split(","):
+            stage, spec = "run5:" + part.split("=", 1)[0], part.split("=", 1)[1]
             with self.subTest(stage=stage):
                 graph = metrics[stage_exam[stage]]
-                self.assertIn('vs: "human_copy"', graph)
+                won = re.match(r"winner@([\d.]+):", spec)
+                self.assertIn(f'vs: "run5_stage{won.group(1)}"' if won else 'vs: "human_copy"', graph)
                 self.assertEqual(html.count(f'"{stage}": '), 5)      # STAGE_EXAM, STAGE_TEXT, FROZEN_FOE, the wins graph's name and text
                 self.assertIn(stage, metrics["win_vs_frozen"])
                 self.assertNotIn(stage, metrics["vs_bot"])
@@ -1345,7 +1355,7 @@ class ViewerPerDeckSections(unittest.TestCase):
             tabs = {}
             for deck, n in (("Human decks", rnd.randint(0, 9)), ("LavaLoon", rnd.randint(0, 2)), ("Miner WB", rnd.randint(0, 1))):
                 tabs[deck] = {o: [sum(rnd.random() < (0.3 if it < 90 else 0.8) for _ in range(n)), n, 0.0] for o in ("frozen", "self") if n}
-            rows.append({"it": it, "deck_stats": tabs})
+            rows.append({"it": it, "deck_stats": tabs, "stage": "1" if it < 90 else "2"})
         grab = lambda a, b: html[html.index(a):html.index(b, html.index(a))]     # noqa: E731
         js = "\n".join((grab("const HUMAN = ", "\n"), grab("const FAMS = ", "\n"), grab("function addUp(", "// the stages of run5"),
                         grab("const deckOf = ", "\n};") + "\n};", grab("function pooled(", "// a deck's graphs"),
@@ -1355,7 +1365,7 @@ const rows = JSON.parse(require("fs").readFileSync(0, "utf8")); rows.forEach(gro
 const out = [];
 for (const opp of ["frozen", "self"]) for (let k = 20; k <= rows.length; k += 7) {
   const s = [null, HUMAN, FAMS].map(d => winSeries(rows.slice(0, k), d, opp));
-  out.push(s.map(x => [x.ys[x.ys.length - 1] * x.count, x.count, x.n]));
+  if (s.every(x => x.xs.length)) out.push(s.map(x => [x.ys[x.ys.length - 1] * x.count, x.count, x.n, opp, k, x.xs[0].it]));
 }
 console.log(JSON.stringify(out));"""
         r = subprocess.run([node, "-e", js], input=json.dumps(rows), capture_output=True, text=True, timeout=60)
@@ -1367,6 +1377,8 @@ console.log(JSON.stringify(out));"""
             self.assertAlmostEqual(whole[0], human[0] + fams[0], places=6)
             self.assertEqual(whole[2], human[2])
             self.assertEqual(whole[2], fams[2])
+            # (the stage's own opponent changes with the stage: the last one's battles don't count for it, 2026-12-26)
+            self.assertEqual(whole[5], 90 if whole[3] == "frozen" and whole[4] >= 90 else 1)
 
     def test_a_section_fills_in_when_its_numbers_arrive(self):
         """A section drawn with no rows yet gets them once there are numbers, though nothing else about it changed (2026-12-26:
@@ -1411,6 +1423,17 @@ console.log(Object.keys(els).filter(k => k.startsWith("ev_")).length);"""
         self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace")[-600:])
         self.assertNotEqual(check("\n".join(parts) + "\nconst CARDS = 1;").returncode, 0)           # (the check does see such a mistake)
 
+    def test_distance_lines_are_where_the_pull_changes(self):
+        """The two dashed lines of Distance from human play stand exactly where the pull starts to double and to halve."""
+        import re
+        from rl.learn import next_strength
+        js = (ROOT / "tools" / "viewer_metrics.js").read_text(encoding="utf-8")
+        up, down = re.search(r"goalLines: aim => \[\{at: ([\d.]+) \* aim, .*?\{at: aim / ([\d.]+),", js).groups()
+        for aim in (0.1, 0.2):
+            hi, lo = float(up) * aim, aim / float(down)
+            self.assertEqual([next_strength(0.5, [x, 0, 0], aim) for x in (hi * 1.01, hi * 0.99, lo * 1.01, lo * 0.99)],
+                             [1.0, 0.5, 0.5, 0.25])
+
     def test_per_deck_sections_pool_alike(self):
         """The per-deck card sections (Cards played, Champions; Spells, Win conditions and Buildings until 2026-12-25) add
         up counts over their window, widened until MIN_BATTLES, and show a family's lists that hold a
@@ -1421,7 +1444,7 @@ console.log(Object.keys(els).filter(k => k.startsWith("ev_")).length);"""
         for fn in ("renderCards", "renderChamps"):
             head = html[html.index(f"function {fn}("):].split("\n", 1)[0]
             self.assertIn("listCards", head, fn)                     # (the family's lists: "in k of n lists")
-        self.assertIn('line: goal !== undefined ? `${lineName || "Limit"} (dashed line)', html)   # (every floor, ceiling or mark is
+        self.assertIn(': goal !== undefined ? `${lineName || "Limit"} (dashed line)', html)   # (every floor, ceiling or mark is
         # named with its number on hovering, whichever graph it is on: run5's distance limit wasn't, 2026-12-25)
         self.assertIn('const PAGE_VER = "__PAGE_VER__"', html)                   # (the page loads itself again when it changes)
         server = (ROOT / "tools" / "viewer.py").read_text(encoding="utf-8")

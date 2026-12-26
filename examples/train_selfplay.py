@@ -5126,6 +5126,11 @@ STAGE_SETS = ("with-1.5", "with-3", "with-4", "with-5", "with-6", "with-7", "wit
 
 def expand_stages(spec: str) -> str:
     """A --stages shorthand ("run5", "with-5", "with-6"...) as the full curriculum; any other spec as it is."""
+    if spec == "run5-2":
+        # (stage 2, user 2026-12-26: the same decks and mark against the AI that passed stage 1. A name of its own: "winner@1" is
+        # refused until that stage is passed, so a new run starts with "run5")
+        from rl.decks import FAMILIES
+        return expand_stages("run5") + ",2=winner@1:0.65;families:" + "|".join(FAMILIES)
     if spec == "run5":
         # (run5's own stages count from 1 again, user 2026-12-25; the viewer keeps each run's apart. The first: all the
         # deck families against the AI taught on human games it started from; its mark is

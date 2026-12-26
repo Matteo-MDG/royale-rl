@@ -10,8 +10,10 @@
       "Stage 2's score: 200 battles against the rule-based bot, each side with one of 4 archetypes. Each pairing's mark allows for the matchup; it passes at the average, with each deck at its own mark less a margin for luck."},
     {key: "exam_human", exam: "frozen", vs: "human_copy", decks: "families:", n: 27, label: "Exam vs the human-taught AI", fmt: v => pct(v), desc:
       "Each snapshot against the human-taught AI it started from, on our 27 deck families, both playing as for real. Above 50% it is better than its start. Passes when the last 3 exams average the dashed line."},
-    {key: "held_exam", yard: "score", log: "held_exam", optional: true, label: "— on decks it never trains with", fmt: v => pct(v), desc:
-      "The same opponent, on real players' decks kept out of its training. Rising with the exam: it gets better at the game, not just at the decks it practices."},
+    {key: "exam_run5_1", exam: "frozen", vs: "run5_stage1", decks: "families:", n: 27, label: "Exam vs its stage 1 self", fmt: v => pct(v), desc:
+      "Each snapshot against its frozen stage 1 self (snapshot {snap2}), on our 27 deck families, both playing as for real. Passes when the last 3 exams average the dashed line."},
+    {key: "held_exam", yard: "score", log: "held_exam", optional: true, label: "Human-taught AI, on unseen decks", fmt: v => pct(v), desc:
+      "Its score against the human-taught AI on real players' decks kept out of its training. Rising with the exam: it gets better at the game, not just at the decks it practices."},
     {key: "exam8", exam: "frozen", vs: "stage7", decks: "families:", n: 27, starts: "8", label: "Exam vs its stage 7 self", fmt: v => pct(v), desc:
       "Stage 8's score against its frozen stage 7 self (snapshot {snap8}): every family against every family once a side (1458 games), both sides playing as for real. Passes when the last 3 exams average the dashed line, every family meets its mark once and the Bot check holds."},
     {key: "exam7", exam: "frozen", vs: "stage6", decks: "families:", n: 27, starts: "7", label: "Exam vs its stage 6 self", fmt: v => pct(v), desc:
@@ -48,9 +50,10 @@
     {key: "win_vs_heuristic", col: 2, optional: true, starts: "1", label: "Wins vs heuristic", avg: 20, fmt: v => pct(v), desc:
       "Training battles against the rule-based bot (stage 1): only a few per update and different " +
       "every time, so noisier than the exam."},
-    {key: "win_vs_frozen", col: 2, starts: "3", only: ["3", "6", "7", "8", "run5:1"], label: "Wins vs its frozen self",
-     stageLabel: {"run5:1": "Wins vs the human-taught AI"},
-     stageDesc: {"run5:1": "Training battles against the human-taught AI it started from, {share:stage} of the battles now."}, avg: 20, fmt: v => pct(v), desc:
+    {key: "win_vs_frozen", col: 2, starts: "3", only: ["3", "6", "7", "8", "run5:1", "run5:2"], label: "Wins vs its frozen self",
+     stageLabel: {"run5:1": "Wins vs the human-taught AI", "run5:2": "Wins vs its stage 1 self"},
+     stageDesc: {"run5:1": "Training battles against the human-taught AI it started from, {share:stage} of the battles now.",
+                 "run5:2": "Training battles against its frozen stage 1 self (snapshot {snap2}), {share:stage} of the battles now."}, avg: 20, fmt: v => pct(v), desc:
       "Training battles against its frozen earlier self (stage 3: snapshot {snap3}; stage 6: {snap6}; stage 7: {snap7}; stage 8: {snap8}), {share:stage} of the " +
       "battles now: few per update, so noisier than the exam."},
     {key: "win_vs_snapshot", col: 2, label: "Wins vs old selves", avg: 20, fmt: v => pct(v), desc:
@@ -72,8 +75,10 @@
       "The same over every possible move, tiles included (0 = always the same move, up to ~7.7). Not " +
       "rewarded any more: rewarding this one made run2 spam cheap cards on scattered tiles."},
     // (run5's hold to the human copy: rl/learn.py)
-    {key: "hold_far", optional: true, sub: true, goalKey: "hold_target", lineName: "Aim", label: "Distance from human play", avg: 10, fmt: v => v.toFixed(3), desc:
-      "How far its choices have moved from the human-taught AI it started from (0 = the same): the furthest of three parts, listed under the graph: whether to play or wait, which card, and which spot. Pull: how hard training holds it back. It doubles each update past 1.5 times the aim, halves under two thirds of it (never under 0.03), and stays the same in between."},
+    {key: "hold_far", optional: true, sub: true, goalKey: "hold_target",
+     // (where the pull changes: rl/learn.py next_strength, 1.5 times the logged aim and a 1.5th of it. Two lines, user 2026-12-26)
+     goalLines: aim => [{at: 1.5 * aim, name: "Pull doubles above"}, {at: aim / 1.5, name: "Pull halves below"}], label: "Distance from human play", avg: 10, fmt: v => v.toFixed(3), desc:
+      "How far its choices have moved from the human-taught AI it started from (0 = the same): the furthest of three parts, listed under the graph: whether to play or wait, which card, and which spot. Pull: how hard training holds it back. Each update it doubles above the upper line, halves below the lower one (never under 0.03), and stays the same in between."},
     {key: "cards_low", col: 2, optional: true, label: "Cards under the floor", avg: 10, fmt: v => v.toFixed(1), desc:
       "How many of its cards it plays less often than the card floor. Those are pushed back up so it keeps trying them; above it, wins alone decide. Falling toward 0 is good."},
     // (--aux-damage, 2026-12-07: off until asked for - the graph shows once the run logs it)

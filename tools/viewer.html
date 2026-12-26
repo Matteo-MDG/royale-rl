@@ -1302,7 +1302,7 @@ let METRICS_VER = "__METRICS_VER__";
 const PAGE_VER = "__PAGE_VER__";
 const pct = v => (100 * v).toFixed(1) + "%";
 // what each curriculum stage is (examples/train_selfplay.py --stages)
-const STAGE_EXAM = {"0.5": "exam_random", "1": "exam", "1.5": "exam15", "2": "exam2", "3": "exam3", "4": "exam4", "5": "exam5", "6": "exam6", "7": "exam7", "8": "exam8", "run5:1": "exam_human"};   // each stage's exam graph (--stages)
+const STAGE_EXAM = {"0.5": "exam_random", "1": "exam", "1.5": "exam15", "2": "exam2", "3": "exam3", "4": "exam4", "5": "exam5", "6": "exam6", "7": "exam7", "8": "exam8", "run5:1": "exam_human", "run5:2": "exam_run5_1"};   // each stage's exam graph (--stages)
 const HUMAN = "Human decks";                    // (the battles between real players' decks: rl.decks.HUMAN_LABEL)
 // our own deck families together, in a run that also plays human decks (user 2026-12-25: its tabs are All decks,
 // Deck families and Human decks; run3 keeps a tab for each family). Each update's numbers by family are added up
@@ -1408,6 +1408,9 @@ const STAGE_TEXT = {
   "run5:1": "self-play from an AI taught on human games, held close to how it plays; {share:human_share} of its battles " +
        "are between real players' decks, the rest between our 27 families; done once the last 3 exams average the pass mark " +
        "against the human-taught AI it started from",
+  "run5:2": "self-play from the stage 1 winner (snapshot {snap2}), still held close to how the human-taught AI plays; " +
+       "{share:human_share} of its battles are between real players' decks, the rest between our 27 families; done once the " +
+       "last 3 exams average the pass mark against that winner",
 };
 // {snapN} in the texts above and the graphs' descriptions: the snapshot stage N's frozen opponent
 // is now (the trainer's notes, d.frozen; a stage that began again plays a new winner), else the one
@@ -1434,7 +1437,7 @@ function fillFrozen(fz, opp, humanShare) {
             .replace(/\{share:(\w+)\}/g, (_, kind) => share(kind));
 }
 // the self-play stages' frozen opponent: the AI as it passed the stage before
-const FROZEN_FOE = {"3": "its frozen stage 2 self", "6": "its frozen stage 5 self", "7": "its frozen stage 6 self", "8": "its frozen stage 7 self", "run5:1": "the human-taught AI it started from"};
+const FROZEN_FOE = {"3": "its frozen stage 2 self", "6": "its frozen stage 5 self", "7": "its frozen stage 6 self", "8": "its frozen stage 7 self", "run5:1": "the human-taught AI it started from", "run5:2": "its frozen stage 1 self"};
 // an exam result (or the exam in progress) belongs to graph m when its opponent and decks match
 // (a saved AI as the opponent, a .pt path: "frozen")
 const oppKind = o => /\.pt$/.test(o || "") ? "frozen" : (o || "heuristic").split("@")[0];
@@ -1471,7 +1474,7 @@ function placeOf(x) {
   if (x.at_s === undefined) return which;
   return `${which ? which + " · " : ""}${dur(x.at_s)} · ${x.at_battles.toLocaleString()} battles`;
 }
-// a trend line. data: {ys, xs (the update of each point), goal, fmt, what}; cnv._hover: the
+// a trend line. data: {ys, xs (the update of each point), goal (or goals: several lines), fmt, what}; cnv._hover: the
 // point under the mouse (marked, and its value shown in the tooltip)
 function spark(cnv, data) {
   drawSpark(cnv, data);
@@ -1491,12 +1494,12 @@ function drawSpark(cnv, data) {
     g.fillText(d.wait, w / 2, h / 2, w - 2);
   }
   if (!d || d.ys.length < 2) return;
-  const ys = d.ys, goal = d.goal;
+  const ys = d.ys, goals = d.goals || (d.goal !== undefined ? [d.goal] : []);
   let lo = Math.min(...ys), hi = Math.max(...ys);
-  if (goal !== undefined) { lo = Math.min(lo, goal); hi = Math.max(hi, goal); }
+  for (const goal of goals) { lo = Math.min(lo, goal); hi = Math.max(hi, goal); }
   if (hi - lo < 1e-9) { hi += 0.5; lo -= 0.5; }
   const X = i => 1 + (w - 2) * i / (ys.length - 1), Y = v => h - 2 - (h - 4) * (v - lo) / (hi - lo);
-  if (goal !== undefined) {
+  for (const goal of goals) {
     g.strokeStyle = css("--ok"); g.setLineDash([3, 3]); g.beginPath(); g.moveTo(0, Y(goal)); g.lineTo(w, Y(goal)); g.stroke(); g.setLineDash([]);
   }
   // where a new stage began: an amber line between its first point and the one before
@@ -1531,7 +1534,7 @@ function sparkHover(cnv, e) {
     .sort((a, b) => (b.color === STAGE_LINE) - (a.color === STAGE_LINE) || Math.abs(mx - lx(a.i)) - Math.abs(mx - lx(b.i)));
   tip.innerHTML = `<div class="where">${esc(d.what + (where || "earlier"))}</div><div class="v">${esc(d.fmt(d.ys[k]))}</div>` +
                   near.map(m => `<div class="where mark" style="color:${m.color};opacity:1">${esc(m.label)}</div>`).join("") +
-                  (d.line ? `<div class="where">${esc(d.line)}</div>` : "");
+                  (d.line ? [].concat(d.line).map(x => `<div class="where">${esc(x)}</div>`).join("") : "");
   tip.classList.remove("text");
   tip.hidden = false;
   tip.style.left = Math.max(8, Math.min(window.innerWidth - tip.offsetWidth - 8, e.clientX + 12)) + "px";
@@ -1751,7 +1754,9 @@ const MIN_BATTLES = 60, MAX_WINDOW = 250;
 const WIN_BATTLES = 350, WIN_WINDOW = 100, WIN_FIRST = 60;
 // (All decks, Deck families and Human decks: every tab reaches as far back as All decks needs to, so All decks is always
 // its two parts put together. Each looking for its own 350 battles, it stood at 67.9% over parts at 60.8% and 66.7%: user 2026-12-26)
-const winSeries = (rows, deck, opp) => deckSeries(rows, deck, opp, 20, WIN_BATTLES, WIN_WINDOW, true);
+// (against the stage's own opponent: this stage's battles only, or a new stage would begin with wins over the one before)
+const stageRows = (rows, opp) => opp === "frozen" && rows.length ? rows.filter(r => r.stage === rows[rows.length - 1].stage) : rows;
+const winSeries = (rows, deck, opp) => deckSeries(stageRows(rows, opp), deck, opp, 20, WIN_BATTLES, WIN_WINDOW, true);
 const widened = (n, base) => n > base ? ` (Not ${base}: back until it has ${MIN_BATTLES}.)` : "";
 // a deck's share of wins against one opponent (or its reward per battle: opp null)
 function deckSeries(rows, deck, opp, n, min = MIN_BATTLES, max = MAX_WINDOW, together = false) {
@@ -2732,8 +2737,9 @@ async function pollStats(cached) {
       if (m.sub) { const sx = $("mx_" + m.key), txt = subText.join(" · ");
         sx.textContent = txt ? txt.charAt(0).toUpperCase() + txt.slice(1) : ""; sx.hidden = !txt; }
       const {xs, ys} = lastSpan(ser, rows.length ? rows[rows.length - 1].it : undefined);
-      spark($("ms_" + m.key), {ys, xs, goal, fmt: m.fmt, what, wait, marks: stageMarks(xs, d.stage_starts, d.events),
-                               line: goal !== undefined ? `${lineName || "Limit"} (dashed line): ${m.fmt(goal)}` : ""});
+      const lines = m.goalLines && goal !== undefined ? m.goalLines(goal) : null;      // (several, each with its name)
+      spark($("ms_" + m.key), {ys, xs, goal, goals: lines ? lines.map(x => x.at) : undefined, fmt: m.fmt, what, wait, marks: stageMarks(xs, d.stage_starts, d.events),
+                               line: lines ? lines.map(x => `${x.name} (dashed line): ${m.fmt(x.at)}`) : goal !== undefined ? `${lineName || "Limit"} (dashed line): ${m.fmt(goal)}` : ""});
      }
     }
     // a section with no graph showing: its title stays, with a line saying why, as Cards played does
