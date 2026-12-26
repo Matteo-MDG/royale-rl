@@ -56,7 +56,7 @@
       "Battles against earlier saved versions of itself. Above 50% means it beats its past self, " +
       "so it is still improving."},
     {key: "win_vs_self", col: 2, label: "Wins vs itself", avg: 20, fmt: v => pct(v), desc:
-      "Battles against itself as it is now. Under 50% with all decks, as its weakest decks and pairings play more often. With a deck picked: that deck's wins between equal players."},
+      "Battles against itself as it is now: near 50% with all decks (run3 a bit under, as its weakest decks played more often). With a deck picked: that deck's wins between equal players."},
     {key: "win_vs_royalefish", col: 2, optional: true, rfBand: true, sub: true, label: "Wins vs RoyaleFish, held back", avg: 20, fmt: v => pct(v), desc:
       "Whole training battles against RoyaleFish, which waits out a share of its plays (under the graph) to keep " +
       "these battles close. The progress: that share falling."},
@@ -203,7 +203,7 @@
     {key: "ability_presses", optional: true, sub: true, label: "Ability presses per battle", avg: 20, fmt: v => v.toFixed(2), desc:
       "In its battles with a champion in its deck: how often it pressed the champion's ability button."},
     {key: "waits", optional: true, label: "Waits per battle", avg: 20, fmt: v => v.toFixed(1), desc:
-      "How often a battle it chose a normal wait: keep its elixir and decide again within 2 s, or sooner if something happens."},
+      "How often a battle it chose a normal wait: keep its elixir and decide again within 2 s, or sooner if something happens. Run5 leaves out moments where waiting was all it could do."},
     // (the save-ups for a champion's or hero's ability are counted here too: a move of their own from
     // 2026-12-20, with no graph or line of their own - user, the same day)
     {key: "saves", optional: true, onlyIfAny: true, label: "Save-ups per battle", avg: 20, fmt: v => v.toFixed(1), desc:
@@ -339,9 +339,9 @@
      "with All decks; the decks without one show none). Measured by deck from update ~11720."],
   ["Speed", [
     {key: "bph", label: "Battles per hour", avg: 20, fmt: v => Math.round(v).toLocaleString(), desc:
-      "Finished battles per hour over all battles running at once (28 at a time, each taking about half a minute)."},
+      "Finished battles per hour, over all the battles running at once."},
     {key: "sps", label: "Decisions per second", avg: 20, fmt: v => Math.round(v).toLocaleString(), desc:
-      "Moves (waits and plays) both sides make per second, over all battles."},
+      "Decisions it learns from per second. Run5 learns from both sides of its battles against itself, and leaves out moments with only one possible move."},
     {key: "update_s", label: "Update time", avg: 20, fmt: v => v.toFixed(1) + " s", desc:
       "Seconds the learner takes to learn from one batch (the battles keep running meanwhile)."},
     {key: "wait_s", optional: true, label: "Waiting for battles", avg: 20, fmt: v => v.toFixed(1) + " s", desc:
@@ -350,6 +350,8 @@
     {key: "wt_moves", optional: true, label: "Battles waiting for their moves", avg: 20, fmt: v => pct(v), desc:
       "Of all the time the battle workers have, the share spent waiting for their moves to be picked on the " +
       "GPU (one place picks every battle's moves, the exam's too). The rest is the battles themselves."},
+    {key: "half_moves", optional: true, line: 0.01, lineName: "Limit", label: "Half precision's effect on moves", avg: 1, fmt: v => (100 * v).toFixed(2) + "%", bad: v => v > 0.01, desc:
+      "How much of its move chances shifts when moves are picked in half precision instead of full, checked every update on 256 positions. Past the limit, the next batch's moves are picked in full precision."},
   ], "How fast training runs, and which side limits it: the learning step (Update time) or the battles " +
      "(Waiting for battles, Battles waiting for their moves; both measured from update ~12470). The full time " +
      "breakdown is still in the log (learn_s, measure_s, srv_parts, worker_time)."],

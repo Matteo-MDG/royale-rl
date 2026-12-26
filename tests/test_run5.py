@@ -2,6 +2,7 @@
 learning step, the hold to the human copy, the win-estimate-first start, and the human decks (run5, 2026-12-25)."""
 import copy
 import json
+import os
 import random
 import sys
 import tempfile
@@ -9,6 +10,7 @@ import types
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -283,6 +285,98 @@ class Server(unittest.TestCase):
                 server.stop()
                 server.join(5)
                 c.close()
+
+    def test_half_precision_only_once_checked_gpu(self):
+        """Moves in half precision in training: full until a network was compared with itself in full; a "play" that fails
+        answers in full until its next check, and a saved network loaded later is compared before it answers."""
+        if not torch.cuda.is_available():
+            self.skipTest("needs a GPU (the tests usually run without one: CUDA_VISIBLE_DEVICES=-1)")
+        from rl.infer import PolicyServer
+        half = mock.patch.dict(os.environ, {"ROYALE_SERVE_HALF": "1"})
+        half.start()
+        self.addCleanup(half.stop)
+        obs, mask = rows(70, 7)
+        views = {k: v[None] for k, v in obs.items()} | {"mask": mask[None]}
+        play = tiny(3)
+
+        def full_of(key, net):
+            """Which precision `key` answers in: its chances are exactly the network's own in one of them."""
+            with server.lock:
+                done, rest = server._answer_streams({(key, False): [(0, 0, (views, 0, 0, 6))]})
+            a, lp, _ = done[(key, False)] if done else server._answer(key, False, [(views, 0, 0, 6)])[0]
+            off = []
+            for half in (False, True):
+                with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16, enabled=half):
+                    lg, _ = net({k: v[:6] for k, v in tens(obs, "cuda").items()}, torch.as_tensor(mask[:6], device="cuda"))
+                want = torch.log_softmax(lg.float().cpu().masked_fill(~torch.as_tensor(mask[:6]), -1e9), 1)
+                off.append(max(abs(float(want[i, a[i]]) - lp[i]) for i in range(6)))
+            self.assertLess(min(off), 1e-3)
+            return off[0] < 1e-5
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old, late = (str(Path(tmp) / f"{n}.pt") for n in ("old", "late"))
+            torch.save({"net": tiny(4).state_dict()}, old)
+            torch.save({"net": tiny(5).state_dict()}, late)
+            server = PolicyServer(lambda: [], lambda: tiny(3), device="cuda", check_half=True)
+            server.set_net("play", play.state_dict())
+            play = play.cuda()
+            nets = {old: tiny(4).cuda(), late: tiny(5).cuda()}
+            self.assertTrue(full_of("play", play))                              # (nothing compared yet)
+            self.assertTrue(full_of(old, nets[old]))
+            self.assertEqual(server.half_checks(), [])
+            server.check_half({**obs, "grid": np.zeros_like(obs["grid"])}, mask)        # (the board picture isn't read)
+            got = server.half_checks()
+            self.assertEqual({c["key"]: c["ok"] for c in got}, {"play": True, old: True})
+            self.assertTrue(all(0 < c["moved"] < 0.01 for c in got), got)       # (really two precisions)
+            self.assertFalse(full_of("play", play))
+            self.assertFalse(full_of(old, nets[old]))
+            self.assertFalse(full_of(late, nets[late]))                         # (compared as it was loaded)
+            self.assertEqual([(c["key"], c["ok"]) for c in server.half_checks()], [(late, True)])
+            server.HALF_MOVED = 0.0                                             # (now nothing is good enough)
+            server.check_half(obs, mask)
+            self.assertEqual([(c["key"], c["ok"]) for c in server.half_checks()], [("play", False)])
+            self.assertTrue(full_of("play", play))
+            self.assertFalse(full_of(old, nets[old]))
+            del server.HALF_MOVED
+            server.check_half(obs, mask)
+            self.assertFalse(full_of("play", play))
+            # a number gone wrong, and the recorded graph holding other weights than the network
+            server.half_checks()
+            with torch.no_grad():
+                bad = next(p for p in server.nets["play"].parameters() if p.dim() > 1)
+                keep = bad.clone()
+                bad.view(-1)[0] = float("nan")
+            server.check_half(obs, mask)
+            got = server.half_checks()
+            self.assertFalse(got[0]["ok"])
+            json.dumps(got, allow_nan=False)                                    # (logged: the viewer can't read a NaN)
+            with torch.no_grad():
+                bad.copy_(keep)
+            graphs, server.graphs["play"] = server.graphs["play"], server._record_graphs(nets[old])
+            server.check_half(obs, mask)
+            self.assertFalse(server.half_checks()[0]["ok"])
+            server.graphs["play"] = graphs
+        server = PolicyServer(lambda: [], lambda: tiny(3), device="cuda")       # (real play: no checks, half at once)
+        server.set_net("play", tiny(3).state_dict())
+        self.assertFalse(server._in_full("play"))
+
+    def test_rows_for_the_half_check(self):
+        """The positions compared are a batch's own rows, each with its own legal moves."""
+        some_rows = ts.some_rows
+        segs = segments(tiny(0), n=48)
+        bare = [{**s, "obs": {k: v for k, v in s["obs"].items() if k != "grid"}} for s in segs]     # (as run5's workers send them)
+        ob, m = some_rows(bare, 10)
+        self.assertEqual({k: (v.shape, v.dtype) for k, v in ob.items() if k == "grid"},
+                         {"grid": ((10,) + segs[0]["obs"]["grid"].shape[1:], np.dtype(np.float32))})
+        self.assertEqual(set(ob), set(OBS_KEYS))
+        for n in (10, 100):
+            ob, m = some_rows(segs, n)
+            self.assertEqual(len(m), min(n, 48))
+            all_ob = {k: np.concatenate([s["obs"][k] for s in segs]) for k in ob}
+            all_m = np.unpackbits(np.concatenate([s["mask"] for s in segs]), axis=1)[:, :N_ACTIONS].astype(bool)
+            for i in range(len(m)):
+                self.assertTrue(any(all(np.array_equal(ob[k][i], all_ob[k][j]) for k in ob) and np.array_equal(m[i], all_m[j])
+                                    for j in range(48)))
 
     def test_both_kinds_cpu(self):
         self.check("cpu")

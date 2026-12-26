@@ -263,7 +263,12 @@ class PolicyServer(threading.Thread):
     # saved policies kept on the CPU for --saved-on-cpu (~7 MB each in normal memory)
     CPU_CACHE = 32
 
-    def __init__(self, connections, make_net, device: str = "cpu", cpu_saved: int = 0):
+    # check_half: half precision is good enough while, on average over the positions compared, at most this share of a
+    # network's chances moves and its win estimate moves at most HALF_WIN (run5's start over 12,410 human positions: 0.0004
+    # and at most 0.0085 at one position; one update's learning moves ~0.05), and at no position more than HALF_MOST
+    HALF_MOVED, HALF_WIN, HALF_MOST = 0.01, 0.02, 0.25
+
+    def __init__(self, connections, make_net, device: str = "cpu", cpu_saved: int = 0, check_half: bool = False):
         super().__init__(daemon=True)
         import torch
         self.torch = torch
@@ -301,8 +306,15 @@ class PolicyServer(threading.Thread):
         self.graphs: dict = {}
         # moves worked out in half precision on the GPU (user 2026-12-16, a speed test; ROYALE_SERVE_HALF=1):
         # the network under autocast float16, as the learning step runs it; answers back in float32
-        # (user 2026-12-16: on for real play - same moves, searches 3-9% faster; training sets "0")
+        # (user 2026-12-16: on for real play - same moves, searches 3-9% faster; for training too since
+        # 2026-12-25, checked: check_half)
         self.half = os.environ.get("ROYALE_SERVE_HALF", "1") != "0" and str(device).startswith("cuda")
+        # check_half (training, user 2026-12-25): a network answers in half precision only once it was compared with
+        # itself in full on real positions (check_half, _check_net); until then, and after a failed check, in full
+        self.checking = bool(check_half) and self.half
+        self.half_ok: set = set()   # the networks (keys) whose half precision passed
+        self.half_rows = None       # the positions to compare on (obs, mask): the newest batch's
+        self.half_log: list = []    # the checks since the trainer last took them (half_checks)
         self.spare = None           # the network saved policies are copied into for their graphs
         # the saved policy whose weights the spare network holds now (its key and its network):
         # copied again only when another one is asked for (see _to_spare)
@@ -375,6 +387,74 @@ class PolicyServer(threading.Thread):
                     self.graphs.pop("play", None)
             self._settle()
         self.prepare()
+
+    def _in_full(self, key) -> bool:
+        """Is network `key` to answer in full precision for now (half precision not checked yet, or found off)?"""
+        return self.checking and key not in self.half_ok
+
+    def check_half(self, obs: dict, mask) -> None:
+        """Compare half precision with full on these positions: "play" as it is now, and every loaded saved network not
+        compared yet. One loaded later is compared as it is loaded (_net). Called by the trainer once new weights are in and
+        before any battle asks them; a "play" that fails answers in full precision until the next call."""
+        if not self.checking:
+            return
+        with self.lock:
+            self.half_rows = ({k: np.asarray(obs[k]) for k in OBS_KEYS}, np.asarray(mask, bool))
+            self.half_ok.discard("play")
+            for key in [k for k in self.nets if k not in self.half_ok]:
+                self._check_net(key, self.nets[key])
+
+    def half_checks(self) -> list:
+        """The checks since the last call: [{"key", "ok", "moved", "most", "win"}]."""
+        out, self.half_log = self.half_log, []
+        return out
+
+    def _check_net(self, key, net):
+        """check_half for one network (the lock held): answered the way the workers' requests are - through its recorded
+        graph, a saved one through the spare network's - against the same network run in full precision."""
+        torch = self.torch
+        ob, m = self.half_rows
+        name, n_all, size = "play" if key == "play" else "spare", len(m), self.BUCKETS[-1]
+        res, was = {"key": key, "ok": False}, dict(self.timing)
+        try:
+            hn = self.graphs[name][size]["host_np"] if name in self.graphs and not self._other(net) else None
+            views = {k: (v if hn is None else v.astype(hn[k].dtype, copy=False))[None] for k, v in {**ob, "mask": m}.items()}
+            moved, win = [], []
+            for i in range(0, n_all, size):
+                n = min(size, n_all - i)
+                dev = {k: torch.as_tensor(v[i:i + n], device=self.device) for k, v in ob.items()}
+                dev = {k: v.float() if v.dtype == torch.float16 else v for k, v in dev.items()}
+                dm = torch.as_tensor(m[i:i + n], device=self.device)
+                with torch.inference_mode():
+                    if hn is None:
+                        with self._amp():
+                            lg, v = net(dev, dm)
+                        got = lg.float().masked_fill(~dm, -1e9), v.float().reshape(-1)
+                    else:
+                        self._settle()
+                        with (torch.cuda.stream(self.stream) if self.stream is not None else contextlib.nullcontext()):
+                            if name == "spare":
+                                self._to_spare(key, net)
+                            gr = self._launch(self.graphs[name], [(views, 0, i, n)], n)
+                            got = gr["lg"][:n].cpu(), gr["out"][2][:n].cpu()
+                    lg, v = net(dev, dm)
+                    want = lg.float().masked_fill(~dm, -1e9), v.float().reshape(-1)
+                    p, q = (torch.softmax(x[0].cpu(), -1) for x in (got, want))
+                    moved.append(0.5 * (p - q).abs().sum(-1))
+                    win.append((got[1].cpu() - want[1].cpu()).abs())
+            moved, win = torch.cat(moved), torch.cat(win)
+            num = lambda x: round(float(x), 6) if math.isfinite(float(x)) else None     # noqa: E731 (None: a number gone wrong)
+            res.update(moved=num(moved.mean()), most=num(moved.max()), win=num(win.mean()))
+            # (written so that a number gone wrong - NaN - fails)
+            res["ok"] = bool(moved.mean() <= self.HALF_MOVED and moved.max() <= self.HALF_MOST and win.mean() <= self.HALF_WIN)
+        except Exception as e:                      # noqa: BLE001 (not compared: full precision)
+            res["error"] = f"{type(e).__name__}: {e}"[:200]
+        self.timing.update(was)                     # (these answers are no battle's)
+        (self.half_ok.add if res["ok"] else self.half_ok.discard)(key)
+        self.half_log.append(res)
+        if not res["ok"]:
+            print(f"half precision for moves: check failed {res} -> full precision"
+                  + (" until the next update's check" if key == "play" else " for this saved network"), flush=True)
 
     def _graphs_on(self) -> bool:
         return self.device.startswith("cuda") and not os.environ.get("CRNOGRAPH")
@@ -706,6 +786,9 @@ class PolicyServer(threading.Thread):
                 self._one_block(net)
             self._settle()                          # (on the GPU in full before the server's stream reads it)
             self.nets[key] = net
+            self.half_ok.discard(key)
+            if self.checking and self.half_rows is not None:
+                self._check_net(key, net)
             while len(self.nets) > self.CACHE:
                 old = next((k for k in self.nets if k != "play"), None)
                 if old is None:
@@ -887,9 +970,11 @@ class PolicyServer(threading.Thread):
             parts = [it[2] for it in items]
             n = sum(p[3] for p in parts)
             picked = not (greedy is False or greedy is None)
-            if (picked and key == "play") or n > (self.BUCKETS[-1] if key == "play" else self.SLOT_BUCKETS[-1]):
+            if key != "play":
+                self._net(key)                      # (loaded now, so that half precision is compared for it first)
+            if (picked and key == "play") or self._in_full(key) or n > (self.BUCKETS[-1] if key == "play" else self.SLOT_BUCKETS[-1]):
                 rest[(key, greedy)] = items
-                if key != "play":
+                if key != "play" and not self._in_full(key):
                     self.timing["saved_big"] += 1
             else:
                 by_key.setdefault(key, []).append(((key, greedy), items, parts, n))
@@ -981,7 +1066,8 @@ class PolicyServer(threading.Thread):
         # ~50 ms each, 12-17 s of the server's ~31 s per update with 4 search teachers (run3 24600)
         with self.lock:
             other = name == "spare" and self._other(self._net(key))
-        if name in self.graphs and not other and self._fits(name, parts):
+            full = self._in_full(key)               # (read after _net: a network just loaded is compared there)
+        if name in self.graphs and not other and not full and self._fits(name, parts):
             with self.lock:
                 # (a saved policy is loaded on the default stream, like everything that takes GPU memory)
                 src = self._net(key) if name == "spare" else None
@@ -1024,7 +1110,7 @@ class PolicyServer(threading.Thread):
                 if ob[k].dtype == torch.float16:
                     ob[k] = ob[k].float()
             m = torch.as_tensor(np.concatenate([v["mask"][s, i:i + n] for v, s, i, n in parts]), device=self.device)
-            with self._amp():
+            with (contextlib.nullcontext() if full else self._amp()):
                 logits, val = net(ob, m)
             logits, val = logits.float(), val.float()
             dr = np.concatenate([_draws(v, s, i, n) for v, s, i, n in parts])

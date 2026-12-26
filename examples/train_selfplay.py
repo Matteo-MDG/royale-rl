@@ -38,10 +38,6 @@ import threading
 import time
 from pathlib import Path
 
-# training plays and learns in full precision: half-precision move serving (rl/infer.py, on by default
-# for real play since 2026-12-16) is off here and in every process this starts, exams included
-os.environ.setdefault("ROYALE_SERVE_HALF", "0")
-
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -919,7 +915,9 @@ def _new_episode(s, league, mix):
     s["ep_ret"] = 0.0
     if "writer" in s:
         env = s["env"]
-        names = ["policy" if t == s["side"] else s["opp_kind"] for t in (0, 1)]
+        # (against itself with --both-sides both learn: "policy" on both)
+        both = _W.get("both") and s["opp_kind"] == "self"
+        names = ["policy" if t == s["side"] or both else s["opp_kind"] for t in (0, 1)]
         # its place in the run: battles finished before its batch began (28 play at once, so it
         # is about the next one), and the update it started in
         s["writer"].start(env, {"names": names, "decks": [getattr(env.decks[t], "name", "") or env.decks[t].label
@@ -1049,6 +1047,7 @@ def _rollout(args):
     if len(more) > 11:
         _W["keep"] = more[11]                   # (the inputs its network learns from: the symmetrical one has no board picture)
     both, skip = (bool(x) for x in more[12]) if len(more) > 12 else (False, False)     # (--both-sides, --skip-forced)
+    _W["both"] = both
     if len(more) > 9:
         _W["snap_weights"] = more[9]            # (--snapshot-focus: {snapshot path: share}; None: the league evenly)
     if len(more) > 6:
@@ -2624,6 +2623,19 @@ class HostRows:
         if torch.is_tensor(idx):
             idx = idx.cpu()
         return self.t[idx].to(self.dev)
+
+
+def some_rows(segs, n):
+    """n positions of a batch, drawn at random (all of them when it has fewer): -> (obs, legal moves), as the move server
+    is asked."""
+    ends = np.cumsum([len(s["act"]) for s in segs])
+    ix = np.sort(np.random.default_rng().choice(ends[-1], min(n, int(ends[-1])), replace=False))
+    at = [(segs[j], int(i - (ends[j - 1] if j else 0))) for i in ix for j in [int(np.searchsorted(ends, i, side="right"))]]
+    from rl.env import GRID_C, H, W
+    # (run5's network doesn't read the board picture, so its batches leave it out: blank, for the move server's inputs)
+    blank = np.zeros((GRID_C, H, W), np.float32)
+    return ({k: np.stack([blank if k == "grid" and k not in s["obs"] else s["obs"][k][i] for s, i in at]) for k in OBS_KEYS},
+            np.stack([np.unpackbits(s["mask"][i])[:N_ACTIONS] for s, i in at]).astype(bool))
 
 
 def ppo_update(net, opt, segs, a, n_actions):
@@ -6398,7 +6410,8 @@ def main(argv=None):
     if getattr(a, "slot_budget_mb", 0) > 0:
         PolicyServer.SLOT_BUDGET_MB = a.slot_budget_mb
     server = PolicyServer(lambda: pool.infer_connections() + exam_pipes + [t["iconn"] for t in teachers],
-                          make_net, device=a.device, cpu_saved=a.saved_on_cpu)
+                          make_net, device=a.device, cpu_saved=a.saved_on_cpu, check_half=True)
+    half_rows = [None]                  # some positions of the newest batch, to compare half precision on (HALF_AUDIT_ROWS)
     server.start()
     rf_server, rf_served, rf_half_said = None, [0], [False]
     # (--real-start-rf: RoyaleFish's handicap [share of its plays waited out, the update it last
@@ -6874,6 +6887,8 @@ def main(argv=None):
         # the batch is played by a copy of the weights as they are now ("play"); latest.pt is the
         # same, for the viewer and the exam
         server.set_net("play", net.state_dict())
+        if half_rows[0] is not None:        # (before the first batch there are none: that one is picked in full precision)
+            server.check_half(*half_rows[0])
         save_atomic(cpu_state(), latest)
         pool.submit((it, league, mix, a.steps, battles_done[0], decks_now(), big_weight(it), weights_now(),
                      pair_weights_now(), rf_hc[0] if rf_on else None,
@@ -6928,6 +6943,8 @@ def main(argv=None):
             worker_time = time_shares([r[3] if len(r) > 3 else None for r in res])
             forced_n = sum((r[3] or {}).get("forced", 0) for r in res if len(r) > 3)
             battles_done[0] += len(eps)
+            if segs and server.checking:
+                half_rows[0] = some_rows(segs, HALF_AUDIT_ROWS)
             t1 = time.time()
             # (measured only: what ran beside this batch while it was played, see beside_update)
             a._batch_times, t1_prev = ((t1_prev, t_prev, t0) if t1_prev and a.overlap else None), t1
@@ -7095,6 +7112,14 @@ def main(argv=None):
                 row["worker_time"] = worker_time
             if forced_n:
                 row["forced"] = forced_n        # (--skip-forced: moments with one possible move, not asked or learned from)
+            checks = server.half_checks()
+            if checks:                          # (moves in half precision against full: rl/infer.py check_half)
+                mine = [c["moved"] for c in checks if c["key"] == "play" and c.get("moved") is not None]
+                if mine:
+                    row["half_moves"] = mine[-1]
+                row["half_moves_most"] = max((c.get("most") or 0.0) for c in checks)
+                if any(not c["ok"] for c in checks):
+                    row["half_moves_failed"] = [c for c in checks if not c["ok"]]
             srv_now = dict(getattr(server, "timing", None) or {})
             if srv_now.get("rounds", 0) > srv_prev.get("rounds", 0) and t2 > t_prev:
                 srv_d = {k: srv_now[k] - srv_prev.get(k, 0) for k in srv_now}

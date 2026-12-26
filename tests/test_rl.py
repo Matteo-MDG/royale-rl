@@ -1,9 +1,14 @@
 """RL environment: observation layout, action masks, mirroring; with a battle backend
 configured (rl/engine.py), also the gymnasium checker, a full match and determinism."""
+import os
 import sys
 import unittest
 import warnings
 from pathlib import Path
+
+# (many tests compare answers number by number: full precision, whichever test runs first. Those about half
+# precision ask for it themselves)
+os.environ.setdefault("ROYALE_SERVE_HALF", "0")
 
 import math
 
@@ -7482,7 +7487,7 @@ class BattleCopies(unittest.TestCase):
 
     def test_half_serving_only_on_the_gpu_when_asked(self):
         """The server's moves in half precision: on the GPU by default (2026-12-16), never on the CPU,
-        off with ROYALE_SERVE_HALF=0 - which training sets for itself (examples/train_selfplay.py)."""
+        off with ROYALE_SERVE_HALF=0. Training has it on too, checked against full precision (tests/test_run5.py)."""
         import contextlib
         import os
         from unittest import mock
@@ -7504,7 +7509,8 @@ class BattleCopies(unittest.TestCase):
             self.assertFalse(PolicyServer(lambda: [], lambda: None, device="cuda").half)
         from pathlib import Path
         src = (Path(__file__).resolve().parents[1] / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
-        self.assertIn('os.environ.setdefault("ROYALE_SERVE_HALF", "0")', src)       # (training: full precision)
+        self.assertNotIn("ROYALE_SERVE_HALF", src)
+        self.assertRegex(src, r"PolicyServer\([^\n]*\n[^\n]*check_half=True")          # (training: never unchecked)
 
     def test_copies_pick_sharper_with_shared_draws(self):
         """"m<T>" / "o<T>": a copy's side picks at split T; a split pick with a shared draw row is the
