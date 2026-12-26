@@ -558,6 +558,23 @@ def _champion_in(cards) -> str | None:
     return next((c for c in cards if c in _CHAMPS), None)
 
 
+# the units that carry a card's ability button under another name than the card's (or the card's + "Hero"): read from the
+# game for all 26 cards with a button (2026-12-25, watch/button_units.py)
+BUTTON_UNITS = {"BarbLogBarbarianHero": "BarbLog", "GoblinHero_Flag_Building": "Goblins", "goblinstein_doctor": "Goblinstein"}
+
+
+def ability_counts(cards, heroes, pressed) -> dict:
+    """{champion, or "hero:" + a card in a hero slot: times its ability was pressed} for a deck's cards (0 for one never
+    pressed); pressed: the names of the units whose buttons were. A press none of them explains is kept under "?"."""
+    _champion_in(())
+    out = {**{c: 0 for c in cards if c in _CHAMPS}, **{"hero:" + c: 0 for c in cards if c in heroes}}
+    for unit in pressed:
+        c = BUTTON_UNITS.get(unit) or unit.split("Hero")[0]
+        k = next((k for k in (c, "hero:" + c) if k in out), next(iter(out)) if len(out) == 1 else "?")
+        out[k] = out.get(k, 0) + 1
+    return out
+
+
 def _make_net(vocab):
     from rl.model import ClashNet
     return ClashNet(len(vocab.units), len(vocab.cards))
@@ -1158,6 +1175,8 @@ def _rollout(args):
                         s["waits"] = s.get("waits", 0) + 1          # (and how often it just waits: logged)
                     elif a in (ABILITY, ABILITY2):
                         s["presses"] = s.get("presses", 0) + 1      # (its champion's ability: logged)
+                        up = s["env"].enc.ability_buttons(s["env"].battle, me)         # (and whose button it was)
+                        s.setdefault("pressed", []).append(up[(a - ABILITY) if len(up) > 1 else 0].name if up else "?")
                     if mask[me][ABILITY]:
                         s["offered"] = s.get("offered", 0) + 1      # (and how often it could press it)
             if snap:
@@ -1225,6 +1244,9 @@ def _rollout(args):
                                      "saves": s.pop("saves", 0), "waits": s.pop("waits", 0), "big": s.pop("big", 0.0),
                                      "presses": s.pop("presses", 0), "offered": s.pop("offered", 0),
                                      "ab_saves": s.pop("ab_saves", 0),
+                                     # (each champion and hero of its deck: how often it pressed that one's button)
+                                     "abil": ability_counts(s["env"].decks[me].cards, getattr(b, "hero_slot", ((), ()))[me],
+                                                            s.pop("pressed", [])),
                                      # (the champion in its list, if any: the presses by champion and family)
                                      "champ": _champion_in(s["env"].decks[me].cards),
                                      "big_plays": sum(1 for _, _, c in b.played[me] if (c or 0) >= 5),
@@ -1814,6 +1836,26 @@ def _input_use(net, obs, mask, n: int, act=None) -> dict:
                 out["use_unit_tiles"] = moved(run(ob))
             finally:
                 ut.forward = real
+        if isinstance(net, SymNet):                          # (SymNet's own three: 2026-12-25)
+            from rl.env import MAX_UNITS
+            real = net.put.forward                           # the units on their tiles (its shots and plays stay)
+
+            def no_units(x):
+                y = real(x).clone()
+                y[:, :, :MAX_UNITS] = 0
+                return y
+            net.put.forward = no_units
+            try:
+                out["use_unit_tiles"] = moved(run(ob))
+            finally:
+                del net.put.forward
+            for key, buf in (("use_unit_stats", net.stats_unit_real), ("use_card_stats", net.stats_card_real)):
+                keep = buf.clone()                           # the game's numbers for units and for cards
+                buf.zero_()
+                try:
+                    out[key] = moved(run(ob))
+                finally:
+                    buf.copy_(keep)
         if getattr(net, "core", None) is not None:           # the attention core (rl.model.Core), left out
             net.core_off = True
             try:
@@ -3850,6 +3892,7 @@ def sym_update(net, opt, segs, a, n_actions):
     lessons (the start refuses those), and with:
     - each minibatch learned in pieces of --micro decisions, one step for all of them: the same step, in less memory
     - --hold: a penalty for moving away from the human copy (a._hold_net, rl.learn), its strength set by how far it is
+    - --ent with --ent-floor: varied choices pushed only while their entropy is below the floor (2026-12-25, as run3's)
     - --value-first: only the win estimate learns (a._value_first, set by the caller)
     Returns what ppo_update does; the numbers for the log go into a._times the same way."""
     from rl.env import CELLS
@@ -4022,6 +4065,13 @@ def sym_update(net, opt, segs, a, n_actions):
     g_sums = zeros(2, 5)
     grad_parts_now = (getattr(a, "_measure_n", -1) + 1) % max(1, getattr(a, "measure_every", 1)) == 0
     grad_parts = win_split = None
+    # (the entropy floor: a minibatch is learned in pieces, so whether it is below goes by the minibatch before it, the
+    # first one's by the last update. Well above the floor nothing is added: the step is exactly the one without it)
+    floor = a.ent_floor if getattr(a, "ent", 0.0) > 0 and not first_only else None
+    ent_last = getattr(a, "_ent_last", None)
+    near = floor is not None and (ent_last is None or ent_last < floor + 0.2)
+    below = torch.tensor(0.0 if ent_last is None or floor is None else float(ent_last < floor), device=dev)
+    pushed = zeros(2)                               # (minibatches pushed, minibatches)
     stats, too_far = [], False
     for epoch in range(a.epochs):
         if too_far:
@@ -4054,6 +4104,8 @@ def sym_update(net, opt, segs, a, n_actions):
                     h_loss = strength * (kl3.sum(0) / parts_n).sum()
                     h_sum[min(epoch, 1)] += torch.stack([kl3.detach().sum(0), on3.float().sum(0)])
                 loss = vf if first_only else win + vf + (h_loss if hold else 0.0)
+                if near:
+                    loss = loss - a.ent * below * choice_entropy(d.probs).sum() / M
                 if grad_parts_now and grad_parts is None and epoch == 0 and not first_only:
                     try:
                         sc = scaler.get_scale() if half else 1.0
@@ -4097,6 +4149,9 @@ def sym_update(net, opt, segs, a, n_actions):
                 gs[1] = torch.maximum(gs[1], gz)
                 gs += torch.stack([gz, zeros(()), (gz > 0.5).float(), fin.float(), (~fin).float()])
             stats.append(got / M)
+            if near:
+                pushed += torch.stack([below, torch.ones_like(below)])
+                below = (got[5] / M < floor).float()
             if epoch > 0 and a.target_kl and not first_only and float(got[3] / M) > a.target_kl:
                 too_far = True
                 break
@@ -4177,7 +4232,9 @@ def sym_update(net, opt, segs, a, n_actions):
                 by_deck[dk].setdefault("places", {})[name] = round(float(sp[j, 0, i] / sp[j, 1, i]), 4)
             if sp[j, 1, i] > 0 and dk in by_deck:
                 by_deck[dk].setdefault("place_n", {})[name] = [round(float(sp[j, 0, i]), 3), round(float(sp[j, 1, i]), 3)]
-    return (mean[0], mean[1], mean[2], first[3], first[4], mean[5], 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, plc), n, by_deck
+    a._ent_last = float(st[-1][5])
+    floor_on = float(pushed[0] / pushed[1]) if near else 0.0
+    return (mean[0], mean[1], mean[2], first[3], first[4], mean[5], floor_on, 0.0, 0.0, 0.0, 0.0, -1.0, plc), n, by_deck
 
 
 # the cards counted by what was on their half when played (rl/env.py ROLE_CARDS): log key prefix
@@ -5044,9 +5101,10 @@ def expand_stages(spec: str) -> str:
     if spec == "run5":
         # (run5's own stages count from 1 again, user 2026-12-25; the viewer keeps each run's apart. The first: all the
         # deck families against the AI taught on human games it started from; its mark is
-        # that AI's exam score to average, with --matchup-mirror 0 --deck-pass 0: no mark for each deck)
+        # that AI's exam score to average (65% as run3's stage 3; 60% until 2026-12-26, user), with --matchup-mirror 0
+        # --deck-pass 0: no mark for each deck)
         from rl.decks import FAMILIES
-        return "1=human:0.6;families:" + "|".join(FAMILIES)
+        return "1=human:0.65;families:" + "|".join(FAMILIES)
     if spec not in STAGE_SETS:
         return spec
     four = "Hog 2.6 Cycle|Classic Log Bait|Golem Beatdown|X-Bow 3.0"
@@ -5166,7 +5224,7 @@ def bot_stage(a, opponent) -> bool:
 def sym_refuses(a) -> list:
     """What these settings ask for that the symmetrical network's learning step (sym_update) doesn't do: refused at the
     start, or a setting would be on in the log and do nothing."""
-    ask = {"--ent": a.ent > 0, "--card-floor": a.card_floor > 0, "--ability-floor": a.ability_floor > 0,
+    ask = {"--ent-floor none": a.ent > 0 and a.ent_floor is None, "--card-floor": a.card_floor > 0, "--ability-floor": a.ability_floor > 0,
            "--calm-tile-coef": a.calm_tile_coef > 0, "--save-floor": a.save_floor > 0, "--save-floors": bool(a.save_floors),
            "--big-floor-coef": a.big_floor_coef > 0, "--place-floors": bool(a.place_floors), "--xbow-floor": a.xbow_floor > 0,
            "--spell-aim-coef": a.spell_aim_coef > 0, "--new-layer-boost": a.new_layer_boost != 1, "--still-boost": bool(a.still_boost),
@@ -7273,8 +7331,9 @@ def main(argv=None):
                         row["lane_def_left"] = round(ld[1] / ld[0], 4)
                 # its champion's ability, in its battles with a champion in its list: presses and
                 # the moves it could have pressed at, per battle (user 2026-12-12)
-                from rl.decks import CHAMPIONS, LISTS
-                champ = [e for e in eps if set(LISTS.get(e.get("list") or "", ())) & set(CHAMPIONS)]
+                # (any deck with one: only our own lists' until 2026-12-25, real players' decks left out)
+                # (and heroes' too since then: every deck with an ability)
+                champ = [e for e in eps if e.get("abil") or e.get("champ")]
                 if champ:
                     row["ability_presses"] = round(sum(e.get("presses", 0) for e in champ) / len(champ), 3)
                     row["ability_offered"] = round(sum(e.get("offered", 0) for e in champ) / len(champ), 2)
@@ -7337,6 +7396,11 @@ def main(argv=None):
                         row[key] = ls_
                         if key == "list_all":
                             list_window.append(ls_)
+                # real players' decks by type, as our families: {type: [score, battles]} (measured only)
+                from rl.deck_names import count_kinds
+                hk = count_kinds(eps)
+                if hk:
+                    row["human_kinds"] = hk
                 # against past snapshots: each one's [score, battles] (snap_all; --snapshot-focus)
                 sa = {}
                 for e in eps:
@@ -7394,15 +7458,31 @@ def main(argv=None):
                         cs = b.setdefault("cards", {})
                         for c, k in (e.get("cards") or {}).items():
                             cs[c] = cs.get(c, 0) + k
+                        # (and in how many of its battles the deck held each card: from 2026-12-25)
+                        hd = b.setdefault("held", {})
+                        for c in e.get("cards") or {}:
+                            hd[c] = hd.get(c, 0) + 1
                         # its champion's ability: {champion: [battles with it in the list, presses,
                         # moves it could press at]} (the viewer's Champions section; user 2026-12-12)
                         if e.get("champ"):
                             # (and, 4th, its save-ups for the ability's elixir: from 2026-12-20)
                             ch = b.setdefault("champ", {}).setdefault(e["champ"], [0, 0, 0, 0])
                             ch[0] += 1
-                            ch[1] += e.get("presses", 0)
+                            # (its own button's: until 2026-12-25 a hero's presses in the same deck counted too)
+                            ch[1] += (e.get("abil") or {}).get(e["champ"], e.get("presses", 0))
                             ch[2] += e.get("offered", 0)
                             ch[3] += e.get("ab_saves", 0)
+                        # every champion and hero: {champion or "hero:card": [battles with it in the deck, presses]}, and
+                        # [battles with any, presses] (from 2026-12-25)
+                        if e.get("abil"):
+                            ab = b.setdefault("abil", {})
+                            for c, k in e["abil"].items():
+                                x = ab.setdefault(c, [0, 0])
+                                x[0] += 1
+                                x[1] += k
+                            x = b.setdefault("abil_any", [0, 0])
+                            x[0] += 1
+                            x[1] += sum(e["abil"].values())
                         sp = b.setdefault("spells", {})
                         for c, counts in (e.get("spells") or {}).items():
                             to = sp.setdefault(c, {})

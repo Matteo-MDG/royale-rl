@@ -186,6 +186,8 @@ def snapshot_every(run: Path) -> int:
 
 
 def last_update(run: Path) -> int:
+    if not (run / "log.jsonl").exists():
+        return 0                                        # (a new run's first start)
     with open(run / "log.jsonl", "rb") as f:
         f.seek(0, 2)
         f.seek(max(0, f.tell() - 3_000_000))

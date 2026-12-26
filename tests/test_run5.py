@@ -707,19 +707,113 @@ class HumanDecks(unittest.TestCase):
         self.assertTrue(all(frozenset(d.cards) in held for g in range(100) for d in draw_decks(only, g, g % 2)))
 
 
+class Floor(unittest.TestCase):
+    """--ent with --ent-floor in run5's learning step."""
+
+    def change(self, floor, micro=0, updates=2, **kw):
+        net = tiny(2)
+        segs = segments(net)
+        a = settings(ent=0.0 if floor is None else 5.0, ent_floor=floor, micro=micro, **kw)
+        out = learn(net, segs, a, updates=updates, adam=False, lr=0.05)[0]
+        return net.state_dict(), out[5], out[6]
+
+    def test_above_the_floor_nothing_changes(self):
+        """Choices more varied than the floor: every weight exactly as without the setting, and the log says 0 pushed."""
+        plain, _, off = self.change(None)
+        same, ent, on = self.change(0.001)
+        self.assertGreater(ent, 0.001)
+        self.assertEqual((off, on), (0.0, 0.0))
+        self.assertTrue(all(torch.equal(plain[k], same[k]) for k in plain))
+
+    def test_below_the_floor_it_pushes(self):
+        plain, ent0, _ = self.change(None)
+        pushed, ent1, on = self.change(9.0)
+        self.assertGreater(on, 0.9)                 # (all but the first minibatch ever)
+        self.assertGreater(ent1, ent0)
+        by_piece, _, _ = self.change(9.0, micro=5)  # (in pieces: the same push)
+        self.assertLess(max(float((pushed[k].float() - by_piece[k].float()).abs().max()) for k in pushed), 1e-4)
+
+
+class Layers(unittest.TestCase):
+    def test_run3s_layers_are_measured_where_run5_has_them(self):
+        """The units on their tiles and the game's numbers for units and cards: measured, and the network left as it was."""
+        net = tiny(4)
+        obs, mask = rows(24)
+        before = {k: v.clone() for k, v in net.state_dict().items()}
+        bufs = net.stats_unit_real.clone(), net.stats_card_real.clone()
+        with torch.no_grad():
+            want = net(tens(obs), torch.as_tensor(mask))[0]
+        got = ts.input_use(net, tens(obs), torch.as_tensor(mask))
+        for k in ("use_unit_tiles", "use_unit_stats", "use_card_stats"):
+            self.assertGreater(got[k], 0, k)
+        self.assertNotIn("forward", vars(net.put))
+        self.assertTrue(torch.equal(bufs[0], net.stats_unit_real) and torch.equal(bufs[1], net.stats_card_real))
+        self.assertTrue(all(torch.equal(v, net.state_dict()[k]) for k, v in before.items()))
+        with torch.no_grad():
+            self.assertTrue(torch.equal(want, net(tens(obs), torch.as_tensor(mask))[0]))
+
+
+class Abilities(unittest.TestCase):
+    # the unit that carries each card's button, read from the game for all 26 (2026-12-25, watch/button_units.py)
+    UNITS = {'Balloon': 'BalloonHero',
+             'BarbLog': 'BarbLogBarbarianHero',
+             'Berserker': 'BerserkerHero',
+             'Bowler': 'BowlerHero',
+             'DarkPrince': 'DarkPrinceHero',
+             'ElectroWizard': 'ElectroWizardHero',
+             'Giant': 'GiantHero',
+             'Goblins': 'GoblinHero_Flag_Building',
+             'IceGolemite': 'IceGolemiteHero',
+             'IceWizard': 'IceWizardHero',
+             'Knight': 'KnightHero',
+             'EliteArcher': 'EliteArcherHero',
+             'MegaMinion': 'MegaMinionHero',
+             'MiniPekka': 'MiniPekkaHero',
+             'Musketeer': 'MusketeerHero',
+             'Tombstone': 'TombstoneHero_Monster_Passive',
+             'Valkyrie': 'ValkyrieHero',
+             'Wizard': 'WizardHero',
+             'ArcherQueen': 'ArcherQueen',
+             'BossBandit': 'BossBandit',
+             'Goblinstein': 'goblinstein_doctor',
+             'GoldenKnight': 'GoldenKnight',
+             'LittlePrince': 'LittlePrince',
+             'MightyMiner': 'MightyMiner',
+             'Monk': 'Monk',
+             'SkeletonKing': 'SkeletonKing'}
+
+    def test_each_press_counts_for_its_card(self):
+        from rl import decks as D
+        champs = D.to_internal(CARDS, list(D.CHAMPIONS))
+        heroes = D.to_internal(CARDS, sorted({c for f in D.LIST_FORMS.values() for c in f.get("hero", ())}))
+        self.assertEqual(set(self.UNITS), set(champs) | set(heroes))      # (a new one in the decks: read its unit first)
+        for c, unit in self.UNITS.items():
+            key = c if c in champs else "hero:" + c
+            other = "Monk" if c != "Monk" else "ArcherQueen"
+            got = ts.ability_counts([c, other, "Zap"], {c} if c in heroes else (), [unit, unit])
+            self.assertEqual(got, {key: 2, other: 0}, c)
+        self.assertEqual(ts.ability_counts(["Knight", "Zap"], (), []), {})              # (not in a hero slot: no ability)
+        self.assertEqual(ts.ability_counts(["Monk", "Knight"], {"Knight"}, ["Strange"]), {"Monk": 0, "hero:Knight": 0, "?": 1})
+
+
 class Start(unittest.TestCase):
     def test_refused_settings(self):
         """A setting the symmetrical network's learning step doesn't do is refused, not ignored: each loss the old step has
         a setting for is on sym_refuses' list."""
         a = ts.make_parser().parse_args([])
         self.assertEqual(ts.sym_refuses(a), [])
-        for name in ("ent", "card_floor", "ability_floor", "calm_tile_coef", "save_floor", "big_floor_coef", "xbow_floor", "spell_aim_coef",
+        for name in ("card_floor", "ability_floor", "calm_tile_coef", "save_floor", "big_floor_coef", "xbow_floor", "spell_aim_coef",
                      "mirror", "sym", "canon", "agree", "teach", "aux_damage", "aux_dealt", "aux_next", "aux_where", "aux_when",
                      "graph_learn", "core", "new_layer_boost"):
             b = copy.copy(a)
             self.assertTrue(hasattr(b, name), name)
             setattr(b, name, 7)
             self.assertEqual(ts.sym_refuses(b), ["--" + name.replace("_", "-")])
+
+    def test_constant_entropy_bonus_is_refused(self):
+        a = ts.make_parser().parse_args(["--ent", "0.01", "--ent-floor", "0.55"])
+        self.assertEqual(ts.sym_refuses(a), [])
+        self.assertEqual(ts.sym_refuses(ts.make_parser().parse_args(["--ent", "0.01", "--ent-floor", "none"])), ["--ent-floor none"])
 
     def test_deck_changes_are_run3s(self):
         from rl.decks import DECK_CHANGES, changes_in

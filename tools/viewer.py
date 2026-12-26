@@ -36,9 +36,10 @@ sys.path.insert(0, str(ROOT))
 # threads (a policy played on the CPU) are left alone.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-from rl.decks import ARCHETYPES, DECK_CHANGES, changes_in, to_internal, validate  # noqa: E402
+from rl.decks import ARCHETYPES, DECK_CHANGES, HUMAN_LABEL, changes_in, to_internal, validate  # noqa: E402
 from rl.cards import CardTable  # noqa: E402
 from rl.replay import display_names  # noqa: E402
+from rl.deck_names import HumanDecks  # noqa: E402
 
 
 _TRAINING_SEEN = {}
@@ -79,13 +80,18 @@ def metrics_ver() -> str:
     return f"{st.st_mtime_ns}-{st.st_size}"
 
 
+def page_ver() -> str:
+    st = PAGE.stat()
+    return f"{st.st_mtime_ns}-{st.st_size}"
+
+
 def page_html(speed) -> str:
     """The page with the graphs put in (and the version they came from)."""
-    ver = metrics_ver()
+    ver, page = metrics_ver(), page_ver()
     js = METRICS_JS.read_text(encoding="utf-8")
     html = PAGE.read_text(encoding="utf-8")
     assert html.count("/*METRICS*/[]") == 1, "viewer.html lost its /*METRICS*/[] mark"
-    return (html.replace("__SPEED__", json.dumps(speed)).replace("__METRICS_VER__", ver)
+    return (html.replace("__SPEED__", json.dumps(speed)).replace("__METRICS_VER__", ver).replace("__PAGE_VER__", page)
                 .replace("/*METRICS*/[]", "(\n" + js + "\n)"))
 NAMES = display_names(CardTable())
 CARD_KEYS = CardTable().playable_cards()
@@ -171,10 +177,13 @@ class Recorder:
         self.games: OrderedDict[int, dict] = OrderedDict()     # id -> {"info", "frames", "done"}
         self.watching = -1                                      # newest battle the page asked for
         self.reading = None                                     # the battle the page last read
+        self.human = HumanDecks()
 
     def start(self, gid: int, info: dict):
         with self.lock:
-            self.games[gid] = {"info": info, "frames": [], "done": False}
+            # ("shown": the name of a real players' deck, from its cards; a side with any other deck keeps None)
+            info.setdefault("shown", [None, None])
+            self.games[gid] = {"info": info, "frames": [], "done": False, "seen": [set(), set()]}
             # the oldest dropped, but never the one being watched: a training run records a battle
             # every ~15-20 s, so one watched at 1x fell out of the newest KEEP mid-battle and the
             # page jumped to the newest (user 2026-12-05)
@@ -186,7 +195,15 @@ class Recorder:
 
     def add(self, gid: int, frame: dict):
         with self.lock:
-            self.games[gid]["frames"].append(json.dumps(frame, separators=(",", ":")))
+            g = self.games[gid]
+            g["frames"].append(json.dumps(frame, separators=(",", ":")))
+            for t, p in enumerate(frame.get("players") or []):
+                if g["info"].get("decks", ["", ""])[t] != HUMAN_LABEL or g["info"]["shown"][t]:
+                    continue
+                new = {*p.get("hand", ()), p.get("next")} - g["seen"][t]
+                if new:
+                    g["seen"][t] |= new
+                    g["info"]["shown"][t] = self.human.find(g["seen"][t], (g["info"].get("forms") or [{}, {}])[t])
 
     def finish(self, gid: int, result: dict):
         with self.lock:
@@ -442,7 +459,12 @@ class RunStats:
                      "held_exam_every", "held_exam_games",
                      "start_from",    # (a new run's first weights: nothing once it has begun)
                      "micro",         # (the learning batch's pieces: the same step, less memory)
-                     "dump_rows", "dump_dir", "dump_max_gb", "measure_every"}
+                     "dump_rows", "dump_dir", "dump_max_gb", "measure_every",
+                     "rf_exam_every", "rf_exam_games", "rf_half", "eval_every", "eval_games", "exam_pick", "half_audit",
+                     "allow_helpers",     # (a permission to use a setting, the setting's own line says it: "--allow-helpers
+                                          # -> ent" drew a line on 2026-12-25 and the user asked what it means)
+                     "gpu_cap_mb", "slot_budget_mb", "core_recompute",    # (memory only)
+                     "stop_on_pass", "deck_pass"}     # (when a stage passes: its mark is on the exam graph)
     # CHANGES entries that only made training faster (same moves, same learning): no line (user
     # 2026-12-05: lines are for changes to what the AI sees, does or learns)
     # CHANGES entries for an option that is off unless a setting turns it on: their line waits for a
@@ -616,7 +638,7 @@ class RunStats:
             # the card floor: its value when logged; before that was logged it only ever ran at 1%
             # (cards_low logged), else "off"
             card = d.get("card_floor") if "card_floor" in d else (0.01 if "cards_low" in d else "off")
-            now = {"card floor": card, "entropy floor": d.get("ent_floor", self._set.get("entropy floor")),
+            now = {"card floor": card, "entropy floor": ("off" if d["ent_floor"] is None else d["ent_floor"]) if "ent_floor" in d else self._set.get("entropy floor"),
                    # save-up actions: their count is logged with every update that finished battles
                    "save-ups": ("on" if "saves" in d else "off") if "plays" in d else self._set.get("save-ups"),
                    # (before these were logged they only ever had these values)
@@ -678,7 +700,8 @@ class RunStats:
                     elif k == "save-ups":
                         self.events.append({"it": d["it"], "what": "Save-up actions " + ("added" if v == "on" else "removed")})
                     else:
-                        self.events.append({"it": d["it"], "what": f"Entropy floor {was} → {v}"})
+                        self.events.append({"it": d["it"], "what": "Choice entropy floor turned off" if v == "off" else
+                                            f"Choice entropy floor turned on ({v})" if was == "off" else f"Choice entropy floor {was} → {v}"})
                 self._set[k] = v
             if self.rows:                           # (the page reads these from the newest update only)
                 for k in self._NEWEST_ONLY:
@@ -980,10 +1003,10 @@ def make_handler(rec: Recorder, a):
                     body = json.dumps({"same": True, "exam_now": stats._exam_now(), "now": time.time(),
                                        "newest_snap": stats.newest_snap(),
                                        "queue": stats._queue(),          # (the queue file changes on its own)
-                                       "training": training_running(stats.folder.name), "metrics_ver": metrics_ver()})
+                                       "training": training_running(stats.folder.name), "metrics_ver": metrics_ver(), "page_ver": page_ver()})
                 else:
                     since = int(q["since"]) if q.get("since", "").isdigit() else None
-                    body = json.dumps((stats.snapshot(since, q.get("run")) | {"version": ver, "metrics_ver": metrics_ver()})
+                    body = json.dumps((stats.snapshot(since, q.get("run")) | {"version": ver, "metrics_ver": metrics_ver(), "page_ver": page_ver()})
                                       if stats else {"run": None})
                 self._send(body.encode(), "application/json")
             elif u.path == "/index":

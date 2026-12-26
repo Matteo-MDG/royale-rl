@@ -1317,17 +1317,50 @@ class ViewerStages(unittest.TestCase):
 
 
 class ViewerPerDeckSections(unittest.TestCase):
+    def test_the_page_reads(self):
+        """The page's own scripts and its graph list read without an error (2026-12-26: a name used twice left the whole page
+        empty, and every other test passed)."""
+        import re
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("no node on this PC")
+        page = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
+        parts = re.findall(r"<script>(.*?)</script>", page, re.S)
+        self.assertTrue(parts)
+        check = lambda src: subprocess.run([node, "--check", "-"], input=src.encode("utf-8"), capture_output=True)     # noqa: E731
+        done = check("\n".join(parts))
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace")[-600:])
+        self.assertNotEqual(check("\n".join(parts) + "\nconst CARDS = 1;").returncode, 0)           # (the check does see such a mistake)
+
     def test_per_deck_sections_pool_alike(self):
-        """The per-deck card sections (Cards played, Champions, Spells, Win conditions, Buildings) add
+        """The per-deck card sections (Cards played, Champions; Spells, Win conditions and Buildings until 2026-12-25) add
         up counts over their window, widened until MIN_BATTLES, and show a family's lists that hold a
         card: until 2026-12-12 the placements averaged each update's share (one with 5 decisions as
         one with 500) and Spells had no list tag (user: "make sure ... consistent")."""
         html = viewer_page()
         self.assertNotIn("pooled(rows, get, n)", html)              # (a window with no widening)
-        for fn in ("renderCards", "renderSpells", "renderChamps"):
+        for fn in ("renderCards", "renderChamps"):
             head = html[html.index(f"function {fn}("):].split("\n", 1)[0]
             self.assertIn("listCards", head, fn)                     # (the family's lists: "in k of n lists")
-        self.assertIn("place_n", html)                               # (placements pooled by their decisions)
+        self.assertIn('line: goal !== undefined ? `${lineName || "Limit"} (dashed line)', html)   # (every floor, ceiling or mark is
+        # named with its number on hovering, whichever graph it is on: run5's distance limit wasn't, 2026-12-25)
+        self.assertIn('const PAGE_VER = "__PAGE_VER__"', html)                   # (the page loads itself again when it changes)
+        server = (ROOT / "tools" / "viewer.py").read_text(encoding="utf-8")
+        self.assertIn('.replace("__PAGE_VER__", page)', server)
+        self.assertEqual(server.count('"page_ver": page_ver()'), 2)              # (sent with both kinds of answer)
+        for gone in ("Win conditions", "Buildings", "renderSpells", "% of battles`", "of ${famN} lists"):   # (user 2026-12-25)
+            self.assertNotIn(gone, html)
+        # (one tab for every list, card and ability; the other tabs of a run with human decks don't have them: user 2026-12-25)
+        self.assertIn('deckPicker(grouped ? [FAMS, HUMAN, CARDS_TAB]', html)
+        self.assertIn('withCards = !grouped || onCards', html)
+        card = html[html.index('<div id="cardSec">'):][:260]
+        for part in ("Lists", "Cards played", "Abilities"):
+            self.assertIn(part, card)
+        ends = html[html.index("function renderEnds("):][:400]                   # (How battles end: on All decks only)
+        self.assertIn('$("endSec").hidden = !!deck', ends)
+        self.assertIn('it.none || "none yet"', html)                             # (a card no drawn deck held yet says so)
         src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
         self.assertIn('setdefault("place_n", {})', src)
         self.assertIn('setdefault("champ", {})', src)
@@ -1392,9 +1425,8 @@ class LaneDefense(unittest.TestCase):
         src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
         self.assertIn('"lane_def": s["env"].lane_defense(me)', src)
         self.assertIn('row["lane_def_right"]', src)
-        page = viewer_page()                    # (the viewer pools both lanes: lane_answer, user 2026-12-14)
-        self.assertIn('key: "lane_answer", parts: "lane_answer"', page)
-        self.assertIn("lane_answer: Array.isArray(r.lane_def) ? [r.lane_def[1] + r.lane_def[3], r.lane_def[0] + r.lane_def[2]]", page)
+        page = viewer_page()
+        self.assertNotIn("lane_answer", page)    # (its graph went 2026-12-25, user; still logged)
         self.assertNotIn('key: "lane_view_left"', page)
 
     def test_every_line_under_a_graph_is_drawn(self):
@@ -4262,6 +4294,36 @@ class Encoding(unittest.TestCase):
         self.assertIn("dump_rows", found)                               # (the scan itself works)
         need = found | {"dump_rows", "dump_dir", "dump_max_gb", "measure_every"}
         self.assertFalse(need - viewer.RunStats._NOT_TRAINING, "add them to tools/viewer.py _NOT_TRAINING")
+
+    def test_every_setting_has_its_line_decided(self):
+        """Each trainer option is either on the viewer's no-line list or here, as one that changes what the AI sees, does or
+        learns: a new one fails until that is decided (--allow-helpers, --dump-rows and --saved-on-cpu each drew a line
+        nobody could read). And turning the entropy floor on draws its line (2026-12-25: it drew none)."""
+        sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "examples")]
+        import tempfile
+        import json
+        import train_selfplay
+        import viewer
+        V = viewer.RunStats
+        learns = set("""ability_coef ability_floor ability_min agree agree_ramp agree_rows aux_damage aux_dealt aux_next aux_when aux_where
+            big_card_cost bot_guard bot_mirror_min bot_mirror_prior both_sides calm_tile_cap calm_tile_coef canon
+            card_floor_by_deck card_floor_min clip core decks epochs flip gamma half list_focus list_min list_min_battles
+            list_prior matchup_prior matchup_source minibatch new_layer_taper opp_real pair_max_share pair_min_battles
+            pair_min_share pair_prior pair_teach place_floor_coef place_floor_fade place_floor_until read_dir skip_forced
+            snapshot_every snapshot_min snapshot_prior stage_start_roll_back still_boost sym sym_ramp target_kl teach
+            teach_beta teach_choice_low teach_choice_mode teach_choice_own teach_choice_search teach_choice_weight teach_keep
+            teach_margin teach_pair_z teach_tile_fall teach_z teach_zmax tower_damage vf workers""".split())
+        decided = V._NOT_TRAINING | V._OWN_LINES | set(V._LABELS) | set(V._PART_OF) | set(V._ADDED_ON)
+        options = {x.dest for x in train_selfplay.make_parser()._actions} - {"help"}
+        self.assertEqual(options - decided - learns, set(), "a line for it when it changes (learns, above) or none (viewer.py _NOT_TRAINING)?")
+        self.assertFalse(learns & V._NOT_TRAINING)
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "log.jsonl"
+            rows = [{"start": 0, "settings": {"allow_helpers": "", "ent": 0.0, "ent_floor": 0.4}}, {"it": 0, "steps": 9, "sps": 9, "ent_floor": None},
+                    {"start": 1, "settings": {"allow_helpers": "ent", "ent": 0.01, "ent_floor": 0.55}}, {"it": 1, "steps": 9, "sps": 9, "ent_floor": 0.55}]
+            log.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            stats = V(Path(td))
+            self.assertEqual([(e["it"], e["what"]) for e in stats.snapshot()["events"]], [(1, "Choice entropy floor turned on (0.55)")])
 
     def test_saved_snapshot_is_next_result(self):
         """A snapshot saved but not examined yet (the exam program looks every 30 s) is the next result:

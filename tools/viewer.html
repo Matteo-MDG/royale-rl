@@ -110,6 +110,7 @@
   .train .grid2[hidden], .train h3[hidden] { display: none; }
   .train .gcol { min-width: 0; }               /* one of a group's two fixed columns (col: 2) */
   /* which deck the Progress graphs show */
+  #train.cardsOnly > :not(.deckpick):not(#cardSec), #train.noCards > #cardSec { display: none; }     /* the Decks & cards tab */
   .deckpick { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0 0; }
   .deckpick[hidden] { display: none; }
   .deckpick button { padding: 2px 9px; font-size: 12px; border-radius: 999px; color: var(--muted); }
@@ -1047,6 +1048,8 @@ function hud(F, tk = F.tick) {
   setText("buffer", `recorded ${P.frames.length} ticks${P.done ? " (finished)" : ""}`);
 }
 
+// a side's deck as shown: a real players' deck by the name its cards give it (rl/deck_names.py), else its list
+const shownDeck = (g, t) => (g.shown || [])[t] || ln(g.decks[t]);
 function panels(F) {
   for (const t of [0, 1]) {
     const p = F.players[t], info = P.info || {names: ["?", "?"], decks: ["", ""]};
@@ -1059,7 +1062,7 @@ function panels(F) {
     const next = p.next ? `<span class="card next muted" data-tip="next: ${esc(nameOf(p.next) + nm[1])}">${nm[0]}${esc(nameOf(p.next))}</span>` : "";
     const tower = ((info.towers || [])[t]) || "";
     $("p" + t).innerHTML = `<div class="row"><span class="who t${t}">${t ? "Top" : "Bottom"}: ${esc(info.names[t])}</span>
-      <span class="muted">${esc(ln(info.decks[t]))}${tower && tower !== "Tower Princess" ? " · " + esc(tower) : ""}</span></div>
+      <span class="muted"${(info.shown || [])[t] ? ` data-tip="A deck real players use, named from its cards"` : ""}>${esc(shownDeck(info, t))}${tower && tower !== "Tower Princess" ? " · " + esc(tower) : ""}</span></div>
       <div class="row" style="margin-top:6px"><div class="bar" data-tip="Its elixir. A card takes its elixir when it lands, about 1 s after it is placed, as in the game."><i id="eb${t}" style="width:${e * 10}%"></i><b id="et${t}">${(Math.floor(e * 100) / 100).toFixed(2)}</b></div></div>
       <div class="hand">${cards}${next}</div>`;
   }
@@ -1084,10 +1087,10 @@ const resultText = g => {
 };
 async function refreshList() {
   try { games = (await fetch("/index").then(r => r.json())).games.filter(g => g.frames > 0); } catch (e) { return; }
-  const sel = $("battle"), want = games.map(g => g.id + ":" + g.done).join(",");
+  const sel = $("battle"), want = games.map(g => g.id + ":" + g.done + (g.shown || "")).join(",");
   if (sel.dataset.key !== want) {
     sel.dataset.key = want;
-    sel.innerHTML = games.map(g => `<option value="${g.id}">${esc(battleLabel(g, g.id))} · ${esc(ln(g.decks[0]))} vs ${esc(ln(g.decks[1]))} · ${resultText(g)}</option>`).join("");
+    sel.innerHTML = games.map(g => `<option value="${g.id}">${esc(battleLabel(g, g.id))} · ${esc(shownDeck(g, 0))} vs ${esc(shownDeck(g, 1))} · ${resultText(g)}</option>`).join("");
   }
   // the battle watched is never left here, only when it ends (frame(): the next one, or the newest
   // with "Jump to newest" ticked). Not in the list any more: a restarted viewer numbers battles
@@ -1099,8 +1102,14 @@ async function refreshList() {
     else if (!P.frames.length) P.game = null;
     else Object.assign(P, {gone: true, done: true, total: P.frames.length});   // (its number may be another's now)
   }
+  if (cur && P.info && !P.gone) P.info.shown = cur.shown;               // (named once enough of its cards were seen)
   if (P.game !== null) sel.value = P.gone ? "" : String(P.game);
-  if (P.game === null && games.length) load(games[games.length - 1]);     // nothing watched yet
+  if (P.game === null && games.length) {                                  // nothing watched yet
+    const was = comeBack && !comeBack.used && games.find(g => g.file === comeBack.file);
+    load(was || games[games.length - 1]);
+    if (was) P.want = comeBack.head;                                      // (a page loaded again by itself: where it was)
+    if (comeBack) comeBack.used = true;
+  }
 }
 setInterval(refreshList, 1000);
 const gameAfter = id => games.find(g => g.id > id) || null;
@@ -1290,10 +1299,45 @@ requestAnimationFrame(frame);
 // colour of nothing but the trend line's direction note
 let METRICS = /*METRICS*/[];          // (tools/viewer_metrics.js: viewer.py fills it in; swapMetrics swaps a changed one)
 let METRICS_VER = "__METRICS_VER__";
+const PAGE_VER = "__PAGE_VER__";
 const pct = v => (100 * v).toFixed(1) + "%";
 // what each curriculum stage is (examples/train_selfplay.py --stages)
 const STAGE_EXAM = {"0.5": "exam_random", "1": "exam", "1.5": "exam15", "2": "exam2", "3": "exam3", "4": "exam4", "5": "exam5", "6": "exam6", "7": "exam7", "8": "exam8", "run5:1": "exam_human"};   // each stage's exam graph (--stages)
 const HUMAN = "Human decks";                    // (the battles between real players' decks: rl.decks.HUMAN_LABEL)
+// our own deck families together, in a run that also plays human decks (user 2026-12-25: its tabs are All decks,
+// Deck families and Human decks; run3 keeps a tab for each family). Each update's numbers by family are added up
+// once and hung on the same tables under this name, not listed with them, so sums over every deck stay right.
+const FAMS = "Deck families";
+// that run's fourth tab: every deck type, card and ability of all its battles together, and nothing else; the other
+// tabs don't have those sections (user 2026-12-25)
+const CARDS_TAB = "Decks & cards";
+const inPick = (d, deck) => !deck || d === deck || (deck === FAMS && d !== HUMAN);
+function addUp(a, b) {
+  if (a === undefined || a === null) return b && typeof b === "object" ? addUp(Array.isArray(b) ? [] : {}, b) : b;
+  if (typeof a === "number") return typeof b === "number" ? a + b : a;
+  if (typeof a === "object" && b && typeof b === "object") for (const k of Object.keys(b)) a[k] = addUp(a[k], b[k]);
+  return a;
+}
+function groupFamilies(r) {
+  for (const key of ["deck_stats", "deck_battles", "deck_learn"]) {
+    const all = r[key];
+    if (!all || Object.hasOwn(all, FAMS)) continue;
+    let sum;
+    const own = Object.entries(all).filter(([d]) => d !== HUMAN).map(([, x]) => x);
+    if (key !== "deck_learn") for (const x of own) sum = addUp(sum, x);
+    else if (own.length) {                       // (averages over each deck's moves: weighted by how many)
+      sum = {n: 0};
+      const w = {};
+      for (const x of own) {
+        sum.n += x.n || 0;
+        for (const [k, v] of Object.entries(x))
+          if (k !== "n" && typeof v === "number" && x.n) { sum[k] = (sum[k] || 0) + v * x.n; w[k] = (w[k] || 0) + x.n; }
+      }
+      for (const k of Object.keys(w)) sum[k] /= w[k];
+    }
+    Object.defineProperty(all, FAMS, {value: sum, enumerable: false});
+  }
+}
 // the stages of run5 on count from 1 again (user 2026-12-25): in these tables and in a graph's `only` they are
 // "run5:1"..., so run3's stage graphs and texts can't show for them, nor theirs for run3
 const stageKey = (run, stage) => stage && +((/^run(\d+)/.exec(run || "") || [])[1] || 0) > 3 ? "run5:" + stage : stage;
@@ -1533,7 +1577,7 @@ function buildTrain() {
   if (bi > li && li >= 0) order.splice(li, 0, order.splice(bi, 1)[0]);
   for (const [gi, [group, ms, gdesc]] of order) {
     if (group === "Speed")
-      html += dyn("Spells", "spell") + dyn("How battles end", "end");
+      html += `<div id="endSec">${dyn("How battles end", "end")}</div>`;
     html += `<h3 id="grph_${gi}">${group}` + (gdesc ? `<span class="info" tabindex="0" aria-label="What this section shows" ` +
       `data-tip="${esc(gdesc)}">?</span>` : "") + `</h3><div class="next" id="grpn_${gi}"></div><div class="grid2" id="grp_${gi}">`;
     const cell = m => `<div class="metric"><span class="name">${m.label}<span class="info" id="md_${m.key}" ` +
@@ -1548,8 +1592,7 @@ function buildTrain() {
     else
       html += ms.map(cell).join("");
     html += `</div>`;
-    if (group === "Progress") html += `<div id="listSec" hidden>${dyn("Lists", "list")}</div>`;
-    if (group === "Layers") html += dyn("Cards played", "card") + dyn("Abilities", "champ");
+    if (group === "Layers") html += `<div id="cardSec"><div id="listSec" hidden>${dyn("Lists", "list")}</div>` + dyn("Cards played", "card") + dyn("Abilities", "champ") + `</div>`;
   }
   $("train").innerHTML = html;
   for (const c of document.querySelectorAll(".metric canvas")) {
@@ -1608,6 +1651,9 @@ function deckPicker(decks, shares, pairs) {
     // share under its graph with the deck picked; user 2026-12-02)
     const own = k => dn(k) !== k ? `Its main list: ${k}. ` : "";
     const tip = k => !k ? "Every deck together, and the graphs that are one number for all decks"
+      : k === HUMAN ? "Battles between real players' decks, thousands of them, counted together"
+      : k === FAMS ? "Battles between our own 27 deck families, counted together"
+      : k === CARDS_TAB ? "Its wins with each type of deck, and how often it plays each card and ability, over all battles"
       : !share(k) ? own(k)
       : pairs ? own(k) + "The number: its share of the training battles now, its pairings added up. A pairing further below its " +
                 "mark in recent battles gets more (exams stay even)"
@@ -1627,7 +1673,7 @@ function deckPicker(decks, shares, pairs) {
 }
 // a deck's exam score: the average over its matchups
 const deckScore = (e, deck) => {
-  const v = Object.entries(e.by_matchup || {}).filter(([k]) => k.startsWith(deck + " vs ")).map(([, x]) => x);
+  const v = Object.entries(e.by_matchup || {}).filter(([k]) => inPick(k.split(" vs ")[0], deck)).map(([, x]) => x);
   return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
 };
 // one update's battles with a deck: {opponent: [wins, battles, reward summed]} (the first rows
@@ -1713,18 +1759,6 @@ const DECK_BATTLES = {ep_s: "battle", plays: "battle", saves: "battle", waits: "
                       draws: "update", refused: "total"};
 // the learning graphs by deck (training logs deck_learn: each averaged over that deck's moves)
 // (cards_low: the deck's own cards under the card floor, from ~12250)
-// graphs logged as one number over every deck with the card, split by family here: X-Bow / Mortar
-// stacking (deck_battles[family].siege[card] = [played, with its own standing, ., ., in front], from
-// ~23742) and P.E.K.K.A / Mega Knight / Three Musketeers roles (deck_roles[family][card] = [played,
-// with an enemy on its half, on an attacker], from the restart after 23950; before that the all-decks
-// number, which is the family's own for a card one family holds)
-const BY_FAMILY = {
-  xbow_with_own: ["siege", "Xbow", s => [s[1], s[0]]], xbow_in_front: ["siege", "Xbow", s => [s[4], s[1]]],
-  mortar_with_own: ["siege", "Mortar", s => [s[1], s[0]]], mortar_in_front: ["siege", "Mortar", s => [s[4], s[1]]],
-  pekka_defend: ["roles", "Pekka", x => [x[2], x[0]]], pekka_calm: ["roles", "Pekka", x => [x[0] - x[1], x[0]]],
-  mk_defend: ["roles", "MegaKnight", x => [x[2], x[0]]], mk_calm: ["roles", "MegaKnight", x => [x[0] - x[1], x[0]]],
-  musk3_defend: ["roles", "ThreeMusketeers", x => [x[2], x[0]]], musk3_calm: ["roles", "ThreeMusketeers", x => [x[0] - x[1], x[0]]],
-};
 const DECK_LEARN = new Set(["ent_choice", "entropy", "vf", "kl0", "clip0", "pg", "cards_low", "move_change", "pg_right"]);
 
 // rows of graphs made per deck (Cards played, Saving up for big cards): items [{label, desc(count),
@@ -1764,7 +1798,7 @@ function dynRows(boxId, prefix, key, items, stageStarts, events) {
     const {xs, ys} = lastSpan(s, rows_now.length ? rows_now[rows_now.length - 1].it : undefined);
     spark($(prefix + "s_" + i), {ys, xs, fmt: it.fmt, what: it.what || "", marks: stageMarks(xs, stageStarts, events),
                                  goal: it.goal, line: it.goal !== undefined ? `Its mark (dashed line): ${it.fmt(it.goal)}` : "",
-                                 wait: s.ys.length ? (s.ys.length < 2 ? "needs 2 updates" : "") : "none yet"});
+                                 wait: s.ys.length ? (s.ys.length < 2 ? "needs 2 updates" : "") : it.none || "none yet"});
   });
 }
 let rows_now = [];
@@ -1790,12 +1824,37 @@ function renderLists(rows, deck, stageStarts, events, familyLists, pairWindow) {
   $("listSec").hidden = !any;
   if (!any) return;
   const lists = !deck ? [] : (familyLists && familyLists[deck]) || [];
-  sectionNote("list", !deck ? "Pick a deck above to see how each of its family's lists does."
+  if (rows.some(r => (r.deck_stats || {})[HUMAN])) {
+    // (a run with human decks: a line for each deck type, our families by their shown name and the human decks by
+    // the type their cards give them, rl/deck_names.py deck_kind, added up)
+    const WIN = pairWindow || 250, end = rows[rows.length - 1].it, ours = {}, names = new Set(), got = {};
+    for (const f of Object.keys(familyLists || {})) (ours[dn(f)] = ours[dn(f)] || []).push(f);
+    Object.keys(ours).forEach(k => names.add(k));
+    for (const r of rows) Object.keys(r.human_kinds || {}).forEach(k => names.add(k));
+    const at = (r, k) => {
+      if (!r.human_kinds) return null;                                         // (from before they were counted)
+      const sum = [0, 0], add = x => { sum[0] += x[0]; sum[1] += x[1]; };
+      if (r.human_kinds[k]) add(r.human_kinds[k]);
+      for (const f of ours[k] || []) Object.values((r.deck_stats || {})[f] || {}).forEach(add);
+      return sum;
+    };
+    for (const r of rows) if (r.it > end - WIN) for (const k of names) got[k] = (got[k] || 0) + (at(r, k) || [0, 0])[1];
+    const list = Object.values(got).some(x => x) ? [...names].sort((a, b) => (a === "Other") - (b === "Other") || a.localeCompare(b)) : [];
+    sectionNote("list", list.length ? `Its wins with each type of deck, over the last 20 updates or further back until it has ${MIN_BATTLES} battles.`
+                                    : "No battles counted yet.", !list.length);
+    dynRows("listRows", "l", "lists|" + deck + "|" + list.join("|"), list.map(k => ({
+      label: k, fmt: x => pct(x),
+      get: r => r.deck_stats ? at(r, k) : null,
+      desc: (n, u) => `Its wins with ${k} decks against every opponent: its battles in the last ${u || 20} updates added up` +
+                      (n ? ` (${n} battles now).` : ".") + (k === "Other" ? " Decks that fit none of the types." : "")})), stageStarts, events);
+    return;
+  }
+  sectionNote("list", !deck ? "Pick a tab above to see how each of its family's lists does."
     : lists.length ? `Its wins with each list of the family, ` + (all ? "in all its whole battles (every list meets the same opponents), " : "against its frozen self, ") +
                      `each over the last 20 updates' battles, ` +
                      `or further back until it has ${MIN_BATTLES} battles.`
-    : deck === HUMAN ? "Thousands of real players' decks, counted together." : "No lists known for this deck.", !deck || !lists.length);
-  // (each list's share of the family's battles, by the name: as drawn now once training weights the
+    : "No lists known for this deck.", !deck || !lists.length);
+  // (each list's share of the family's battles, in its (?): as drawn now once training weights the
   // lists inside a family - --list-focus, logged as list_weights - else the share of its battles it
   // got over the last --pair-window updates, the window those weights are judged on)
   const WIN = pairWindow || 250, last = rows.length ? rows[rows.length - 1] : null;
@@ -1811,11 +1870,10 @@ function renderLists(rows, deck, stageStarts, events, familyLists, pairWindow) {
     }
   }
   const tot = lists.reduce((s, n) => s + (got[n] || 0), 0);
-  const share = n => lw ? `${Math.round(100 * lw[n])}% of battles` : tot ? `${Math.round(100 * (got[n] || 0) / tot)}% of battles` : "";
   const shareText = n => lw ? ` It is drawn for ${Math.round(100 * lw[n])}% of the family's battles now: the lists it loses with more are drawn more.`
     : tot ? ` It got ${Math.round(100 * (got[n] || 0) / tot)}% of the family's battles in the last ${WIN} updates (${got[n] || 0} of ${tot}).` : "";
   dynRows("listRows", "l", "lists|" + deck + "|" + lists.map(ln).join("|"), lists.map((n, i) => ({
-    label: ln(n), fmt: x => pct(x), tag: share(n), sub: i ? "" : "main list",   // (the share under the name, as other graphs' lines; "main list" by it)
+    label: ln(n), fmt: x => pct(x), sub: i ? "" : "main list",
     get: r => { const x = r.list_all || (!all || r.it < since ? r.list_frozen : null); return !x ? null : x[n] || [0, 0]; },
     desc: (k, u) => `Its wins with ${ln(n)} (a list of the ${dn(deck)} family) ` +
                     (all ? `in all its whole battles (before update ${since}: against its frozen self)` : "against its frozen self") + `: its training battles ` +
@@ -1823,10 +1881,20 @@ function renderLists(rows, deck, stageStarts, events, familyLists, pairWindow) {
 }
 
 // how often it plays each card of the picked deck: per battle, its battles in the last 20 updates
-// added up (training logs deck_battles[deck].cards); with all decks, a note to pick one.
+// added up (training logs deck_battles[deck].cards); with All decks, every deck's together.
 // A deck family (stage 7): per battle with the lists that hold the card (listCards: {list: cards};
 // their battles from list_all), not per battle of the whole family - Clone, in 1 of LavaLoon's 6
 // lists, read 0.44 a battle while it is played 3.5 times in its own list's
+const named = h => h.length > 7 ? "" : ` (${h.map(ln).join(", ")})`;       // (a few lists by name, not dozens)
+// (All decks, user 2026-12-25: every deck's plays, battles and ability presses added up, once for each update)
+const allCards = new WeakMap();
+function cardsB(r, deck) {
+  if (deck || !r.deck_battles) return deckB(r, deck);
+  let x = allCards.get(r.deck_battles);
+  if (!x) allCards.set(r.deck_battles, x = Object.values(r.deck_battles).reduce((s, b) =>
+    addUp(s, {n: b.n || 0, cards: b.cards || {}, champ: b.champ || {}, ...(b.held ? {held: b.held} : {}), ...(b.abil ? {abil: b.abil, abil_any: b.abil_any} : {})}), {n: 0, cards: {}, champ: {}}));
+  return x;
+}
 function renderCards(rows, deck, stageStarts, events, deckCards, listCards) {
   rows_now = rows;
   // the deck's 8 cards now (the server reads rl/decks.py), so a card swapped out of its list gets no
@@ -1834,27 +1902,29 @@ function renderCards(rows, deck, stageStarts, events, deckCards, listCards) {
   // (a deck family, stage 7: the cards of its other lists too, once one has been played)
   // (by name, A to Z - any card added later falls into place: user 2026-12-11)
   const cards = (deckCards && deckCards[deck]
-    ? deckCards[deck].concat(((deckCards._more || {})[deck] || []).filter(c => rows.some(r => ((deckB(r, deck) || {}).cards || {})[c])))
-    : [...new Set(rows.filter(r => (deckB(r, deck) || {}).cards).flatMap(r => Object.keys(deckB(r, deck).cards)))])
+    ? deckCards[deck].concat(((deckCards._more || {})[deck] || []).filter(c => rows.some(r => ((cardsB(r, deck) || {}).cards || {})[c])))
+    : [...new Set(rows.filter(r => (cardsB(r, deck) || {}).cards).flatMap(r => Object.keys(cardsB(r, deck).cards)))])
     .slice().sort((x, y) => nameOf(x).localeCompare(nameOf(y)));
   const fam = (listCards && deck && listCards[deck]) || null, famN = fam ? Object.keys(fam).length : 0;
   // the lists of the family that hold a card (null: all of them, or no family)
   const holders = c => { const h = fam ? Object.keys(fam).filter(n => fam[n].includes(c)) : []; return h.length && h.length < famN ? h : null; };
-  sectionNote("card", !deck ? "Pick a deck above to see how often it plays each of its cards."
-                       : cards.length ? "How many times per battle it plays each card of the picked deck" +
-                                        (famN > 1 ? " (per battle with the lists that hold the card)" : "") + ", each over the " +
+  // (once training counts the battles whose deck held each card, every tab divides by those: 2026-12-25; the
+  // updates before have no such count and are left out)
+  const held = rows.some(r => (cardsB(r, deck) || {}).held), low = !held && !deck;
+  sectionNote("card", cards.length ? "How many times per battle it plays each card" + (deck ? " of the picked decks" : "") +
+                                        (held ? " (per battle with a deck that holds it)" : famN > 1 ? " (per battle with the lists that hold the card)" : low ? " (over all of these battles: few decks hold any one card, so most are low)" : "") + ", each over the " +
                                         `last 20 updates' battles, or further back until it has ${MIN_BATTLES} battles.`
-                       : "Counted from the next update on.", !deck || !cards.length);
+                       : "Counted from the next update on.", !cards.length);
   dynRows("cardRows", "c", "cards|" + deck + "|" + cards.join("|"), cards.map(c => {
     const h = holders(c);
     // (a row from before list_all: the family's battles, as it was drawn then)
-    const battles = r => h && r.list_all ? h.reduce((s, n) => s + ((r.list_all[n] || [0, 0])[1]), 0) : deckB(r, deck).n;
+    const battles = r => held ? (cardsB(r, deck).held || {})[c] || 0 : h && r.list_all ? h.reduce((s, n) => s + ((r.list_all[n] || [0, 0])[1]), 0) : cardsB(r, deck).n;
     return {
-      label: nameOf(c), fmt: x => x.toFixed(2), tag: h ? `in ${h.length} of ${famN} lists` : "",
-      get: r => !r.deck_battles ? null : (deckB(r, deck) || {}).cards ? [deckB(r, deck).cards[c] || 0, battles(r)]
-                                       : deckB(r, deck) ? null : [0, 0],
-      desc: (n, u) => `How many times per battle it played ${nameOf(c)} with ${dn(deck)}` +
-                 (h ? `, in battles with the ${h.length > 1 ? h.length + " lists" : "list"} that hold${h.length > 1 ? "" : "s"} it (${h.map(ln).join(", ")})` : "") +
+      label: nameOf(c), fmt: x => x.toFixed(2), none: held ? "not drawn yet" : "",   // (a rare card: no deck with it came up)
+      get: r => !r.deck_battles || (held && cardsB(r, deck) && !cardsB(r, deck).held) ? null : (cardsB(r, deck) || {}).cards ? [cardsB(r, deck).cards[c] || 0, battles(r)]
+                                       : cardsB(r, deck) ? null : [0, 0],
+      desc: (n, u) => `How many times per battle it played ${nameOf(c)} with ${deck ? dn(deck) : "any deck"}` +
+                 (h ? `, in battles with the ${h.length > 1 ? h.length + " lists" : "list"} that hold${h.length > 1 ? "" : "s"} it${named(h)}` : "") +
                  `: its battles in the last ${u || 20} updates added up` + (n ? ` (${n} battles now)` : "") + `.`};
   }), stageStarts, events);
 }
@@ -1864,23 +1934,38 @@ function renderCards(rows, deck, stageStarts, events, deckCards, listCards) {
 // from update ~25860; user 2026-12-12). No "could press at" line under each (user 2026-12-13)
 function renderChamps(rows, deck, stageStarts, events, deckCards, listCards, champions) {
   rows_now = rows;
+  // (from 2026-12-25 training counts every champion and hero by its own button: {champion, or "hero:card": [battles
+  // with it in the deck, presses]}. The updates before had only the champion, a hero's presses in the same deck counted
+  // as its own, so they are left out)
+  if (rows.some(r => (cardsB(r, deck) || {}).abil)) {
+    const name = c => c.startsWith("hero:") ? "Hero " + nameOf(c.slice(5)) : c === "?" ? "Unknown" : nameOf(c);
+    const keys = [...new Set(rows.flatMap(r => Object.keys((cardsB(r, deck) || {}).abil || {})))].sort((x, y) => name(x).localeCompare(name(y)));
+    sectionNote("champ", "How many times per battle it presses each champion's and hero's ability, in battles with a deck that holds it, " +
+                         `each over the last 20 updates' battles, or further back until it has ${MIN_BATTLES} battles.`, false);
+    dynRows("champRows", "h", "abil|" + deck + "|" + keys.join("|"), keys.map(c => ({
+      label: name(c), fmt: x => x.toFixed(2),
+      get: r => { const b = cardsB(r, deck), x = b && b.abil && b.abil[c]; return x ? [x[1], x[0]] : null; },
+      desc: (n, u) => `How many times per battle it pressed ${name(c)}'s ability with ${deck ? dn(deck) : "any deck"}: its battles in the ` +
+                      `last ${u || 20} updates added up` + (n ? ` (${n} battles now)` : "") + `.`})), stageStarts, events);
+    return;
+  }
   const champs = new Set(champions || []), fam = (listCards && deck && listCards[deck]) || null;
   const famN = fam ? Object.keys(fam).length : 0;
-  const cards = !deck ? [] : fam ? Object.values(fam).flat() : (deckCards && deckCards[deck]) || [];
+  const wide = !deck;                  // (no lists of ours to go by: every champion it had a battle with)
+  const cards = wide ? rows.flatMap(r => Object.keys((cardsB(r, deck) || {}).champ || {})) : fam ? Object.values(fam).flat() : (deckCards && deckCards[deck]) || [];
   const list = [...new Set(cards.filter(c => champs.has(c)))].sort((x, y) => nameOf(x).localeCompare(nameOf(y)));
   const holders = c => fam ? Object.keys(fam).filter(n => fam[n].includes(c)) : [];
-  sectionNote("champ", !deck ? "Pick a deck above to see how often it presses its champions' abilities."
-    : list.length ? "How many times per battle it presses each champion's ability, in battles with a list that holds " +
+  sectionNote("champ", list.length ? "How many times per battle it presses each champion's ability, in battles with a deck that holds " +
                     `the champion, each over the last 20 updates' battles, or further back until it has ${MIN_BATTLES} battles.`
-    : deck === HUMAN ? "Only measured for our own families." : "None of this deck's lists has a champion.", !deck || !list.length);
-  const at = (r, c) => { const b = deckB(r, deck); return b && b.champ && b.champ[c]; };
+    : wide ? "Counted from the next update on." : "None of this deck's lists has a champion.", !list.length);
+  const at = (r, c) => { const b = cardsB(r, deck); return b && b.champ && b.champ[c]; };
   dynRows("champRows", "h", "champs|" + deck + "|" + list.join("|"), list.map(c => {
     const h = holders(c);
     return {
-      label: nameOf(c), fmt: x => x.toFixed(2), tag: famN > 1 ? `in ${h.length} of ${famN} lists` : "",
+      label: nameOf(c), fmt: x => x.toFixed(2),
       get: r => (x => x ? [x[1], x[0]] : null)(at(r, c)),
-      desc: (n, u) => `How many times per battle it pressed ${nameOf(c)}'s ability with ${dn(deck)}` +
-                      (famN > 1 ? ` (${h.map(ln).join(", ")})` : "") +
+      desc: (n, u) => `How many times per battle it pressed ${nameOf(c)}'s ability with ${deck ? dn(deck) : "any deck"}` +
+                      (famN > 1 ? named(h) : "") +
                       `: its battles in the last ${u || 20} updates added up` + (n ? ` (${n} battles now)` : "") + `.`};
   }), stageStarts, events);
 }
@@ -1892,7 +1977,7 @@ function renderSaves(rows, deck, stageStarts, events) {
   const saves = r => (deckB(r, deck) || {}).big_saves;
   // (in a fixed order: each update logs its cards in the order they came up, which changes)
   const cards = [...new Set(rows.filter(saves).flatMap(r => Object.keys(saves(r))))].sort();
-  sectionNote("save", !deck ? "Pick a deck above to see how its save-ups for its big cards go."
+  sectionNote("save", !deck ? "Pick a tab above to see how its save-ups for its big cards go."
     : cards.length ? `Each over the last 20 updates' battles (or back to ${MIN_BATTLES}). A save-up is cut short by a threat: an enemy ` +
                      "crossing onto its half, its tower taking damage, one of its units dying."
     : "Counted from the next update on (only decks with a card costing 5+ elixir).", !deck || !cards.length);
@@ -1919,76 +2004,23 @@ function renderSaves(rows, deck, stageStarts, events) {
   dynRows("saveRows", "v", "saves|" + deck + "|" + cards.join("|"), items, stageStarts, events);
 }
 
-// how well the picked deck's spells are aimed (training logs deck_battles[deck].spells: at each
-// cast, the enemy units in its area and whether it reaches a tower) and, where the opponent has
-// X-Bows, how long they stand (deck_battles[deck].enemy_xbows: [count, seconds, fallen early])
-function renderSpells(rows, deck, stageStarts, events, deckCards, listCards) {
-  rows_now = rows;
-  const sp = r => (deckB(r, deck) || {}).spells;
-  // the spells cast with this deck, only those in its list now (a spell swapped out - Golem's
-  // Barbarian Barrel, LavaLoon's Arrows - gets no graph), in a fixed order
-  const now = deckCards && deckCards[deck] && deckCards[deck].concat((deckCards._more || {})[deck] || []);
-  const spells = [...new Set(rows.filter(sp).flatMap(r => Object.keys(sp(r))))]
-    .filter(c => !now || now.includes(c)).sort((x, y) => nameOf(x).localeCompare(nameOf(y)));   // (A to Z by name, as Cards played)
-  // (a family: the lists that hold a spell, shown under its name as Cards played does; a cast is
-  // counted only where it was cast, so its numbers are already per its own lists' casts)
-  const fam = (listCards && deck && listCards[deck]) || null, famN = fam ? Object.keys(fam).length : 0;
-  const tagOf = c => { const h = fam ? Object.keys(fam).filter(k => fam[k].includes(c)).length : 0;
-                       return h && h < famN ? `in ${h} of ${famN} lists` : ""; };
-  const hasX = rows.some(r => (deckB(r, deck) || {}).enemy_xbows);
-  sectionNote("spell", !deck ? "Pick a deck above to see how well its spells are aimed."
-    : spells.length || hasX ? `Each over the last 20 updates' battles (or back until ${MIN_BATTLES} casts). What a spell's area holds where it lands ` +
-                              "(enemies it killed included; measured when cast until update ~4700)."
-    : "Counted from the next update on.", !deck || !(spells.length || hasX));
-  const items = [];
-  // (user 2026-12-17) spells sent ahead of the opponent's play: cast where no enemy unit stood, hitting one
-  // placed after the cast (logged from the first update that has "blind"; earlier updates draw nothing)
-  const since = rows.find(r => Object.values(r.deck_battles || {}).some(b => Object.values(b.spells || {}).some(x => "blind" in x)));
-  if (spells.length && since)
-    items.push({label: "Spells cast ahead of an enemy play, per battle", fmt: x => x.toFixed(2),
-      get: r => {
-        const b = deckB(r, deck);
-        if (!b || r.it < since.it) return null;
-        return [Object.values(b.spells || {}).reduce((t, x) => t + (x.ahead || 0), 0), b.n];
-      },
-      desc: k => `Spells cast with ${dn(deck)} where no enemy stood that then hit a unit the opponent placed after the cast ` +
-                 `(a Fireball sent to where the next push will be). Shows whether it predicts the opponent's plays` +
-                 (k ? ` (${k} battles).` : ".")});
-  for (const c of spells) {
-    const n = nameOf(c);
-    const g = (num, per) => r => {
-      if (!r.deck_battles) return null;
-      const x = (sp(r) || {})[c];
-      return x ? [x[num] || 0, x[per]] : deckB(r, deck) ? [0, 0] : null;
-    };
-    items.push(
-      {label: `${n}: enemy units in reach per cast`, fmt: x => x.toFixed(2), get: g("units", "casts"), tag: tagOf(c),
-       desc: k => `When it casts ${n} (with ${dn(deck)}), how many enemy troops and buildings are in its area, on average` +
-                  (k ? ` (${k} casts).` : ".") + " Higher is better: a spell is worth most on a group."},
-      {label: `${n}: casts that reach nothing`, fmt: x => pct(x), get: g("empty", "casts"), tag: tagOf(c),
-       desc: k => `Of its ${n} casts, how many had no enemy unit and no tower in their area: elixir thrown away` +
-                  (k ? ` (${k} casts).` : ".")});
-    // (also logged, no longer drawn: its odds aimed at a target (aim_<spell>) and casts reaching a tower)
-  }
-  // (the opponent's X-Bows - how long they stand, how many fall early - are still logged, no longer drawn)
-  dynRows("spellRows", "p", "spells|" + deck + "|" + spells.join("|") + (hasX ? "|x" : ""), items, stageStarts, events);
-}
-
 // how its battles end (all whole battles; against the bot only until 2026-12-07), for the picked deck or all of them together (training
 // logs deck_battles[deck].ends[won / lost / draw]: battles n, how each ended, crowns, elixir run over
 // at a full bar): where the losses come from, and how much elixir it and the bot waste
 function renderEnds(rows, deck, stageStarts, events) {
   rows_now = rows;
+  $("endSec").hidden = !!deck;                   // (All decks only: user 2026-12-25)
+  if (deck) return;
   // one update's sum of `key` over the results in `res` (null: from before it was logged)
   const sum = (r, res, key) => {
     if (!r.deck_battles || !Object.values(r.deck_battles).some(b => b.ends)) return null;
     let t = 0;
     for (const [d, b] of Object.entries(r.deck_battles))
-      if (!deck || d === deck)
+      if (inPick(d, deck))
         for (const k of res) t += ((b.ends || {})[k] || {})[key] || 0;
     return t;
   };
-  const has = rows.some(r => Object.entries(r.deck_battles || {}).some(([d, b]) => (!deck || d === deck) && b.ends));
+  const has = rows.some(r => Object.entries(r.deck_battles || {}).some(([d, b]) => inPick(d, deck) && b.ends));
   const who = deck ? `with ${dn(deck)}` : "with any deck";
   sectionNote("end", has ? "All its whole battles (until 2:30 AM 2026-12-07: against the bot only), " +
                             `each over the last 20 updates' battles, or further back until it has ${MIN_BATTLES}.`
@@ -2015,18 +2047,6 @@ function renderEnds(rows, deck, stageStarts, events) {
     const a = sum(r, res, num), b = sum(r, res, den);
     return a === null || b === null ? null : [a, b];
   };
-  // finishing spells (all battles): i 0 -> [chances, battles], 1 -> [sent the spell, chances]; null
-  // for updates from before it was logged (12:45 AM 2026-12-06, update 19123)
-  const fin = i => r => {
-    if (r.finish_n === undefined && !Object.values(r.deck_battles || {}).some(b => b.finish)) return null;
-    let a = 0, c = 0;
-    for (const [d, b] of Object.entries(r.deck_battles || {}))
-      if (!deck || d === deck) {
-        const f = b.finish || [0, 0, 0];
-        a += f[i]; c += i ? f[0] : (b.n || 0);
-      }
-    return [a, c];
-  };
   const items = [
     {label: "Elixir it holds on average", fmt: x => x.toFixed(2), get: g(ALL, "held"),
      desc: k => `The elixir it had free to spend, on average over each battle ${who} (from the first play until the ` +
@@ -2036,17 +2056,8 @@ function renderEnds(rows, deck, stageStarts, events) {
      desc: k => `Of its plays ${who}, how many it made with no enemy troop or building on its half: nothing to answer, ` +
                 `so the elixir goes to an attack or a card placed ahead of time. High: it spends whenever it can` +
                 (k ? ` (${k} battles).` : ".")},
-    // (finishing spells: logged from all its battles, every opponent - deck_battles[deck].finish
-    // [chances, sent the spell, fell otherwise], written only when a battle had a chance)
-    {label: "Towers a spell could finish", fmt: x => x.toFixed(2), get: fin(0),
-     desc: k => `Per battle ${who}, against any opponent: enemy towers low enough that a spell in its hand, ready and ` +
-                `paid for, could end them on its own. Only measured` + (k ? ` (${k} battles).` : ".")},
     {label: "Crowns it gives up in lost battles", fmt: x => x.toFixed(2), get: g(["lost"], "crowns_opp"),
      desc: k => `Towers the opponent destroyed, per battle it lost ${who} (3 = its King Tower fell)` + (k ? ` (${k} lost battles).` : ".")},
-    // (under its parent graph, as the layers' parts: a dash before the name)
-    {label: "— finished with the spell", fmt: x => pct(x), get: fin(1),
-     desc: k => `Part of the graph above. Of those towers, the share it sent that spell at (in reach of the tower). The rest it left to ` +
-                `troops, other cards, or standing. Only measured` + (k ? ` (${k} chances).` : ".")},
     {label: "Crowns it takes in won battles", fmt: x => x.toFixed(2), get: g(["won"], "crowns"),
      desc: k => `Towers it destroyed, per battle it won ${who} (3 = the enemy King Tower fell). Higher: it wins ` +
                 `more decisively` + (k ? ` (${k} won battles).` : ".")},
@@ -2121,6 +2132,42 @@ async function swapMetrics() {
     return true;
   } catch (e) { return false; }                  // (the server is busy: next time)
 }
+// a changed page (tools/viewer.html; user 2026-12-25: no refreshing by hand): loaded again by itself, on the same tab, at the
+// same place and in the same battle. One that doesn't read is left alone: the page open now stays
+let pageBad = null;
+async function newPage(ver) {
+  if (!ver || ver === PAGE_VER || ver === pageBad || document.hidden) return;
+  try {
+    const html = await fetch("/", {cache: "no-store"}).then(r => r.ok ? r.text() : "");
+    const js = /<script>([\s\S]*)<\/script>/.exec(html);
+    if (!html.includes(`PAGE_VER = "${ver}"`)) return;               // (changed again meanwhile: next time)
+    try { if (!js) throw new Error("no script"); new Function(js[1]); }
+    catch (e) { pageBad = ver; console.warn("tools/viewer.html does not read, kept the page shown:", e); return; }
+    sessionStorage.setItem("comeBack", JSON.stringify({at: Date.now(), y: window.scrollY, file: P.info && P.info.file, head: P.head,
+      paused: P.paused, speed: $("speed").value, ticks: ["follow", "names", "targets", "fx"].map(k => $(k).checked)}));
+    location.reload();
+  } catch (e) { /* the server is busy: next time */ }
+}
+// after such a load: the battle (refreshList picks it up), the options and the place on the page
+const comeBack = (() => { try { const x = JSON.parse(sessionStorage.getItem("comeBack")); sessionStorage.removeItem("comeBack");
+                                return x && Date.now() - x.at < 60000 ? x : null; } catch (e) { return null; } })();
+if (comeBack) {
+  ["follow", "names", "targets", "fx"].forEach((k, i) => { $(k).checked = comeBack.ticks[i]; });
+  $("speed").value = comeBack.speed;
+  $("speed").dispatchEvent(new Event("change"));
+  if (comeBack.paused) setPaused(true);
+  let moved = false;
+  for (const ev of ["wheel", "touchstart", "keydown", "mousedown"]) addEventListener(ev, () => { moved = true; }, {once: true, passive: true});
+  let drawn = 0;                                          // (held there 8 s from the first drawing: things above still grow)
+  const until = performance.now() + 15000, back = setInterval(() => {   // (the page grows as its graphs are drawn)
+    if (moved || performance.now() > until) return clearInterval(back);
+    if (document.documentElement.scrollHeight - innerHeight >= comeBack.y - 1) {
+      scrollTo(0, comeBack.y);
+      if (trainBuilt && lastRender && !drawn) drawn = performance.now();
+      if (drawn && performance.now() - drawn > 8000) clearInterval(back);
+    }
+  }, 100);
+}
 async function pollStats(cached) {
   try {
     let d = cached;
@@ -2132,6 +2179,7 @@ async function pollStats(cached) {
         // (a request that never answers - the PC asleep, a dropped connection - gives up after 60 s,
         // so the page polls again instead of waiting on it for good: 2026-12-14 a page froze)
         const r = await fetch("/stats" + q, {signal: AbortSignal.timeout(60000)}).then(r => r.json());
+        newPage(r.page_ver);
         const swapped = !!r.metrics_ver && r.metrics_ver !== METRICS_VER && await swapMetrics();
         if (r.same) {
           const flipped = r.training !== lastStats.training;   // (training stopped or started: redraw now)
@@ -2168,10 +2216,7 @@ async function pollStats(cached) {
     if (!trainBuilt) buildTrain();
     $("trainName").textContent = "· " + d.run;
     // (wt_moves: the share of the workers' time spent waiting for their moves, from worker_time)
-    // (lane_answer: [plays to the push's lane, plays while pushed] from lane_def's four counts, pooled
-    // over the window by the graph - user 2026-12-14)
     const rows = d.rows.map(r => ({...r, wt_moves: r.worker_time ? r.worker_time.moves : undefined,
-                                   lane_answer: Array.isArray(r.lane_def) ? [r.lane_def[1] + r.lane_def[3], r.lane_def[0] + r.lane_def[2]] : undefined,
                                    bph: r.episodes && r.sps ? r.episodes / (r.steps / r.sps) * 3600 : undefined}));
     const t = d.totals, last = rows[rows.length - 1];
     const ago = d.updated ? d.now - d.updated : null;
@@ -2239,16 +2284,17 @@ async function pollStats(cached) {
         for (const k of Object.keys(e.by_matchup)) decks.add(k.split(" vs ")[0]);
       for (const r of rows.slice(-50)) for (const k of Object.keys(r.deck_stats || r.deck_wins || {})) decks.add(k);
     }
-    const pick = deckPicker([...decks].sort((a, b) => dn(a).localeCompare(dn(b))), last && normShares(last.deck_weights), last && last.pair_weights);
-    // a win-condition / building graph's decks: the ones whose list has its card now (the server
-    // reads rl/decks.py, again whenever it changes), so a deck's graph follows a change to its list
-    for (const [, ms] of METRICS) for (const m of ms)
-      if (m.card) m.cardDecks = Object.keys(d.deck_cards || {}).filter(k => d.deck_cards[k].includes(m.card) ||
-                                                                        (!(+stage < 7) && ((d.family_cards || {})[k] || []).includes(m.card)));
-    // (the families' other cards ride along with the decks' own for the card and spell graphs)
+    const grouped = decks.has(HUMAN);
+    if (grouped) rows.forEach(groupFamilies);
+    const tab = deckPicker(grouped ? [FAMS, HUMAN, CARDS_TAB] : [...decks].sort((a, b) => dn(a).localeCompare(dn(b))), last && normShares(last.deck_weights), last && last.pair_weights);
+    // (the Decks & cards tab: every deck together, its own sections only; not drawn where they are hidden)
+    const onCards = tab === CARDS_TAB, pick = onCards ? "" : tab, withCards = !grouped || onCards;
+    $("train").classList.toggle("cardsOnly", onCards);
+    $("train").classList.toggle("noCards", !withCards);
+    // (the families' other cards ride along with the decks' own for the card graphs)
     if (d.deck_cards) Object.defineProperty(d.deck_cards, "_more", {value: d.family_cards || {}, enumerable: false, configurable: true});
     // drawn in the page's own order (buildTrain: Battles right after Progress; Matchups and Cards
-    // played below Layers; Spells and How battles end before Speed), so the top of the page is
+    // played below Layers; How battles end before Speed), so the top of the page is
     // redrawn first when a deck is picked (Matchups was drawn last of all and lagged behind)
     const pageOrder = [...METRICS];
     {
@@ -2260,22 +2306,21 @@ async function pollStats(cached) {
       if (drawn.has(name) || !await breather()) return drawn.has(name) || gen === renderGen;
       drawn.add(name); fn(); return true;
     };
-    const cardsSec = () => { renderLists(rows, pick, d.stage_starts, d.events, d.family_lists, d.pair_window);
+    const cardsSec = () => { if (!withCards) return;
+                             renderLists(rows, pick, d.stage_starts, d.events, d.family_lists, d.pair_window);
                              renderCards(rows, pick, d.stage_starts, d.events, d.deck_cards, d.family_list_cards);
                              renderChamps(rows, pick, d.stage_starts, d.events, d.deck_cards, d.family_list_cards, d.champions); };
-    const spellsSec = () => renderSpells(rows, pick, d.stage_starts, d.events, d.deck_cards, d.family_list_cards);
-    const endsSec = () => renderEnds(rows, pick, d.stage_starts, d.events);
+    const endsSec = () => { if (!onCards) renderEnds(rows, pick, d.stage_starts, d.events); };
     let prevGroup = null;
     for (const [group, ms] of pageOrder) {
       if (prevGroup === "Layers" && !await section("cards", cardsSec)) return;
-      if (group === "Speed" && !(await section("spells", spellsSec) && await section("ends", endsSec))) return;
+      if (group === "Speed" && !await section("ends", endsSec)) return;
       prevGroup = group;
+      if (onCards) continue;
      for (const m of ms) {
       if (!await breather()) return;
-      let v, ser, goal = m.line, note = "", what = "", wait, lineName = m.line !== undefined ? m.lineName || "Needs" : undefined, tagText = "";
+      let v, ser, goal = m.line, note = "", what = "", wait, lineName = m.line !== undefined ? m.lineName || "Needs" : m.lineName, tagText = "";
       const subText = [];                     // (m.sub: the line under the graph, its parts)
-      // (the run's own cap: logged only while the push is on, so no line without it)
-      if (m.key === "calm_shared_tile") goal = last && typeof last.calm_tile_cap === "number" ? last.calm_tile_cap : undefined;
       if (m.goalKey) goal = last && last[m.goalKey] > 0 ? last[m.goalKey] : undefined;     // (a line the run logs)
       if (m.key === "hold_far") {             // (its parts, and how hard the pull is now)
         const w = k => avgOf(rows, k, 1), f = x => typeof x === "number" ? x.toFixed(3) : "–";
@@ -2327,6 +2372,7 @@ async function pollStats(cached) {
         // its matches apart from the stage's exams, one point per snapshot played: against full-strength
         // RoyaleFish (rf_exam.jsonl), or m.log's (held_exam.jsonl: the held-back human decks)
         const file = m.log || "rf_exam", yx = d[file] || [], e = yx[yx.length - 1];
+        if (deck === HUMAN && file === "held_exam") split = true;                // (played on human decks only)
         v = e ? e[m.yard] : null;
         ser = {ys: yx.map(x => x[m.yard]), xs: yx};
         what = "Match of ";
@@ -2372,7 +2418,7 @@ async function pollStats(cached) {
           note += ` Latest: snapshot ${snapOf(e)}, ` +
             `${e.wins}/${e.games} won` + (e.ci95 ? ` (likely ${pct(e.ci95[0])}–${pct(e.ci95[1])})` : "") + ".";
         } else if (m.starts && stage && +stage < +m.starts) note += ` (None yet: these start in stage ${m.starts}.)`;
-        if (deck) {
+        if (deck && deck !== FAMS) {
           // this deck's part of each exam
           const dx = ex.map(x => [x, deckScore(x, deck)]).filter(([, y]) => y !== null);
           ser = {ys: dx.map(([, y]) => y), xs: dx.map(([x]) => x)};
@@ -2397,6 +2443,8 @@ async function pollStats(cached) {
           }
           split = true;
         }
+        if (deck === FAMS) split = true;                       // (the exam plays the families only: all of it is theirs)
+        if (deck === HUMAN) split = false;                     // (and none of it the human decks')
         const nx = nextResult(m);
         // (when the next result comes: on the row below, not in the tooltip - user 2026-12-06)
         // one point is no line yet
@@ -2428,19 +2476,24 @@ async function pollStats(cached) {
         else if (s.ys.length === 1 && perUpdate) wait = `next ~${clock(d.now + perUpdate)}`;
         if (m.starts && stage && +stage < +m.starts) wait = `from stage ${m.starts}`;
         split = true;
-      } else if (deck && m.key === "ability_presses") {
+      } else if (m.key === "ability_presses" && (deck || rows.some(r => (r.deck_stats || {})[HUMAN]))) {
+        // (All decks too in a run with human decks: training's own number left those out until 2026-12-25)
         const champs = new Set(d.champions || []), fl = (d.family_list_cards || {})[deck];
-        noChamp = !(fl ? Object.values(fl).flat() : (d.deck_cards || {})[deck] || []).some(c => champs.has(c));
+        noChamp = !!deck && deck !== HUMAN && deck !== FAMS && !(fl ? Object.values(fl).flat() : (d.deck_cards || {})[deck] || []).some(c => champs.has(c));
         // the picked family's battles with a champion in their list, from its Champions counts
         // (deck_battles[deck].champ {champion: [battles, presses, could press]}), added up over the
         // window as the other Battles graphs; nothing before those counts (logged from ~25870)
         const col = 1;
-        const sum = (r, i) => { const ch = ((r.deck_battles || {})[deck] || {}).champ;
+        // (from 2026-12-25 heroes' too, and only those updates: abil_any [battles with a champion or hero, presses])
+        const any = rows.some(r => (cardsB(r, deck) || {}).abil_any);
+        if (any) noChamp = false;
+        const sum = (r, i) => { const ch = any ? {all: (cardsB(r, deck) || {}).abil_any} : (cardsB(r, deck) || {}).champ;
+                                if (any && !ch.all) return null;
                                 return ch && Object.values(ch).every(x => x.length > i) ? Object.values(ch).reduce((s, x) => s + x[i], 0) : null; };
         const pick_ = i => r => { const b = sum(r, 0), k = sum(r, i); return b === null || k === null ? null : [k, b]; };
         const n = m.avg || 20, s = pooled(rows, pick_(col), n, MIN_BATTLES, MAX_WINDOW);
         ser = s; v = s.ys.length ? s.ys[s.ys.length - 1] : null;
-        note = ` Showing ${dn(deck)} only: its battles with a champion in the list, added up over the last ${s.n || n} updates${mins(s.n || n)}` +
+        note = (deck ? ` Showing ${dn(deck)} only: its` : " Its") + ` battles with ${any ? "a champion or hero" : "a champion"} in the deck, added up over the last ${s.n || n} updates${mins(s.n || n)}` +
           (s.count ? `, ${s.count} now.` : ".") + widened(s.n, n);
         if (!s.ys.length) wait = "no champion battles yet";
         split = true;
@@ -2508,48 +2561,6 @@ async function pollStats(cached) {
           (n ? ` (${n} battles)` : "") + `; the line is for all decks.`;
         if (!ys.length) wait = "no battles yet";
         split = true;
-      } else if (deck && m.cardDecks && BY_FAMILY[m.key]) {
-        // this family's own plays of the card, added up over the graph's window (back until MIN_BATTLES)
-        const [kind, card, f] = BY_FAMILY[m.key], n = m.avg || 20, one = m.cardDecks.length === 1;
-        const get = kind === "siege"
-          ? r => { const s = (((r.deck_battles || {})[deck] || {}).siege || {})[card];
-                   return s && s.length > 4 ? f(s) : Array.isArray(r[m.key]) ? [0, 0] : null; }
-          : r => { if (r.deck_roles) { const x = (r.deck_roles[deck] || {})[card]; return x ? f(x) : [0, 0]; }
-                   const k = r[m.key.replace(/_(defend|calm)$/, "_n")];
-                   return one && typeof r[m.key] === "number" && k ? [r[m.key] * k, k] : null; };
-        ser = pooled(rows, get, n, MIN_BATTLES, MAX_WINDOW);
-        v = ser.ys.length ? ser.ys[ser.ys.length - 1] : null;
-        note = ` Showing ${dn(deck)} only` + (m.cardDecks.length > 1 ? " (each deck with it has its own line)" : "") +
-               `: its plays of it added up over the last ${ser.n || n} updates${mins(ser.n || n)}` +
-               (ser.n > n ? `, back until it has ${MIN_BATTLES} plays.` : ".");
-        if (!ser.ys.length) wait = one || kind === "siege" ? "no plays yet" : "from the next restart";
-        split = true;
-      } else if (deck && m.cardDecks) {
-        // a deck's own win-condition / building number: training logs them by deck from ~11720 (where
-        // it places: deck_learn[deck].places; the buildings' answers: deck_answers, counts); before
-        // that one number over every deck that had the card (one deck each, until stage 5)
-        const n = m.avg || 20, ans = m.key.endsWith("_answer"), nm = m.key.replace(/_answer$/, "");
-        const split_ = r => ans ? r.deck_answers !== undefined
-                                : !!r.deck_learn && Object.values(r.deck_learn).some(x => x.places);
-        // (a placement: the decisions it could play the card at, added up as Cards played adds battles up
-        // - training logs the sums, place_n, from update ~25870; before that only each update's share,
-        // weighted here by the deck's moves learned from that update, deck_learn[deck].n: until 2026-12-12
-        // every update's share counted the same, one with 5 such decisions as one with 500)
-        const get = r => {
-          if (!split_(r)) return typeof r[m.key] === "number" ? [r[m.key], 1] : null;
-          if (ans) { const x = (r.deck_answers[deck] || {})[nm]; return x ? [x[1], x[0]] : [0, 0]; }   // (none played: still an update)
-          const dl = (r.deck_learn || {})[deck] || {};
-          if (dl.place_n) return dl.place_n[m.key] || null;
-          const x = dl.places, w = dl.n || 1;
-          return x && typeof x[m.key] === "number" ? [x[m.key] * w, w] : null;
-        };
-        ser = pooled(rows, get, n, MIN_BATTLES, MAX_WINDOW);
-        v = ser.ys.length ? ser.ys[ser.ys.length - 1] : null;
-        note = ` Showing ${dn(deck)} only` + (m.cardDecks.length > 1 ? " (each deck with it has its own line)" : "") +
-               `: its ${ans ? "plays of it" : "chances to play it"} added up over the last ${ser.n || n} updates${mins(ser.n || n)}` +
-               (ser.n > n ? `, back until it has ${MIN_BATTLES}.` : ".");
-        if (!ser.ys.length) wait = "no plays yet";
-        split = true;
       } else if (m.counts) {
         // logged [score, battles] each update: added up over the last 20 updates (back until
         // MIN_BATTLES); m.vs the same kind of number drawn as the dashed line
@@ -2609,11 +2620,6 @@ async function pollStats(cached) {
                          : ` Each point: ${m.avg} updates averaged${mins(m.avg)}.`;
         }
       }
-      // a graph of one deck's card (X-Bow, Golem, Hog Rider, Goblin Barrel) is that deck's whichever
-      // deck is picked: still shown, tagged with its deck when another is picked
-      // a deck's win-condition / building graph: shown only with that deck picked (not with All decks)
-      const other = !!m.cardDecks && (!deck || !m.cardDecks.includes(deck));
-      if (deck && m.cardDecks) split = true;
       // the update size and clipped share at each learning rate the run has used (from its log)
       if ((m.key === "kl0" || m.key === "clip0") && (d.lr_periods || []).length) {
         const lrs = d.lr_periods.filter(p => p.n);
@@ -2667,8 +2673,7 @@ async function pollStats(cached) {
       else delete nameEl.dataset.tag;
       // a graph that belongs to stages the run has finished isn't shown (stage 0.5's random bot,
       // stage 1's Hog mirror exam once the run is past them)
-      el.closest(".metric").hidden = other ||       // (another deck's card while a deck is picked)
-        staleKey(rows, m, d.stopped) ||                        // (a number training stopped logging: its feature was removed)
+      el.closest(".metric").hidden = staleKey(rows, m, d.stopped) ||                        // (a number training stopped logging: its feature was removed)
         // (the full-strength RoyaleFish match once the run has it off - --rf-exam-every 0 - and none is playing)
         !!(m.yard && !(d[(m.log || "rf_exam") + "_every"] > 0) && !(d.exam_now && d.exam_now.yardstick && d.exam_now.yardstick.games &&
                       (d.exam_now.yardstick.log || "rf_exam.jsonl") === (m.log || "rf_exam") + ".jsonl")) ||
@@ -2685,7 +2690,7 @@ async function pollStats(cached) {
         !!(m.onlyIfAny && !rows.some(r => r[m.key] > 0 && rows[rows.length - 1].it - r.it < ANY_SHOWN)) ||
         !!(m.needs && !rows.some(r => r[m.needs] !== undefined)) ||
         !!(m.gone && rows.some(r => r[m.gone] != null)) || noChamp ||              // (replaced by another graph, once that one is logged)     // (a sub-graph: only with its parent)
-        !!(m.optional && !m.cardDecks && (deck ? !rows.some(r => r[m.key] !== undefined) && !(m.exam && STAGE_EXAM[stage] === m.key)
+        !!(m.optional && (deck ? !rows.some(r => r[m.key] !== undefined) && !(m.exam && STAGE_EXAM[stage] === m.key)
                                : (v === null || v === undefined) && STAGE_EXAM[stage] !== m.key));   // (a setting the run has off: nothing logged)
       el.textContent = v === null || v === undefined ? "–" : typeof v === "string" ? v : m.fmt(v);
       el.classList.toggle("eta", typeof v === "string");
@@ -2700,28 +2705,20 @@ async function pollStats(cached) {
         sx.textContent = txt ? txt.charAt(0).toUpperCase() + txt.slice(1) : ""; sx.hidden = !txt; }
       const {xs, ys} = lastSpan(ser, rows.length ? rows[rows.length - 1].it : undefined);
       spark($("ms_" + m.key), {ys, xs, goal, fmt: m.fmt, what, wait, marks: stageMarks(xs, d.stage_starts, d.events),
-                               line: goal !== undefined && lineName ? `${lineName} (dashed line): ${m.fmt(goal)}` : ""});
+                               line: goal !== undefined ? `${lineName || "Limit"} (dashed line): ${m.fmt(goal)}` : ""});
      }
     }
-    // a section with no graph showing (Win conditions and Buildings with All decks, Buildings with
-    // Golem Beatdown picked): its title stays, with a line saying why, as Matchups and Cards played do
-    const STUB = {
-      "Win conditions": d => d === HUMAN ? "Only measured for our own families." : d ? `None measured for ${dn(d)}'s cards yet.`
-                               : "Pick a deck above to see where it places its win conditions.",
-      "Buildings": d => d === HUMAN ? "Only measured for our own families." : d ? `${dn(d)} has no defensive building.`
-                          : "Pick a deck above to see where and when it plays its defensive buildings.",
-    };
+    // a section with no graph showing: its title stays, with a line saying why, as Cards played does
     METRICS.forEach(([group, ms], gi) => {
       const box = $("grp_" + gi);
       const any = [...box.querySelectorAll(".metric")].some(e => !e.hidden);
       box.hidden = !any;
-      $("grpn_" + gi).textContent = any ? "" : STUB[group] ? STUB[group](pick)
+      $("grpn_" + gi).textContent = any ? ""
         : pick && ms.some(m => m._allOnly) ? "One number for all decks together: pick All decks above to see these."
         : pick ? `Nothing measured for ${dn(pick)} here yet.` : "Nothing measured yet.";
     });
     // (any section whose neighbouring group is missing: drawn now)
-    if (!(await section("cards", cardsSec) &&
-          await section("spells", spellsSec) && await section("ends", endsSec))) return;
+    if (!(await section("cards", cardsSec) && await section("ends", endsSec))) return;
     // the stage it is in, and the last stage change
     $("trainStage").hidden = !stage;
     // one box for the stage: what it is, and when it began (the stage-change note) after which
