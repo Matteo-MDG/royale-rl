@@ -823,7 +823,7 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
     newest snapshot of a run saved at a multiple of `every` updates (from update `first`) that
     `log` (rf_exam.jsonl) doesn't have yet plays `opponent` ("royalefish:<model>") on `decks` ("vs:its
     decks/the opponent's", every pairing once a side). At most `chunk` battles a call (the match
-    goes on at the next call, from exam_partial_rf/ - as after a restart), so a new snapshot's
+    goes on at the next call, from exam_partial_rf/ - as after a restart, and before a newer snapshot's), so a new snapshot's
     stage exam never waits for more than those -> whether any were played. While it runs
     exam_now.json still says the stage's exams are waiting (it isn't one), with the match's progress. pick: as
     watch_run's, for both sides."""
@@ -846,8 +846,11 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
     pdir = run / ("exam_partial_rf" if log == YARD_LOG else "exam_partial_" + log.split("_")[0])
     if not todo:
         return False
-    snap = todo[0]
-    partial = pdir / (snap.stem + "_" + partial_key(at(snap), at(opponent), decks, games, True, YARD_FILES) + ".jsonl")
+    # (one already begun is finished before a newer one starts: until 2026-12-26 the next snapshot due threw
+    # its battles away, and with little time between the stage's exams none might ever have been finished)
+    name_of = lambda p: p.stem + "_" + partial_key(at(p), at(opponent), decks, games, True, YARD_FILES) + ".jsonl"  # noqa: E731
+    snap = next((p for p in todo if (pdir / name_of(p)).exists()), todo[0])
+    partial = pdir / name_of(snap)
     for f in (list(pdir.glob("*.jsonl")) if pdir.exists() else []):
         if f.name != partial.name:
             f.unlink(missing_ok=True)

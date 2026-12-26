@@ -434,6 +434,7 @@ class RunStats:
                "pair_window": lambda a, b: f"Pairing shares and the bot check judged on the last {a} → {b} updates",
                "stage_opponents": lambda a, b: _mixes_line(a, b),
                "hold": lambda a, b: (f"May move from human play: {a:g} → {b:g}" if b else "Hold to human play off"),
+               "hold_share": lambda a, b: f"Human-taught AI asked about {a:.0%} → {b:.0%} of each batch",
                "human_share": lambda a, b: f"Battles between decks people play: {a:.0%} → {b:.0%}",
                "value_first": lambda a, b: f"First updates for the win estimate alone: {a} → {b}",
                "mirror": lambda a, b: ("Mirror training off" if not b else "Mirror training on" if not a
@@ -1038,12 +1039,18 @@ def main(argv=None):
     a.speed = a.speed or "pace"
     a.speed = "pace" if a.speed == "pace" else float(a.speed)
     rec = Recorder()
+    # (a plain name is looked up in runs/; a folder that isn't there stops here instead of being made: 2026-12-26 "--run run5"
+    # without runs/ made an empty folder and showed an empty page)
+    if not Path(a.run).is_dir() and (Path("runs") / a.run).is_dir():
+        a.run = str(Path("runs") / a.run)
+    if not Path(a.run).is_dir():
+        ap.error(f"no folder {Path(a.run).resolve()}: --run takes the run's folder, e.g. runs/run5")
     live = Path(a.run) / "live"
     live.mkdir(parents=True, exist_ok=True)
     threading.Thread(target=follow_run, args=(rec, live), daemon=True).start()
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(rec, a))
     srv.daemon_threads = True
-    print(f"viewer on http://localhost:{a.port}" + (f" (and this PC's network addresses: --host {a.host})"
+    print(f"viewer of {a.run} on http://localhost:{a.port}" + (f" (and this PC's network addresses: --host {a.host})"
                                                     if a.host != "127.0.0.1" else ""), flush=True)
     try:
         srv.serve_forever()

@@ -1420,8 +1420,10 @@ const hasTpl = t => t.includes("{snap") || t.includes("{share:");
 function fillFrozen(fz, opp, humanShare) {
   if (!FROZEN_TPL.length) {
     for (const k of Object.keys(STAGE_TEXT)) if (hasTpl(STAGE_TEXT[k])) FROZEN_TPL.push([STAGE_TEXT, k, STAGE_TEXT[k]]);
-    for (const [, ms] of METRICS) for (const m of ms)
+    for (const [, ms] of METRICS) for (const m of ms) {
       if (typeof m.desc === "string" && hasTpl(m.desc)) FROZEN_TPL.push([m, "desc", m.desc]);
+      for (const [st, t] of Object.entries(m.stageDesc || {})) if (hasTpl(t)) FROZEN_TPL.push([m.stageDesc, st, t]);
+    }
   }
   const mix = Object.fromEntries(String(opp || "").split(",").map(p => p.split(":")).filter(p => p.length === 2)
                                  .map(([k, v]) => [k.trim(), parseFloat(v)]));
@@ -1726,6 +1728,7 @@ function lastSpan(s, newest) {
     while (i < s.xs.length && typeof s.xs[i].it === "number" && s.xs[i].it <= newest - SPAN) i++;
   return {xs: s.xs.slice(i), ys: s.ys.slice(i)};
 }
+// (get: a row's [sum, count], or [sum, count, pace]: min is then reached by the pace, not the count)
 function pooled(rows, get, n, min = 0, max = n) {
   const ys = [], xs = [], buf = [], top = Math.max(n, max);
   let count = 0, used = 0;
@@ -1733,8 +1736,8 @@ function pooled(rows, get, n, min = 0, max = n) {
     const g = get(r);
     if (!g) continue;
     buf.push(g); if (buf.length > top) buf.shift();
-    let A = 0, B = 0, k = 0;
-    for (let i = buf.length - 1; i >= 0 && (k < n || (B < min && k < top)); i--, k++) { A += buf[i][0]; B += buf[i][1]; }
+    let A = 0, B = 0, C = 0, k = 0;
+    for (let i = buf.length - 1; i >= 0 && (k < n || (C < min && k < top)); i--, k++) { A += buf[i][0]; B += buf[i][1]; C += buf[i][2] ?? buf[i][1]; }
     count = B; used = k;
     if (B) { ys.push(A / B); xs.push(r); }
   }
@@ -1742,16 +1745,27 @@ function pooled(rows, get, n, min = 0, max = n) {
 }
 // a deck's graphs: each point at least MIN_BATTLES of its battles (or plays), up to MAX_WINDOW updates back
 const MIN_BATTLES = 60, MAX_WINDOW = 250;
+// (run5's wins graphs: the last 20 updates, or further back until these many battles, so that a point is off by about 5
+// points at most and not 8 - its battles against each kind of saved AI are ~7 an update, and 69% -> 58% was luck: user
+// 2026-12-26. No point before WIN_FIRST battles: the first few swing from 0 to 100%)
+const WIN_BATTLES = 350, WIN_WINDOW = 100, WIN_FIRST = 60;
+// (All decks, Deck families and Human decks: every tab reaches as far back as All decks needs to, so All decks is always
+// its two parts put together. Each looking for its own 350 battles, it stood at 67.9% over parts at 60.8% and 66.7%: user 2026-12-26)
+const winSeries = (rows, deck, opp) => deckSeries(rows, deck, opp, 20, WIN_BATTLES, WIN_WINDOW, true);
 const widened = (n, base) => n > base ? ` (Not ${base}: back until it has ${MIN_BATTLES}.)` : "";
 // a deck's share of wins against one opponent (or its reward per battle: opp null)
-function deckSeries(rows, deck, opp, n) {
+function deckSeries(rows, deck, opp, n, min = MIN_BATTLES, max = MAX_WINDOW, together = false) {
   return pooled(rows, r => {
     if (!r.deck_stats && !r.deck_wins) return null;              // (from before decks were logged)
-    let a = 0, b = 0;
-    for (const [k, w] of Object.entries(deckOf(r, deck)))
-      if (opp ? k === opp : w[2] !== null) { a += opp ? w[0] : w[2]; b += w[1]; }
-    return [a, b];
-  }, n, MIN_BATTLES, MAX_WINDOW);
+    const sum = own => {
+      let a = 0, b = 0;
+      for (const [k, w] of own) if (opp ? k === opp : w[2] !== null) { a += opp ? w[0] : w[2]; b += w[1]; }
+      return [a, b];
+    };
+    const all = Object.values(r.deck_stats || {}).flatMap(Object.entries);
+    const got = sum(deck ? Object.entries(deckOf(r, deck)) : all);
+    return together ? [...got, sum(all)[1]] : got;
+  }, n, min, max);
 }
 // the battle graphs by deck (training logs deck_battles: sums over each deck's battles): per battle,
 // except draws (per update, like the all-decks graph)
@@ -1765,6 +1779,9 @@ const DECK_LEARN = new Set(["ent_choice", "entropy", "vf", "kl0", "clip0", "pg",
 // get(row) -> [amount, count] | null, fmt}], each added up over the last 20 updates or more (pooled)
 function dynRows(boxId, prefix, key, items, stageStarts, events) {
   const box = $(boxId);
+  // (the rows themselves are part of what it remembers: with a run's first numbers a section goes from no rows to some under the
+  // same key, and the missing rows stopped the whole panel - 2026-12-26)
+  key += "|rows:" + items.map(it => it.label).join("|");
   if (box._key !== key) {
     box._key = key;
     box.innerHTML = items.map((it, i) => `<div class="metric"><span class="name">${esc(it.label)}` +
@@ -2465,6 +2482,17 @@ async function pollStats(cached) {
         if (nx) nxEl.title = older ? "An older snapshot, skipped while exams were behind and filled in now: its " +
           "result goes into the line at its own place, so the newest result shown doesn't change." : "";
         if (!e && m.starts && stage && +stage < +m.starts) wait = `from stage ${m.starts}`;
+      } else if (grouped && m.key.startsWith("win_vs_")) {
+        // (every tab: the battles added up, not each update's share averaged, where an update with 3 counted as one with 14)
+        const s = winSeries(rows, deck, m.key.slice(7)), k = s.xs.length - 1;
+        let had = 0;
+        const from = s.xs.findIndex(r => (had += deckSeries([r], deck, m.key.slice(7), 1).count) >= WIN_FIRST);
+        ser = {ys: from < 0 ? [] : s.ys.slice(from), xs: from < 0 ? [] : s.xs.slice(from)};
+        v = from < 0 ? null : s.ys[k];
+        if (from < 0) wait = `from ${WIN_FIRST} battles on`;
+        else note = `${deck ? ` Showing ${dn(deck)} only.` : ""} Each point: its last ${s.count} battles or so (${s.n} updates now), so it can be off by about ` +
+                    `${Math.round(98 / Math.sqrt(s.count))} points by luck.`;
+        split = !!deck;
       } else if (deck && (m.key.startsWith("win_vs_") || m.key === "ep_return")) {
         // this deck's training battles, added up over the last 20 updates
         const n = m.avg || 20, s = deckSeries(rows, deck, m.key === "ep_return" ? null : m.key.slice(7), n);
@@ -2695,7 +2723,7 @@ async function pollStats(cached) {
       el.textContent = v === null || v === undefined ? "–" : typeof v === "string" ? v : m.fmt(v);
       el.classList.toggle("eta", typeof v === "string");
       el.classList.toggle("bad", !!(m.bad && v !== null && m.bad(v)));
-      $("md_" + m.key)._desc = m.desc + note;
+      $("md_" + m.key)._desc = ((m.stageDesc || {})[stage] || m.desc) + note;        // (its own words in some stages)
       // (the share of RoyaleFish's plays it holds back now: rf_handicap - with or without a deck picked)
       if (m.rfBand) {
         const h = avgOf(rows, "rf_handicap", 1);
@@ -2778,7 +2806,10 @@ async function pollStats(cached) {
         : stopped ? " · training stopped" : " · just now";
       box.innerHTML = `<b>Last problem · ${esc(ampm(pr.time))}${esc(after)}</b><span class="msg">${esc(pr.problem)}</span>`;
     }
-  } catch (e) { /* the server is busy or gone: try again next time */ }
+  } catch (e) {                                  // (the server is busy or gone: try again next time)
+    // (a mistake in the page itself is said: on 2026-12-26 one left the panel empty for 30 s with nothing in the console)
+    if (e instanceof ReferenceError || (e instanceof TypeError && !/fetch|network|load failed/i.test(e.message))) console.error("drawing the Training panel failed:", e);
+  }
 }
 pollStats();
 setInterval(pollStats, 5000);

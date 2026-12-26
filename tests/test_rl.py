@@ -1306,7 +1306,7 @@ class ViewerStages(unittest.TestCase):
             with self.subTest(stage=stage):
                 graph = metrics[stage_exam[stage]]
                 self.assertIn('vs: "human_copy"', graph)
-                self.assertEqual(html.count(f'"{stage}": '), 4)      # STAGE_EXAM, STAGE_TEXT, FROZEN_FOE, the wins graph's name
+                self.assertEqual(html.count(f'"{stage}": '), 5)      # STAGE_EXAM, STAGE_TEXT, FROZEN_FOE, the wins graph's name and text
                 self.assertIn(stage, metrics["win_vs_frozen"])
                 self.assertNotIn(stage, metrics["vs_bot"])
         self.assertIn("!(+stage <= +m.until)", html)
@@ -1316,7 +1316,84 @@ class ViewerStages(unittest.TestCase):
             self.assertIn("optional: true", metrics[key])
 
 
+class ViewerFolder(unittest.TestCase):
+    def test_a_missing_run_folder_stops_the_viewer(self):
+        """(2026-12-26: started on a folder that wasn't there, the viewer made it and showed an empty page)"""
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "viewer.py"), "--run", "run_not_there", "--port", "0"], cwd=d,
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual((r.returncode, list(Path(d).iterdir())), (2, []), r.stderr[-400:])
+            self.assertIn("no folder", r.stderr)
+
+
 class ViewerPerDeckSections(unittest.TestCase):
+    def _parts_make_the_whole(self, html):
+        """The page's own code over made-up battles: at every update of every wins graph, All decks is exactly Deck families and
+        Human decks put together, over the same updates (2026-12-26: it stood above both, each tab reaching back its own way)."""
+        import json
+        import random
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("no node on this PC")
+        rnd = random.Random(1)
+        rows = []
+        for it in range(1, 161):
+            tabs = {}
+            for deck, n in (("Human decks", rnd.randint(0, 9)), ("LavaLoon", rnd.randint(0, 2)), ("Miner WB", rnd.randint(0, 1))):
+                tabs[deck] = {o: [sum(rnd.random() < (0.3 if it < 90 else 0.8) for _ in range(n)), n, 0.0] for o in ("frozen", "self") if n}
+            rows.append({"it": it, "deck_stats": tabs})
+        grab = lambda a, b: html[html.index(a):html.index(b, html.index(a))]     # noqa: E731
+        js = "\n".join((grab("const HUMAN = ", "\n"), grab("const FAMS = ", "\n"), grab("function addUp(", "// the stages of run5"),
+                        grab("const deckOf = ", "\n};") + "\n};", grab("function pooled(", "// a deck's graphs"),
+                        grab("const MIN_BATTLES = ", "\n"), grab("const WIN_BATTLES = ", "// the battle graphs by deck")))
+        js += """
+const rows = JSON.parse(require("fs").readFileSync(0, "utf8")); rows.forEach(groupFamilies);
+const out = [];
+for (const opp of ["frozen", "self"]) for (let k = 20; k <= rows.length; k += 7) {
+  const s = [null, HUMAN, FAMS].map(d => winSeries(rows.slice(0, k), d, opp));
+  out.push(s.map(x => [x.ys[x.ys.length - 1] * x.count, x.count, x.n]));
+}
+console.log(JSON.stringify(out));"""
+        r = subprocess.run([node, "-e", js], input=json.dumps(rows), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr[-600:])
+        got = json.loads(r.stdout)
+        self.assertGreater(len(got), 30)
+        for whole, human, fams in got:
+            self.assertEqual(whole[1], human[1] + fams[1])
+            self.assertAlmostEqual(whole[0], human[0] + fams[0], places=6)
+            self.assertEqual(whole[2], human[2])
+            self.assertEqual(whole[2], fams[2])
+
+    def test_a_section_fills_in_when_its_numbers_arrive(self):
+        """A section drawn with no rows yet gets them once there are numbers, though nothing else about it changed (2026-12-26:
+        a page open before a run's first numbers stopped drawing the whole panel at "How battles end")."""
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("no node on this PC")
+        html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
+        made = html[html.index("function dynRows("):]
+        made = made[:made.index("\n}\n") + 3]
+        js = """
+const els = {}, el = () => ({addEventListener() {}, dataset: {}, parentElement: {dataset: {}}});
+const box = {set innerHTML(h) { for (const k in els) delete els[k]; for (const m of h.matchAll(/id="([^"]+)"/g)) els[m[1]] = el(); }};
+const $ = id => id === "box" ? box : els[id] || null, esc = x => x;
+let rows_now = [{it: 1}];
+const MIN_BATTLES = 1, MAX_WINDOW = 9, pooled = () => ({xs: [1], ys: [0.5], count: 1, n: 1}), widened = () => "", lastSpan = s => s;
+const spark = () => {}, stageMarks = () => [];
+const item = l => ({label: l, get: () => null, desc: () => "", fmt: v => "" + v});
+""" + made + """
+const go = its => dynRows("box", "e", "ends|", its, [], []);
+go([]); go([item("a"), item("b")]);
+console.log(Object.keys(els).filter(k => k.startsWith("ev_")).length);"""
+        r = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "2"), r.stderr[-600:])
+
     def test_the_page_reads(self):
         """The page's own scripts and its graph list read without an error (2026-12-26: a name used twice left the whole page
         empty, and every other test passed)."""
@@ -1358,6 +1435,11 @@ class ViewerPerDeckSections(unittest.TestCase):
         card = html[html.index('<div id="cardSec">'):][:260]
         for part in ("Lists", "Cards played", "Abilities"):
             self.assertIn(part, card)
+        # (run5's wins graphs, on every tab: battles added up until 350, not each update's share averaged - its 20-update
+        # points were off by 8 points and a drop from 69% to 58% was luck: 2026-12-26)
+        self.assertIn('grouped && m.key.startsWith("win_vs_")', html)
+        self.assertIn("const s = winSeries(rows, deck, m.key.slice(7))", html)
+        self._parts_make_the_whole(html)
         ends = html[html.index("function renderEnds("):][:400]                   # (How battles end: on All decks only)
         self.assertIn('$("endSec").hidden = !!deck', ends)
         self.assertIn('it.none || "none yet"', html)                             # (a card no drawn deck held yet says so)
@@ -10266,6 +10348,25 @@ class WithBackend(unittest.TestCase):
                 self.assertTrue(go())                   # (the last part: now it is recorded)
                 self.assertEqual(len((run / "rf_exam.jsonl").read_text(encoding="utf-8").splitlines()), 3)
                 self.assertEqual(calls, [40, 40, 40])
+                # a match already begun is finished before a newer snapshot's starts, and its battles are kept
+                # (run5's extra exam: the next one due threw a half-done one away, 2026-12-26)
+                who = []
+
+                def begun(player, opponent, decks, games, workers, **kw):
+                    who.append(Path(player).name)
+                    f = kw["partial"]
+                    f.parent.mkdir(exist_ok=True)
+                    with f.open("a", encoding="utf-8") as h:
+                        h.write("{}\n")
+                    n = len(f.read_text(encoding="utf-8").splitlines())
+                    return None if n < 3 else {"player": player, "opponent": opponent, "games": games, "score": 0.1}
+                ex.exam = begun
+                (run / "snap_022500.pt").write_bytes(b"")
+                self.assertTrue(go())
+                (run / "snap_022750.pt").write_bytes(b"")
+                self.assertEqual([go() for _ in range(5)], [True] * 5)
+                self.assertEqual(who, ["snap_022500.pt"] * 3 + ["snap_022750.pt"] * 3)
+                self.assertFalse(go())
         finally:
             ex.exam = real
 

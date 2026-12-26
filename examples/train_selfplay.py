@@ -1593,8 +1593,10 @@ def unit_attn_effect(net, obs, mask, n: int = 512):
     move it changes). None for a network without it. Measured only."""
     # (n was 1,024 until 2026-12-17: 512 halves this check's extra GPU memory - the card runs ~3.8 of 4 GB
     # in training, and a 1,024-row check ran it out at update 28874)
+    from rl.symnet import SymNet
+    sym = isinstance(net, SymNet)                   # (whose units look at each other in its shared layers: that alone left out)
     att = getattr(net, "unit_attn", None)
-    if att is None:
+    if att is None and not sym:
         return None
     from rl.model import masked_dist
     idx = torch.randperm(len(mask), device=mask.device)[:n]
@@ -1602,12 +1604,18 @@ def unit_attn_effect(net, obs, mask, n: int = 512):
     ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
     with torch.no_grad():
         p1 = masked_dist(net(ob, mask[idx])[0], mask[idx]).probs
-        real = att.forward
-        att.forward = lambda u, present: u
+        if sym:
+            net.units_apart = True
+        else:
+            real = att.forward
+            att.forward = lambda u, present: u
         try:
             p0 = masked_dist(net(ob, mask[idx])[0], mask[idx]).probs
         finally:
-            att.forward = real
+            if sym:
+                net.units_apart = False
+            else:
+                att.forward = real
     moved = float(0.5 * (p1 - p0).abs().sum(-1).mean())
     top = float((p1.argmax(-1) != p0.argmax(-1)).float().mean())
     return moved, top
@@ -1849,6 +1857,18 @@ def _input_use(net, obs, mask, n: int, act=None) -> dict:
                 out["use_unit_tiles"] = moved(run(ob))
             finally:
                 del net.put.forward
+            net.board.forward = lambda m: m                  # the layers over the board: each tile then knows only what is on it
+            try:
+                out["use_board_layers"] = moved(run(ob))
+            finally:
+                del net.board.forward
+            if len(net.blocks) > 1:                          # its attention layers after the first (without any it sees no board)
+                deep = net.blocks
+                net.blocks = deep[:1]
+                try:
+                    out["use_attention"] = moved(run(ob))
+                finally:
+                    net.blocks = deep
             for key, buf in (("use_unit_stats", net.stats_unit_real), ("use_card_stats", net.stats_card_real)):
                 keep = buf.clone()                           # the game's numbers for units and for cards
                 buf.zero_()
@@ -4009,18 +4029,23 @@ def sym_update(net, opt, segs, a, n_actions):
     hold_t = float(getattr(a, "hold", 0.0) or 0.0)
     hold_net = getattr(a, "_hold_net", None)
     hold = hold_t > 0 and hold_net is not None and not first_only
-    ref = None
+    ref = asked = None
     if hold:
         # (in the learning step's own pieces and precision, the shortest situations together, read ahead as there. ~5 s for
         # 25,000 decisions alone; ~4x that while the move server has the GPU busy, whatever the pieces' size, 2026-12-25)
         hold_net.trim, order = "always", np.argsort(used, kind="stable")
-        for ix, ob_all in read([order[i:i + a.minibatch] for i in range(0, n, a.minibatch)]):
+        share = float(getattr(a, "hold_share", 1.0))
+        if share < 1.0:                             # (--hold-share: other random ones each update)
+            has = np.zeros(n, bool)
+            has[np.random.permutation(n)[:max(1, round(share * n))]] = True
+            order, asked = order[has[order]], torch.as_tensor(has, device=dev)
+        for ix, ob_all in read([order[i:i + a.minibatch] for i in range(0, len(order), a.minibatch)]):
             for i in range(0, len(ix), piece):
                 j = ix[i:i + piece]
                 with torch.no_grad(), amp():
                     logs = choice_logs(hold_net({k: full(v[i:i + piece]) for k, v in ob_all.items()}, mask[j])[0], act[j])
                 if ref is None:
-                    ref = [x.new_empty(n, x.shape[1]) for x in logs]
+                    ref = [x.new_zeros(n, x.shape[1]) for x in logs]
                 for to, x in zip(ref, logs):
                     to.index_copy_(0, j, x)
         strength = float(a._hold_strength)
@@ -4083,8 +4108,9 @@ def sym_update(net, opt, segs, a, n_actions):
             if hold:
                 ref_mb = [x[ix] for x in ref]
                 m_ = mask[ix][:, PLAY_BASE:].any(1)
-                parts_n = torch.stack([m_.new_full((), M, dtype=torch.float32), m_.sum().float(),
-                                       (act[ix] >= PLAY_BASE).sum().float()]).clamp(min=1)
+                on_ = torch.ones_like(m_) if asked is None else asked[ix]
+                parts_n = torch.stack([on_.sum().float(), (m_ & on_).sum().float(),
+                                       ((act[ix] >= PLAY_BASE) & on_).sum().float()]).clamp(min=1)
             for i in range(0, M, piece):
                 j = ix[i:i + piece]
                 mk, ac, ad = mask[j], act[j], adv[j]
@@ -4100,7 +4126,8 @@ def sym_update(net, opt, segs, a, n_actions):
                 win = pg_each.sum() / M
                 h_loss = None
                 if hold:
-                    kl3, on3 = hold_kl([x[i:i + piece] for x in ref_mb], choice_logs(logits, ac), ac, mk)
+                    kl3, on3 = hold_kl([x[i:i + piece] for x in ref_mb], choice_logs(logits, ac), ac, mk,
+                                       None if asked is None else asked[j])
                     h_loss = strength * (kl3.sum(0) / parts_n).sum()
                     h_sum[min(epoch, 1)] += torch.stack([kl3.detach().sum(0), on3.float().sum(0)])
                 loss = vf if first_only else win + vf + (h_loss if hold else 0.0)
@@ -4164,6 +4191,7 @@ def sym_update(net, opt, segs, a, n_actions):
         if cuda:
             torch.cuda.empty_cache()                # (the learning passes' spare memory back first: see ppo_update)
         try:
+            a._attn_effect = unit_attn_effect(net, obs, mask)
             a._input_use = input_use(net, obs, mask, act=act)
         except RuntimeError as e:
             if not gpu_out_of_memory(e):
@@ -5650,6 +5678,9 @@ def make_parser():
     ap.add_argument("--hold", type=float, default=0.0,
                     help="how far the AI may move from the human copy it started from (rl/learn.py): the average KL of its "
                          "choices the hold aims at, 0 = no hold. Its strength doubles or halves after each update to keep there")
+    ap.add_argument("--hold-share", type=float, default=1.0,
+                    help="ask the human copy about this share of each batch's decisions, other random ones each update: the "
+                         "hold and the distance go by those (its pass over all of them takes ~a fifth of an update)")
     ap.add_argument("--value-first", type=int, default=0,
                     help="a new run's first this many updates teach only the win estimate; its moves stay as they are")
     ap.add_argument("--human-share", type=float, default=0.0,

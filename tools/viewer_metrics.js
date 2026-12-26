@@ -49,8 +49,9 @@
       "Training battles against the rule-based bot (stage 1): only a few per update and different " +
       "every time, so noisier than the exam."},
     {key: "win_vs_frozen", col: 2, starts: "3", only: ["3", "6", "7", "8", "run5:1"], label: "Wins vs its frozen self",
-     stageLabel: {"run5:1": "Wins vs the human-taught AI"}, avg: 20, fmt: v => pct(v), desc:
-      "Training battles against its frozen earlier self (stage 3: snapshot {snap3}; stage 6: {snap6}; stage 7: {snap7}; stage 8: {snap8}; run5: the human-taught AI it started from), {share:stage} of the " +
+     stageLabel: {"run5:1": "Wins vs the human-taught AI"},
+     stageDesc: {"run5:1": "Training battles against the human-taught AI it started from, {share:stage} of the battles now."}, avg: 20, fmt: v => pct(v), desc:
+      "Training battles against its frozen earlier self (stage 3: snapshot {snap3}; stage 6: {snap6}; stage 7: {snap7}; stage 8: {snap8}), {share:stage} of the " +
       "battles now: few per update, so noisier than the exam."},
     {key: "win_vs_snapshot", col: 2, label: "Wins vs old selves", avg: 20, fmt: v => pct(v), desc:
       "Battles against earlier saved versions of itself. Above 50% means it beats its past self, " +
@@ -71,8 +72,8 @@
       "The same over every possible move, tiles included (0 = always the same move, up to ~7.7). Not " +
       "rewarded any more: rewarding this one made run2 spam cheap cards on scattered tiles."},
     // (run5's hold to the human copy: rl/learn.py)
-    {key: "hold_far", optional: true, sub: true, goalKey: "hold_target", lineName: "Limit", label: "Distance from human play", avg: 10, fmt: v => v.toFixed(3), desc:
-      "How far its choices have moved from the human-taught AI it started from (0 = the same): the furthest of three parts, listed under the graph: whether to play or wait, which card, and which spot. Pull: how hard training holds it back, more past the limit and less well under it."},
+    {key: "hold_far", optional: true, sub: true, goalKey: "hold_target", lineName: "Aim", label: "Distance from human play", avg: 10, fmt: v => v.toFixed(3), desc:
+      "How far its choices have moved from the human-taught AI it started from (0 = the same): the furthest of three parts, listed under the graph: whether to play or wait, which card, and which spot. Pull: how hard training holds it back. It doubles each update past 1.5 times the aim, halves under two thirds of it (never under 0.03), and stays the same in between."},
     {key: "cards_low", col: 2, optional: true, label: "Cards under the floor", avg: 10, fmt: v => v.toFixed(1), desc:
       "How many of its cards it plays less often than the card floor. Those are pushed back up so it keeps trying them; above it, wins alone decide. Falling toward 0 is good."},
     // (--aux-damage, 2026-12-07: off until asked for - the graph shows once the run logs it)
@@ -124,11 +125,12 @@
   ["Layers", [
     {key: "use_board", optional: true, label: "Board picture", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the board picture: where every unit, building and tower is, as a grid of tiles. Measured by hiding it and seeing how far its move odds shift."},
+    {key: "use_board_layers", optional: true, label: "Board layers", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change when each tile knows only what stands on it, not what is around it. Run5 builds its board from the unit list, so it has no board picture of its own."},
     {key: "use_units", optional: true, label: "Unit list", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the unit list: each unit's details (target, attack timing, movement, spells in flight). The board shows where units are, so this is what only the list adds."},
     {key: "attn_moved", optional: true, label: "— unit relations", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change without the unit relation layer, the part of the unit list that relates units to each other " +
-      "(which troop is attacking which). Part of the unit list above, not on top of it."},
+      "How much its choices change when units can't be related to each other (which troop is attacking which). Part of the unit list above, not on top of it."},
     {key: "use_unit_tiles", optional: true, label: "\u2014 units on tiles", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the units on tiles: each unit's details put on the tile it stands on, so the tile picker sees what is where. Part of the unit list."},
     {key: "use_effects", optional: true, label: "\u2014 effects on units", avg: 20, fmt: v => pct(v), desc:
@@ -158,7 +160,7 @@
     {key: "use_cycle", col: 2, optional: true, label: "Its own card cycle", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without its own cycle: the cards it played last, which come back to its hand after the next " +
       "one. Its own hand isn't hidden: it needs that to play."},
-    {key: "use_own_deck", optional: true, label: "Its own deck", avg: 20, fmt: v => pct(v), desc:
+    {key: "use_own_deck", col: 2, optional: true, label: "Its own deck", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without knowing its whole deck (all 8 cards, not their order) from the start of the battle. Starts at 0% and grows as it learns to use it."},
     {key: "use_card_stats", col: 2, optional: true, label: "Card numbers", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the game's numbers for each card (cost, its units and their numbers, a spell's damage and radius), wherever a card appears. Starts at 0% and grows as it learns to use them."},
@@ -168,6 +170,8 @@
       "How much its choices change without plays older than the newest 32 (the opening, pushes long ago). Part of the play history, read by its own layer. Starts at 0% and grows as it learns to use them."},
     {key: "use_core", col: 2, optional: true, label: "Attention core", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the attention core: layers where the decision, every unit, every card and the newest plays all look at each other. Starts at 0% and grows as it learns to use it."},
+    {key: "use_attention", col: 2, optional: true, label: "Attention layers", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change with only the first of its four attention layers, where the decision, units, cards and plays look at each other. The first always stays: without it, it can't see the board."},
     {key: "use_numbers", col: 2, optional: true, label: "All the numbers", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without every number at once: the five groups below, and how many units each side has."},
     {key: "use_towers", col: 2, optional: true, label: "— tower HP and crowns", avg: 20, fmt: v => pct(v), desc:

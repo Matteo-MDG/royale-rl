@@ -71,12 +71,12 @@ class Block(nn.Module):
         self.up, self.down = Pair(d, 4 * d), Pair(4 * d, d)
 
     def forward(self, x, there):
-        """x [B, 2, N, d], there [B, N] bool."""
+        """x [B, 2, N, d], there [B, N] bool (or [B, N, N]: which tokens each one may look at)."""
         B, _, N, d = x.shape
         t = self.qkv(self.n1(x)).view(B, 2, N, 3, self.heads, d // self.heads)
         # (one attention for the pair: both halves' numbers side by side, so swapping them changes no score)
         q, k, v = t.permute(3, 0, 4, 2, 1, 5).flatten(4)                      # each [B, heads, N, 2 d/heads]
-        a = Fn.scaled_dot_product_attention(q, k, v, attn_mask=there[:, None, None, :])
+        a = Fn.scaled_dot_product_attention(q, k, v, attn_mask=there[:, None, None, :] if there.dim() == 2 else there[:, None])
         a = a.view(B, self.heads, N, 2, d // self.heads).permute(0, 3, 2, 1, 4).reshape(B, 2, N, d)
         x = x + self.proj(a)
         return x + self.down(Fn.gelu(self.up(self.n2(x))))
@@ -304,15 +304,20 @@ class SymNet(nn.Module):
         x, there, tile, placed, kind = self._tokens(o, mirror_obs({**o, "grid": o["scalars"][:, None, None, :1]}))      # (the board picture isn't read)
         N = x.shape[2]
         keep = None
-        if self.short or self.trim and torch.is_grad_enabled() or self.trim == "always":
+        if not self.units_apart and (self.short or self.trim and torch.is_grad_enabled() or self.trim == "always"):
             # (the empty rows left out: each decision's tokens moved to the front, cut to the fullest's)
             K = self.short or int(there.sum(1).max())
             if K < N:
                 keep = torch.argsort((~there).to(torch.uint8), dim=1, stable=True)[:, :K]     # [B, K]
                 x = x.gather(2, keep[:, None, :, None].expand(-1, 2, -1, self.d))
                 there_k = there.gather(1, keep)
+        look = there if keep is None else there_k
+        if self.units_apart:                    # (measured only, with every row in its place: no unit looks at another one)
+            u = torch.zeros(N, dtype=torch.bool, device=x.device)
+            u[17:17 + o["unit_ids"].shape[1]] = True
+            look = there[:, None, :] & ~(u[:, None] & u[None, :] & ~torch.eye(N, dtype=torch.bool, device=x.device))
         for b in self.blocks:
-            x = b(x, there if keep is None else there_k)
+            x = b(x, look)
         x = self.norm(x)
         if keep is not None:                    # (back in their own rows; the empty ones 0)
             x = x.new_zeros(B, 2, N, self.d).scatter(2, keep[:, None, :, None].expand(-1, 2, -1, self.d), x * there_k[:, None, :, None])
@@ -373,6 +378,7 @@ class SymNet(nn.Module):
     # 72 (231,331 moments of human games, 2026-12-25)
     SHORT = 72
     short = None
+    units_apart = False                         # (the viewer's "unit relations": how much its choices change with this on)
 
     @staticmethod
     def rows_used(o) -> "np.ndarray":

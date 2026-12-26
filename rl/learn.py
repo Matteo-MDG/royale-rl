@@ -32,11 +32,15 @@ def choice_logs(logits, act):
     return torch.cat([lp[:, :PLAY_BASE], play], 1), card - play, tile - torch.logsumexp(tile, 1, keepdim=True)
 
 
-def hold_kl(ref, now, act, mask):
+def hold_kl(ref, now, act, mask, asked=None):
     """choice_logs of the human copy and of the AI now -> [B, 3]: each decision's KL in each part (PARTS), and [B, 3] whether
-    that part counts there."""
+    that part counts there. asked [B]: the decisions the human copy was asked about (--hold-share); the others count for
+    nothing, and nothing pulls on them."""
     can = mask[:, PLAY_BASE:].any(1)
     counts = torch.stack([torch.ones_like(can), can, act >= PLAY_BASE], 1)
+    if asked is not None:
+        counts = counts & asked[:, None]
+        ref = [torch.where(asked[:, None], p, q.detach()) for p, q in zip(ref, now)]
     kl = torch.stack([(p.exp() * (p - q)).sum(1) for p, q in zip(ref, now)], 1)
     return torch.where(counts, kl, torch.zeros_like(kl)), counts
 

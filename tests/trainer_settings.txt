@@ -66,6 +66,7 @@ held_exam_every
 held_exam_games
 help
 hold
+hold_share
 human_share
 iterations
 lam

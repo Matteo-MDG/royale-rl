@@ -645,6 +645,39 @@ class Hold(unittest.TestCase):
             self.assertAlmostEqual(total, float(whole[i]), places=4)
             self.assertEqual(on[0].tolist(), [True, bool(legal), bool(legal)])
 
+    def test_hold_share(self):
+        """--hold-share: the human copy is asked about that share of the decisions only, others each update; nothing pulls on the
+        rest, whose places in its answers are never read; the step is the same in pieces."""
+        from rl.learn import choice_logs, hold_kl
+        obs, mask = rows(12, 1)
+        o, m, act = tens(obs), torch.as_tensor(mask), torch.full((12,), WAIT)
+        now, asked = tiny(2)(o, m)[0].detach().requires_grad_(), torch.arange(12) % 3 == 0
+        with torch.no_grad():
+            ref = choice_logs(tiny(1)(o, m)[0], act)
+        junk = [torch.where(asked[:, None], x, torch.full_like(x, 7.0)) for x in ref]
+        kl, on = hold_kl(junk, choice_logs(now, act), act, m, asked)
+        whole, _ = hold_kl(ref, choice_logs(now, act), act, m)
+        self.assertTrue(torch.equal(kl[asked], whole[asked]))
+        self.assertEqual((float(kl[~asked].detach().abs().sum()), bool(on[~asked].any())), (0.0, False))
+        kl.sum().backward()
+        self.assertTrue(bool(torch.isfinite(now.grad).all()))
+        self.assertEqual(float(now.grad[~asked].abs().sum()), 0.0)
+        self.assertGreater(float(now.grad[asked].abs().sum()), 0.0)
+        segs, start, seen, got = segments(tiny(0)), tiny(0), [], []
+        n = sum(len(s["act"]) for s in segs)
+        for share, micro in ((1.0, 5), (0.5, 0), (0.5, 5)):
+            human, net, count = tiny(8), copy.deepcopy(start), []
+            human.register_forward_pre_hook(lambda _, x, c=count: c.append(len(x[1])))
+            a = settings(micro=micro, hold=0.1, hold_share=share, _hold_net=human, _hold_strength=0.5)
+            learn(net, segs, a, lr=0.1, adam=False)
+            seen.append(sum(count))
+            got.append((net.state_dict(), a._times["hold_far"] if "hold_far" in a._times else a._times["hold_what"]))
+        self.assertEqual(seen, [n, round(n / 2), round(n / 2)])
+        for k, v in got[1][0].items():
+            self.assertLess(float((v - got[2][0][k]).abs().max()), 2e-5, k)
+        self.assertGreater(got[1][1], 0.3 * got[0][1])               # (an average over the ones asked, not over all)
+        self.assertLess(got[1][1], 3 * got[0][1])
+
     def test_it_holds(self):
         """The stronger the hold, the nearer the AI stays to the human copy; and its strength follows how far it is."""
         from rl.learn import STRENGTH_MAX, STRENGTH_MIN, next_strength
@@ -744,9 +777,23 @@ class Layers(unittest.TestCase):
         with torch.no_grad():
             want = net(tens(obs), torch.as_tensor(mask))[0]
         got = ts.input_use(net, tens(obs), torch.as_tensor(mask))
-        for k in ("use_unit_tiles", "use_unit_stats", "use_card_stats"):
+        for k in ("use_unit_tiles", "use_board_layers", "use_unit_stats", "use_card_stats"):
             self.assertGreater(got[k], 0, k)
-        self.assertNotIn("forward", vars(net.put))
+        moved, top = ts.unit_attn_effect(net, tens(obs), torch.as_tensor(mask))
+        self.assertGreater(moved, 0)
+        self.assertLessEqual(top, 1)
+        self.assertFalse(net.units_apart)
+        alone = {k: v.copy() for k, v in obs.items()}               # (one unit has no other to look at: nothing changes)
+        for k in ("units", "unit_ids", "unit_fx", "unit_bits", "unit_state"):
+            alone[k][:, 1:] = 0
+        self.assertLess(ts.unit_attn_effect(net, tens(alone), torch.as_tensor(mask))[0], 1e-5)
+        for part in (net.put, net.board):
+            self.assertNotIn("forward", vars(part))
+        self.assertNotIn("use_attention", got)                      # (one layer only: none to leave out)
+        big = SymNet(net.unit_emb.weight.shape[0] - 1, net.card_emb.weight.shape[0] - 1, "half")
+        layers = big.blocks
+        self.assertGreater(ts.input_use(big, tens(obs), torch.as_tensor(mask))["use_attention"], 0)
+        self.assertIs(big.blocks, layers)
         self.assertTrue(torch.equal(bufs[0], net.stats_unit_real) and torch.equal(bufs[1], net.stats_card_real))
         self.assertTrue(all(torch.equal(v, net.state_dict()[k]) for k, v in before.items()))
         with torch.no_grad():
