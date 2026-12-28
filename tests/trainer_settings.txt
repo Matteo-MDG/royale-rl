@@ -123,6 +123,7 @@ rf_exam_every
 rf_exam_games
 rf_half
 roll_back
+roll_back_anew
 save_coef
 save_floor
 save_floors

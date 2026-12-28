@@ -211,6 +211,18 @@ def exams_landed(run: Path) -> int:
         return 0
 
 
+def unrehearsed(src: Path, files: list) -> str:
+    """Why the files about to go in were not rehearsed (watch/rehearse.py passed every test on exactly this code), "" if they were.
+    (2026-12-28: training was stopped for code of which only the nearest tests had run, and one of the others failed.)"""
+    try:
+        sys.path.insert(0, str(ROOT / "watch"))
+        import code_stamp
+        stamp, why = code_stamp.usable(ROOT, {f: src / f for f in files})
+    except Exception as e:                                  # noqa: BLE001 (can't tell: not rehearsed)
+        return f"{type(e).__name__}: {e}"
+    return "" if stamp and "suite" in stamp.get("passed", []) else why if not stamp else "the rehearsal didn't run the test suite"
+
+
 def run_check(check: str) -> bool:
     """--check: the command, run with training stopped and the new files in; a failure is tried
     once more (one GPU stream test has failed now and then). -> whether it passed. Everything it
@@ -284,6 +296,8 @@ def main() -> int:
     ap.add_argument("--now", action="store_true",
                     help="stop and start right away (a running exam is called off and picked up again later)")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--unrehearsed", action="store_true",
+                    help="stop a running training for --files although watch/rehearse.py hasn't passed on them")
     a = ap.parse_args()
     # (user 2026-12-21: "in general when theres a pause to training that will result in a big change dont
     # automatically start it back up" - a chain that would start training on its own after such a pause is
@@ -309,6 +323,11 @@ def main() -> int:
     for f in a.files:
         if src is None or not (src / f).is_file():
             raise SystemExit(f"missing {f} in --copy-from")
+    if a.files and not a.unrehearsed and trainer_running():
+        why = unrehearsed(src, a.files)
+        if why:
+            raise SystemExit(f"these files are not rehearsed ({why}): run  python -I watch/rehearse.py --root {src}  first, beside "
+                             "training. Nothing stopped, nothing started. (--unrehearsed goes ahead without)")
     it = last_update(run)
     snap = None
     if a.now:

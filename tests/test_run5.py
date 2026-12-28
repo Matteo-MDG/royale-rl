@@ -15,7 +15,10 @@ from unittest import mock
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(ROOT), str(ROOT / "examples"), str(ROOT / "tests")]
+sys.path[:0] = [str(ROOT), str(ROOT / "examples"), str(ROOT / "tests"), str(ROOT / "tools")]
+if os.environ.get("ROYALE_GPU_SPY"):            # (which of these tests ask for the graphics card: tools/gpu_spy.py)
+    import gpu_spy
+    gpu_spy.install(os.environ["ROYALE_GPU_SPY"])
 
 import torch  # noqa: E402
 
@@ -1230,6 +1233,37 @@ class SidePredictions(unittest.TestCase):
         self.assertEqual(len(more.opt.state), 11)
         self.assertFalse(bool(SideGuess(net.d, ("dmg",)).resume(None).heads["dmg"].weight.any()))
 
+    def test_other_answers_start_anew(self):
+        """A guess whose answers changed (the next card 5 s ahead instead of 10) starts at 0 with no history; the others go on where
+        they were (2026-12-27: it kept its old layer at 641, wrong at once). A file from before this was kept: 10 s."""
+        from rl.learn import SideGuess
+        net = tiny(0)
+        g = self.side(net, self.ALL)
+        learn(net, self.batch(), self.on(g))
+        sizes = {k: h.out_features * (2 if k == "where" else 1) for k, h in g.heads.items()}
+        for kept, now, new in ((10000, 5000, True), (5000, 5000, False), (None, 5000, True), (None, 10000, False)):
+            g.means = {"next": kept}
+            st = g.saved()
+            if kept is None:
+                del st["means"]
+            to = SideGuess(net.d, sizes, {"next": now}).resume(st)
+            self.assertEqual(not to.heads["next"].weight.any(), new, (kept, now))
+            self.assertEqual(to.heads["next"].weight in to.opt.state, not new)
+            self.assertEqual(to.saved()["means"], {"next": now})
+            for k, v in g.state_dict().items():
+                if not k.startswith("heads.next."):
+                    self.assertTrue(torch.equal(v, to.state_dict()[k]), k)
+            learn(net, self.batch(), self.on(to))               # (and learns on)
+        # asked for by name (--roll-back-anew): those at 0, the rest untouched
+        had = {k: v.clone() for k, v in to.state_dict().items()}
+        to.start_anew(["next", "where"])
+        for k, v in to.state_dict().items():
+            zero = k.startswith(("heads.next.", "heads.where.", "lane."))
+            self.assertTrue(not v.any() if zero else torch.equal(v, had[k]), k)
+        self.assertEqual(len(to.opt.state), 6)
+        learn(net, self.batch(), self.on(to))
+        self.assertTrue(bool(to.heads["next"].weight.any()))
+
 
 class Start(unittest.TestCase):
     def test_refused_settings(self):
@@ -1254,6 +1288,56 @@ class Start(unittest.TestCase):
         from rl.decks import DECK_CHANGES, changes_in
         self.assertEqual(changes_in("run3"), DECK_CHANGES)
         self.assertEqual(changes_in("run5"), [])
+
+
+class GpuSpy(unittest.TestCase):
+    def test_every_way_to_the_graphics_card_is_noted(self):
+        """The restart's checks run only the tests on the card that asked for it (tools/gpu_spy.py): each way of asking, using it or
+        starting a process that could is noted for its own test, a plain test has nothing, and in doubt all of them run on it."""
+        import subprocess
+        import gpu_spy
+        code = """
+import os, sys, unittest
+sys.path.insert(0, sys.argv.pop(1))
+import gpu_spy
+gpu_spy.install(sys.argv.pop(1))
+import torch
+class T(unittest.TestCase):
+    def test_plain(self): torch.nn.Linear(2, 2)(torch.ones(1, 2)).sum().backward()
+    def test_asks(self): torch.cuda.is_available()
+    def test_optimizer(self):
+        p = torch.nn.Parameter(torch.ones(2)); o = torch.optim.Adam([p]); p.sum().backward(); o.step()
+    def test_counts(self): torch.cuda.device_count()
+    def test_skips(self):
+        if not torch.cuda.is_available(): self.skipTest("no card")
+    def test_moves(self): self.assertRaises(Exception, lambda: torch.ones(1).cuda())
+    def test_to(self): self.assertRaises(Exception, lambda: torch.ones(1).to("cuda"))
+    def test_made_there(self): self.assertRaises(Exception, lambda: torch.ones(1, device="cuda"))
+    def test_net(self): self.assertRaises(Exception, lambda: torch.nn.Linear(2, 2).to("cuda"))
+    def test_process(self):
+        import subprocess
+        subprocess.run([sys.executable, "-I", "-c", "pass"])
+    def test_worker(self):
+        import multiprocessing as mp
+        p = mp.get_context("spawn").Process(target=os.getpid)
+        p.start(); p.join()
+if __name__ == "__main__":
+    unittest.main()
+"""
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "t.py").write_text(code, encoding="utf-8")
+            r = subprocess.run([sys.executable, "-I", str(Path(d) / "t.py"), str(ROOT / "tools"), str(Path(d) / "notes")],
+                               env={**os.environ, "CUDA_VISIBLE_DEVICES": "-1"}, capture_output=True, text=True)
+            self.assertIn("Ran 11 tests", r.stderr, r.stderr[-2000:])
+            self.assertIn("OK", r.stderr, r.stderr[-2000:])
+            notes = gpu_spy.read(Path(d) / "notes")
+        names = [k for k in notes if k != "import"]
+        self.assertEqual((len(names), notes["import"]), (11, []))
+        self.assertEqual(sorted(k for k in names if not notes[k]), ["T.test_optimizer", "T.test_plain"])
+        self.assertEqual(set(gpu_spy.needs_gpu(notes, names)), set(names) - {"T.test_optimizer", "T.test_plain"})
+        self.assertEqual(gpu_spy.needs_gpu(notes, ["T.test_plain", "T.test_new"]), ["T.test_new"])     # (without a note: on the card)
+        self.assertEqual(gpu_spy.needs_gpu({}, names), names)
+        self.assertEqual(gpu_spy.needs_gpu({**notes, "import": ["asked"]}, names), names)
 
 
 if __name__ == "__main__":

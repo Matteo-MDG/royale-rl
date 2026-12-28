@@ -4489,6 +4489,45 @@ class Encoding(unittest.TestCase):
         checks = (ROOT / "watch" / "restart_checks.py").read_text(encoding="utf-8")
         self.assertNotIn("put_back()", checks)
 
+    def test_a_running_training_is_stopped_for_rehearsed_code_only(self):
+        """2026-12-28: training was stopped for code of which only some tests had run; another one failed, and it stood still. While
+        it runs, the restart tool takes new files only when a rehearsal passed every test on exactly them."""
+        import contextlib, importlib.util, io, tempfile
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("rs_unreh", ROOT / "tools" / "restart_at_snapshot.py")
+        rs = importlib.util.module_from_spec(spec); spec.loader.exec_module(rs)
+        rs.has_console, rs.last_update, rs.exam_running = (lambda: True), (lambda run: 5), (lambda run: False)
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "x.txt").write_text("new", encoding="utf-8")
+            cf = d / "cmd.txt"
+            cf.write_text("python -I examples/train_selfplay.py --name nothing", encoding="utf-8")
+
+            def go(running, why, *extra):
+                rs.trainer_running, rs.unrehearsed = (lambda: running), (lambda src, files: why)
+                old, sys.argv = sys.argv, ["x", "--run", str(d / "run"), "--cmd-file", str(cf), "--now", "--dry-run",
+                                           "--copy-from", str(d), "--files", "x.txt", *extra]
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        return rs.main()
+                except SystemExit as e:
+                    return str(e)
+                finally:
+                    sys.argv = old
+            self.assertIn("not rehearsed (code differs)", go(True, "code differs"))
+            self.assertEqual([go(True, ""), go(False, "code differs"), go(True, "code differs", "--unrehearsed")], [0, 0, 0])
+        rs = importlib.util.module_from_spec(spec); spec.loader.exec_module(rs)
+        with mock.patch.dict(sys.modules):                      # (what it asks the rehearsal's stamp)
+            import types
+            for stamp, why, want in ((None, "old", "old"), ({"passed": ["inputs"]}, "", "the rehearsal didn't run the test suite"),
+                                     ({"passed": ["suite"]}, "", "")):
+                asked = []
+                sys.modules["code_stamp"] = types.SimpleNamespace(usable=lambda root, over: asked.append(over) or (stamp, why))     # noqa: B023
+                self.assertEqual(rs.unrehearsed(Path("new"), ["rl/a.py"]), want)
+                self.assertEqual(asked, [{"rl/a.py": Path("new/rl/a.py")}])
+            sys.modules["code_stamp"] = types.SimpleNamespace()
+            self.assertIn("AttributeError", rs.unrehearsed(Path("new"), ["rl/a.py"]))
+
     def test_trainer_help_prints(self):
         """--help lists every option: a bare % in an option's help text broke it (2026-12-14, found when
         checking --batch-on-host; argparse reads % as a format code - write %%)."""
@@ -6279,6 +6318,29 @@ class Encoding(unittest.TestCase):
             rs._read_log()
         self.assertEqual([e["what"] for e in rs.events], ["Learning rate 0.0003 → 0.0001 (smaller, steadier steps)", "B"])
         self.assertTrue(all(e["it"] == 1 for e in rs.events))
+
+    def test_viewer_line_for_a_changed_number(self):
+        """A change logged under the same name with another number in its text ("in the next 5 s" -> "10 s") gets a line of its own at
+        that start, and each line keeps the text of its time; a line only reworded gets none (user 2026-12-27: the next card's
+        10 s had no line at 641)."""
+        import json
+        import tempfile
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        on = {"name": "x", "aux_next": 0.15}
+        say = lambda s, b: {"aux-next": f"Guesses the next card in the next {s} s", "b": b}  # noqa: E731
+        rows = [{"start": 0, "settings": {"name": "x", "aux_next": 0.0}, "changes": {}}]
+        for it, (s, b) in enumerate(((5, "All 20 decks, long"), (10, "20 decks"), (5, "20 decks"), (5, "20 decks")), 1):
+            rows += [{"it": it - 1, "episodes": 1, "steps": 10, "sps": 10}, {"start": it, "settings": on, "changes": say(s, b)}]
+        rows.append({"it": 4, "episodes": 1, "steps": 10, "sps": 10})
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            rs = viewer.RunStats(Path(tmp))
+            rs._read_log()
+        lines = [(e["it"], e["what"]) for e in rs._events()]
+        text = "Guesses the next card in the next {} s".format
+        self.assertEqual([x for x in lines if x[1].startswith("Guesses")], [(1, text(5)), (2, text(10)), (3, text(5))])
+        self.assertEqual([x for x in lines if "decks" in x[1]], [(1, "20 decks")])
 
     def test_viewer_exam_eta_early(self):
         """An exam's finish early on leans on the usual length, not its slow first minutes (a 26-minute

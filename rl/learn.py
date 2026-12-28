@@ -68,9 +68,11 @@ class SideGuess(torch.nn.Module):
     LR = 1e-3                                           # (their own; the network learns from them at its own rate)
     CLASSES = {"next": "nxt", "where": "nwhere", "when": "nwhen"}                    # (guess: its answers' name in a segment, -1 none)
 
-    def __init__(self, d: int, sizes):
-        """sizes: {guess: how many answers it picks from (1: a number)}, or just the names of guesses of a number."""
+    def __init__(self, d: int, sizes, means=None):
+        """sizes: {guess: how many answers it picks from (1: a number)}, or just the names of guesses of a number. means: {guess:
+        what its answers stand for, e.g. how far ahead they look}, kept with it: resume starts one whose answers changed at 0."""
         super().__init__()
+        self.means = dict(means or {})
         sizes = dict(sizes) if isinstance(sizes, dict) else {k: 1 for k in sizes}
         if any((n > 1) != (k in self.CLASSES) for k, n in sizes.items()) or sizes.get("where", 2) % 2:
             raise ValueError(f"side predictions of the wrong size: {sizes}")
@@ -109,17 +111,30 @@ class SideGuess(torch.nn.Module):
         return torch.nn.functional.cross_entropy(pred[ok].float(), t[ok], reduction="sum") / count
 
     def saved(self) -> dict:
-        return {"heads": {k: v.detach().cpu() for k, v in self.state_dict().items()}, "opt": self.opt.state_dict()}
+        return {"heads": {k: v.detach().cpu() for k, v in self.state_dict().items()}, "opt": self.opt.state_dict(), "means": self.means}
 
     def resume(self, st) -> "SideGuess":
-        """What saved() gave: each prediction it holds goes on where it was, the optimizer's history of it too."""
+        """What saved() gave: each prediction it holds goes on where it was, the optimizer's history of it too. One that learned
+        other answers (means) starts at 0, as when it was new: what it had learned would be wrong at once and push hard on the
+        shared layers (2026-12-27: the next card went from 5 s to 10 s at update 641 with its old layer, and wins fell there)."""
         if st:
+            old = st.get("means", {"next": 10000})      # (saved before they were kept: run5 from 641 to 2026-12-27)
+            anew = tuple(f"heads.{k}." for k in self.means if old.get(k, self.means[k]) != self.means[k])
+            anew += ("lane.",) if "heads.where." in anew else ()
             mine, had = self.state_dict(), list(st["heads"])
-            self.load_state_dict({**mine, **{k: v for k, v in st["heads"].items() if k in mine}})
+            self.load_state_dict({**mine, **{k: v for k, v in st["heads"].items() if k in mine and not k.startswith(anew or ("-",))}})
             now = self.opt.state_dict()                 # (it goes by the weights' order: state_dict's, there are no buffers)
             now["state"] = {i: st["opt"]["state"][had.index(k)] for i, k in enumerate(mine)
-                            if k in had and had.index(k) in st["opt"]["state"]}
+                            if k in had and not k.startswith(anew or ("-",)) and had.index(k) in st["opt"]["state"]}
             self.opt.load_state_dict(now)
+        return self
+
+    def start_anew(self, names) -> "SideGuess":
+        """These guesses at 0, without history, as when they were new; the others stay as they are."""
+        for k in names:
+            for p in [*self.heads[k].parameters(), *(self.lane.parameters() if k == "where" else ())]:
+                torch.nn.init.zeros_(p)
+                self.opt.state.pop(p, None)
         return self
 
     @staticmethod

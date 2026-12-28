@@ -467,7 +467,7 @@ class RunStats:
                      "free_gpu_cache", "snapshot_keep_every", "snapshot_keep_last",
                      "move_to",       # (a stage moved to by hand: the stage's own line marks it)
                      "stop_after_pass",   # (when training stops by itself: changes nothing it learns)
-                     "roll_back",     # (a roll back: its CHANGES entry marks it, once)
+                     "roll_back", "roll_back_anew",     # (a roll back: its CHANGES entry marks it, once)
                      "real_starts",   # (the records' file: real_start_share's line marks it)
                      "graph_learn",   # (the recorded learning pass: same maths, speed only)
                      "envs_per_worker",   # (battles per worker: the same decisions per update, --steps,
@@ -528,6 +528,15 @@ class RunStats:
         else:
             self._start_before = prev
         self._start_prev = d
+        # an entry whose text is the same but for its numbers ("in the next 5 s" -> "10 s") is a change to training under the same
+        # name: a line of its own, and the lines before keep the text they had (user 2026-12-27: the next card's 10 s had none
+        # at 641). Any other new text is a line reworded
+        blank = lambda t: re.sub(r"\d+(?:\.\d+)?", "#", t)  # noqa: E731
+        was = (prev or {}).get("changes") or {}
+        moved = {cid for cid, t in (d.get("changes") or {}).items() if cid in was and was[cid] != t and blank(was[cid]) == blank(t)}
+        for e in self.events:
+            if e.get("cid") in moved:
+                e["what"] = was[e.pop("cid")]
         self._change_text.update(d.get("changes") or {})    # (a line's text reworded later: the newest)
         lr = (d.get("settings") or {}).get("lr")
         if lr is not None and (not self.lr_periods or self.lr_periods[-1]["lr"] != lr):
@@ -567,6 +576,9 @@ class RunStats:
             if k == "stages":               # (left out if the stage it adds begins right there)
                 ev["added"] = _stages_added(old.get(k), new.get(k))
             self.events.append(ev)
+        for cid in sorted(moved):               # (no cid: this text stays, whatever the entry says later)
+            if new.get(self._OPTION_OF.get(cid, cid.replace("-", "_")), True) and cid not in self._SPEED_ONLY | self._NOT_AI:
+                self.events.append({"it": d["start"], "what": d["changes"][cid]})
         for cid, what in (d.get("changes") or {}).items():
             if cid in fresh and cid not in self._SPEED_ONLY and cid not in self._NOT_AI and cid not in self._SETTING_ONLY:
                 if cid in self._OPTION_OF and not new.get(self._OPTION_OF[cid]):

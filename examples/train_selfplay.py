@@ -5923,6 +5923,9 @@ def make_parser():
                          "~6590: back to snap_006200.pt - from 6230 the spell-aim floor had moved every card's "
                          "placement forward through the shared tile scoring, Golem at the back 35%% -> 2%%, and the "
                          "stage 2 exams fell 76%% -> 61%%; user OK)")
+    ap.add_argument("--roll-back-anew", default="",
+                    help="with --roll-back, once: side predictions that start at 0 there (dmg, dealt, next, where, when; commas), "
+                         "instead of going on as they were with the network left behind")
     ap.add_argument("--stop-after-pass", default="",
                     help="stop training once this stage (by name, e.g. 5) is passed: after its winner is kept "
                          "(runs/snapshots) and the next stage's start is saved, so resuming begins that stage")
@@ -6139,8 +6142,10 @@ def main(argv=None):
              "where": (a.aux_where, WHERE_N), "when": (a.aux_when, WHEN_N)}
     if sym_net and any(w > 0 for w, _ in sides.values()):       # (beside the network, not in it: rl.learn.SideGuess)
         from rl.learn import SideGuess
-        a._side = SideGuess(net.d, {k: k_n for k, (w, k_n) in sides.items() if w > 0}).to(a.device)
+        a._side = SideGuess(net.d, {k: k_n for k, (w, k_n) in sides.items() if w > 0}, {"next": NEXT_AHEAD_MS} if a.aux_next > 0 else None).to(a.device)
         a._side.resume(first.get("side") if resume else None)
+    if a.roll_back_anew and not (a.roll_back and a._side is not None and set(a.roll_back_anew.split(",")) <= set(a._side.heads)):
+        ap.error(f"--roll-back-anew {a.roll_back_anew}: needs --roll-back and side predictions that are on")
     if a.hold > 0:
         from rl.learn import STRENGTH_MIN
         a._hold_net = net_for(torch.load(human, map_location="cpu", weights_only=False)).to(a.device).requires_grad_(False)
@@ -6312,6 +6317,12 @@ def main(argv=None):
             # the network as a saved snapshot had it (once: trainer.pt keeps which), with fresh
             # optimizer history; the update count, stage and logs carry on
             roll_from[0] = roll_back_to(a.roll_back, start)
+            if a.hold > 0:                      # (the hold's strength was for the network left behind: it finds its own again)
+                from rl.learn import STRENGTH_MIN
+                a._hold_strength = STRENGTH_MIN
+            if a.roll_back_anew:
+                a._side.start_anew([k for k in a.roll_back_anew.split(",") if k])
+                print(f"rolled back: {a.roll_back_anew} guesses start at 0", flush=True)
             rolled_back = a.roll_back
             roll_note[0] = a.roll_back
         cur = {"stage": min(st.get("stage", 0), len(stages) - 1), "since": st.get("stage_since", 0)}
