@@ -156,7 +156,7 @@ CHANGES = {
     "roll-back-21900": "Rolled back to snapshot 21900: move-choice lessons back to 0.5, no 3-elixir aim, no pre-tower-fall tile searches",
     "aux-damage": "Also learns to predict the tower damage it takes in the next 30 s (shapes what it sees, not a reward)",
     "aux-dealt": "Also learns to predict the tower damage it deals in the next 30 s (the damage-taken guess's pair)",
-    "aux-next": "Also learns to guess the opponent's next card in the next 10 s (shapes what it sees, never picks moves)",
+    "aux-next": "Also learns to guess the opponent's next card in the next 5 s (shapes what it sees, never picks moves)",
     "lower-share-floors": "Behind decks played more: even floor 32% of battles (was 80%), pairing floor 16% (was 32%)",
     "rf-own-handover": "Replayed losses to RoyaleFish get their own start time, moved by their own wins",
     "tile-fall-search": "A third of tile searches go to its plays in the 15 s before one of its towers fell",
@@ -731,7 +731,7 @@ def aux_damage_loss(pred, tgt):
 # --aux-next: each decision's answer is the card the opponent plays next if that comes within
 # NEXT_AHEAD_MS of battle (its vocabulary id), 0 if it plays nothing in that time, -1 where it can't be
 # told (the battle ended first, or the segment did: the waiting ones are left out)
-NEXT_AHEAD_MS = 10000           # (5000 to 2026-12-27: as far as --aux-where now, the timing is --aux-when's; user)
+NEXT_AHEAD_MS = 5000            # (10000 in run5's updates 641-689 and from 690, both times with falling wins; user 2026-12-28)
 
 
 def settle_next(wait: list, out: list, played_op: list, now_tick: int, card_id, final: bool = False) -> None:
@@ -5470,7 +5470,7 @@ def make_parser():
                          "their timing can depend on which lane is pushed (user 2026-12-13). 0 = none")
     ap.add_argument("--aux-next", type=float, default=0.0,
                     help="weight of the opponent's next-play guess: from the decision vector the move picker reads, "
-                         "it learns which card the opponent plays in the next 10 s, or none (0: off, the network has "
+                         "it learns which card the opponent plays in the next 5 s, or none (0: off, the network has "
                          "no such output; the answers are recorded either way)")
     ap.add_argument("--sym", type=int, default=0,
                     help="1: the left-right symmetric network - each decision also read with its view flipped "

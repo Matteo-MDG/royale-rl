@@ -99,7 +99,7 @@
       "share of that it explains. Higher: it tells pushes that will land from ones that will be stopped."},
     // (--aux-next, built 2026-12-11: off until turned on - the graphs show once the run logs them)
     {key: "aux_next_acc", col: 2, optional: true, label: "Opponent's next card", avg: 10, fmt: v => pct(v), desc:
-      "How often it guesses right which card the opponent plays in the next 10 s, or none. " +
+      "How often it guesses right which card the opponent plays in the next 5 s, or none. " +
       "Better than always guessing the commonest: it reads the opponent's cycle."},
     // (--aux-where / --aux-when, from ~27420: the same guess's where and when, each beside always guessing
     // the commonest answer - in the tooltip)
