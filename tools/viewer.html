@@ -75,6 +75,7 @@
   /* whether training runs now, beside its name (user 2026-12-27) */
   .runstate { margin-left: 8px; padding: 1px 8px; border-radius: 9px; font-size: 11.5px; font-weight: 600; border: 1px solid currentColor; }
   .runstate.tail { padding: 0 8px 2px; }   /* (a word with a letter that hangs below the line sits 1 px higher: even space above and below) */
+  #trainHead { margin-top: 5px; }          /* (the badge's outline is taller than its line: clear of the text below) */
   .runstate.on { color: #4cc38a; } .runstate.off { color: #f0b429; }
   .banner { font-weight: 700; text-align: center; line-height: 1.25; overflow-wrap: anywhere; overflow: hidden; white-space: pre-line;
             display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
@@ -2776,12 +2777,13 @@ async function pollStats(cached) {
       if (m.key === "aux_next_acc") {
         // (--aux-next: what always guessing the commonest answer gets - in the tooltip, not a dashed
         // line: those are for floors, ceilings and goals, user 2026-12-11)
+        // (in the line under the graph since 2026-12-27)
         const base = avgOf(rows, "aux_next_base", 10);
-        if (typeof base === "number") note += ` Always 'no card' gets ${pct(base)}.`;
+        if (typeof base === "number") subText.push(`always guessing the commonest: ${pct(base)}`);
       }
       if (m.key === "aux_where_acc" || m.key === "aux_when_acc") {
         const base = avgOf(rows, m.key.replace("_acc", "_base"), 10);
-        if (typeof base === "number") note += ` Always guessing the commonest answer gets ${pct(base)}.`;
+        if (typeof base === "number") subText.push(`always guessing the commonest: ${pct(base)}`);
       }
       // an added layer's own learning rate (training logs it: layer_lr_x and its schedule; before
       // ~11720 only the units on tiles', as tiles_lr_x)

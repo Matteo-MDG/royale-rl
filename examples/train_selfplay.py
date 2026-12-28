@@ -1514,6 +1514,29 @@ def gae(rew, val, done, last_val, t_ms, t_end, gamma, lam):
     return adv, adv + val
 
 
+def save_batch(run_dir, segs, it: int, net, side=None):
+    """(measuring only, nothing in training reads it) Asked by a file <run>/save_batch.txt with a number of decisions in it:
+    this update's first whole pieces of battles up to that many, with the network and the side predictions as they are before
+    it learns from them, go to <run>/batch_<update>.pt, and the asking file is taken away. -> the file, or None."""
+    ask = Path(run_dir) / "save_batch.txt"
+    if not ask.exists():
+        return None
+    want = ask.read_text(encoding="utf-8").strip()
+    ask.unlink()                                    # (first: a save that fails isn't tried again every update)
+    some, n = [], 0
+    for s in segs:
+        if n >= int(want):
+            break
+        some.append(s)
+        n += len(s["act"])
+    out = Path(run_dir) / f"batch_{int(it):06d}.pt"
+    torch.save({"it": int(it), "segs": some, "net": {k: v.detach().cpu() for k, v in net.state_dict().items()},
+                "side": side.saved() if side is not None else None}, out.with_suffix(".tmp"))
+    out.with_suffix(".tmp").replace(out)
+    print(f"save_batch: {n} decisions of update {it} in {out.name}", flush=True)
+    return out
+
+
 def dump_rows(segs, it: int, a, wait: bool = False):
     """(--dump-rows N: measuring only, nothing in training reads it) Saves N randomly picked decisions of each
     rollout piece of this update - what the AI saw, its move, its win estimate - with every piece's battle-end
@@ -1883,12 +1906,12 @@ def _input_use(net, obs, mask, n: int, act=None) -> dict:
                 out["use_board_layers"] = moved(run(ob))
             finally:
                 del net.board.forward
-            if len(net.blocks) > 1:                          # its attention layers after the first (without any it sees no board)
+            if len(net.blocks) > 1:                          # its attention layers: all of them skipped, then each one alone
                 deep = net.blocks
-                net.blocks = deep[:1]
-                try:
-                    out["use_attention"] = moved(run(ob))
-                    for i in range(len(deep)):               # (and each one skipped by itself, the first too: user 2026-12-27)
+                net.blocks = torch.nn.ModuleList()
+                try:                                         # (all four: "use_attention" kept the first, so it was no total, user 2026-12-27)
+                    out["use_attention_all"] = moved(run(ob))
+                    for i in range(len(deep)):
                         net.blocks = torch.nn.ModuleList(b for j, b in enumerate(deep) if j != i)
                         out[f"use_attention_{i + 1}"] = moved(run(ob))
                 finally:
@@ -3955,7 +3978,8 @@ def sym_update(net, opt, segs, a, n_actions):
     - --hold: a penalty for moving away from the human copy (a._hold_net, rl.learn), its strength set by how far it is
     - --ent with --ent-floor: varied choices pushed only while their entropy is below the floor (2026-12-25, as run3's)
     - --value-first: only the win estimate learns (a._value_first, set by the caller)
-    - --aux-damage / --aux-dealt: guesses of the tower health lost in the next 30 s (a._side, rl.learn.SideGuess)
+    - --aux-damage / --aux-dealt: guesses of the tower health lost in the next 30 s (a._side, rl.learn.SideGuess);
+      --aux-next / --aux-where / --aux-when: of the opponent's next play
     Returns what ppo_update does; the numbers for the log go into a._times the same way."""
     from rl.env import CELLS
     from rl.learn import PARTS, SideGuess, choice_logs, hold_kl, next_strength, value_only
@@ -3990,7 +4014,7 @@ def sym_update(net, opt, segs, a, n_actions):
     adv, ret = torch.as_tensor(adv, device=dev).float(), torch.as_tensor(ret, device=dev).float()
     n = len(act)
     side = getattr(a, "_side", None) if not first_only else None
-    guess = {k: torch.as_tensor(np.concatenate([s[k] for s in segs]), device=dev).float() for k in side.heads} if side is not None else {}
+    guess = {k: SideGuess.answers(k, segs, dev) for k in side.heads} if side is not None else {}
     obs["grid"] = torch.zeros(1, 1, 1, 1, device=dev).expand(n, 1, 1, 1)
     full = lambda v: v.float() if v.dtype == torch.float16 else v                # noqa: E731
     rows = lambda ix: {k: full(obs[k][ix]) for k in OBS_KEYS}                    # noqa: E731
@@ -4130,7 +4154,10 @@ def sym_update(net, opt, segs, a, n_actions):
     sums_all, sums_first, sums_more = zeros(5, K + 1), zeros(3, K + 1), zeros(3, K + 1)
     sums_place = zeros(len(getattr(a, "places", None) or {}), 2, K + 1)
     sums_calm, sums_ab, v_sum = zeros(2 + CELLS), zeros(2), zeros(4)
-    s_sum = {k: zeros(4) for k in guess}            # (the first pass: [squared misses, decisions with a target, targets, their squares])
+    # (the first pass: [squared misses, decisions with a target, targets, their squares], or [cross-entropy, decisions, right, -])
+    s_sum = {k: zeros(4) for k in guess}
+    s_part = {"dmg": (a.aux_damage, "damage"), "dealt": (a.aux_dealt, "dealt"), "next": (a.aux_next, "next_play"),
+              "where": (a.aux_where, "next_where"), "when": (a.aux_when, "next_when")} if guess else {}
     h_sum = zeros(2, 2, len(PARTS))                 # (the hold: [KL sum, decisions] by pass (first, later) and part)
     g_sums = zeros(2, 5)
     grad_parts_now = (getattr(a, "_measure_n", -1) + 1) % max(1, getattr(a, "measure_every", 1)) == 0
@@ -4151,7 +4178,7 @@ def sym_update(net, opt, segs, a, n_actions):
             opt.zero_grad()
             if side is not None:
                 side.opt.zero_grad()
-                g_count = {k: (~torch.isnan(t[ix])).sum().clamp(min=1) for k, t in guess.items()}
+                g_count = {k: SideGuess.has(t[ix]).sum().clamp(min=1) for k, t in guess.items()}
             got = zeros(6)                          # (sums over the minibatch: pg, vl, ent, kl, clipped, choice entropy)
             if hold:
                 ref_mb = [x[ix] for x in ref]
@@ -4186,15 +4213,20 @@ def sym_update(net, opt, segs, a, n_actions):
                 loss = vf if first_only else win + vf + (h_loss if hold else 0.0)
                 s_parts = {}
                 for k, t in guess.items():
-                    p_, t_ = side.heads[k](summary[0].float()).squeeze(-1), t[j]
-                    part = {"dmg": a.aux_damage, "dealt": a.aux_dealt}[k] * SideGuess.misses(p_, t_, g_count[k])
-                    s_parts[{"dmg": "damage", "dealt": "dealt"}[k]] = part
+                    p_, t_ = side.guess(k, *summary), t[j]
+                    each = SideGuess.loss(p_, t_, g_count[k])
+                    part = s_part[k][0] * each
+                    s_parts[s_part[k][1]] = part
                     loss = loss + part
                     if epoch == 0:
                         with torch.no_grad():
-                            ok = ~torch.isnan(t_)
+                            ok = SideGuess.has(t_)
                             tk = t_[ok]
-                            s_sum[k] += torch.stack([(p_[ok].float() - tk).pow(2).sum(), ok.sum().float(), tk.sum(), tk.pow(2).sum()])
+                            if k in SideGuess.CLASSES:
+                                right = (p_[ok].argmax(1) == tk).sum().float()
+                                s_sum[k] += torch.stack([each * g_count[k], ok.sum().float(), right, zeros(())])
+                            else:
+                                s_sum[k] += torch.stack([(p_[ok].float() - tk).pow(2).sum(), ok.sum().float(), tk.sum(), tk.pow(2).sum()])
                 if near:
                     loss = loss - a.ent * below * choice_entropy(d.probs).sum() / M
                 if grad_parts_now and grad_parts is None and epoch == 0 and not first_only:
@@ -4288,8 +4320,14 @@ def sym_update(net, opt, segs, a, n_actions):
     if first_only:
         a._times["value_first"] = 1
     for k, s_ in s_sum.items():                     # (measured as ppo_update's: the usual miss, the share of the ups and downs explained)
-        (sq, cnt, tot, tot2), nm = s_.tolist(), {"dmg": "aux_dmg", "dealt": "aux_dealt"}[k]
-        if cnt:
+        (sq, cnt, tot, tot2), nm = s_.tolist(), "aux_" + k
+        if cnt and k in SideGuess.CLASSES:          # (how often its likeliest guess was right, and always guessing the commonest answer)
+            have = guess[k][guess[k] >= 0]
+            a._times |= {nm + "_ce": round(sq / cnt, 4), nm + "_acc": round(tot / cnt, 4), nm + "_n": round(cnt / n, 4),
+                         nm + "_base": round(float(torch.bincount(have).max()) / len(have), 4)}
+            if k == "next":                         # (the share where the opponent played within 5 s)
+                a._times[nm + "_play"] = round(float((have > 0).float().mean()), 4)
+        elif cnt:
             var = tot2 / cnt - (tot / cnt) ** 2
             a._times |= {nm + "_err": round((sq / cnt) ** 0.5, 4), nm + "_r2": round(1 - sq / cnt / var, 4) if var > 1e-9 else None,
                          nm + "_n": round(cnt / n, 4)}
@@ -5339,8 +5377,7 @@ def sym_refuses(a) -> list:
            "--big-floor-coef": a.big_floor_coef > 0, "--place-floors": bool(a.place_floors), "--xbow-floor": a.xbow_floor > 0,
            "--spell-aim-coef": a.spell_aim_coef > 0, "--new-layer-boost": a.new_layer_boost != 1, "--still-boost": bool(a.still_boost),
            "--mirror": a.mirror > 0, "--sym": bool(a.sym), "--canon": bool(a.canon), "--agree": a.agree > 0, "--teach": a.teach > 0,
-           "--core": bool(a.core), "--aux-next": a.aux_next > 0,
-           "--aux-where": a.aux_where > 0, "--aux-when": a.aux_when > 0, "--graph-learn": bool(a.graph_learn)}
+           "--core": bool(a.core), "--graph-learn": bool(a.graph_learn)}
     return [k for k, on in ask.items() if on]
 
 
@@ -6082,7 +6119,7 @@ def main(argv=None):
     if getattr(a, "aux_dealt", 0.0) > 0 and not sym_net:    # (--aux-dealt: the damage-dealt prediction, the same way)
         from rl.model import ClashNet
         ClashNet.use_dealt = True
-    if a.aux_next > 0:                  # (--aux-next: the opponent's next-play guess, the same way)
+    if a.aux_next > 0 and not sym_net:  # (--aux-next: the opponent's next-play guess, the same way)
         from rl.model import ClashNet
         ClashNet.use_next = True
     if a.sym:                           # (--sym: the left-right symmetric network, every network of the move server)
@@ -6091,16 +6128,18 @@ def main(argv=None):
     if a.canon:                         # (--canon: the one-pass symmetric network, every network of the move server;
         from rl.model import ClashNet   # each one's canon_on picks its answer: frozen opponents answer as before)
         ClashNet.canonical = True
-    if a.aux_where > 0 or a.aux_when > 0:   # (--aux-where / --aux-when: where and when it comes, the same way)
+    if (a.aux_where > 0 or a.aux_when > 0) and not sym_net:     # (--aux-where / --aux-when: where and when it comes, the same way)
         from rl.model import ClashNet
         ClashNet.use_where, ClashNet.use_when = a.aux_where > 0, a.aux_when > 0
     net = make_net().to(a.device)
     learn = sym_update if sym_net else ppo_update
     a._own_batch = True                         # (each batch is learned once and dropped: sym_update may take it apart)
     a._hold_net = a._side = None
-    if sym_net and (a.aux_damage > 0 or a.aux_dealt > 0):       # (beside the network, not in it: rl.learn.SideGuess)
+    sides = {"dmg": (a.aux_damage, 1), "dealt": (a.aux_dealt, 1), "next": (a.aux_next, len(net.card_emb.weight) if sym_net else 0),
+             "where": (a.aux_where, WHERE_N), "when": (a.aux_when, WHEN_N)}
+    if sym_net and any(w > 0 for w, _ in sides.values()):       # (beside the network, not in it: rl.learn.SideGuess)
         from rl.learn import SideGuess
-        a._side = SideGuess(net.d, [k for k, w in (("dmg", a.aux_damage), ("dealt", a.aux_dealt)) if w > 0]).to(a.device)
+        a._side = SideGuess(net.d, {k: k_n for k, (w, k_n) in sides.items() if w > 0}).to(a.device)
         a._side.resume(first.get("side") if resume else None)
     if a.hold > 0:
         from rl.learn import STRENGTH_MIN
@@ -7198,6 +7237,10 @@ def main(argv=None):
                 tstat["teach_sent"] = sum(h[0] for h in hand)
                 tstat["teach_offer_fail"] = sum(h[1] for h in hand)
                 tstat["teach_offer_ms"] = round(1000 * sum(h[2] for h in hand) / max(1, sum(h[0] for h in hand)), 1)
+            try:
+                save_batch(run, segs, it, net, getattr(a, "_side", None))
+            except Exception as e:      # noqa: BLE001 (measuring only: never in training's way)
+                print(f"save_batch: update {it} skipped: {e!r}", file=sys.stderr, flush=True)
             if getattr(a, "dump_rows", 0):
                 try:                            # (measuring only: a sample of this update's decisions, saved)
                     dump_rows(segs, it, a)

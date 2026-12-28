@@ -357,7 +357,9 @@ class SymNet(nn.Module):
             t = Fn.log_softmax(t, -1)
             z, hz = both(dec0), both(hand0)
             if self.keep_z is not None:
-                self.keep_z.append(z)           # (the learning step's side predictions read it: rl.learn.SideGuess)
+                # (the learning step's side predictions read them: rl.learn.SideGuess. The summary is the same for a flipped
+                # battle; the halves' difference turns its sign, which tells the left from the right)
+                self.keep_z += [z, dec0[:, 0].float() - dec0[:, 1].float()]
             k, sl = self.kind(z), self.slot(hz)
             # (the press as one choice, shared out over the buttons ready: one ready, it is all of it)
             # (SAVE_BANK, "save up to 9 elixir", is never chosen: no human lesson held it and the taught AI never picked it, 2026-12-24)
@@ -380,7 +382,7 @@ class SymNet(nn.Module):
     # 72 (231,331 moments of human games, 2026-12-25)
     SHORT = 72
     short = None
-    keep_z = None                               # (a list the next pass puts its summary of each decision in)
+    keep_z = None                               # (a list the next pass puts its summary of each decision in, and its halves' difference)
     units_apart = False                         # (the viewer's "unit relations": how much its choices change with this on)
 
     @staticmethod

@@ -11,6 +11,7 @@ The penalty's strength isn't fixed: after each update it doubles while the large
 halves while it is under the target / 1.5. So the AI is free to move up to about the target and held there."""
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 from .env import CELLS, N_SLOTS, PLAY_BASE
@@ -60,27 +61,65 @@ class SideGuess(torch.nn.Module):
     --aux-dealt: the opponent's towers): one plain layer each on the summary the network sums a decision up in, the one its win
     estimate and its waits read. What they teach the shared layers is the point; nothing plays by them. They are kept beside the
     network, not in it: its layers, the move server, exams and saved AIs know nothing of them. They start at 0, so the first
-    step pulls on nothing."""
+    step pulls on nothing.
+    CLASSES (2026-12-27): the opponent's next play - its card (--aux-next), where (--aux-where), when (--aux-when) - picked
+    out of several answers. Where is a lane times a depth (LANES x depth, the left lane's first), and the summary is the same
+    for a flipped battle: the lane is read off the halves' difference, so a flipped battle gets exactly the flipped guess."""
     LR = 1e-3                                           # (their own; the network learns from them at its own rate)
+    CLASSES = {"next": "nxt", "where": "nwhere", "when": "nwhen"}                    # (guess: its answers' name in a segment, -1 none)
 
-    def __init__(self, d: int, names):
+    def __init__(self, d: int, sizes):
+        """sizes: {guess: how many answers it picks from (1: a number)}, or just the names of guesses of a number."""
         super().__init__()
-        self.heads = torch.nn.ModuleDict({k: torch.nn.Linear(d, 1) for k in names})
-        for h in self.heads.values():
-            torch.nn.init.zeros_(h.weight)
-            torch.nn.init.zeros_(h.bias)
+        sizes = dict(sizes) if isinstance(sizes, dict) else {k: 1 for k in sizes}
+        if any((n > 1) != (k in self.CLASSES) for k, n in sizes.items()) or sizes.get("where", 2) % 2:
+            raise ValueError(f"side predictions of the wrong size: {sizes}")
+        self.heads = torch.nn.ModuleDict({k: torch.nn.Linear(d, n // 2 if k == "where" else n) for k, n in sizes.items()})
+        if "where" in sizes:                            # (last: the others keep their place in the optimizer)
+            self.lane = torch.nn.Linear(d, sizes["where"] // 2, bias=False)
+        for p in self.parameters():
+            torch.nn.init.zeros_(p)
         self.opt = torch.optim.Adam(self.parameters(), lr=self.LR)
+
+    def guess(self, k: str, z, turn):
+        """Guess k from what the network kept of the decisions (keep_z): [B], or [B, answers]."""
+        x = self.heads[k](z.float())
+        if k == "where":
+            lr = self.lane(turn.float())
+            return torch.cat([x + lr, x - lr], 1)
+        return x if k in self.CLASSES else x.squeeze(-1)
+
+    @classmethod
+    def answers(cls, k: str, segs, dev):
+        """The batch's answers to guess k: numbers (NaN: none), or which one it was (-1: none)."""
+        t = np.concatenate([s[cls.CLASSES.get(k, k)] for s in segs])
+        return torch.as_tensor(t.astype(np.int64) if k in cls.CLASSES else t.astype(np.float32), device=dev)
+
+    @staticmethod
+    def has(t):
+        return ~torch.isnan(t) if t.is_floating_point() else t >= 0
+
+    @classmethod
+    def loss(cls, pred, t, count):
+        """This piece's decisions with an answer, `count` of them in the whole minibatch: the mean squared miss, or the mean
+        cross-entropy."""
+        if t.is_floating_point():
+            return cls.misses(pred, t, count)
+        ok = t >= 0
+        return torch.nn.functional.cross_entropy(pred[ok].float(), t[ok], reduction="sum") / count
 
     def saved(self) -> dict:
         return {"heads": {k: v.detach().cpu() for k, v in self.state_dict().items()}, "opt": self.opt.state_dict()}
 
     def resume(self, st) -> "SideGuess":
-        """What saved() gave: each prediction it holds goes on where it was; the optimizer's history only when all are the same."""
+        """What saved() gave: each prediction it holds goes on where it was, the optimizer's history of it too."""
         if st:
-            mine = self.state_dict()
+            mine, had = self.state_dict(), list(st["heads"])
             self.load_state_dict({**mine, **{k: v for k, v in st["heads"].items() if k in mine}})
-            if set(mine) == set(st["heads"]):
-                self.opt.load_state_dict(st["opt"])
+            now = self.opt.state_dict()                 # (it goes by the weights' order: state_dict's, there are no buffers)
+            now["state"] = {i: st["opt"]["state"][had.index(k)] for i, k in enumerate(mine)
+                            if k in had and had.index(k) in st["opt"]["state"]}
+            self.opt.load_state_dict(now)
         return self
 
     @staticmethod

@@ -98,15 +98,15 @@
       "The same guess for the opponent's towers: how much of their health it takes in the next 30 s, and the " +
       "share of that it explains. Higher: it tells pushes that will land from ones that will be stopped."},
     // (--aux-next, built 2026-12-11: off until turned on - the graphs show once the run logs them)
-    {key: "aux_next_acc", optional: true, label: "Opponent's next card guessed", avg: 10, fmt: v => pct(v), desc:
+    {key: "aux_next_acc", col: 2, sub: true, optional: true, label: "Opponent's next card guessed", avg: 10, fmt: v => pct(v), desc:
       "How often it guesses right which card the opponent plays in the next 5 s, or none. " +
-      "Beating always guessing 'no card': it reads the opponent's cycle."},
+      "Above the line's number, it reads the opponent's cycle."},
     // (--aux-where / --aux-when, from ~27420: the same guess's where and when, each beside always guessing
     // the commonest answer - in the tooltip)
-    {key: "aux_where_acc", optional: true, label: "— where it plays next", avg: 10, fmt: v => pct(v), desc:
+    {key: "aux_where_acc", col: 2, sub: true, optional: true, label: "— where it plays next", avg: 10, fmt: v => pct(v), desc:
       "How often it guesses right where the opponent's next play lands (a card, or a champion's ability: " +
       "where it stands): which lane, and their back, their side of the bridge or across. Plays within 10 s."},
-    {key: "aux_when_acc", optional: true, label: "— when it plays next", avg: 10, fmt: v => pct(v), desc:
+    {key: "aux_when_acc", col: 2, sub: true, optional: true, label: "— when it plays next", avg: 10, fmt: v => pct(v), desc:
       "How often it guesses right how soon the opponent plays next, a card or a champion's ability: under 1 s, " +
       "1-2, 2-5, 5-10 or over 10 s."},
     // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions
@@ -119,9 +119,9 @@
       "40% became 36% or 44%). Small on purpose; near 0: it stopped learning."},
     {key: "kl0", gone: "move_change", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
       "How much one update changed its behavior. Kept small on purpose so it can't throw away what it learned. Near 0 would mean it has stopped learning."},
-    {key: "clip0", col: 2, label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
+    {key: "clip0", label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
       "Share of decisions where the update hit PPO's step limit. Up to ~20% is normal; much more means the steps are too big."},
-    {key: "pg_right", col: 2, optional: true, label: "Moves pushed the right way", avg: 10, fmt: v => pct(v), desc:
+    {key: "pg_right", optional: true, label: "Moves pushed the right way", avg: 10, fmt: v => pct(v), desc:
       "Of the push each update gives (moves that went better than expected made more likely, worse ones " +
       "less), the share that moved the chances the right way, each move counted by how much better or " +
       "worse it went. 50%: no better than chance."},
@@ -178,8 +178,10 @@
       "How much its choices change without plays older than the newest 32 (the opening, pushes long ago). Part of the play history, read by its own layer. Starts at 0% and grows as it learns to use them."},
     {key: "use_core", col: 2, optional: true, label: "Attention core", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the attention core: layers where the decision, every unit, every card and the newest plays all look at each other. Starts at 0% and grows as it learns to use it."},
-    {key: "use_attention", col: 2, optional: true, label: "Attention layers", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change without layers 2 to 4 of its four attention layers, where the decision, units, cards and plays look at each other. Below: each layer skipped by itself."},
+    {key: "use_attention_all", col: 2, optional: true, label: "Attention layers", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change with all four attention layers skipped, where the decision, units, cards and plays look at each other. Below: each one skipped by itself. They overlap, so they don't add up to this."},
+    {key: "use_attention", gone: "use_attention_all", col: 2, optional: true, label: "Attention layers 2 to 4", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change with attention layers 2, 3 and 4 skipped together and layer 1 kept. Below: each layer skipped by itself."},
     {key: "use_attention_1", col: 2, optional: true, label: "— layer 1", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change with only attention layer 1 skipped and the other three kept. Near 0%: the others make up for it."},
     {key: "use_attention_2", col: 2, optional: true, label: "— layer 2", avg: 20, fmt: v => pct(v), desc:

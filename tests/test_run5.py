@@ -858,7 +858,7 @@ class Layers(unittest.TestCase):
         layers = big.blocks
         got = ts.input_use(big, tens(obs), torch.as_tensor(mask))
         each = [got.pop(f"use_attention_{i}") for i in range(1, 5)]          # (each of the four skipped alone)
-        self.assertGreater(min(each + [got["use_attention"]]), 0)
+        self.assertGreater(min(each + [got.pop("use_attention_all")]), 0)
         self.assertEqual((len(set(each)), [k for k in got if "use_attention_" in k]), (4, []))
         self.assertIs(big.blocks, layers)
         self.assertTrue(torch.equal(bufs[0], net.stats_unit_real) and torch.equal(bufs[1], net.stats_card_real))
@@ -944,7 +944,9 @@ class Abilities(unittest.TestCase):
 
 
 class SidePredictions(unittest.TestCase):
-    """--aux-damage / --aux-dealt on the symmetrical network (2026-12-27): guesses kept beside it (rl.learn.SideGuess)."""
+    """--aux-damage / --aux-dealt and --aux-next / --aux-where / --aux-when on the symmetrical network (2026-12-27): guesses
+    kept beside it (rl.learn.SideGuess)."""
+    ALL = ("dmg", "dealt", "next", "where", "when")
 
     @staticmethod
     def batch(n=48, lost=None, seed=0):
@@ -956,42 +958,46 @@ class SidePredictions(unittest.TestCase):
             x = lost(s["obs"]["scalars"].astype(np.float32)) if lost else rng.random(k)
             s["dmg"], s["dealt"] = x.astype(np.float32), rng.random(k).astype(np.float32)
             s["dmg"][::5] = s["dealt"][1::7] = np.nan           # (their 30 s ran past the batch's end)
+            for key, n_, kind in (("nxt", 40, np.int16), ("nwhere", ts.WHERE_N, np.int8), ("nwhen", ts.WHEN_N, np.int8)):
+                s[key] = rng.integers(-1, n_, k).astype(kind)   # (the opponent's next play: -1 none)
         return segs
 
     @staticmethod
     def side(net, names=("dmg", "dealt"), seed=None):
         from rl.learn import SideGuess
-        g = SideGuess(net.d, names)
+        size = {"dmg": 1, "dealt": 1, "next": len(net.card_emb.weight), "where": ts.WHERE_N, "when": ts.WHEN_N}
+        g = SideGuess(net.d, {k: size[k] for k in names})
         if seed is not None:                    # (as after some learning: they pull on the network from the first step)
             torch.manual_seed(seed)
-            for h in g.heads.values():
-                torch.nn.init.normal_(h.weight, std=0.3)
+            for p in g.parameters():
+                if p.dim() > 1:
+                    torch.nn.init.normal_(p, std=0.3)
         return g
 
     def on(self, side, **kw):
-        return settings(**{**dict(aux_damage=1.0, aux_dealt=1.0, _side=side), **kw})
+        return settings(**{**dict(aux_damage=1.0, aux_dealt=1.0, aux_next=1.0, aux_where=1.0, aux_when=1.0, _side=side), **kw})
 
     def test_off_changes_nothing_and_a_fresh_guess_pulls_on_nothing(self):
         segs, start = self.batch(), tiny(0)
         nets = [copy.deepcopy(start) for _ in range(3)]
         learn(nets[0], segs, settings(minibatch=48, epochs=1), lr=0.1, adam=False)
         learn(nets[1], segs, self.on(None, minibatch=48, epochs=1), lr=0.1, adam=False)
-        g = self.side(start)
+        g = self.side(start, self.ALL)
         learn(nets[2], segs, self.on(g, minibatch=48, epochs=1), lr=0.1, adam=False)       # (one step: the guesses are still 0)
         for k, v in nets[0].state_dict().items():
             self.assertTrue(torch.equal(v, nets[1].state_dict()[k]), k)
             self.assertLess(float((v - nets[2].state_dict()[k]).abs().max()), 1e-6, k)
-        self.assertTrue(all(bool(h.weight.any()) for h in g.heads.values()))                # (they learned)
+        self.assertTrue(all(bool(p.any()) for p in g.parameters()))                         # (they learned)
         self.assertIsNone(nets[2].keep_z)
         copy.deepcopy(nets[2])
 
     def test_the_step_is_the_loss_worked_out_by_hand(self):
-        """The network's step with the guesses less its step without them = the gradient of the mean squared miss over the
-        decisions that have a target; in pieces as in one."""
+        """The network's step with the guesses less its step without them = the gradient of the mean squared miss (the
+        opponent's next play: the mean cross-entropy) over the decisions that have a target; in pieces as in one."""
         segs, start = self.batch(), tiny(0)
         kw = dict(minibatch=48, epochs=1)
         for piece in (0, 10):
-            for names in (("dmg",), ("dealt",), ("dmg", "dealt")):
+            for names in (("dmg",), ("dealt",), ("next",), ("where",), ("when",), self.ALL):
                 g = self.side(start, names, 3)
                 want, by_hand = copy.deepcopy(start), 0.0
                 obs = tens({k: np.concatenate([s["obs"][k] for s in segs]) for k in segs[0]["obs"]})
@@ -1004,6 +1010,13 @@ class SidePredictions(unittest.TestCase):
                         t = torch.as_tensor(np.concatenate([s[k] for s in segs]))
                         ok = ~torch.isnan(t)
                         by_hand = by_hand + w * (g.heads[k](z[0]).squeeze(-1)[ok] - t[ok]).pow(2).mean()
+                for k, key, w in (("next", "nxt", 0.3), ("where", "nwhere", 0.2), ("when", "nwhen", 0.1)):
+                    if k in names:
+                        t = torch.as_tensor(np.concatenate([s[key] for s in segs]).astype(np.int64))
+                        x = g.heads[k](z[0])
+                        if k == "where":
+                            x = torch.cat([x + g.lane(z[1]), x - g.lane(z[1])], 1)
+                        by_hand = by_hand - w * torch.log_softmax(x, 1)[t >= 0, t[t >= 0]].mean()
                 by_hand.backward()
                 got = []
                 clip = torch.nn.utils.clip_grad_norm_
@@ -1011,7 +1024,8 @@ class SidePredictions(unittest.TestCase):
                     torch.nn.utils.clip_grad_norm_ = lambda ps, m: clip(ps, 1e9)
                     for side in (None, copy.deepcopy(g)):
                         net = copy.deepcopy(start)
-                        learn(net, segs, self.on(side, aux_damage=0.7, aux_dealt=0.4, micro=piece, **kw), lr=1.0, adam=False)
+                        learn(net, segs, self.on(side, aux_damage=0.7, aux_dealt=0.4, aux_next=0.3, aux_where=0.2, aux_when=0.1,
+                                                 micro=piece, **kw), lr=1.0, adam=False)
                         got.append(net)
                 finally:
                     torch.nn.utils.clip_grad_norm_ = clip
@@ -1055,32 +1069,106 @@ class SidePredictions(unittest.TestCase):
             self.assertNotIn("aux_dealt_r2", a._times)
             json.dumps(a._times)
 
+    def test_the_opponents_next_play_is_learned(self):
+        """Its card, where (the lane too: the summary alone is the same for a flipped battle) and when, learned from what
+        shows in the inputs; the log says how often each is right, beside always guessing the commonest answer."""
+        from rl.mirror import UNIT_X
+        net = tiny(0)
+        segs, side = self.batch(48), self.side(net, ("next", "where", "when"))
+        segs = [{**s, "obs": {k: v.copy() for k, v in s["obs"].items()}} for s in segs]
+        rng = np.random.default_rng(4)
+        for s in segs:
+            k = len(s["act"])
+            many, left = rng.integers(0, 3, k), rng.integers(0, 2, k)
+            s["obs"]["scalars"][:, 11] = many / 2                       # (which card, how deep and when: off one number)
+            s["obs"]["units"][:, :, UNIT_X] = np.where(s["obs"]["unit_ids"] > 0, np.where(left, 0.2, 0.8)[:, None], 0)
+            s["nxt"], s["nwhere"], s["nwhen"] = many * 5, 3 * (1 - left) + many, many + 1
+            s["nxt"][::5] = -1
+        a = self.on(side, half=0, minibatch=24, epochs=1, measure_every=1000)
+        np.random.seed(0)
+        torch.manual_seed(0)
+        opt, seen = torch.optim.Adam(net.parameters(), lr=1e-3), []
+        for _ in range(60):
+            ts.sym_update(net, opt, segs, a, N_ACTIONS)
+            seen.append([a._times[f"aux_{k}_acc"] for k in ("next", "where", "when")])
+            if len(seen) == 1:
+                self.assertLessEqual({"next_play", "next_where", "next_when"}, set(a._times["grad_parts"]))
+        for k, x in zip(("next", "where", "when"), seen[-1]):
+            self.assertGreater(x, 0.85, (k, seen[::10]))
+        t = np.concatenate([s["nxt"] for s in segs])
+        self.assertAlmostEqual(a._times["aux_next_n"], (t >= 0).mean(), places=3)
+        self.assertAlmostEqual(a._times["aux_next_base"], np.bincount(t[t >= 0]).max() / (t >= 0).sum(), places=3)
+        self.assertAlmostEqual(a._times["aux_next_play"], (t[t >= 0] > 0).mean(), places=3)
+        json.dumps(a._times)
+
+    def test_a_flipped_battle_gets_the_flipped_guess(self):
+        """Flipped left-right: the same card and time, and the other lane at the same depth."""
+        from rl.mirror import mirror_obs
+        net, segs = tiny(0), self.batch()
+        g = self.side(net, self.ALL, 5)
+        obs = tens({k: np.concatenate([s["obs"][k] for s in segs]) for k in segs[0]["obs"]})
+        got = []
+        for o in (obs, {**obs, **mirror_obs(obs)}):
+            net.keep_z = z = []
+            with torch.no_grad():
+                net(o, None)
+                got.append({k: g.guess(k, *z) for k in self.ALL})
+            net.keep_z = None
+        lanes = got[1]["where"][:, [3, 4, 5, 0, 1, 2]]
+        for k in self.ALL:
+            self.assertLess(float((got[0][k] - (lanes if k == "where" else got[1][k])).abs().max()), 1e-3, k)
+        self.assertGreater(float((got[0]["where"] - got[1]["where"]).abs().max()), 0.05)      # (it does tell the lanes apart)
+
+    def test_a_batch_saved_when_asked(self):
+        """<run>/save_batch.txt: whole pieces up to that many decisions, the network and the guesses before learning; once."""
+        net, segs = tiny(0), self.batch()
+        g = self.side(net, self.ALL, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(ts.save_batch(tmp, segs, 7, net, g))
+            (Path(tmp) / "save_batch.txt").write_text("20", encoding="utf-8")       # (pieces of 16: two of them)
+            f = ts.save_batch(tmp, segs, 7, net, g)
+            self.assertIsNone(ts.save_batch(tmp, segs, 8, net, g))
+            got = torch.load(f, weights_only=False)
+        self.assertEqual((got["it"], len(got["segs"])), (7, 2))
+        self.assertTrue(alike(net, net_for(got)))
+        for a, b in zip(got["segs"], segs):
+            self.assertEqual(set(a), set(b))
+            self.assertTrue(all(np.array_equal(a["obs"][k], b["obs"][k]) for k in b["obs"]))
+        learn(net_for(got), got["segs"], self.on(self.side(net, self.ALL).resume(got["side"])))      # (what it is for)
+
     def test_no_targets_and_only_the_win_estimate(self):
         segs, net = self.batch(), tiny(0)
         for s in segs:
             s["dmg"][:] = np.nan
-        g = self.side(net, seed=1)
+            s["nxt"][:] = s["nwhere"][:] = -1
+        g = self.side(net, self.ALL, seed=1)
         a = self.on(g)
         learn(net, segs, a)
         self.assertTrue(all(torch.isfinite(p).all() for p in [*net.parameters(), *g.parameters()]))
-        self.assertNotIn("aux_dmg_r2", a._times)
+        self.assertFalse({"aux_dmg_r2", "aux_next_acc", "aux_where_acc"} & set(a._times))
         before = copy.deepcopy(g.state_dict())
         learn(net, segs, self.on(g, _value_first=True))         # (--value-first: they wait too)
         self.assertTrue(all(torch.equal(v, before[k]) for k, v in g.state_dict().items()))
-        for s in segs:                          # (targets that never came are an error, not silence)
-            del s["dmg"]
-        with self.assertRaises(KeyError):
-            learn(net, segs, a)
+        for key in ("dmg", "dealt", "nxt", "nwhere", "nwhen"):          # (targets that never came are an error, not silence)
+            with self.assertRaises(KeyError):
+                learn(net, [{k: v for k, v in s.items() if k != key} for s in segs], a)
 
     def test_targets_of_both_sides_with_forced_moments(self):
         """What the workers write down (--both-sides, --skip-forced): each side's decisions get the health its own and the
-        other's towers lose in the 30 s after them, whatever moments without a choice lie between."""
+        other's towers lose in the 30 s after them, and the other side's next play - its card (within 5 s), its area in their
+        own view (within 10 s) and how soon - whatever moments without a choice lie between."""
+        from rl.engine import ARENA_H, ARENA_W
         share = lambda side, sec: max(0.0, 1 - (0.004 if side else 0.01) * sec)          # noqa: E731
         end, now = 100, [0]
         b = types.SimpleNamespace(tower_fraction=lambda t: share(t, now[0]), towers=[1], crashed=False, played=[[], []], sent=[[], []],
                                   tick=0, abilities=[[], []])
         deck = types.SimpleNamespace(label="x", source="x")
-        env = types.SimpleNamespace(battle=b, decks=[deck, deck], enc=types.SimpleNamespace(vocab=types.SimpleNamespace(card_id={})))
+        env = types.SimpleNamespace(battle=b, decks=[deck, deck], enc=types.SimpleNamespace(
+            vocab=types.SimpleNamespace(card_id={"Knight": 7, "Hog": 9}), view_x=lambda t, x: ARENA_W - x if t else x,
+            view_y=lambda t, y: ARENA_H - y if t else y))
+        # (side 0's Knight behind its own left princess tower, side 1's Hog at the bridge on side 0's right: both at second 50)
+        plays, at = [("Knight", 3000, 5000), ("Hog", 15000, 17000)], 50
+        area = [3 * 1 + 1, 3 * 1 + 0]                   # (as the OTHER side sees it: 0 sees the Hog, 1 the Knight, turned round)
         seen = lambda sec: [{"scalars": np.array([0.0] * 11 + [share(t, sec), share(1 - t, sec)], np.float32)} for t in (0, 1)]      # noqa: E731
         s, had = {"env": env}, ts._W.get("keep")
         ts._W["keep"] = ("scalars",)
@@ -1089,12 +1177,17 @@ class SidePredictions(unittest.TestCase):
             for sec in range(end):
                 s["obs"], s["info"], b.tick = seen(sec), [{"t_ms": sec * 1000}] * 2, sec * 20
                 now[0] = sec + 1
+                n_had = [len(p) for p in b.played]
+                if sec == at:
+                    for t, (card, x, y) in enumerate(plays):
+                        b.played[t].append((b.tick, card, 3))
+                        b.sent[t].append((b.tick, card, x, y, False))
                 for t in (0, 1):
                     free = (sec + t) % 3 != 0           # (the others: one possible move, not written down)
                     if free:
                         asked[t].append(sec)
                     ts._record(s, recs[t], t, (0, 0.0, 0.0) if free else None, [np.ones(8, bool)] * 2, [0.0, 0.0], sec == end - 1,
-                               [{"t_ms": (sec + 1) * 1000}] * 2, (b.tick, [0, 0], [0, 0]))
+                               [{"t_ms": (sec + 1) * 1000}] * 2, (b.tick, n_had, [0, 0]))
         finally:
             ts._W.pop("keep") if had is None else ts._W.__setitem__("keep", had)
         for t in (0, 1):
@@ -1104,7 +1197,12 @@ class SidePredictions(unittest.TestCase):
                 to = min(sec + 30, end)
                 self.assertAlmostEqual(mine, share(t, sec) - share(t, to), places=5)
                 self.assertAlmostEqual(other, share(1 - t, sec) - share(1 - t, to), places=5)
-            self.assertFalse(recs[t]["dmg_wait"] or recs[t]["dealt_wait"])
+            for sec, *got in zip(asked[t], tr["nxt"], tr["nwhere"], tr["nwhen"]):
+                to = at - sec if sec <= at else 99
+                want = [(9, 7)[t] if to <= 5 else 0 if sec < end - 5 else -1, area[t] if to < 10 else -1,
+                        sum(to >= x for x in (1, 2, 5, 10)) if to < 99 or sec < end - 10 else -1]
+                self.assertEqual(got, want, (t, sec))
+            self.assertFalse(any(recs[t][k] for k in ("dmg_wait", "dealt_wait", "nxt_wait", "ww_wait")))
 
     def test_kept_beside_the_network(self):
         """The trainer's file carries the guesses and still opens as the same network; one added later leaves the other as it was."""
@@ -1119,8 +1217,17 @@ class SidePredictions(unittest.TestCase):
         again = SideGuess(net.d, ("dmg", "dealt")).resume(st["side"])
         self.assertTrue(all(torch.equal(v, again.state_dict()[k]) for k, v in g.state_dict().items()))
         self.assertEqual(len(again.opt.state), 4)
-        one = SideGuess(net.d, ("dmg",)).resume(st["side"])
-        self.assertTrue(torch.equal(one.heads["dmg"].weight, g.heads["dmg"].weight) and not one.opt.state)
+        one = SideGuess(net.d, ("dealt",)).resume(st["side"])
+        more = self.side(net, self.ALL).resume(st["side"])                  # (2026-12-27: three added beside the damage ones)
+        for new in (one, more):                 # (each goes on with its own weights and its own optimizer's history)
+            self.assertTrue(torch.equal(new.heads["dealt"].weight, g.heads["dealt"].weight))
+            for x in ("weight", "bias"):
+                was, now = (o.opt.state[getattr(o.heads["dealt"], x)] for o in (g, new))
+                self.assertTrue(all(torch.equal(v, now[k]) for k, v in was.items()))
+        self.assertEqual((len(one.opt.state), len(more.opt.state)), (2, 4))
+        self.assertFalse(bool(more.heads["next"].weight.any() or more.lane.weight.any()))
+        learn(net, self.batch(), self.on(more))                             # (and learns on)
+        self.assertEqual(len(more.opt.state), 11)
         self.assertFalse(bool(SideGuess(net.d, ("dmg",)).resume(None).heads["dmg"].weight.any()))
 
 
@@ -1131,7 +1238,7 @@ class Start(unittest.TestCase):
         a = ts.make_parser().parse_args([])
         self.assertEqual(ts.sym_refuses(a), [])
         for name in ("card_floor", "ability_floor", "calm_tile_coef", "save_floor", "big_floor_coef", "xbow_floor", "spell_aim_coef",
-                     "mirror", "sym", "canon", "agree", "teach", "aux_next", "aux_where", "aux_when",
+                     "mirror", "sym", "canon", "agree", "teach",
                      "graph_learn", "core", "new_layer_boost"):
             b = copy.copy(a)
             self.assertTrue(hasattr(b, name), name)
