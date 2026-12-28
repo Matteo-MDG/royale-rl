@@ -52,6 +52,9 @@ MOVE_GROUPS = (("wait", 0, ABILITY), ("ability", ABILITY, ABILITY2 + 1), ("save"
 
 # a paired search's copies made all at once (EngineBattle.fork_many); False: one by one (tests compare)
 FORK_AT_ONCE = True
+# A copy's decisions with one legal move are made without asking the network, and a copy with only such decisions
+# doesn't wait for the others' answers (user 2026-12-27; TileSearch._asks, _play_out). The same moves either way
+SKIP_ONE_MOVE = True
 
 
 def move_group(action: int) -> int:
@@ -310,7 +313,8 @@ class TileSearch:
         # copy could be made), seconds spent searching
         # (stale: copies whose candidate was no longer legal when the thinking time was over)
         self.stats = {"plays": 0, "searched": 0, "moved": 0, "held": 0, "copies": 0, "real_cards": 0, "failed": 0,
-                      "seconds": 0.0, "stale": 0}
+                      "seconds": 0.0, "stale": 0, "one_move": 0}
+        # (one_move: the copies' decisions with one legal move, made without the network: _asks)
         # how sure the network was at the searches (cfg.sure): n noted, skip(ped), and per tenth of
         # sureness (0-0.1 ... 0.9-1) cf<i> searches and cm<i> of those that changed the network's move
         self.sure = {"n": 0, "skip": 0, **{f"cf{i}": 0 for i in range(10)}, **{f"cm{i}": 0 for i in range(10)}}
@@ -632,12 +636,32 @@ class TileSearch:
                     r[1].close()
         return out
 
+    def _asks(self, rs) -> list:
+        """The deciding players of copies rs that have a choice: [(copy, team, its legal moves)]. One
+        with a single legal move gets it here, without the network (SKIP_ONE_MOVE): the move it would
+        have answered, as real battles do it (rl.infer.PolicyClient.forced)."""
+        forced = getattr(self.client, "forced", None) if SKIP_ONE_MOVE else None
+        ask = []
+        for r in rs:
+            for t in (0, 1):
+                if t in r[2] or not r[1]._acting(t):
+                    continue
+                m = r[1]._mask(t)
+                a = forced(self.key, m) if forced else None
+                if a is None:
+                    ask.append((r, t, m))
+                else:
+                    r[2][t] = a
+                    self.stats["one_move"] += 1
+        return ask
+
     def _play_out(self, runs, ends: list[int], seeds):
         """Every copy played on to its candidate's end (or its battle's), both sides' moves from the
         network. Lockstep (cfg.lockstep): each round every deciding player's move is asked at once,
         then every copy steps. Otherwise two halves take turns: while one half's moves are on their
         way, the other half steps with the moves it got - each copy the same moves as in lockstep
-        (a copy's move depends only on what it shows and its own draw)."""
+        (a copy's move depends only on what it shows and its own draw). A copy nobody has a choice in
+        steps on at once, up to its next choice, instead of waiting for the others' answers."""
         from .infer import ROWS
         live = list(runs)
         if self.cfg.bare:
@@ -680,11 +704,11 @@ class TileSearch:
             while live:
                 waiting(live)
                 # the moves of every copy's players deciding now (both sides), asked at once
-                ask = [(r, t) for r in live for t in (0, 1) if t not in r[2] and r[1]._acting(t)]
+                ask = self._asks(live)
                 if ask:
-                    draws = [move_draw(seeds[r[3]], t, r[1].battle.tick) for r, t in ask] if seeds else None
-                    acts, _ = self._ask([r[1]._obs(t) for r, t in ask], [r[1]._mask(t) for r, t in ask], [self._how(t) for _, t in ask], draws)
-                    for (r, t), a in zip(ask, acts):
+                    draws = [move_draw(seeds[r[3]], t, r[1].battle.tick) for r, t, _ in ask] if seeds else None
+                    acts, _ = self._ask([r[1]._obs(t) for r, t, _ in ask], [m for _, _, m in ask], [self._how(t) for _, t, _ in ask], draws)
+                    for (r, t, _), a in zip(ask, acts):
                         r[2][t] = int(a)
                 self._step_all(live)
                 live = [r for r in live if not r[1].battle.over and r[1].battle.tick < ends[r[0]]]
@@ -693,14 +717,28 @@ class TileSearch:
         first = [0, half]                           # (each half's own request slots: both can be out at once)
         out = [None, None]                          # (each half's moves on their way: (the players asked, requests))
 
+        def done(r):
+            return r[1].battle.over or r[1].battle.tick >= ends[r[0]]
+
         def launch(g):
-            waiting(groups[g])
-            ask = [(r, t) for r in groups[g] for t in (0, 1) if t not in r[2] and r[1]._acting(t)]
+            ask, free = [], groups[g]
+            while free:
+                waiting(free)
+                got = self._asks(free)
+                ask += got
+                if not SKIP_ONE_MOVE:
+                    break
+                held = {id(r) for r, _, _ in got}
+                free = [r for r in free if id(r) not in held]
+                if free:
+                    self._step_all(free)
+                    free = [r for r in free if not done(r)]
+            groups[g] = [r for r in groups[g] if not done(r)]
             out[g] = None
             if not ask:
                 return
-            draws = [move_draw(seeds[r[3]], t, r[1].battle.tick) for r, t in ask] if seeds else [None] * len(ask)
-            items = [(r[1]._obs(t), r[1]._mask(t), d, self._how(t)) for (r, t), d in zip(ask, draws)]
+            draws = [move_draw(seeds[r[3]], t, r[1].battle.tick) for r, t, _ in ask] if seeds else [None] * len(ask)
+            items = [(r[1]._obs(t), m, d, self._how(t)) for (r, t, m), d in zip(ask, draws)]
             reqs = [items[i:i + ROWS] for i in range(0, len(items), ROWS)]
             for s, req in enumerate(reqs):
                 self.client.send([(self.key, [o], [m], h, [d]) for o, m, d, h in req], slot=first[g] + s)
@@ -725,10 +763,10 @@ class TileSearch:
                         continue
                     if out[g] is not None:
                         ask, acts = collect(g)
-                        for (r, t), a in zip(ask, acts):
+                        for (r, t, _), a in zip(ask, acts):
                             r[2][t] = a
                     self._step_all(groups[g])
-                    groups[g] = [r for r in groups[g] if not r[1].battle.over and r[1].battle.tick < ends[r[0]]]
+                    groups[g] = [r for r in groups[g] if not done(r)]
                     launch(g)
         finally:
             for g in (0, 1):                        # (failed: the answers still out are read, unused)

@@ -15,7 +15,7 @@ over another, as a worker does. rl/exam.py _run_games starts them.
 from __future__ import annotations
 
 # the stats a helper's share of copies adds to its search's
-_COPY_STATS = ("copies", "real_cards", "stale")
+_COPY_STATS = ("copies", "real_cards", "stale", "one_move")
 
 
 def helper_loop(work, client):

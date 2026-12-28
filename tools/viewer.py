@@ -40,6 +40,8 @@ from rl.decks import ARCHETYPES, DECK_CHANGES, HUMAN_LABEL, changes_in, to_inter
 from rl.cards import CardTable  # noqa: E402
 from rl.replay import display_names  # noqa: E402
 from rl.deck_names import HumanDecks  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))      # (python -I leaves this folder out)
+import deck_types  # noqa: E402
 
 
 _TRAINING_SEEN = {}
@@ -449,6 +451,10 @@ class RunStats:
                "stage_opponents": lambda a, b: _mixes_line(a, b),
                "hold": lambda a, b: (f"May move from human play: {a:g} → {b:g}" if b else "Hold to human play off"),
                "hold_share": lambda a, b: f"Human-taught AI asked about {a:.0%} → {b:.0%} of each batch",
+               **{k: (lambda a, b, t=t: f"{t}: {'on' if not a else 'off' if not b else f'weight {a:g} → {b:g}'}")
+                  for k, t in (("aux_damage", "Predicts tower damage taken"), ("aux_dealt", "Predicts tower damage dealt"),
+                               ("aux_next", "Predicts the opponent's next card"), ("aux_when", "Predicts when the opponent plays"),
+                               ("aux_where", "Predicts where the opponent plays"))},
                "human_share": lambda a, b: f"Battles between decks people play: {a:.0%} → {b:.0%}",
                "value_first": lambda a, b: f"First updates for the win estimate alone: {a} → {b}",
                "mirror": lambda a, b: ("Mirror training off" if not b else "Mirror training on" if not a
@@ -838,7 +844,7 @@ class RunStats:
                     "family_cards": decks_now()["family_cards"], "family_lists": decks_now()["family_lists"],
                     "family_list_cards": decks_now()["family_list_cards"],
                     "family_names": decks_now()["family_names"], "list_names": decks_now()["list_names"],
-                    "champions": decks_now()["champions"],
+                    "champions": decks_now()["champions"], "deck_types": {"of": deck_types.TYPE_OF, "same": deck_types.SAME},
                     # (the updates are run3's: another run has no deck eras)
                     "deck_eras": [u for u, _, _ in (decks_now()["changes"] if changes_in(self.folder.name) else [])],
                     # each learning rate's stretch and the average update size / clipped share it gave

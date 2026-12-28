@@ -360,6 +360,26 @@ class Server(unittest.TestCase):
         server.set_net("play", tiny(3).state_dict())
         self.assertFalse(server._in_full("play"))
 
+    def test_half_check_halves_a_scale_that_runs_over(self):
+        """The scale doubles until half precision's numbers run over: the check then halves it and compares again, as a learning
+        step does (2026-12-27: it took that for a failure, ~5 min in full precision each time). A real failure stays one."""
+        a = types.SimpleNamespace(clip=0.2, vf=0.5)
+        for dev in ("cpu",) + (("cuda",) if torch.cuda.is_available() else ()):
+            net, (obs, mask) = tiny(3).to(dev), rows(12, 7)
+            m, ob = torch.as_tensor(mask, device=dev), tens(obs, dev)
+            act = m.float().argmax(1)
+            x = (ob, m, act, torch.full((12,), -3.0, device=dev), torch.linspace(-2, 2, 12, device=dev), torch.linspace(-1, 1, 12, device=dev), a, 1)
+            scaler = torch.amp.GradScaler(dev, init_scale=2.0 ** 34)
+            self.assertFalse(ts.half_compare(net, scaler, *x)["finite"], dev)       # (what it met: over at this scale)
+            got = ts.half_check(net, scaler, *x)
+            self.assertTrue(got["finite"] and got["grad_cos"] > 0.99, (dev, got))
+            self.assertEqual(got["scale_cut"], [2.0 ** 34, scaler.get_scale()])
+            self.assertNotIn("scale_cut", ts.half_check(net, scaler, *x))          # (and it stays where the numbers fit)
+            fine = scaler.get_scale()
+            bad = (*x[:4], x[4] * float("nan"), *x[5:])
+            self.assertFalse(ts.half_check(net, scaler, *bad)["finite"])
+            self.assertEqual(scaler.get_scale(), fine)
+
     def test_rows_for_the_half_check(self):
         """The positions compared are a batch's own rows, each with its own legal moves."""
         some_rows = ts.some_rows
@@ -731,7 +751,7 @@ class HumanDecks(unittest.TestCase):
         popular ones more often; its result tells the types apart."""
         import collections
         from rl.decks import HUMAN_LABEL, DeckStage, human_decks
-        from rl.exam import _kinds, draw_decks
+        from rl.exam import _rules, draw_decks
         st, every = DeckStage.parse("human:all", CARDS), human_decks(CARDS, "all")
         games = [draw_decks(st, g, g % 2, True) for g in range(600)]
         self.assertEqual(games, [draw_decks(DeckStage.parse("human:all", CARDS), g, g % 2, True) for g in range(600)])
@@ -746,10 +766,10 @@ class HumanDecks(unittest.TestCase):
         total = sum(d.weight for d in every)
         self.assertLess(max(abs(got[c] / len(many) - w / total) for c, w in want.items()), 0.015)
         rows = [{"deck": HUMAN_LABEL, "won": g % 3 == 0, "draw": False, "cards": dict.fromkeys(games[g][g % 2].cards, 0)} for g in range(600)]
-        kinds = _kinds(rows)
+        kinds = _rules(rows)
         self.assertEqual((sum(n for _, n in kinds.values()), sum(w for w, _ in kinds.values())), (600, 200))
         self.assertGreater(len(kinds), 20)
-        self.assertEqual(_kinds([{"deck": "Hog 2.6 Cycle"}]), {})
+        self.assertEqual(_rules([{"deck": "Hog 2.6 Cycle"}]), {})
 
     def test_the_stage_passes_on_its_exam_decks(self):
         """Every place of the trainer that picks, plays or counts the stage's exams asks for the exam's decks, not training's."""
@@ -833,10 +853,13 @@ class Layers(unittest.TestCase):
         self.assertLess(ts.unit_attn_effect(net, tens(alone), torch.as_tensor(mask))[0], 1e-5)
         for part in (net.put, net.board):
             self.assertNotIn("forward", vars(part))
-        self.assertNotIn("use_attention", got)                      # (one layer only: none to leave out)
+        self.assertEqual([k for k in got if "use_attention" in k], [])      # (one layer only: none to leave out)
         big = SymNet(net.unit_emb.weight.shape[0] - 1, net.card_emb.weight.shape[0] - 1, "half")
         layers = big.blocks
-        self.assertGreater(ts.input_use(big, tens(obs), torch.as_tensor(mask))["use_attention"], 0)
+        got = ts.input_use(big, tens(obs), torch.as_tensor(mask))
+        each = [got.pop(f"use_attention_{i}") for i in range(1, 5)]          # (each of the four skipped alone)
+        self.assertGreater(min(each + [got["use_attention"]]), 0)
+        self.assertEqual((len(set(each)), [k for k in got if "use_attention_" in k]), (4, []))
         self.assertIs(big.blocks, layers)
         self.assertTrue(torch.equal(bufs[0], net.stats_unit_real) and torch.equal(bufs[1], net.stats_card_real))
         self.assertTrue(all(torch.equal(v, net.state_dict()[k]) for k, v in before.items()))

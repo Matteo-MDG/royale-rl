@@ -1888,6 +1888,9 @@ def _input_use(net, obs, mask, n: int, act=None) -> dict:
                 net.blocks = deep[:1]
                 try:
                     out["use_attention"] = moved(run(ob))
+                    for i in range(len(deep)):               # (and each one skipped by itself, the first too: user 2026-12-27)
+                        net.blocks = torch.nn.ModuleList(b for j, b in enumerate(deep) if j != i)
+                        out[f"use_attention_{i + 1}"] = moved(run(ob))
                 finally:
                     net.blocks = deep
             for key, buf in (("use_unit_stats", net.stats_unit_real), ("use_card_stats", net.stats_card_real)):
@@ -2189,6 +2192,23 @@ def step_nudge_cos(net, ob, m, act, old_logp, adv, ret, a, lrs: dict, draws: int
 
 
 def half_check(net, scaler, ob, m, act, old_logp, adv, ret, a, reps: int = 3) -> dict:
+    """half_compare, with the scale halved while half precision's numbers run over. The scaler doubles its scale every 2,000 steps
+    until they do: a learning step then halves it and goes on, but a check that met it first took it for a failure, and that
+    update learned in full precision for ~5 min (run5 123, 492, 533 and 537, all at 131072 or 262144). A signal that is no
+    number at a scale of 1024 either is a real failure (the scale is put back)."""
+    out = half_compare(net, scaler, ob, m, act, old_logp, adv, ret, a, reps)
+    start = scaler.get_scale()
+    while not out["finite"] and scaler.get_scale() > 1024:
+        scaler.update(scaler.get_scale() / 2)
+        out = half_compare(net, scaler, ob, m, act, old_logp, adv, ret, a, 1)
+    if not out["finite"]:
+        scaler.update(start)
+    elif scaler.get_scale() != start:
+        out["scale_cut"] = [start, scaler.get_scale()]
+    return out
+
+
+def half_compare(net, scaler, ob, m, act, old_logp, adv, ret, a, reps: int = 3) -> dict:
     """One minibatch through the network and back both ways, in full and in half precision (--half),
     nothing learned from it: -> {ms32, ms16: the time of each (the best of `reps`), finite: no number went
     wrong in half, grad_cos: how alike the two learning signals are (the cosine between the two
@@ -7512,11 +7532,12 @@ def main(argv=None):
                         row[key] = ls_
                         if key == "list_all":
                             list_window.append(ls_)
-                # real players' decks by type, as our families: {type: [score, battles]} (measured only)
-                from rl.deck_names import count_kinds
-                hk = count_kinds(eps)
-                if hk:
-                    row["human_kinds"] = hk
+                # real players' decks by kind: {kind: [score, battles]} (measured only; the viewer puts the kinds together
+                # into types, tools/deck_types.py. Rows up to run5's restart after 525 hold types: "human_kinds")
+                from rl.deck_names import count_rules
+                hr = count_rules(eps)
+                if hr:
+                    row["human_rules"] = hr
                 # against past snapshots: each one's [score, battles] (snap_all; --snapshot-focus)
                 sa = {}
                 for e in eps:

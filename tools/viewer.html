@@ -1689,6 +1689,7 @@ function normShares(w) {
 // lists go beyond the main list's style; the logs, exams and picks keep the family's own key
 let FAMNAME = {};
 const dn = k => FAMNAME[k] || k;
+let DECKTYPES = {of: {}, same: []};                  // real players' decks: {kind: its type}, tools/deck_types.py
 // a deck list's name as shown, from rl/decks.py LIST_NAMES (/names and /stats send it): each list told
 // apart from its family's others by its cards; the logs keep the list's own key
 var LISTNAME = {};
@@ -1906,20 +1907,29 @@ function renderLists(rows, deck, stageStarts, events, familyLists, pairWindow) {
   if (!any) return;
   const lists = !deck ? [] : (familyLists && familyLists[deck]) || [];
   if (rows.some(r => (r.deck_stats || {})[HUMAN])) {
-    // (a run with human decks: a line for each deck type, our families by their shown name and the human decks by
-    // the type their cards give them, rl/deck_names.py deck_kind, added up)
+    // (a run with human decks: a line for each deck type. The log counts them by kind, human_rules, put together into types by
+    // tools/deck_types.py; older rows were counted by broader types, human_kinds, with our own families beside them: once there are
+    // newer ones, those only count for a type that still holds the same decks)
     const WIN = pairWindow || 250, end = rows[rows.length - 1].it, ours = {}, names = new Set(), got = {};
     for (const f of Object.keys(familyLists || {})) (ours[dn(f)] = ours[dn(f)] || []).push(f);
     Object.keys(ours).forEach(k => names.add(k));
+    const byKind = rows.some(r => r.human_rules), typeOf = k => DECKTYPES.of[k] || "Other";
     for (const r of rows) Object.keys(r.human_kinds || {}).forEach(k => names.add(k));
+    for (const r of rows) Object.keys(r.human_rules || {}).forEach(k => names.add(typeOf(k)));
     const at = (r, k) => {
-      if (!r.human_kinds) return null;                                         // (from before they were counted)
+      if (r.human_rules) return Object.entries(r.human_rules).reduce((s, [d, x]) => typeOf(d) === k ? [s[0] + x[0], s[1] + x[1]] : s, [0, 0]);
+      if (!r.human_kinds || (byKind && !DECKTYPES.same.includes(k))) return null;   // (from before they were counted so)
       const sum = [0, 0], add = x => { sum[0] += x[0]; sum[1] += x[1]; };
       if (r.human_kinds[k]) add(r.human_kinds[k]);
       for (const f of ours[k] || []) Object.values((r.deck_stats || {})[f] || {}).forEach(add);
       return sum;
     };
     for (const r of rows) if (r.it > end - WIN) for (const k of names) got[k] = (got[k] || 0) + (at(r, k) || [0, 0])[1];
+    // (a type with no battle in the newest 50 updates isn't played any more: its graph would stand still. "Rune Giant" was
+    // only our own deck, out of training since 423 - user 2026-12-27)
+    const fresh = new Set();
+    for (const r of rows) if (r.it > end - 50) for (const k of names) if ((at(r, k) || [0, 0])[1]) fresh.add(k);
+    for (const k of [...names]) if (!fresh.has(k)) names.delete(k);
     const list = Object.values(got).some(x => x) ? [...names].sort((a, b) => (a === "Other") - (b === "Other") || a.localeCompare(b)) : [];
     sectionNote("list", list.length ? `Its wins with each type of deck, over the last 20 updates or further back until it has ${MIN_BATTLES} battles.`
                                     : "No battles counted yet.", !list.length);
@@ -2294,6 +2304,7 @@ async function pollStats(cached) {
           d = lastStats = r; statsVer = r.version || null;
           renderQueue(r.queue);
           FAMNAME = r.family_names || FAMNAME; LISTNAME = r.list_names || LISTNAME;
+          DECKTYPES = r.deck_types || DECKTYPES;
         }
       } finally { fetching = false; }
     }

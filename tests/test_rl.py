@@ -6495,6 +6495,54 @@ console.log(JSON.stringify([{trainer: T(false), updated: at, now: at + 600}, {tr
                          "Not started", "Starting", "Running", "No update for 12 min", None, None])
         self.assertEqual([x and x[0] for x in out], ["off", "off", "off", "off", "on", "on", "off", None, None])
 
+    def test_deck_types_no_longer_played_have_no_graph(self):
+        """Wins by list leaves out a deck type with no battle in the newest 50 updates (2026-12-27: Rune Giant's graph stood still
+        after our own decks left training)."""
+        import json
+        import re
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node isn't installed")
+        html = (Path(__file__).parent.parent / "tools" / "viewer.html").read_text(encoding="utf-8")
+        part = re.search(r"    const WIN = pairWindow \|\| 250, end = .*?    const list = .*?\n", html, re.S).group(0)
+        row = lambda i, kinds, fam: json.dumps({"it": i, "human_kinds": kinds, "deck_stats": fam})
+        rows = ([row(i, {"Miner": [1, 2]}, {"Rune Giant Berserker": {"self": [1, 2, 0]}}) for i in range(100)]
+                + [row(i, {"Miner": [1, 2]} if i % 9 else {"Hog Cycle": [0, 1]}, {}) for i in range(100, 160)])
+        sys.path.insert(0, str(Path(__file__).parent.parent / "tools"))
+        import deck_types as T
+
+        def shown(rows, say="list"):
+            js = ("const familyLists = {'Rune Giant Berserker': []}, pairWindow = 0, dn = f => 'Rune Giant', DECKTYPES = "
+                  + json.dumps({"of": T.TYPE_OF, "same": T.SAME}) + ", rows = [" + ",".join(rows) + "];\n"
+                  + part + f"console.log(JSON.stringify({say}));")
+            out = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=30)
+            self.assertEqual(out.returncode, 0, out.stderr[-500:])
+            return json.loads(out.stdout)
+
+        self.assertEqual(shown(rows), ["Hog Cycle", "Miner"])
+        # counted by kind from here on: put together into types, and an older row counts only for a type with the same decks
+        new = ([row(i, {"Miner": [1, 2], "Hog Control": [1, 1]}, {}) for i in range(10)]
+               + [json.dumps({"it": i, "deck_stats": {}, "human_rules": {"Hog EQ": [1, 1], "Hog": [0, 1], "Hog Exenado": [1, 1],
+                                                                         "Miner WB": [0.5, 1], "Never seen": [0, 1]}}) for i in (10, 11)])
+        self.assertEqual(shown(new), ["Hog Control", "Hog EQ", "Miner", "Other"])
+        self.assertEqual(shown(new, "[at(rows[0], 'Miner'), at(rows[0], 'Hog Control'), at(rows[10], 'Hog Control'), at(rows[10], 'Miner')]"),
+                         [[1, 2], None, [1, 2], [0.5, 1]])
+
+    def test_predictions_have_plain_names_on_the_graphs(self):
+        """Every side prediction switched on shows in words, not as its command option (2026-12-27: '--aux-damage 0.0 -> 1.0')."""
+        import re
+        from tools import viewer
+        src = Path(viewer.__file__).parent.parent / "examples" / "train_selfplay.py"
+        names = {n.replace("-", "_") for n in re.findall(r'"--(aux-[a-z]+)"', src.read_text(encoding="utf-8"))}
+        self.assertGreaterEqual(len(names), 5)
+        words = viewer.RunStats._LABELS
+        for k in sorted(names):
+            self.assertIn(k, words)
+            self.assertNotIn("--", words[k](0.0, 1.0) + words[k](1.0, 0.0) + words[k](0.5, 1.0))
+        self.assertEqual(words["aux_damage"](0.0, 1.0), "Predicts tower damage taken: on")
+
     def test_exam_time_skips_exams_played_alone(self):
         """Exams played with training stopped (no "seconds": three times as fast) don't stand for how long one takes beside
         training, however many were filled in last (2026-12-27: eight at once would have left only the fixed guess)."""
@@ -7382,7 +7430,7 @@ class BattleCopies(unittest.TestCase):
             self.assertEqual(list(env.battle.decks[1]), deck1)                    # (its copies' guesses aren't its)
             self.assertEqual(ts.summary() | {"seconds": 0},
                              {"plays": 1, "searched": 1, "moved": 0, "held": 0, "copies": 8, "real_cards": 0, "failed": 0,
-                              "seconds": 0, "stale": 0})
+                              "seconds": 0, "stale": 0, "one_move": 0})
         finally:
             env.close()
 
@@ -7579,6 +7627,95 @@ class BattleCopies(unittest.TestCase):
         self.assertGreater(len(set(got[0][1])), 1)          # (the copies' scores differ: a real check)
         for g in got[1:]:
             self.assertEqual(got[0], g)
+
+    def test_helpers_report_every_count_of_their_copies(self):
+        """A helper sends back every count its share of a search's copies adds to (rl/search_pool.py _COPY_STATS): one left out
+        would read too low with helpers (2026-12-27: "one_move" was added to the search and not there)."""
+        import inspect
+        import re
+        from rl.search import TileSearch
+        from rl.search_pool import _COPY_STATS
+        src = "".join(inspect.getsource(getattr(TileSearch, f)) for f in ("_run_units", "_play_out", "_asks", "_bare_moves", "_step_all"))
+        self.assertEqual(set(re.findall(r'self\.stats\["(\w+)"\] \+=', src)), set(_COPY_STATS))
+
+    def test_search_makes_one_move_decisions_itself(self):
+        """A copy's decision with one legal move is made without the network, and a copy with only such decisions steps on
+        without waiting (user 2026-12-27): the same scores as asking about every one, with fewer decisions asked - in both
+        ways of stepping, in live timing's searches, and for a network that never saves up (its save-ups don't count)."""
+        import numpy as np
+        import rl.search as search
+        from rl.env import SAVE_BASE, TwoPlayerEnv
+        from rl.infer import PolicyClient
+        from rl.search import SearchConfig, TileSearch
+
+        class Client(PolicyClient):                 # (the real one's forced(); answers made here from what is shown)
+            def __init__(self, never):
+                self.asks, self.slots, self.never_saves, self.one = [], 8, {"net"} if never else set(), 0
+                self.rows = 0
+
+            def send(self, parts, slot=0, greedy=False):
+                self.asks.append(parts)
+                for key, _, masks, how, *_ in parts:
+                    if how is not True and not isinstance(how, tuple):      # (not the copies' last values, nor the candidates)
+                        self.rows += len(masks)
+                        self.one += sum(self.forced(key, m) is not None for m in masks)
+
+            def recv(self):
+                out = []
+                for key, obs, masks, how, *_ in self.asks.pop(0):
+                    acts, vals = [], []
+                    for o, m in zip(obs, masks):
+                        legal = np.flatnonzero(m)
+                        if key in self.never_saves:
+                            legal = np.array([x for x in legal if x < SAVE_BASE or x >= PLAY_BASE])
+                        see = sum(float(np.asarray(o[k], np.float64).sum()) for k in sorted(o))
+                        if isinstance(how, tuple) and how[0] == "rank":
+                            legal = np.array([x for x in legal if x >= PLAY_BASE] or legal)
+                            acts.append(int(legal[min(int(how[2]) * 5, len(legal) - 1)]))
+                        else:                       # (a move that depends on the view: plays and waits both come up)
+                            acts.append(int(legal[int(see * 1000) % len(legal)]))
+                        vals.append(see % 1.0)
+                    out.append((acts, [0.0] * len(acts), vals))
+                return out
+
+        saved = 0
+        for never, more, think in ((False, {}, 0), (True, {}, 0), (True, {"lockstep": True}, 0),
+                                   (True, {"trim_waits": True, "drop_on_play": True}, 12)):
+            got, asked = [], []
+            for skip in (False, True):
+                env = TwoPlayerEnv(CARDS)
+                search.SKIP_ONE_MOVE = skip
+                try:
+                    env.reset(seed=5, decks=(HOG, PUMP))
+                    n = 0
+                    ts = TileSearch(Client(never), "net", SearchConfig(k=3, copies=3, horizon=180, share=1.0, seed=3, keep_rows=True,
+                                                                       threads=4, **more), decks=[HOG.cards, PUMP.cards])
+                    ts.think = think
+                    for _ in range(400):
+                        if env._acting(0) and env._mask(0)[PLAY_BASE:].any():
+                            mask = env._mask(0)
+                            act = int(np.flatnonzero(mask[PLAY_BASE:])[0]) + PLAY_BASE
+                            best = ts.choose(env, 0, env._obs(0), mask, act)
+                            env.step([best, 6])
+                            n += 1
+                            if n == 3:
+                                break
+                        else:
+                            env.step([6, 6])
+                    got.append([(r["cands"], r["scores"], r["best"]) for r in ts.rows] + [ts.stats["copies"], ts.stats["stale"]])
+                    asked.append((ts.client.rows, ts.client.one, ts.stats["one_move"]))
+                    self.assertEqual(ts.client.asks, [])                # (every answer read)
+                finally:
+                    env.close()
+                    search.SKIP_ONE_MOVE = True
+            self.assertEqual(len(got[0]), 5)                            # (three searches made)
+            self.assertEqual(got[0], got[1], (never, more))
+            (rows0, one0, made0), (rows1, one1, made1) = asked
+            self.assertEqual((made0, one1), (0, 0), (never, more))      # (off: none made here; on: none asked)
+            self.assertEqual(rows0 - rows1, one0)                       # (exactly those are left out)
+            self.assertEqual(made1, one0)
+            saved += one0
+        self.assertGreater(saved, 50)                                   # (they do come up: a real check)
 
     def test_bare_search_asks_no_moves(self):
         """The bare search ("b1", user 2026-12-21): after its candidate nobody plays in the copies and
@@ -8740,12 +8877,16 @@ class WithBackend(unittest.TestCase):
         import tempfile
         from unittest import mock
         import rl.exam as ex
+        from rl.decks import DeckStage
         spec = "archetypes:Hog 2.6 Cycle|Golem Beatdown"
         whole = ex.exam("heuristic", "heuristic", spec, 4, 2, balanced=True)
         with tempfile.TemporaryDirectory() as tmp:
             part = Path(tmp) / "exam_partial" / "snap_x.jsonl"
             part.parent.mkdir()
             first = ex._run_games("heuristic", "heuristic", spec, [0, 2], 2, balanced=True)
+            # (a battle names its whole deck, also the cards never played: 2026-12-27 a deck's kind was told from the played ones only)
+            decks = {d.label: set(d.cards) for d in DeckStage.parse(spec, CARDS).decks}
+            self.assertEqual([set(r["cards"]) for r in first], [decks[r["deck"]] for r in first])
             part.write_text("".join(json.dumps(r | {"elapsed": 30.0}) + "\n" for r in first) + '{"game": 1, "cut', encoding="utf-8")
             played, clock = [], {"started": 1000.0}
             real = ex._run_games

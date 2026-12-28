@@ -121,8 +121,8 @@ class PolicyClient:
 
     def send(self, parts: list, slot: int = 0, greedy=False):
         """Ask without waiting. parts: [(key, obs_list, mask_list), ...] (lists may be empty).
-        greedy: how the moves are picked (rl.model.pick_how / pick_moves; anything but False is
-        answered without the recorded graphs, which sample as in training); a part may carry its
+        greedy: how the moves are picked (rl.model.pick_how / pick_moves; every way through the
+        recorded graphs since 2026-12-11); a part may carry its
         own as a 4th item (key, obs_list, mask_list, how), and as a 5th each observation's row of
         the shared move draws (rl.model.draw_table; -1 or None: a draw of its own)."""
         msg, row = [], 0

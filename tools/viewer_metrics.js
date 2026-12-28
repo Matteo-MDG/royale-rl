@@ -114,7 +114,7 @@
     // (the two as shares, user 2026-12-09; the KL and policy loss graphs go once these are logged)
     // (no line under it: the Gradient size graph folded in 2026-12-11, then its push shares dropped too, user
     // "i dont think i will really need to know that info")
-    {key: "move_change", optional: true, label: "Update size", avg: 10, fmt: v => pct(v), desc:
+    {key: "move_change", col: 2, optional: true, label: "Update size", avg: 10, fmt: v => pct(v), desc:
       "How much one update changed its behavior: how far each move's chance moved on average (10%: " +
       "40% became 36% or 44%). Small on purpose; near 0: it stopped learning."},
     {key: "kl0", gone: "move_change", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
@@ -153,6 +153,10 @@
       "How much its choices change without each side's tower troop (Cannoneer, Dagger Duchess, Royal Chef). 0% while every deck plays the Tower Princess."},
     {key: "use_evo", optional: true, label: "Evos and heroes", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without what it knows of evos and heroes: each card's evo cycle and slot, the opponent's once their diamond shows, hero slots, and which past plays came out evolved or as heroes. Starts near 0% and grows as it learns them."},
+    {key: "use_own_deck", optional: true, label: "Its own deck", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without knowing its whole deck (all 8 cards, not their order) from the start of the battle. Starts at 0% and grows as it learns to use it."},
+    {key: "use_card_stats", optional: true, label: "Card numbers", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change without the game's numbers for each card (cost, its units and their numbers, a spell's damage and radius), wherever a card appears. Starts at 0% and grows as it learns to use them."},
     {key: "use_card_levels", optional: true, label: "Card levels", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without each card's level against the others in the battle. 0% while every card is at tournament level."},
     {key: "use_tilepos", optional: true, label: "Tile positions", avg: 20, fmt: v => pct(v), desc:
@@ -168,10 +172,6 @@
     {key: "use_cycle", col: 2, optional: true, label: "Its own card cycle", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without its own cycle: the cards it played last, which come back to its hand after the next " +
       "one. Its own hand isn't hidden: it needs that to play."},
-    {key: "use_own_deck", col: 2, optional: true, label: "Its own deck", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change without knowing its whole deck (all 8 cards, not their order) from the start of the battle. Starts at 0% and grows as it learns to use it."},
-    {key: "use_card_stats", col: 2, optional: true, label: "Card numbers", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change without the game's numbers for each card (cost, its units and their numbers, a spell's damage and radius), wherever a card appears. Starts at 0% and grows as it learns to use them."},
     {key: "use_history", col: 2, optional: true, label: "Play history", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the play history: both sides' plays (card, whose, where, how long ago). The last 32 until its purple line, the whole battle (up to 96) since. Includes the older plays row below."},
     {key: "use_old_plays", col: 2, optional: true, label: "— older plays", avg: 20, fmt: v => pct(v), desc:
@@ -179,7 +179,15 @@
     {key: "use_core", col: 2, optional: true, label: "Attention core", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without the attention core: layers where the decision, every unit, every card and the newest plays all look at each other. Starts at 0% and grows as it learns to use it."},
     {key: "use_attention", col: 2, optional: true, label: "Attention layers", avg: 20, fmt: v => pct(v), desc:
-      "How much its choices change with only the first of its four attention layers, where the decision, units, cards and plays look at each other. The first always stays: without it, it can't see the board."},
+      "How much its choices change without layers 2 to 4 of its four attention layers, where the decision, units, cards and plays look at each other. Below: each layer skipped by itself."},
+    {key: "use_attention_1", col: 2, optional: true, label: "— layer 1", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change with only attention layer 1 skipped and the other three kept. Near 0%: the others make up for it."},
+    {key: "use_attention_2", col: 2, optional: true, label: "— layer 2", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change with only attention layer 2 skipped and the other three kept. Near 0%: the others make up for it."},
+    {key: "use_attention_3", col: 2, optional: true, label: "— layer 3", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change with only attention layer 3 skipped and the other three kept. Near 0%: the others make up for it."},
+    {key: "use_attention_4", col: 2, optional: true, label: "— layer 4", avg: 20, fmt: v => pct(v), desc:
+      "How much its choices change with only attention layer 4 skipped and the other three kept. Near 0%: the others make up for it."},
     {key: "use_numbers", col: 2, optional: true, label: "All the numbers", avg: 20, fmt: v => pct(v), desc:
       "How much its choices change without every number at once: the five groups below, and how many units each side has."},
     {key: "use_towers", col: 2, optional: true, label: "— tower HP and crowns", avg: 20, fmt: v => pct(v), desc:

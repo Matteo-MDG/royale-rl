@@ -3,7 +3,7 @@ DeckShop names decks: a known archetype by its cards ("Hog EQ", "Splashyard"), t
 apart ("Hog EQ Mighty Miner"); with no known archetype, its two main cards. A deck that is one of our own lists gets
 that list's shown name. Only shown and counted in the log, never used by training.
     name_deck({"HogRider", ...}) -> "Hog EQ Mighty Miner"
-    deck_kind(cards) -> the same deck's broad type, by our deck families' shown names where one fits: "Hog Control"
+    deck_rule(cards) -> the deck's kind, as the log and the exam count it: "Hog EQ"
     HumanDecks().find(cards seen so far, forms) -> the name once the battle's cards allow only one, else None"""
 import json
 from functools import lru_cache
@@ -55,32 +55,6 @@ LOUD = ["MegaKnight", "Pekka", "ZapMachine", "GiantSkeleton", "GiantBuffer", "Me
 SHORT = {"P.E.K.K.A": "PEKKA", "Mini P.E.K.K.A": "Mini PEKKA", "P.E.K.K.A.": "PEKKA", "Mini P.E.K.K.A.": "Mini PEKKA"}
 
 
-# each rule's deck type (user 2026-12-25: human decks counted by types like our deck families; a few extra are fine)
-KINDS = {
-    "Golem": "Golem Beatdown", "Double Golem": "Elixir Golem", "Elixir Golem": "Elixir Golem",
-    "LavaLoon": "Lava Hound", "Lava Miner": "Lava Hound", "Lava Hound": "Lava Hound",
-    "Giant Three Musketeers": "Three Musketeers", "Three Musketeers": "Three Musketeers", "Electro Giant": "Electro Giant",
-    "Queen Bow": "X-Bow", "Ice Bow": "X-Bow", "X-Bow": "X-Bow", "Giant Graveyard": "Giant Graveyard",
-    "Giant Skeleton Graveyard": "Giant Skeleton", "Giant Skeleton Balloon": "Giant Skeleton",
-    "Giant Skeleton Battle Ram": "Giant Skeleton", "Giant Skeleton": "Giant Skeleton",
-    "Splashyard": "Graveyard Control", "Graveyard Control": "Graveyard Control",
-    "Goblin Giant Sparky": "Goblin Giant", "Goblin Giant": "Goblin Giant", "Giant Sparky": "Giant Sparky",
-    "Giant Double Prince": "Giant Beatdown", "Giant": "Giant Beatdown",
-    "Royal Giant Fisherman": "Royal Giant", "Royal Giant": "Royal Giant",
-    "Royal Hogs Recruits": "Royal Hogs", "Royal Hogs EQ": "Royal Hogs", "Royal Hogs": "Royal Hogs", "Royal Recruits": "Royal Recruits",
-    "Lumberloon Freeze": "Balloon", "Lumberloon": "Balloon", "Miner Balloon": "Balloon", "Balloon": "Balloon",
-    "Hog Mortar": "Hog Control", "Hog 2.6 Cycle": "Hog Cycle", "Hog EQ": "Hog Control", "Hog Exenado": "Hog Control",
-    "Hog": "Hog Control",                       # (up to 3.0 elixir on average: "Hog Cycle", see deck_kind)
-    "Mortar Bait": "Mortar Bait", "Mortar": "Mortar Bait", "Minion Giant": "Minion Giant", "Goblin Drill": "Goblin Drill",
-    "PEKKA Ram Rider": "Ram Rider", "Mega Knight Ram Rider": "Ram Rider", "Ram Rider": "Ram Rider",
-    "PEKKA Bridge Spam": "Bridge Spam", "Bridge Spam": "Bridge Spam", "Battle Ram": "Bridge Spam",
-    "Prince Bait": "Log Bait", "Log Bait": "Log Bait", "Goblin Barrel Bait": "Log Bait", "Bush Bait": "Hyperbait", "Bait": "Hyperbait",
-    "Mega Knight Miner": "Mega Knight", "Mega Knight Wall Breakers": "Mega Knight", "Mega Knight": "Mega Knight",
-    "Miner WB": "Miner", "Miner Poison": "Miner", "Miner": "Miner", "Wall Breakers": "Miner", "Rune Giant": "Rune Giant",
-    "PEKKA": "Other", "Sparky": "Other", "Elite Barbarians": "Other", "": "Other",
-}
-
-
 @lru_cache(maxsize=1)
 def _data():
     import sys
@@ -117,22 +91,23 @@ def _table():
     return CardTable()
 
 
-def deck_kind(cards) -> str:
-    """A deck's broad type, named as our deck families are shown (FAMILY_NAMES) where one fits, else "Other"."""
+def deck_rule(cards) -> str:
+    """The deck's kind, by the name of the rule it fits ("Hog EQ"), else "Other"; a plain Hog deck of up to 3.0 elixir on average is
+    "Hog Cycle". tools/deck_types.py puts the kinds together into the types shown."""
     name, _ = archetype(cards)
     if name == "Hog" and sum(_table().cost(c) for c in cards) <= 3.0 * len(cards):
         return "Hog Cycle"
-    return KINDS[name]
+    return name or "Other"
 
 
-def count_kinds(battles) -> dict:
-    """{type: [score (a draw counts half), battles]} of the battles its own side played with a real players' deck;
+def count_rules(battles) -> dict:
+    """{kind: [score (a draw counts half), battles]} of the battles its own side played with a real players' deck;
     battles: the finished battles a training update logs ("cards" holds every card of the deck, played or not)."""
     from rl.decks import HUMAN_LABEL
     out = {}
     for e in battles:
         if e.get("deck") == HUMAN_LABEL and e.get("cards"):
-            t = out.setdefault(deck_kind(list(e["cards"])), [0.0, 0])
+            t = out.setdefault(deck_rule(list(e["cards"])), [0.0, 0])
             t[0] += e["won"] + 0.5 * e["draw"]
             t[1] += 1
     return out

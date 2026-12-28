@@ -652,7 +652,8 @@ def _game(g: int) -> dict:
                 "secs": round(env.battle.tick * TICK_MS / 1000, 1),
                 # crown-tower health left (own, opponent's) and the examined player's plays by card
                 "tower_hp": [round(env.battle.tower_fraction(t), 3) for t in (side, 1 - side)],
-                "cards": dict(Counter(c for _, c, _ in env.battle.played[side]))} if end else {})} | (
+                # (every card of the deck, 0 for one never played: its kind is told from them, _rules)
+                "cards": dict.fromkeys(env.decks[side].cards, 0) | Counter(c for _, c, _ in env.battle.played[side])} if end else {})} | (
         {"search": {k: round(v - before.get(k, 0), 2) for k, v in search.stats.items()}} if search is not None else {}) | (
         {"choice": {k: round(v - before_c.get(k, 0), 2) for k, v in choice.stats.items()}} if choice is not None else {}) | (
         # (how sure the network was at the searches, rl/search.py TileSearch.sure)
@@ -724,13 +725,13 @@ def scored(run_dir, opponent: str | None = None, decks: str | None = None) -> se
     return out
 
 
-def _kinds(rows) -> dict:
-    """{type of deck: [score, games]} of the examined player's decks, for battles with real players' decks."""
+def _rules(rows) -> dict:
+    """{kind of deck: [score, games]} of the examined player's decks, for battles with real players' decks."""
     from .decks import HUMAN_LABEL
     if not any(r.get("deck") == HUMAN_LABEL for r in rows):
         return {}
-    from .deck_names import count_kinds
-    return {k: [round(v[0], 1), v[1]] for k, v in sorted(count_kinds(rows).items())}
+    from .deck_names import count_rules
+    return {k: [round(v[0], 1), v[1]] for k, v in sorted(count_rules(rows).items())}
 
 
 def scored_specs(run_dir, opponent: str) -> dict:
@@ -1171,8 +1172,8 @@ def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 
             "draws": draws, "score": round(score, 4), "ci95": [round(lo, 4), round(hi, 4)],
             "by_matchup": {k: round(v[0] / v[1], 3) for k, v in sorted(by_deck.items())}}
             | ({"by_list": {k: [round(v[0], 1), v[1]] for k, v in sorted(by_list.items())}} if by_list else {})
-            # (real players' decks: by their broad type, [score, games])
-            | ({"by_kind": kinds} if (kinds := _kinds(rows)) else {})
+            # (real players' decks: by their kind, [score, games]; exams up to run5's 525 have broad types here, "by_kind")
+            | ({"by_rule": rules} if (rules := _rules(rows)) else {})
             | ({"plays": round(sum(r["plays"] for r in rows) / len(rows), 1),
                 "waits": round(sum(r["waits"] for r in rows) / len(rows), 1)}
                if rows and all("plays" in r for r in rows) else {})

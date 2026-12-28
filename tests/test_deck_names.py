@@ -39,32 +39,38 @@ class DeckNames(unittest.TestCase):
         for cards, name in own.items():
             self.assertEqual(N.name_deck(cards), name)
 
-    def test_types_follow_our_families(self):
-        """The rule for human decks, tried on our own lists, whose family is known: every rule has a type, and
-        every list lands in its own family."""
-        from rl import decks as D
-        self.assertEqual({name for name, *_ in N.RULES} | {""}, set(N.KINDS))
-        ct, shown, off = CardTable(), lambda f: D.FAMILY_NAMES.get(f, f), {}
-        self.assertEqual({shown(f) for f in D.FAMILIES} - set(N.KINDS.values()) - {"Hog Cycle"}, set())
-        for fam, lists in D.FAMILIES.items():
-            for name, cards in lists.items():
-                kind = N.deck_kind(D.validate(ct, D.to_internal(ct, cards)))
-                if kind != shown(fam):
-                    off[name] = kind
-        self.assertEqual(off, {})
+    def test_types_are_what_people_play(self):
+        """The types shown (tools/deck_types.py) come from the human decks: every kind of deck is in one type, every type is played (at
+        least 0.8% of their games), and few decks fit none (2026-12-27: "Rune Giant" was left from our own decks, 3 of 5,740 decks)."""
+        import deck_types as T
+        rules = {name for name, *_ in N.RULES} | {"Hog Cycle", "Other"}
+        self.assertEqual(sorted(r for rs in T.TYPES.values() for r in rs), sorted(rules))         # (each once, none unknown)
+        self.assertLessEqual(set(T.SAME), set(T.TYPES))
+        games = dict.fromkeys(T.TYPES, 0)
+        for n, at, *_ in (h := N._data()[4])["decks"]:
+            games[T.TYPE_OF[N.deck_rule([h["cards"][i] for i in at])]] += n
+        other, total = games.pop("Other"), sum(games.values())
+        self.assertEqual({t: round(n / total, 4) for t, n in games.items() if n / total < 0.008}, {})
+        self.assertLess(other / total, 0.02)
 
-    def test_every_human_deck_has_a_type(self):
-        h = N._data()[4]
-        kinds = [N.deck_kind([h["cards"][i] for i in at]) for _, at, *_ in h["decks"]]
-        self.assertLess(kinds.count("Other") / len(kinds), 0.05)
-
-    def test_count_kinds(self):
+    def test_count_rules(self):
         """Counted over human decks only: a win 1, a draw a half."""
         e = lambda deck, cards, won, draw=False: {"deck": deck, "cards": {c: 0 for c in cards}, "won": won, "draw": draw}  # noqa: E731
         a, b = ["Golem", "DarkWitch"], ["HogRider", "Earthquake"]
-        got = N.count_kinds([e("Human decks", a, True), e("Human decks", a, False), e("Human decks", a, False, True),
+        got = N.count_rules([e("Human decks", a, True), e("Human decks", a, False), e("Human decks", a, False, True),
                              e("Human decks", b, True), e("Hog EQ", b, True), {"deck": "", "won": False, "draw": False}])
-        self.assertEqual(got, {"Golem Beatdown": [1.5, 3], "Hog Control": [1.0, 1]})
+        self.assertEqual(got, {"Golem": [1.5, 3], "Hog EQ": [1.0, 1]})
+
+    def test_exam_types(self):
+        """An exam counted by kind is put together into types; next to an older one only the types with the same decks are compared."""
+        import deck_types as T
+        old = {"by_kind": {"Hog Control": [5.0, 10], "Miner": [5.0, 10]}}
+        new = {"by_rule": {"Hog EQ": [1.0, 2], "Hog": [3.0, 4], "Hog Exenado": [0.0, 2], "Miner": [3.0, 3], "Miner WB": [1.0, 2]}}
+        self.assertEqual(T.by_type(new), {"Hog EQ": [1.0, 2], "Hog Control": [3.0, 6], "Miner": [4.0, 5]})
+        self.assertEqual(T.by_type(old), old["by_kind"])
+        self.assertEqual([T.change(new, old, t) for t in ("Hog EQ", "Hog Control")], [None, None])
+        self.assertAlmostEqual(T.change(new, old, "Miner"), 30)
+        self.assertAlmostEqual(T.change(new, new, "Hog Control"), 0)
 
     def test_the_recorder_names_a_battle(self):
         import viewer
