@@ -2601,12 +2601,14 @@ def choice_graded_progress(logits, mask, groups, z, ok, beta: float, anchor, has
     return (w * m * d).sum(1), (w * d * d).sum(1)
 
 
-def grad_by_part(net, parts: dict, scale: float = 1.0) -> dict:
+def grad_by_part(net, parts: dict, scale: float = 1.0, add: dict | None = None) -> dict:
     """Measured only: each part of the loss's gradient on its own (a backward pass each, the graph
     kept for the real one after). -> {part: [size, share]}: size = its gradient's length over all
     weights, share = how much of the whole gradient's push (along the whole's direction) it makes -
     the shares add up to 1, and one above 1 means the others pull against it. scale: the --half
-    loss scale, so small gradients don't round to 0 on the way back (divided out again)."""
+    loss scale, so small gradients don't round to 0 on the way back (divided out again). add: a minibatch learned in pieces
+    hands the same dict in with each piece: the sizes are of everything added up so far, the whole learning step after the last
+    (until 2026-12-28 run5 measured its first piece only, the quarter with the emptiest boards)."""
     ps = [p for p in net.parameters() if p.requires_grad]
     gs = {}
     for k, v in parts.items():
@@ -2615,6 +2617,10 @@ def grad_by_part(net, parts: dict, scale: float = 1.0) -> dict:
         g = torch.autograd.grad(v * scale, ps, retain_graph=True, allow_unused=True)
         gs[k] = torch.cat([(x if x is not None else torch.zeros_like(p)).reshape(-1).float()
                            for x, p in zip(g, ps)]) / scale
+    if add is not None:
+        for k, g in gs.items():
+            add[k] = add[k] + g if k in add else g
+        gs = add
     if not gs:
         return {}
     tot = sum(gs.values())
@@ -4162,6 +4168,7 @@ def sym_update(net, opt, segs, a, n_actions):
     g_sums = zeros(2, 5)
     grad_parts_now = (getattr(a, "_measure_n", -1) + 1) % max(1, getattr(a, "measure_every", 1)) == 0
     grad_parts = win_split = None
+    g_add, w_add = {}, {}                           # (the measured minibatch's gradients so far, piece by piece)
     # (the entropy floor: a minibatch is learned in pieces, so whether it is below goes by the minibatch before it, the
     # first one's by the last update. Well above the floor nothing is added: the step is exactly the one without it)
     floor = a.ent_floor if getattr(a, "ent", 0.0) > 0 and not first_only else None
@@ -4175,6 +4182,7 @@ def sym_update(net, opt, segs, a, n_actions):
             break
         for ix, ob_all in minibatches():
             M = len(ix)
+            weigh = grad_parts_now and grad_parts is None and epoch == 0 and not first_only
             opt.zero_grad()
             if side is not None:
                 side.opt.zero_grad()
@@ -4229,14 +4237,18 @@ def sym_update(net, opt, segs, a, n_actions):
                                 s_sum[k] += torch.stack([(p_[ok].float() - tk).pow(2).sum(), ok.sum().float(), tk.sum(), tk.pow(2).sum()])
                 if near:
                     loss = loss - a.ent * below * choice_entropy(d.probs).sum() / M
-                if grad_parts_now and grad_parts is None and epoch == 0 and not first_only:
+                if weigh:
                     try:
                         sc = scaler.get_scale() if half else 1.0
-                        grad_parts = grad_by_part(net, {"win": win, "value": vf, **({"hold": h_loss} if hold else {}), **s_parts}, sc)
-                        w_parts, win_split = win_split_parts(logp, old_logp[j], ad, ac, d.probs, a.clip, M)
-                        win_split.update(grad_by_part(net, w_parts, sc))
+                        grad_parts = grad_by_part(net, {"win": win, "value": vf, **({"hold": h_loss} if hold else {}), **s_parts}, sc, g_add)
+                        w_parts, _ = win_split_parts(logp, old_logp[j], ad, ac, d.probs, a.clip, M)
+                        win_split = grad_by_part(net, w_parts, sc, w_add)
+                        if i + piece >= M:          # (the last piece: the whole step's)
+                            pl, big = act[ix] >= PLAY_BASE, adv[ix].abs()
+                            win_split.update(play_rows=round(float(pl.float().mean()), 4),
+                                             play_adv=round(float(big[pl].sum() / big.sum().clamp_min(1e-12)), 4))
                     except Exception as e:          # noqa: BLE001
-                        grad_parts, win_split = {"off": f"{type(e).__name__}: {e}"[:120]}, None
+                        grad_parts, win_split, weigh = {"off": f"{type(e).__name__}: {e}"[:120]}, None, False
                 (scaler.scale(loss) if half else loss).backward()
                 with torch.no_grad():
                     pr, dd, one = d.probs, did[j], torch.ones_like(ad)
@@ -5429,6 +5441,10 @@ def make_parser():
                          "of its 31.9 GB commit limit) from then on"),
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf", type=float, default=0.5)
+    ap.add_argument("--weights", default="",
+                    help="the six predictions' weights on one scale, all named: win=0.0625,taken=0.01,dealt=0.01,next=0.15,"
+                         "where=0.15,when=0.15 (those are --vf 0.5, --aux-damage 1, --aux-dealt 1 and the rest as they are). "
+                         "Instead of those options, never beside them")
     ap.add_argument("--opp-real", action="store_true",
                     help="the win prediction also sees the opponent's real hand, next card and cycle (obs opp_real; "
                          "the move picker never does). Starts adding nothing and learns at the new-layer boost; "
@@ -6015,6 +6031,17 @@ def make_parser():
 def main(argv=None):
     ap = make_parser()
     a = ap.parse_args(argv)
+    if a.weights:                                   # (turned into the settings it stands for: those are logged and compared)
+        from rl.learn import read_weights
+        try:
+            to = read_weights(a.weights)
+        except ValueError as e:
+            ap.error(str(e))
+        twice = [k for k in to if getattr(a, k) != ap.get_default(k)]
+        if twice:
+            ap.error(f"--weights beside {', '.join(twice)}: one or the other")
+        vars(a).update(to)
+    del a.weights
     if helpers_on(a):
         ap.error(f"the old run's helpers are on: {', '.join(helpers_on(a))}. Turn them off, or name the ones meant in --allow-helpers")
     if a.flip:

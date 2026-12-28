@@ -708,6 +708,41 @@ class Hold(unittest.TestCase):
         self.assertGreater(got[1][1], 0.3 * got[0][1])               # (an average over the ones asked, not over all)
         self.assertLess(got[1][1], 3 * got[0][1])
 
+    def test_pushes_of_the_whole_step(self):
+        """The logged pushes are the whole learning step's, however many pieces it is learned in - not the first piece's, the
+        emptiest boards (user 2026-12-28)."""
+        segs, seen = segments(tiny(0)), []
+        for micro in (0, 5):
+            net = tiny(0)
+            a = settings(micro=micro, minibatch=16, epochs=1, measure_every=1)
+            learn(net, segs, a)
+            seen.append((a._times["grad_parts"], a._times["win_split"]))
+        for whole, pieces in zip(*seen):
+            self.assertEqual(set(whole), set(pieces))
+            for k, v in whole.items():
+                for x, y in zip(np.atleast_1d(v), np.atleast_1d(pieces[k])):
+                    self.assertAlmostEqual(float(x), float(y), delta=2e-3 + 0.01 * abs(float(x)), msg=k)
+
+    def test_weights_on_one_scale(self):
+        """--weights: run5's weights so far come out as exactly the settings it had, and back; a missing name, one given twice
+        or beside the old option is refused."""
+        from rl.learn import WEIGHTS, even_weights, read_weights
+        now = "win=0.0625,taken=0.01,dealt=0.01,next=0.15,where=0.15,when=0.15"
+        old = dict(vf=0.5, aux_damage=1.0, aux_dealt=1.0, aux_next=0.15, aux_where=0.15, aux_when=0.15)
+        self.assertEqual(read_weights(now), old)
+        self.assertEqual(even_weights(old), {k: float(v) for k, v in (x.split("=") for x in now.split(","))})
+        for bad in ("win=1", now + ",win=1", now.replace("0.01", "x"), now.replace("when", "wehn"), now.replace("0.0625", "-1")):
+            self.assertRaises(ValueError, read_weights, bad)
+        options = {x.dest: x.default for x in ts.make_parser()._actions}
+        self.assertEqual({s for s, _ in WEIGHTS.values()} - set(options), set())
+        # a number that varies s times as much, on its own scale, pushes the same: what the scale is for
+        z, y = torch.randn(64, 80), torch.randn(64)
+        def push(s):
+            w = torch.zeros(80, requires_grad=True)
+            (torch.nn.functional.mse_loss(z @ w * s, y * s) / s ** 2).backward()
+            return w.grad
+        self.assertLess(float((push(0.1) - push(1.0)).abs().max()), 1e-5)
+
     def test_it_holds(self):
         """The stronger the hold, the nearer the AI stays to the human copy; and its strength follows how far it is."""
         from rl.learn import STRENGTH_MAX, STRENGTH_MIN, next_strength
@@ -1070,6 +1105,7 @@ class SidePredictions(unittest.TestCase):
                 seen.append(a._times["aux_dmg_r2"])
                 if len(seen) == 1:              # (measured on the first update only here)
                     self.assertIn("damage", a._times["grad_parts"])
+                    self.assertAlmostEqual(sum(v[1] for v in a._times["grad_parts"].values()), 1.0, delta=0.01)
             if half:
                 for x, y in zip(seen, whole):
                     self.assertAlmostEqual(x, y, delta=0.01)

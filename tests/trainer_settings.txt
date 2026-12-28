@@ -177,6 +177,7 @@ tf32
 tower_damage
 value_first
 vf
+weights
 watch
 workers
 xbow_coef

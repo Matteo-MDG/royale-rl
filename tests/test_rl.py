@@ -4608,7 +4608,7 @@ class Encoding(unittest.TestCase):
             pair_min_share pair_prior pair_teach place_floor_coef place_floor_fade place_floor_until read_dir skip_forced
             snapshot_every snapshot_min snapshot_prior stage_start_roll_back still_boost sym sym_ramp target_kl teach
             teach_beta teach_choice_low teach_choice_mode teach_choice_own teach_choice_search teach_choice_weight teach_keep
-            teach_margin teach_pair_z teach_tile_fall teach_z teach_zmax tower_damage vf workers""".split())
+            teach_margin teach_pair_z teach_tile_fall teach_z teach_zmax tower_damage vf weights workers""".split())
         decided = V._NOT_TRAINING | V._OWN_LINES | set(V._LABELS) | set(V._PART_OF) | set(V._ADDED_ON)
         options = {x.dest for x in train_selfplay.make_parser()._actions} - {"help"}
         self.assertEqual(options - decided - learns, set(), "a line for it when it changes (learns, above) or none (viewer.py _NOT_TRAINING)?")

@@ -59,6 +59,30 @@ def next_strength(strength: float, kls, target: float, most: float = STRENGTH_MA
     return min(most, strength)
 
 
+# The six predictions' weights on ONE scale (--weights, user 2026-12-28). Next card, where and when are picks from a list, scored
+# by cross-entropy: around 1-3 whatever is asked. The win and the damage are numbers, scored by the squared miss, which shrinks
+# with the square of how much the number varies: a weight of 1 on damage (varies by ~0.1) did what 0.01 does on a pick. On this
+# scale a number's miss counts in steps of its usual spread. {name: (setting, what the setting is per 1 on this scale)}
+WEIGHTS = {"win": ("vf", 2 / 0.5 ** 2), "taken": ("aux_damage", 1 / 0.1 ** 2), "dealt": ("aux_dealt", 1 / 0.1 ** 2),     # (the win's formula halves it)
+           "next": ("aux_next", 1.0), "where": ("aux_where", 1.0), "when": ("aux_when", 1.0)}
+
+
+def read_weights(text: str) -> dict:
+    """--weights "win=0.0625,taken=0.01,...", all six named -> {setting: value} as the learning step uses them."""
+    try:
+        got = [(k.strip(), float(v)) for k, v in (x.split("=") for x in text.split(","))]
+    except ValueError:
+        raise ValueError(f"--weights {text}: not name=number,...") from None
+    if sorted(k for k, _ in got) != sorted(WEIGHTS) or not all(0 <= v < 10 for _, v in got):
+        raise ValueError(f"--weights {text}: name each of {', '.join(WEIGHTS)} once, each from 0 to under 10")
+    return {WEIGHTS[k][0]: round(v * WEIGHTS[k][1], 6) for k, v in got}
+
+
+def even_weights(settings) -> dict:
+    """The other way: the weights a run's settings stand for, on the one scale."""
+    return {k: round(float(settings.get(s) or 0.0) / per, 5) for k, (s, per) in WEIGHTS.items()}
+
+
 class SideGuess(torch.nn.Module):
     """Side predictions, learned beside the moves (--aux-damage: the health its own towers lose in the next 30 s, as a share;
     --aux-dealt: the opponent's towers): one plain layer each on the summary the network sums a decision up in, the one its win
