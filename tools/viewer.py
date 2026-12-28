@@ -450,6 +450,8 @@ class RunStats:
                "pair_window": lambda a, b: f"Pairing shares and the bot check judged on the last {a} → {b} updates",
                "stage_opponents": lambda a, b: _mixes_line(a, b),
                "hold": lambda a, b: (f"May move from human play: {a:g} → {b:g}" if b else "Hold to human play off"),
+               "hold_max": lambda a, b: (f"Pull towards human play fixed at {b:g}" if b <= 0.03 else f"Pull towards human play: at most {b:g}"
+                                         if b < 3 else "Pull towards human play adjusts itself again"),
                "hold_share": lambda a, b: f"Human-taught AI asked about {a:.0%} → {b:.0%} of each batch",
                **{k: (lambda a, b, t=t: f"{t}: {'on' if not a else 'off' if not b else f'weight {a:g} → {b:g}'}")
                   for k, t in (("aux_damage", "Predicts tower damage taken"), ("aux_dealt", "Predicts tower damage dealt"),

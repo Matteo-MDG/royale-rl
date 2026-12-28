@@ -156,7 +156,7 @@ CHANGES = {
     "roll-back-21900": "Rolled back to snapshot 21900: move-choice lessons back to 0.5, no 3-elixir aim, no pre-tower-fall tile searches",
     "aux-damage": "Also learns to predict the tower damage it takes in the next 30 s (shapes what it sees, not a reward)",
     "aux-dealt": "Also learns to predict the tower damage it deals in the next 30 s (the damage-taken guess's pair)",
-    "aux-next": "Also learns to guess the opponent's next card in the next 5 s (shapes what it sees, never picks moves)",
+    "aux-next": "Also learns to guess the opponent's next card in the next 10 s (shapes what it sees, never picks moves)",
     "lower-share-floors": "Behind decks played more: even floor 32% of battles (was 80%), pairing floor 16% (was 32%)",
     "rf-own-handover": "Replayed losses to RoyaleFish get their own start time, moved by their own wins",
     "tile-fall-search": "A third of tile searches go to its plays in the 15 s before one of its towers fell",
@@ -731,7 +731,7 @@ def aux_damage_loss(pred, tgt):
 # --aux-next: each decision's answer is the card the opponent plays next if that comes within
 # NEXT_AHEAD_MS of battle (its vocabulary id), 0 if it plays nothing in that time, -1 where it can't be
 # told (the battle ended first, or the segment did: the waiting ones are left out)
-NEXT_AHEAD_MS = 5000            # (10000 in run5's updates 641-689 and from 690, both times with falling wins; user 2026-12-28)
+NEXT_AHEAD_MS = 10000           # (run5: 5000 to update 640 and again from 724, 10000 between and since; user 2026-12-28)
 
 
 def settle_next(wait: list, out: list, played_op: list, now_tick: int, card_id, final: bool = False) -> None:
@@ -3982,7 +3982,7 @@ def sym_update(net, opt, segs, a, n_actions):
       --aux-next / --aux-where / --aux-when: of the opponent's next play
     Returns what ppo_update does; the numbers for the log go into a._times the same way."""
     from rl.env import CELLS
-    from rl.learn import PARTS, SideGuess, choice_logs, hold_kl, next_strength, value_only
+    from rl.learn import PARTS, STRENGTH_MAX, STRENGTH_MIN, SideGuess, choice_logs, hold_kl, next_strength, value_only
     from rl.model import card_kinds, masked_dist
     dev = next(net.parameters()).device
     cuda = dev.type == "cuda"
@@ -4116,7 +4116,7 @@ def sym_update(net, opt, segs, a, n_actions):
                     ref = [x.new_zeros(n, x.shape[1]) for x in logs]
                 for to, x in zip(ref, logs):
                     to.index_copy_(0, j, x)
-        strength = float(a._hold_strength)
+        strength = min(float(a._hold_strength), float(getattr(a, "hold_max", STRENGTH_MAX)))
     t_prep = lap()
 
     # --- measured only, as in ppo_update: the waits, and how far this network is from the one that played the batch
@@ -4332,7 +4332,8 @@ def sym_update(net, opt, segs, a, n_actions):
             a._times |= {nm + "_err": round((sq / cnt) ** 0.5, 4), nm + "_r2": round(1 - sq / cnt / var, 4) if var > 1e-9 else None,
                          nm + "_n": round(cnt / n, 4)}
     if hold_t > 0 and hold_net is not None:
-        a._times["hold_target"] = hold_t
+        # (0: a fixed strength, nothing to aim at - the viewer draws no lines where it would change)
+        a._times["hold_target"] = hold_t if float(getattr(a, "hold_max", STRENGTH_MAX)) > STRENGTH_MIN else 0.0
     if hold:
         # (measured on the first pass, before most of this update's own steps; the strength for the next one from all passes)
         first_kl = (h_sum[0, 0] / h_sum[0, 1].clamp(min=1)).tolist()
@@ -4340,7 +4341,7 @@ def sym_update(net, opt, segs, a, n_actions):
         a._times |= {f"hold_{p}": round(x, 5) for p, x in zip(PARTS, first_kl)}
         a._times["hold_far"] = round(max(first_kl), 5)           # (the furthest part: what the strength goes by)
         a._times["hold_strength"] = round(strength, 4)
-        a._hold_strength = next_strength(strength, all_kl, hold_t)
+        a._hold_strength = next_strength(strength, all_kl, hold_t, float(getattr(a, "hold_max", STRENGTH_MAX)))
     if getattr(a, "half", 0):
         a._times["half_on"] = int(half)
         if half:
@@ -5470,7 +5471,7 @@ def make_parser():
                          "their timing can depend on which lane is pushed (user 2026-12-13). 0 = none")
     ap.add_argument("--aux-next", type=float, default=0.0,
                     help="weight of the opponent's next-play guess: from the decision vector the move picker reads, "
-                         "it learns which card the opponent plays in the next 5 s, or none (0: off, the network has "
+                         "it learns which card the opponent plays in the next 10 s, or none (0: off, the network has "
                          "no such output; the answers are recorded either way)")
     ap.add_argument("--sym", type=int, default=0,
                     help="1: the left-right symmetric network - each decision also read with its view flipped "
@@ -5797,6 +5798,8 @@ def make_parser():
     ap.add_argument("--hold", type=float, default=0.0,
                     help="how far the AI may move from the human copy it started from (rl/learn.py): the average KL of its "
                          "choices the hold aims at, 0 = no hold. Its strength doubles or halves after each update to keep there")
+    ap.add_argument("--hold-max", type=float, default=3.0,
+                    help="--hold's strength never goes above this; 0.03 (its lowest): it stays fixed there, however far the AI moves")
     ap.add_argument("--hold-share", type=float, default=1.0,
                     help="ask the human copy about this share of each batch's decisions, other random ones each update: the "
                          "hold and the distance go by those (its pass over all of them takes ~a fifth of an update)")

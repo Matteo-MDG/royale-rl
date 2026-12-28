@@ -46,14 +46,17 @@ def hold_kl(ref, now, act, mask, asked=None):
     return torch.where(counts, kl, torch.zeros_like(kl)), counts
 
 
-def next_strength(strength: float, kls, target: float) -> float:
-    """The hold's strength for the next update, from this one's average KL of each part."""
+def next_strength(strength: float, kls, target: float, most: float = STRENGTH_MAX) -> float:
+    """The hold's strength for the next update, from this one's average KL of each part. most (--hold-max): it goes no higher;
+    at STRENGTH_MIN or under it stays there whatever the KL."""
+    if most <= STRENGTH_MIN:
+        return most
     top = max(kls)
     if top > 1.5 * target:
-        return min(STRENGTH_MAX, 2 * strength)
+        return min(most, 2 * strength)
     if top < target / 1.5:
-        return max(STRENGTH_MIN, strength / 2)
-    return strength
+        return max(STRENGTH_MIN, min(most, strength / 2))
+    return min(most, strength)
 
 
 class SideGuess(torch.nn.Module):

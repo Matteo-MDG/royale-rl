@@ -81,7 +81,7 @@
     {key: "hold_far", col: 2, optional: true, sub: true, goalKey: "hold_target",
      // (where the pull changes: rl/learn.py next_strength, 1.5 times the logged aim and a 1.5th of it. Two lines, user 2026-12-26)
      goalLines: aim => [{at: 1.5 * aim, name: "Pull doubles above"}, {at: aim / 1.5, name: "Pull halves below"}], label: "Distance from human play", avg: 10, fmt: v => v.toFixed(3), desc:
-      "How far its choices have moved from the human-taught AI it started from (0 = the same): the furthest of three parts, listed under the graph: whether to play or wait, which card, and which spot. Pull: how hard training holds it back. Each update it doubles above the upper line, halves below the lower one (never under 0.03), and stays the same in between."},
+      "How far its choices have moved from the human-taught AI it started from (0 = the same): the furthest of three parts, listed under the graph: whether to play or wait, which card, and which spot. Pull: how hard training holds it back. With two dashed lines it doubles above the upper one and halves below the lower one; without them it is fixed."},
     {key: "cards_low", col: 2, optional: true, label: "Cards under the floor", avg: 10, fmt: v => v.toFixed(1), desc:
       "How many of its cards it plays less often than the card floor. Those are pushed back up so it keeps trying them; above it, wins alone decide. Falling toward 0 is good."},
     // (--aux-damage, 2026-12-07: off until asked for - the graph shows once the run logs it)
@@ -99,7 +99,7 @@
       "share of that it explains. Higher: it tells pushes that will land from ones that will be stopped."},
     // (--aux-next, built 2026-12-11: off until turned on - the graphs show once the run logs them)
     {key: "aux_next_acc", col: 2, optional: true, label: "Opponent's next card", avg: 10, fmt: v => pct(v), desc:
-      "How often it guesses right which card the opponent plays in the next 5 s, or none. " +
+      "How often it guesses right which card the opponent plays in the next 10 s, or none. " +
       "Better than always guessing the commonest: it reads the opponent's cycle."},
     // (--aux-where / --aux-when, from ~27420: the same guess's where and when, each beside always guessing
     // the commonest answer - in the tooltip)

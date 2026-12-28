@@ -725,6 +725,15 @@ class Hold(unittest.TestCase):
         self.assertEqual(next_strength(0.1, (0.01, 0.10, 0.0), 0.1), 0.1)
         self.assertEqual(next_strength(STRENGTH_MAX, (9, 9, 9), 0.1), STRENGTH_MAX)
         self.assertEqual(next_strength(STRENGTH_MIN, (0, 0, 0), 0.1), STRENGTH_MIN)
+        # --hold-max: never above it, and fixed when it is the lowest (2026-12-28)
+        self.assertEqual([next_strength(s, (9, 9, 9), 0.1, 0.06) for s in (0.03, 0.06, 0.12)], [0.06] * 3)
+        for kl in (0.0, 0.1, 9.0):
+            self.assertEqual([next_strength(s, (kl, 0, 0), 0.1, STRENGTH_MIN) for s in (0.03, 0.12)], [STRENGTH_MIN] * 2)
+        net = tiny(0)
+        for most, used, after, aim in ((3.0, 0.12, 0.06, 0.1), (STRENGTH_MIN, STRENGTH_MIN, STRENGTH_MIN, 0.0)):
+            a = settings(hold=0.1, hold_max=most, _hold_net=tiny(0), _hold_strength=0.12)      # (as a resumed run's; no distance yet)
+            learn(net, segments(net, 24), a)
+            self.assertEqual((a._times["hold_strength"], a._hold_strength, a._times["hold_target"]), (used, after, aim))
 
 
 class HumanDecks(unittest.TestCase):
@@ -1158,7 +1167,7 @@ class SidePredictions(unittest.TestCase):
 
     def test_targets_of_both_sides_with_forced_moments(self):
         """What the workers write down (--both-sides, --skip-forced): each side's decisions get the health its own and the
-        other's towers lose in the 30 s after them, and the other side's next play - its card (within 5 s), its area in their
+        other's towers lose in the 30 s after them, and the other side's next play - its card and its area in their
         own view (within 10 s) and how soon - whatever moments without a choice lie between."""
         from rl.engine import ARENA_H, ARENA_W
         share = lambda side, sec: max(0.0, 1 - (0.004 if side else 0.01) * sec)          # noqa: E731
@@ -1202,7 +1211,7 @@ class SidePredictions(unittest.TestCase):
                 self.assertAlmostEqual(other, share(1 - t, sec) - share(1 - t, to), places=5)
             for sec, *got in zip(asked[t], tr["nxt"], tr["nwhere"], tr["nwhen"]):
                 to = at - sec if sec <= at else 99
-                want = [(9, 7)[t] if to <= 5 else 0 if sec < end - 5 else -1, area[t] if to < 10 else -1,
+                want = [(9, 7)[t] if to <= 10 else 0 if sec < end - 10 else -1, area[t] if to < 10 else -1,
                         sum(to >= x for x in (1, 2, 5, 10)) if to < 99 or sec < end - 10 else -1]
                 self.assertEqual(got, want, (t, sec))
             self.assertFalse(any(recs[t][k] for k in ("dmg_wait", "dealt_wait", "nxt_wait", "ww_wait")))
