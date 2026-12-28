@@ -55,6 +55,41 @@ def next_strength(strength: float, kls, target: float) -> float:
     return strength
 
 
+class SideGuess(torch.nn.Module):
+    """Side predictions, learned beside the moves (--aux-damage: the health its own towers lose in the next 30 s, as a share;
+    --aux-dealt: the opponent's towers): one plain layer each on the summary the network sums a decision up in, the one its win
+    estimate and its waits read. What they teach the shared layers is the point; nothing plays by them. They are kept beside the
+    network, not in it: its layers, the move server, exams and saved AIs know nothing of them. They start at 0, so the first
+    step pulls on nothing."""
+    LR = 1e-3                                           # (their own; the network learns from them at its own rate)
+
+    def __init__(self, d: int, names):
+        super().__init__()
+        self.heads = torch.nn.ModuleDict({k: torch.nn.Linear(d, 1) for k in names})
+        for h in self.heads.values():
+            torch.nn.init.zeros_(h.weight)
+            torch.nn.init.zeros_(h.bias)
+        self.opt = torch.optim.Adam(self.parameters(), lr=self.LR)
+
+    def saved(self) -> dict:
+        return {"heads": {k: v.detach().cpu() for k, v in self.state_dict().items()}, "opt": self.opt.state_dict()}
+
+    def resume(self, st) -> "SideGuess":
+        """What saved() gave: each prediction it holds goes on where it was; the optimizer's history only when all are the same."""
+        if st:
+            mine = self.state_dict()
+            self.load_state_dict({**mine, **{k: v for k, v in st["heads"].items() if k in mine}})
+            if set(mine) == set(st["heads"]):
+                self.opt.load_state_dict(st["opt"])
+        return self
+
+    @staticmethod
+    def misses(pred, target, count):
+        """The mean squared miss of this piece's decisions with a target (not NaN), `count` of them in the whole minibatch."""
+        ok = ~torch.isnan(target)
+        return (pred[ok].float() - target[ok]).pow(2).sum() / count
+
+
 def value_only(net, on: bool):
     """Only the win estimate's own weights learn (on), or all of them. The moves can't change while on: nothing they are
     worked out from is touched."""

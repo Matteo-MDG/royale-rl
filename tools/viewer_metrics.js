@@ -12,7 +12,9 @@
       "Each snapshot against the human-taught AI it started from, on our 27 deck families, both playing as for real. Above 50% it is better than its start. Passes when the last 3 exams average the dashed line."},
     {key: "exam_run5_1", exam: "frozen", vs: "run5_stage1", decks: "families:", n: 27, label: "Exam vs its stage 1 self", fmt: v => pct(v), desc:
       "Each snapshot against its frozen stage 1 self (snapshot {snap2}), on our 27 deck families, both playing as for real. Passes when the last 3 exams average the dashed line."},
-    {key: "held_exam", yard: "score", log: "held_exam", optional: true, label: "Human-taught AI, on unseen decks", fmt: v => pct(v), desc:
+    {key: "exam_run5_1h", exam: "frozen", vs: "run5_stage1", decks: "human:", label: "Exam vs its stage 1 self", fmt: v => pct(v), desc:
+      "Each snapshot against its frozen stage 1 self (snapshot {snap2}), on the decks people play, both playing as for real. Passes when the last 3 exams average the dashed line."},
+    {key: "held_exam", yard: "score", log: "held_exam", optional: true, label: "Unseen decks vs human-taught AI", fmt: v => pct(v), desc:
       "Its score against the human-taught AI on real players' decks kept out of its training. Rising with the exam: it gets better at the game, not just at the decks it practices."},
     {key: "exam8", exam: "frozen", vs: "stage7", decks: "families:", n: 27, starts: "8", label: "Exam vs its stage 7 self", fmt: v => pct(v), desc:
       "Stage 8's score against its frozen stage 7 self (snapshot {snap8}): every family against every family once a side (1458 games), both sides playing as for real. Passes when the last 3 exams average the dashed line, every family meets its mark once and the Bot check holds."},
@@ -71,11 +73,12 @@
   ["Learning", [
     {key: "ent_choice", label: "Choice entropy", avg: 10, fmt: v => v.toFixed(2), desc:
       "How spread out its choices are between waiting and each card (0 = always the same). With a floor (dashed line) training pushes it up below it, so it can't lock into one habit. Falling slowly is normal."},
-    {key: "entropy", col: 2, label: "Entropy (all moves)", avg: 10, fmt: v => v.toFixed(2), desc:
+    {key: "entropy", label: "Entropy (all moves)", avg: 10, fmt: v => v.toFixed(2), desc:
       "The same over every possible move, tiles included (0 = always the same move, up to ~7.7). Not " +
       "rewarded any more: rewarding this one made run2 spam cheap cards on scattered tiles."},
     // (run5's hold to the human copy: rl/learn.py)
-    {key: "hold_far", optional: true, sub: true, goalKey: "hold_target",
+    // (first in the other column, away from Choice entropy's floor: right under it, whose line was whose was hard to tell, user 2026-12-26)
+    {key: "hold_far", col: 2, optional: true, sub: true, goalKey: "hold_target",
      // (where the pull changes: rl/learn.py next_strength, 1.5 times the logged aim and a 1.5th of it. Two lines, user 2026-12-26)
      goalLines: aim => [{at: 1.5 * aim, name: "Pull doubles above"}, {at: aim / 1.5, name: "Pull halves below"}], label: "Distance from human play", avg: 10, fmt: v => v.toFixed(3), desc:
       "How far its choices have moved from the human-taught AI it started from (0 = the same): the furthest of three parts, listed under the graph: whether to play or wait, which card, and which spot. Pull: how hard training holds it back. Each update it doubles above the upper line, halves below the lower one (never under 0.03), and stays the same in between."},
@@ -227,8 +230,6 @@
     {key: "wt_moves", optional: true, label: "Battles waiting for their moves", avg: 20, fmt: v => pct(v), desc:
       "Of all the time the battle workers have, the share spent waiting for their moves to be picked on the " +
       "GPU (one place picks every battle's moves, the exam's too). The rest is the battles themselves."},
-    {key: "half_moves", optional: true, line: 0.01, lineName: "Limit", label: "Half precision's effect on moves", avg: 1, fmt: v => (100 * v).toFixed(2) + "%", bad: v => v > 0.01, desc:
-      "How much of its move chances shifts when moves are picked in half precision instead of full, checked every update on 256 positions. Past the limit, the next batch's moves are picked in full precision."},
   ], "How fast training runs, and which side limits it: the learning step (Update time) or the battles " +
      "(Waiting for battles, Battles waiting for their moves; both measured from update ~12470). The full time " +
      "breakdown is still in the log (learn_s, measure_s, srv_parts, worker_time)."],

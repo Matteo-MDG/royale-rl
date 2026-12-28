@@ -71,8 +71,12 @@
   select option { background: var(--panel); color: var(--ink); }
   input[type=checkbox], input[type=range] { accent-color: var(--blue); }
   .log { font-size: 12px; overflow: hidden; }   /* (its height: fitLog, down to the battle column's bottom) */
-  .log div { padding: 2px 0; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .log div { box-sizing: border-box; height: var(--row, 21.6px); line-height: calc(var(--row, 21.6px) - 1px); border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .log .t0 { color: var(--blue); } .log .t1 { color: var(--red); }
+  /* whether training runs now, beside its name (user 2026-12-27) */
+  .runstate { margin-left: 8px; padding: 1px 8px; border-radius: 9px; font-size: 11.5px; font-weight: 600; border: 1px solid currentColor; }
+  .runstate.tail { padding: 0 8px 2px; }   /* (a word with a letter that hangs below the line sits 1 px higher: even space above and below) */
+  .runstate.on { color: #4cc38a; } .runstate.off { color: #f0b429; }
   .banner { font-weight: 700; text-align: center; line-height: 1.25; overflow-wrap: anywhere; overflow: hidden; white-space: pre-line;
             display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
   label { display: flex; align-items: center; gap: 6px; }
@@ -185,12 +189,12 @@
       <div class="row">
         <button id="prevb" data-tip="previous battle">◀ Prev</button>
         <button id="nextb" data-tip="next battle">Next ▶</button>
-        <button id="newest" data-tip="the newest recorded battle">Newest</button>
+        <button id="newest" data-tip="the newest finished battle">Newest</button>
       </div>
-      <label><input type="checkbox" id="follow" checked> Jump to newest after each battle</label>
-      <label>Playback
+      <label><input type="checkbox" id="follow" checked data-tip="Skips ahead when it falls more than 2 battles behind. Off: every battle in order."> Keep up with training</label>
+      <label data-tip="Auto: a steady speed that makes each battle last until about when training has the next one ready. Training speed: as fast as training played it, without its pauses.">Playback
         <select id="speed">
-          <option>0.25</option><option>0.5</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option><option>32</option><option value="pace">training pace</option>
+          <option>0.25</option><option>0.5</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option><option>32</option><option value="training">training speed</option><option value="pace" id="autoOpt">auto</option>
         </select>
       </label>
       <label><input type="checkbox" id="names" checked> Unit names</label>
@@ -216,7 +220,7 @@
   <div class="col train" id="trainCol" hidden>
     <div class="panel">
       <div class="passbanner" id="passBanner" hidden></div>
-      <div class="who">Training <span id="trainName"></span></div>
+      <div class="who">Training <span id="trainName"></span><span class="runstate" id="runState" role="status" hidden></span></div>
       <div class="head" id="trainHead">loading…</div>
       <div class="stage" id="trainStage" hidden></div>
       <div class="note" id="trainNote" hidden></div>
@@ -373,12 +377,16 @@ function size() {
 }
 // the Cards played list runs down to the bottom of the battle column beside it (when the two
 // columns sit side by side; stacked on a narrow screen it keeps a fixed height)
+const LOG_ROW = 21.6;                  // (a row's usual height)
+const logRows = high => { const n = Math.max(1, Math.round(high / LOG_ROW)); return [n, high / n]; };
 function fitLog() {
   // (down to the bottom player panel: the Queue panel under it doesn't count)
   const log = $("log"), main = $("p0").getBoundingClientRect(), side = document.querySelector(".side").getBoundingClientRect();
   const beside = side.top < main.bottom && side.left >= $("main").getBoundingClientRect().right - 1;
   const pad = parseFloat(getComputedStyle(log.parentElement).paddingBottom) || 0;
+  const was = log.style.height;
   log.style.height = beside ? Math.max(160, main.bottom - log.getBoundingClientRect().top - pad - 1) + "px" : "";
+  if (log.style.height !== was) lastShown = -1;          // (its rows drawn again, also while the battle stands still)
 }
 // zooming (the browser's, or a pinch) changes how many screen pixels a drawing covers: the board and
 // the trend lines are drawn again at the new size (they stayed at the old one, stretched: blurry)
@@ -1068,10 +1076,10 @@ function panels(F) {
   }
   // the most recent plays, as many as the list's height holds (it runs down to the battle column's
   // bottom: see fitLog)
-  // (a row's exact height, not offsetHeight's whole pixels: 21.6 counted as 22 lost a row; the last
-  // row's divider line may fall outside)
-  const log = $("log"), rowH = (log.firstElementChild && log.firstElementChild.getBoundingClientRect().height) || 21.6;
-  const fits = Math.max(1, Math.floor((log.clientHeight + 1) / rowH + 0.01));
+  // (as many rows as come closest, each a little lower or higher so that they fill it: on a tall screen most of a row's
+  // height was left empty under the last one, user 2026-12-27)
+  const log = $("log"), [fits, rowH] = logRows(log.getBoundingClientRect().height);
+  log.style.setProperty("--row", rowH + "px");
   // (an ability press: [tick, team, unit, cost, 1], from run3 ~27100)
   log.innerHTML = P.allPlays.filter(pl => pl[0] <= F.tick).slice(-fits).reverse().map(([tk, t, card, cost, ab]) =>
     `<div class="t${t}">${(tk * TICK_MS / 1000).toFixed(1)}s · ${t ? "Top" : "Bottom"} · ${ab ? "" : playMark(t, card, tk)}${esc(nameOf(card))}${ab ? " ability" : ""} (${cost})</div>`).join("");
@@ -1085,15 +1093,42 @@ const resultText = g => {
   return (r.winner === null || r.winner === undefined ? "draw" : r.winner ? "Top wins" : "Bottom wins") +
          (r.crowns ? ` ${r.crowns[0]}–${r.crowns[1]}` : "");
 };
+// ---- which battle is played, and how fast (user 2026-12-27). Training records a battle at ~8x and stands still in it for 30-70 s
+// while the PC learns: followed live, the picture froze ("buffering"). So only battles recorded to their end are played, about
+// BEHIND of them after training, each at one steady speed that lets it last until about when the next is ready
+const BEHIND = 2, STRETCH = [1.6, 1.2, 0.9, 0.8];           // (with 0, 1, 2, 3+ battles waiting: how much of the time between two it fills)
+// the battles to play: whole ones (one the viewer plays itself, without a file, is watched as it goes); while there is none, all
+const playable = (all, now) => { const w = all.filter(g => g.done || !g.file); return w.length ? all.filter(g => g.done || !g.file || g.id === now) : all; };
+// the battle after `id` (null: none ready); keepUp: with more than BEHIND waiting behind it, on to where BEHIND are
+function nextBattle(list, id, keepUp) {
+  const left = list.filter(g => id === null || g.id > id);
+  return left.length ? left[keepUp ? Math.max(0, left.length - 1 - BEHIND) : 0] : null;
+}
+// the steady speed for battle g: 1x to 8x, 4x while the time between battles can't be told
+function autoSpeed(list, g) {
+  const at = list.filter(x => x.ended).slice(-11).map(x => x.ended), gap = (at[at.length - 1] - at[0]) / (at.length - 1);
+  if (!(gap >= 10 && gap <= 600) || !g.ticks || !g.done) return 4;
+  const waiting = list.filter(x => x.id > g.id && x.done).length;
+  const secs = Math.max(5, gap * STRETCH[Math.min(waiting, STRETCH.length - 1)] - HOLD_MS / 1000);
+  return Math.min(8, Math.max(1, g.ticks * TICK_MS / 1000 / secs));
+}
+// when training played frame f, in seconds from the battle's start, without the time it stood still while the PC learned (user
+// 2026-12-27: "skip the parts that went to a complete standstill"): a break of over STILL s counts as 0.1 s
+const STILL = 0.5;
+function playedAt(f, prev) {
+  if (f.wall === undefined) return undefined;
+  if (!prev || prev.at === undefined) return 0;
+  const gap = Math.max(0, f.wall - prev.wall);
+  return prev.at + (gap > STILL ? 0.1 : gap);
+}
 async function refreshList() {
-  try { games = (await fetch("/index").then(r => r.json())).games.filter(g => g.frames > 0); } catch (e) { return; }
+  try { games = playable((await fetch("/index").then(r => r.json())).games.filter(g => g.frames > 0), P.game); } catch (e) { return; }
   const sel = $("battle"), want = games.map(g => g.id + ":" + g.done + (g.shown || "")).join(",");
   if (sel.dataset.key !== want) {
     sel.dataset.key = want;
     sel.innerHTML = games.map(g => `<option value="${g.id}">${esc(battleLabel(g, g.id))} · ${esc(shownDeck(g, 0))} vs ${esc(shownDeck(g, 1))} · ${resultText(g)}</option>`).join("");
   }
-  // the battle watched is never left here, only when it ends (frame(): the next one, or the newest
-  // with "Jump to newest" ticked). Not in the list any more: a restarted viewer numbers battles
+  // the battle watched is never left here, only when it ends (frame(): nextBattle). Not in the list any more: a restarted viewer numbers battles
   // anew (the same file, under its new number), else what is loaded plays to its end
   const cur = games.find(g => g.id === P.game), file = P.info && P.info.file;
   if (P.game !== null && (P.gone || !cur || (file && cur.file !== file))) {
@@ -1106,18 +1141,20 @@ async function refreshList() {
   if (P.game !== null) sel.value = P.gone ? "" : String(P.game);
   if (P.game === null && games.length) {                                  // nothing watched yet
     const was = comeBack && !comeBack.used && games.find(g => g.file === comeBack.file);
-    load(was || games[games.length - 1]);
+    load(was || nextBattle(games, null, true));
     if (was) P.want = comeBack.head;                                      // (a page loaded again by itself: where it was)
     if (comeBack) comeBack.used = true;
   }
 }
 setInterval(refreshList, 1000);
-const gameAfter = id => games.find(g => g.id > id) || null;
+const gameAfter = id => nextBattle(games, id, false);
 
 function load(g) {
   Object.assign(P, {game: g.id, info: g, frames: [], allPlays: [], playKeys: new Set(), bursts: [], sentAll: [],
                    shotsLive: new Map(), splashLive: new Map(), prevUnits: null, lastHit: new Map(), done: false, gone: false, total: g.frames, head: 0, want: 0, endAt: 0,
-                   pw: undefined, pt: undefined, ptHead: -1, grew: performance.now()});
+                   pt: undefined, ptHead: -1, grew: performance.now()});
+  P.auto = autoSpeed(games, g);
+  setText("autoOpt", `auto (${P.auto.toFixed(1)}×)`);
   $("battle").value = String(g.id);
   lastShown = -1;
 }
@@ -1138,7 +1175,7 @@ async function pull() {
       if (r.missing) { if (P.frames.length) Object.assign(P, {gone: true, done: true, total: P.frames.length}); else P.game = null; }
       else {
         if (r.frames.length) P.grew = performance.now();
-        for (const f of r.frames) { P.frames.push(f); addPlays(f); } P.total = r.total; P.done = r.done && P.frames.length >= r.total;
+        for (const f of r.frames) { f.at = playedAt(f, P.frames[P.frames.length - 1]); P.frames.push(f); addPlays(f); } P.total = r.total; P.done = r.done && P.frames.length >= r.total;
       }
     }
   } catch (e) { $("status").textContent = "disconnected"; }
@@ -1183,39 +1220,27 @@ function frame(now) {
   requestAnimationFrame(frame);          // first, so one bad frame can't stop the loop
   // at most ~60 drawings a second (a 144 Hz screen asks for more than twice that)
   if (now - last < 15) return;
-  const dt = Math.min(250, now - last); last = now;
+  const dt = Math.min(1500, now - last); last = now;      // (a busy PC draws the page as seldom as once a second: the battle keeps its speed)
   if (pxScale(4) !== rescale.k) rescale();      // (a zoom that came without a resize event)
   const n = P.frames.length;
   if (n) {
     if (P.want > P.head) {                    // a seek past what is loaded: go there once it is in
       if (P.want <= n - 1) { P.head = P.want; P.want = 0; }
     } else if (!P.paused) {
-      if (P.speed === "pace" && P.frames[0].wall !== undefined) {
-        // as fast as training played it: follow the wall-clock time stamped on each frame
-        // P.pw: the playback clock in the battle's own seconds (restarted from the play head after
-        // a seek or a new battle)
-        if (P.pw === undefined || P.pwHead !== Math.floor(P.head)) P.pw = P.frames[Math.floor(P.head)].wall || 0;
-        P.pw += dt / 1000;
-        let i = Math.floor(P.head), w = P.pw;
-        while (i + 1 < n && P.frames[i + 1].wall <= w) i++;
-        P.pwHead = i;
-        const a = P.frames[i], b2 = P.frames[i + 1];
-        P.head = b2 ? i + Math.max(0, Math.min(0.999, (w - a.wall) / Math.max(1e-6, b2.wall - a.wall))) : i;
-      } else {
-        // a playback clock in battle ticks (P.pt), so 1x is real time however far apart the frames
-        // are (a training run records one only when a player decides: 1 to 40 ticks apart)
-        const spd = P.speed === "pace" ? 4 : P.speed;
-        let i = Math.floor(P.head);
-        if (P.pt === undefined || P.ptHead !== i) {
-          const f = P.frames[i], g = P.frames[i + 1];
-          P.pt = f.tick + (g ? (P.head - i) * (g.tick - f.tick) : 0);
-        }
-        P.pt += dt / TICK_MS * spd;
-        while (i + 1 < n && P.frames[i + 1].tick <= P.pt) i++;
-        P.ptHead = i;
-        const a = P.frames[i], b2 = P.frames[i + 1];
-        P.head = b2 ? i + Math.max(0, Math.min(0.999, (P.pt - a.tick) / Math.max(1e-6, b2.tick - a.tick))) : i;
+      // a playback clock (P.pt) in the battle's own seconds, so 1x is real time however far apart the frames are (a training
+      // run records one only when a player decides: 1 to 40 ticks apart); at training speed in the seconds training took
+      const tr = P.speed === "training" && P.frames[0].at !== undefined, T = f => tr ? f.at : f.tick * TICK_MS / 1000;
+      const spd = tr ? 1 : typeof P.speed === "number" ? P.speed : P.auto || 4;
+      let i = Math.floor(P.head);
+      if (P.pt === undefined || P.ptHead !== i || P.ptTr !== tr) {
+        const f = P.frames[i], g = P.frames[i + 1];
+        P.pt = T(f) + (g ? (P.head - i) * (T(g) - T(f)) : 0);
       }
+      P.pt += dt / 1000 * spd;
+      while (i + 1 < n && T(P.frames[i + 1]) <= P.pt) i++;
+      P.ptHead = i; P.ptTr = tr;
+      const a = P.frames[i], b2 = P.frames[i + 1];
+      P.head = b2 ? i + Math.max(0, Math.min(0.999, (P.pt - T(a)) / Math.max(1e-6, T(b2) - T(a)))) : i;
     }
     // a battle that stopped growing (its run was stopped) is left once a newer one exists
     const stale = !P.done && P.head >= n - 1 && now - (P.grew || now) > 20000 && gameAfter(P.game);
@@ -1223,7 +1248,7 @@ function frame(now) {
       if (!P.endAt) P.endAt = now;
       else if (now - P.endAt > HOLD_MS) {
         // on to the next battle in order (or the newest), once it has something recorded
-        const g = $("follow").checked ? games[games.length - 1] : gameAfter(P.game);
+        const g = nextBattle(games, P.game, $("follow").checked);
         if (g && g.id !== P.game) load(g); else P.endAt = now - HOLD_MS + 500;
       }
     }
@@ -1288,7 +1313,7 @@ refreshList();
 const sel = $("speed");
 if (![...sel.options].some(o => o.value === String(P.speed))) sel.add(new Option(String(P.speed)));
 sel.value = String(P.speed);
-sel.onchange = e => { P.speed = e.target.value === "pace" ? "pace" : +e.target.value; };
+sel.onchange = e => { P.speed = isNaN(+e.target.value) ? e.target.value : +e.target.value; };
 for (const id of ["names", "targets", "fx"]) $(id).onchange = () => { lastShown = -1; };
 size();
 requestAnimationFrame(frame);
@@ -1406,10 +1431,10 @@ const STAGE_TEXT = {
        "(snapshot {snap8}, moved on from by hand), which plays every list; each side's view flipped left-right at random; " +
        "done once the last 3 exams beat that frozen AI by the matchup marks while it still beats the bot (Bot check)",
   "run5:1": "self-play from an AI taught on human games, held close to how it plays; {share:human_share} of its battles " +
-       "are between real players' decks, the rest between our 27 families; done once the last 3 exams average the pass mark " +
+       "are between real players' decks{rest}; done once the last 3 exams average the pass mark " +
        "against the human-taught AI it started from",
   "run5:2": "self-play from the stage 1 winner (snapshot {snap2}), still held close to how the human-taught AI plays; " +
-       "{share:human_share} of its battles are between real players' decks, the rest between our 27 families; done once the " +
+       "{share:human_share} of its battles are between real players' decks{rest}; done once the " +
        "last 3 exams average the pass mark against that winner",
 };
 // {snapN} in the texts above and the graphs' descriptions: the snapshot stage N's frozen opponent
@@ -1434,7 +1459,8 @@ function fillFrozen(fz, opp, humanShare) {
   const share = kind => Number.isFinite(mix[kind]) ? `${+(mix[kind] * 100).toFixed(1)}%` : "a share";
   for (const [o, k, t] of FROZEN_TPL)
     o[k] = t.replace(/\{snap([\d.]+)\}/g, (_, st) => String((fz && fz[st]) ?? FROZEN_FIRST[st] ?? "?"))
-            .replace(/\{share:(\w+)\}/g, (_, kind) => share(kind));
+            .replace(/\{share:(\w+)\}/g, (_, kind) => share(kind))
+            .replace("{rest}", humanShare >= 1 ? "" : ", the rest between our 27 families");
 }
 // the self-play stages' frozen opponent: the AI as it passed the stage before
 const FROZEN_FOE = {"3": "its frozen stage 2 self", "6": "its frozen stage 5 self", "7": "its frozen stage 6 self", "8": "its frozen stage 7 self", "run5:1": "the human-taught AI it started from", "run5:2": "its frozen stage 1 self"};
@@ -1448,6 +1474,9 @@ const examOf = (m, opponent, decks) => oppKind(opponent) === m.exam && (!m.vs ||
   (m.exact ? plainDecks(decks) === m.decks : plainDecks(decks).startsWith(m.decks || "")) &&
   // (stages 4 and 5 start with the same decks: told apart by how many)
   (!m.n || plainDecks(decks).split(":").slice(1).join(":").split("|").filter(Boolean).length === m.n);
+// a stage's exam graph; its human decks one (the key + "h") while the run's exams are on them (--exam-decks)
+let examHuman = false;
+const examKey = stage => { const k = STAGE_EXAM[stage]; return examHuman && metricByKey(k + "h") ? k + "h" : k; };
 const metricByKey = k => METRICS.flatMap(([, ms]) => ms).find(m => m.key === k);
 const sgn = (v, d) => (v > 0 ? "+" : "") + v.toFixed(d);
 
@@ -1474,6 +1503,31 @@ function placeOf(x) {
   if (x.at_s === undefined) return which;
   return `${which ? which + " · " : ""}${dur(x.at_s)} · ${x.at_battles.toLocaleString()} battles`;
 }
+// an update's average time (s) over these rows. The average, not the usual one: every 4th update of run5 takes twice as long
+// (--measure-every). Left out: the first after a start (it holds the start itself) and the like, over 3 times the usual
+function updatePace(rows) {
+  const t = rows.filter(r => r.steps && r.sps).map(r => r.steps / r.sps).sort((p, q) => p - q);
+  const kept = t.filter(x => x <= 3 * t[Math.floor(t.length / 2)]);
+  return kept.length ? kept.reduce((a, x) => a + x, 0) / kept.length : 0;
+}
+// when an extra match (rl/exam.py yardstick) ends, played the way the trainer plays it: between the stage's exams, in batches
+// of MATCH_BATCH battles, one begun as long as no snapshot is waiting and always finished; each snapshot's exam comes first.
+// t: from when it could play; next: the next snapshot; per: seconds a battle. null: the exams leave it no time
+const MATCH_BATCH = 40;
+// when the exam that comes next is due: at the next snapshot, or already (due: one is saved, its exam starts once the batch being
+// played is done; the page then took it for played and had the match end within minutes, 2026-12-27)
+const nextExam = (now, it, every, up, due) => now + (due ? -((it + 1) % every) : (every - (it + 1) % every) % every) * up;
+function matchEnd({t, next, cycle, exam, from = 0, done, games, per}) {
+  for (let i = 0; i < 200; i++) {
+    while (t >= from - 1 && t < next) {
+      const n = Math.min(MATCH_BATCH - done % MATCH_BATCH, games - done);
+      t += n * per; done += n;
+      if (done >= games) return t;
+    }
+    t = Math.max(t, next) + exam; next += cycle;
+  }
+  return null;
+}
 // a trend line. data: {ys, xs (the update of each point), goal (or goals: several lines), fmt, what}; cnv._hover: the
 // point under the mouse (marked, and its value shown in the tooltip)
 function spark(cnv, data) {
@@ -1494,13 +1548,13 @@ function drawSpark(cnv, data) {
     g.fillText(d.wait, w / 2, h / 2, w - 2);
   }
   if (!d || d.ys.length < 2) return;
-  const ys = d.ys, goals = d.goals || (d.goal !== undefined ? [d.goal] : []);
+  const ys = d.ys, goals = d.goals || (d.goal !== undefined ? [{at: d.goal}] : []);
   let lo = Math.min(...ys), hi = Math.max(...ys);
-  for (const goal of goals) { lo = Math.min(lo, goal); hi = Math.max(hi, goal); }
+  for (const {at} of goals) { lo = Math.min(lo, at); hi = Math.max(hi, at); }
   if (hi - lo < 1e-9) { hi += 0.5; lo -= 0.5; }
   const X = i => 1 + (w - 2) * i / (ys.length - 1), Y = v => h - 2 - (h - 4) * (v - lo) / (hi - lo);
-  for (const goal of goals) {
-    g.strokeStyle = css("--ok"); g.setLineDash([3, 3]); g.beginPath(); g.moveTo(0, Y(goal)); g.lineTo(w, Y(goal)); g.stroke(); g.setLineDash([]);
+  for (const {at} of goals) {
+    g.strokeStyle = css("--ok"); g.setLineDash([3, 3]); g.beginPath(); g.moveTo(0, Y(at)); g.lineTo(w, Y(at)); g.stroke(); g.setLineDash([]);
   }
   // where a new stage began: an amber line between its first point and the one before
   for (const mk of d.marks || []) {
@@ -1597,7 +1651,7 @@ function buildTrain() {
     else
       html += ms.map(cell).join("");
     html += `</div>`;
-    if (group === "Layers") html += `<div id="cardSec"><div id="listSec" hidden>${dyn("Lists", "list")}</div>` + dyn("Cards played", "card") + dyn("Abilities", "champ") + `</div>`;
+    if (group === "Layers") html += `<div id="cardSec"><div id="listSec" hidden>${dyn("Wins by list", "list")}</div>` + dyn("Cards played", "card") + dyn("Abilities used", "champ") + `</div>`;
   }
   $("train").innerHTML = html;
   for (const c of document.querySelectorAll(".metric canvas")) {
@@ -1706,7 +1760,6 @@ const SPAN = 300;
 // gone. Not the exams, drift and RoyaleFish match (their own files), nor a number that was never
 // logged (the graphs marked optional handle those)
 const STALE_UPDATES = 50, STALE_GAPS = 3;
-const yardSeen = new Map();     // RoyaleFish match: snapshot -> {done, at} when the page first saw it (its pace)
 function staleKey(rows, m, stopped) {
   if (!m.key || m.exam || m.drift || m.yard || !rows.length) return false;
   // (stopped so long ago that none of the kept rows has it: the server names those - RoyaleFish
@@ -2190,6 +2243,21 @@ if (comeBack) {
     }
   }, 100);
 }
+// whether training runs now, in words, and whether it does (user 2026-12-27): d, a /stats answer; now, usual: seconds
+function runState(d, usual) {
+  const t = d.trainer || {}, ago = d.updated ? d.now - d.updated : 0;
+  if (typeof t.running !== "boolean") return null;                                       // (can't be told)
+  if (!t.running) {
+    return ["off", t.checks ? "Paused · checks before starting" : d.updated ? "Paused" : "Not started"];
+  }
+  if (t.began && !(d.updated > t.began + 30)) return ["on", "Starting"];                  // (no update of its own yet)
+  return ago > Math.max(600, 5 * (usual || 0)) ? ["off", `No update for ${Math.round(ago / 60)} min`] : ["on", "Running"];
+}
+function showState(s) {
+  const el = $("runState");
+  el.hidden = !s;
+  if (s) { el.className = "runstate " + s[0] + (/[gjpqy]/.test(s[1]) ? " tail" : ""); setText("runState", s[1]); }
+}
 async function pollStats(cached) {
   try {
     let d = cached;
@@ -2205,9 +2273,10 @@ async function pollStats(cached) {
         const swapped = !!r.metrics_ver && r.metrics_ver !== METRICS_VER && await swapMetrics();
         if (r.same) {
           const flipped = r.training !== lastStats.training;   // (training stopped or started: redraw now)
-          Object.assign(lastStats, {exam_now: r.exam_now, now: r.now, queue: r.queue, training: r.training,
+          Object.assign(lastStats, {exam_now: r.exam_now, exam_half: r.exam_half, now: r.now, queue: r.queue, training: r.training, trainer: r.trainer,
                                     newest_snap: r.newest_snap});
           renderQueue(r.queue);
+          showState(runState(lastStats, updatePace((lastStats.rows || []).slice(-20))));
           if (!flipped && !swapped && performance.now() - lastRender < 30000) return;
           d = lastStats;
         } else {
@@ -2237,6 +2306,7 @@ async function pollStats(cached) {
     fillFrozen(d.frozen, ((d.rows || []).findLast(r => r.opponents) || {}).opponents, d.human_share);
     if (!trainBuilt) buildTrain();
     $("trainName").textContent = "· " + d.run;
+    showState(runState(d, updatePace((d.rows || []).slice(-20))));
     // (wt_moves: the share of the workers' time spent waiting for their moves, from worker_time)
     const rows = d.rows.map(r => ({...r, wt_moves: r.worker_time ? r.worker_time.moves : undefined,
                                    bph: r.episodes && r.sps ? r.episodes / (r.steps / r.sps) * 3600 : undefined}));
@@ -2246,9 +2316,9 @@ async function pollStats(cached) {
       `${t.decisions.toLocaleString()} decisions · trained ${dur(t.seconds)}` +     // (time spent training, pauses not counted)
       (ago !== null ? ` · last update ${dur(ago)} ago` : "");
     // how much training time one update takes now (for "about N min" in the descriptions)
-    const recent = rows.slice(-20).filter(r => r.steps && r.sps);
-    const perUpdate = recent.length ? recent.reduce((a, r) => a + r.steps / r.sps, 0) / recent.length : 0;
+    const perUpdate = updatePace(rows.slice(-20));
     const mins = n => perUpdate ? ` (~${Math.max(1, Math.round(n * perUpdate / 60))} min)` : "";
+    examHuman = /^human/.test(d.exam_decks || "");
     const stageNo = last && last.stage, stage = stageKey(d.run, stageNo);      // (stageNo: as the run calls it)
     const clock = s => new Date(s * 1000).toLocaleTimeString("en-US", {hour: "numeric", minute: "2-digit", hour12: true});
     // when the next exam result should come: the exam in progress at its pace so far (rl/exam.py
@@ -2263,23 +2333,35 @@ async function pollStats(cached) {
       if (!m || d.training === false) return null;
       const x = d.exam_now;
       if (x && !x.waiting && examOf(m, x.opponent, x.decks))
-        return {at: x.eta, why: `the exam of the snapshot saved at update ${+((x.player.match(/snap_0*(\d+)/) || [])[1] || 0)} ` +
+        return {at: x.eta, sn: snapOf(x), why: `the exam of the snapshot saved at update ${+((x.player.match(/snap_0*(\d+)/) || [])[1] || 0)} ` +
                                 `is ${x.done}/${x.games} battles in`};
-      if (STAGE_EXAM[stage] !== m.key || !last || !perUpdate) return null;
+      if (examKey(stage) !== m.key || !last || !perUpdate) return null;
       // a snapshot saved but not examined yet (the exam program looks for one every 30 s): its result
       // comes an exam's length from now, not after the snapshot after it (read 28 min late, user 2026-12-14)
       const stageFrom = Math.max(0, ...(d.stage_starts || []).map(s => s.it));
       const examined = Math.max(0, ...d.exam.filter(e => examOf(m, e.opponent, e.decks)).map(snapOf));
       if (x && x.waiting && d.newest_snap > examined && d.newest_snap - 1 >= stageFrom)
-        return {at: d.now + 15 + EXAM_S, why: `the snapshot saved at update ${d.newest_snap} is about to start its exam, ` +
+        return {at: d.now + 15 + EXAM_S, sn: d.newest_snap, why: `the snapshot saved at update ${d.newest_snap} is about to start its exam, ` +
                                               `which takes ${examMin}`};
       const lastRes = Math.max(0, ...d.exam.map(e => e.time ? Date.parse(e.time.replace(" ", "T")) / 1000 : 0));
       if (!x && lastRes + EXAM_S > d.now)        // (a run from before exam_now.json: assume one is running)
-        return {at: lastRes + EXAM_S, why: `an exam takes ${examMin}`};
-      const snapAt = d.now + ((SNAP_EVERY - (last.it + 1) % SNAP_EVERY) % SNAP_EVERY) * perUpdate;
-      return {at: snapAt + EXAM_S, why: (snapAt - d.now < 30 ? "a snapshot was just saved" :
+        return {at: lastRes + EXAM_S, sn: d.newest_snap, why: `an exam takes ${examMin}`};
+      const left = (SNAP_EVERY - (last.it + 1) % SNAP_EVERY) % SNAP_EVERY, snapAt = d.now + left * perUpdate;
+      return {at: snapAt + EXAM_S, sn: last.it + 1 + left, why: (snapAt - d.now < 30 ? "a snapshot was just saved" :
                                          `the next snapshot is saved in about ${dur(snapAt - d.now)}`) +
                                         `, then its exam takes ${examMin}`};
+    };
+    // the line under an exam's name, the same words for every exam (user 2026-12-26): r its snapshot, with how far it is once
+    // it plays (before that "Snapshot 425: result ~4:18 PM", user 2026-12-27); at: when its result comes
+    const resultLine = (r, at) => `Snapshot ${r.sn}${r.older ? " (older)" : ""}: ` +
+      [r.done === undefined ? "" : `${r.done}/${r.games} battles in`, at ? `result ~${clock(at)}` : ""].filter(Boolean).join(" · ");
+    // when an extra match ends (matchEnd), with the average of the last 100 updates and of the last 5 exams: the time between
+    // the exams is only a few minutes, so one more or less moves the end by an hour
+    const longPace = updatePace(rows.slice(-100)), examAvg = took.length ? took.reduce((a, s) => a + s, 0) / took.length : EXAM_S;
+    const extraEnd = (done, games, per, from) => {
+      const x = d.exam_now, up = longPace, due = !!(x && x.waiting) && d.newest_snap > Math.max(0, ...d.exam.map(snapOf));
+      return matchEnd({t: x && !x.waiting && x.eta ? x.eta : d.now, next: nextExam(d.now, last.it, SNAP_EVERY, up, due),
+                       cycle: SNAP_EVERY * up, exam: examAvg, from, done, games, per});
     };
     // the decks of the current stage (from its exams and the training log), for the picker
     // (the decks training draws now when the log says so - deck_weights - so a deck swapped out
@@ -2299,7 +2381,7 @@ async function pollStats(cached) {
       }
       return [...bySnap.values()].sort((a, b) => snapOf(a) - snapOf(b));
     };
-    const decks = new Set(), stageExam = metricByKey(STAGE_EXAM[stage]);
+    const decks = new Set(), stageExam = metricByKey(examKey(stage));
     if (last && last.deck_weights) for (const k of Object.keys(last.deck_weights)) decks.add(k);
     else {
       for (const e of d.exam) if (e.by_matchup && stageExam && examOf(stageExam, e.opponent, e.decks))
@@ -2308,7 +2390,11 @@ async function pollStats(cached) {
     }
     const grouped = decks.has(HUMAN);
     if (grouped) rows.forEach(groupFamilies);
-    const tab = deckPicker(grouped ? [FAMS, HUMAN, CARDS_TAB] : [...decks].sort((a, b) => dn(a).localeCompare(dn(b))), last && normShares(last.deck_weights), last && last.pair_weights);
+    // (every battle on human decks - --human-share 1, user 2026-12-27: no families' tab, and once none of their battles are left
+    // on the graphs no human decks' one either, it would be All decks again)
+    const famsLeft = rows.some(r => Object.keys(r.deck_stats || {}).some(k => k !== HUMAN));
+    const tabs = [...(d.human_share >= 1 ? [] : [FAMS]), ...(famsLeft || !(d.human_share >= 1) ? [HUMAN] : []), CARDS_TAB];
+    const tab = deckPicker(grouped ? tabs : [...decks].sort((a, b) => dn(a).localeCompare(dn(b))), last && normShares(last.deck_weights), last && last.pair_weights);
     // (the Decks & cards tab: every deck together, its own sections only; not drawn where they are hidden)
     const onCards = tab === CARDS_TAB, pick = onCards ? "" : tab, withCards = !grouped || onCards;
     $("train").classList.toggle("cardsOnly", onCards);
@@ -2362,7 +2448,7 @@ async function pollStats(cached) {
       if (m.reached) {
         // how many decks are at their own mark at each of the stage's exams, counting the exams the
         // stage passes on (pass_over: that one and the ones just before it); All decks only
-        const sm = metricByKey(STAGE_EXAM[stage]), each = last && last.pass_each;
+        const sm = metricByKey(examKey(stage)), each = last && last.pass_each;
         const over = last && last.pass_over > 1 ? last.pass_over : 1;
         if (sm && each && typeof each === "object") {
           const ex = examSeries(sm), names = Object.keys(each);
@@ -2400,20 +2486,22 @@ async function pollStats(cached) {
         what = "Match of ";
         if (e) note = ` Latest: snapshot ${snapOf(e)}, ${e.games} battles` +
           (e.ci95 ? `, 95% range ${pct(e.ci95[0])}-${pct(e.ci95[1])}.` : ".");
-        // its counter, as the exam's (user 2026-12-07): how far the match is (rl/exam.py yardstick
-        // writes it into exam_now.json) and when it should end, at the pace seen since the page saw it
-        // start (it plays only while no stage exam runs, so its pace takes the exams in); else when
-        // the next one starts (every rf_exam_every updates, from the log's settings)
-        const nxEl = $("mn_" + m.key), y0 = d.exam_now && d.exam_now.yardstick, y = y0 && (y0.log || "rf_exam.jsonl") === file + ".jsonl" ? y0 : null;
+        // its counter, as the exam's (user 2026-12-07): how far the match is (rl/exam.py yardstick writes it into
+        // exam_now.json) and when it should end, or when the next one's result comes (every rf_exam_every updates,
+        // from the log's settings); its battles' time: the last match's, else as long each as the stage exam's
+        const nxEl = $("mn_" + m.key), y0 = d.exam_now && d.exam_now.yardstick;
+        // (y: playing now, else the one begun or due, which waits while a stage exam plays: the server reads it from the files)
+        const y = y0 && (y0.log || "rf_exam.jsonl") === file + ".jsonl" ? y0 : d[file + "_due"];
+        const stageGames = (d.exam[d.exam.length - 1] || {}).games || 600, games = (y && y.games) || (e && e.games) || stageGames;
+        const per = e && e.seconds > 0 && e.games ? e.seconds / e.games : EXAM_S / stageGames;
         let txt = "";
-        if (y && y.games) {
-          const sn = +((String(y.player).match(/snap_0*(\d+)/) || [])[1] || 0), seen = yardSeen.get(file + sn);
-          if (!seen || y.done < seen.done) yardSeen.set(file + sn, {done: y.done, at: d.now});
-          const s0 = yardSeen.get(file + sn), rate = d.now - s0.at > 120 && y.done > s0.done ? (y.done - s0.done) / (d.now - s0.at) : 0;
-          txt = `Snapshot ${sn}: ${y.done}/${y.games} battles in` + (rate ? ` · result ~${clock(d.now + (y.games - y.done) / rate)}` : "");
+        if (y && y.games && last && perUpdate) {
+          const at = d.training === false ? null : extraEnd(y.done, y.games, per, 0);
+          txt = resultLine(y.done || !at ? {sn: snapOf(y), done: y.done, games: y.games} : {sn: snapOf(y)}, at) +
+                (at || d.training === false ? "" : " · waiting for time between exams");
         } else if (last && perUpdate && (d[file + "_every"] || 0) > 0 && d.training !== false) {
           const ev = d[file + "_every"], at = Math.ceil((last.it + 2) / ev) * ev;
-          txt = `Next match: snapshot ${at}, from ~${clock(d.now + (at - last.it - 1) * perUpdate)}`;
+          txt = resultLine({sn: at}, extraEnd(0, games, per, d.now + (at - last.it - 1) * longPace));
         }
         nxEl.hidden = !txt; nxEl.textContent = txt;
       } else if (m.exam) {
@@ -2423,14 +2511,14 @@ async function pollStats(cached) {
         const e = ex[ex.length - 1];
         v = e ? e.score : null;
         // the score its stage needs: the run's own (logged) while it is the current stage
-        goal = (STAGE_EXAM[stage] === m.key && last && last.pass_at) || {exam2: 0.9, exam3: 0.645, exam4: 0.85, exam5: 0.85, exam6: 0.7, exam7: 0.7, exam8: 0.7}[m.key] || 0.95;
+        goal = (examKey(stage) === m.key && last && last.pass_at) || {exam2: 0.9, exam3: 0.645, exam4: 0.85, exam5: 0.85, exam6: 0.7, exam7: 0.7, exam8: 0.7}[m.key] || 0.95;
         lineName = "Pass mark";
         ser = {ys: ex.map(e => e.score), xs: ex};
         what = "Exam of ";                       // (placeOf names the snapshot)
         note = ` Each point: one exam of ${e && e.games || 200} battles.`;
         // the stage passes on its last few exams (training logs how many: pass_over): overall, their
         // average against the pass mark (under the name); with a deck picked, its best of them
-        const over = STAGE_EXAM[stage] === m.key && last && last.pass_over > 1 ? last.pass_over : 0;
+        const over = examKey(stage) === m.key && last && last.pass_over > 1 ? last.pass_over : 0;
         if (over && ex.length) {
           const lastN = ser.ys.slice(-over);
           tagText = `last ${over} averaged: ${pct(lastN.reduce((s, y) => s + y, 0) / lastN.length)}`;
@@ -2440,7 +2528,8 @@ async function pollStats(cached) {
           note += ` Latest: snapshot ${snapOf(e)}, ` +
             `${e.wins}/${e.games} won` + (e.ci95 ? ` (likely ${pct(e.ci95[0])}–${pct(e.ci95[1])})` : "") + ".";
         } else if (m.starts && stage && +stage < +m.starts) note += ` (None yet: these start in stage ${m.starts}.)`;
-        if (deck && deck !== FAMS) {
+        const whole = /^human/.test(m.decks || "") ? HUMAN : FAMS;      // (the tab whose decks are all the exam plays)
+        if (deck && deck !== whole) {
           // this deck's part of each exam
           const dx = ex.map(x => [x, deckScore(x, deck)]).filter(([, y]) => y !== null);
           ser = {ys: dx.map(([, y]) => y), xs: dx.map(([x]) => x)};
@@ -2465,23 +2554,23 @@ async function pollStats(cached) {
           }
           split = true;
         }
-        if (deck === FAMS) split = true;                       // (the exam plays the families only: all of it is theirs)
-        if (deck === HUMAN) split = false;                     // (and none of it the human decks')
+        if (deck === whole) split = true;                      // (all of the exam is this tab's)
+        else if (deck === HUMAN || deck === FAMS) split = false;                    // (and none of it the other's)
         const nx = nextResult(m);
         // (when the next result comes: on the row below, not in the tooltip - user 2026-12-06)
         // one point is no line yet
         if (nx && ex.length === 1) wait = "1 exam so far";
         // always on the row: when the next result comes (and how far the exam is)
         const nxEl = $("mn_" + m.key), x = d.exam_now;
-        nxEl.hidden = !nx;
+        // (training paused in the middle of one: how far it is, no time - user 2026-12-27)
+        const half = !nx && d.training === false && examKey(stage) === m.key ? d.exam_half : null;
+        nxEl.hidden = !nx && !half;
+        if (half) nxEl.textContent = resultLine({sn: snapOf(half), done: half.done, games: half.games}, null);
         // which snapshot the running exam is of: an older one than the newest result is being filled
         // in (it was skipped while exams were behind), so its result lands back in the line
         const running = x && !x.waiting && x.done !== undefined && examOf(m, x.opponent, x.decks);
         const sn = running ? snapOf(x) : 0, older = running && e && sn < snapOf(e);
-        if (nx) nxEl.textContent = running
-          ? `Snapshot ${sn}${older ? " (older)" : ""}: ${x.done}/${x.games} battles in · ` +
-            `result ~${clock(nx.at)}`
-          : `Next result ~${clock(nx.at)}`;
+        if (nx) nxEl.textContent = resultLine(running ? {sn, older, done: x.done, games: x.games} : {sn: nx.sn}, nx.at);
         // ("older": one skipped while exams were behind, filled in now; its result goes back into the
         // line at its own place, so the newest result shown doesn't change)
         if (nx) nxEl.title = older ? "An older snapshot, skipped while exams were behind and filled in now: its " +
@@ -2644,7 +2733,7 @@ async function pollStats(cached) {
         if ((v === null || v === undefined) && m.starts && stage && +stage < +m.starts) wait = `from stage ${m.starts}`;
         if ((v === null || v === undefined) && m.starts && stage && +stage < +m.starts)
           note += ` (None yet: these battles start with stage ${m.starts}, once an exam against the current ` +
-                  `stage's bot reaches its pass mark.${(nx => nx ? " The next of those exams is expected about " + clock(nx.at) + "." : "")(nextResult(metricByKey(STAGE_EXAM[stage])))})`;
+                  `stage's bot reaches its pass mark.${(nx => nx ? " The next of those exams is expected about " + clock(nx.at) + "." : "")(nextResult(metricByKey(examKey(stage))))})`;
         if (m.avg > 1) {
           // why it is averaged, and over how much training
           // (the Layers numbers are measured every measure_every updates: the log says how often)
@@ -2717,14 +2806,14 @@ async function pollStats(cached) {
         // stage 2 before moving back to 1.5, so stage 2's has old points). A stage the viewer has no
         // exam graph for hides them all too (2026-12-12: stage 8 began before it had one, and every
         // old stage's exam graph came back; tests/test_rl.py ViewerStages now fails on a missing one)
-        !!(m.exam && stage && STAGE_EXAM[stage] !== m.key) ||
+        !!(m.exam && stage && examKey(stage) !== m.key) ||
         // a health check that has stayed at 0 (refused plays, crashed battles): shown once one happens,
         // gone again after ANY_SHOWN updates without one (user 2026-12-09)
         !!(m.onlyIfAny && !rows.some(r => r[m.key] > 0 && rows[rows.length - 1].it - r.it < ANY_SHOWN)) ||
         !!(m.needs && !rows.some(r => r[m.needs] !== undefined)) ||
         !!(m.gone && rows.some(r => r[m.gone] != null)) || noChamp ||              // (replaced by another graph, once that one is logged)     // (a sub-graph: only with its parent)
-        !!(m.optional && (deck ? !rows.some(r => r[m.key] !== undefined) && !(m.exam && STAGE_EXAM[stage] === m.key)
-                               : (v === null || v === undefined) && STAGE_EXAM[stage] !== m.key));   // (a setting the run has off: nothing logged)
+        !!(m.optional && (deck ? !rows.some(r => r[m.key] !== undefined) && !(m.exam && examKey(stage) === m.key)
+                               : (v === null || v === undefined) && examKey(stage) !== m.key));   // (a setting the run has off: nothing logged)
       el.textContent = v === null || v === undefined ? "–" : typeof v === "string" ? v : m.fmt(v);
       el.classList.toggle("eta", typeof v === "string");
       el.classList.toggle("bad", !!(m.bad && v !== null && m.bad(v)));
@@ -2736,9 +2825,10 @@ async function pollStats(cached) {
       }
       if (m.sub) { const sx = $("mx_" + m.key), txt = subText.join(" · ");
         sx.textContent = txt ? txt.charAt(0).toUpperCase() + txt.slice(1) : ""; sx.hidden = !txt; }
-      const {xs, ys} = lastSpan(ser, rows.length ? rows[rows.length - 1].it : undefined);
+      // (the extra matches as the exams: every result stays, one comes only each few hundred updates - user 2026-12-27)
+      const {xs, ys} = m.yard ? ser : lastSpan(ser, rows.length ? rows[rows.length - 1].it : undefined);
       const lines = m.goalLines && goal !== undefined ? m.goalLines(goal) : null;      // (several, each with its name)
-      spark($("ms_" + m.key), {ys, xs, goal, goals: lines ? lines.map(x => x.at) : undefined, fmt: m.fmt, what, wait, marks: stageMarks(xs, d.stage_starts, d.events),
+      spark($("ms_" + m.key), {ys, xs, goal, goals: lines || undefined, fmt: m.fmt, what, wait, marks: stageMarks(xs, d.stage_starts, d.events),
                                line: lines ? lines.map(x => `${x.name} (dashed line): ${m.fmt(x.at)}`) : goal !== undefined ? `${lineName || "Limit"} (dashed line): ${m.fmt(goal)}` : ""});
      }
     }
@@ -2774,7 +2864,7 @@ async function pollStats(cached) {
       const mixNow = String((last && last.opponents) || "").split(",").map(x => x.split(":")).filter(x => x.length === 2 && +x[1] > 0)
         .sort((a, b) => +b[1] - +a[1]).map(([k, w]) => `<b>${Math.round(+w * 100)}%</b> ${esc(WHO[k] || k)}`).join(" · ");
       $("trainStage").innerHTML = `<b>Stage ${esc(stageNo)}</b> · ${esc(STAGE_TEXT[stage] || "")}` +
-                                  (STAGE_EXAM[stage] ? "" : `<div class="since">The viewer has no exam graph for stage ${esc(stageNo)} yet.</div>`) +
+                                  (examKey(stage) ? "" : `<div class="since">The viewer has no exam graph for stage ${esc(stageNo)} yet.</div>`) +
                                   (mixNow ? `<div class="since">Training battles now: ${mixNow}</div>` : "") +
                                   (last && last.value_first ? `<div class="since">Only the win estimate learns for now: how it plays doesn't change yet.</div>` : "") +
                                   (since ? `<div class="since">${since}</div>` : "");
@@ -2815,6 +2905,7 @@ async function pollStats(cached) {
   } catch (e) {                                  // (the server is busy or gone: try again next time)
     // (a mistake in the page itself is said: on 2026-12-26 one left the panel empty for 30 s with nothing in the console)
     if (e instanceof ReferenceError || (e instanceof TypeError && !/fetch|network|load failed/i.test(e.message))) console.error("drawing the Training panel failed:", e);
+    else if (lastStats) showState(["off", "Viewer not answering"]);          // (its server is gone: what it last said may be over)
   }
 }
 pollStats();

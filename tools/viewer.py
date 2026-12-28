@@ -45,29 +45,40 @@ from rl.deck_names import HumanDecks  # noqa: E402
 _TRAINING_SEEN = {}
 
 
-def training_running(run: str) -> bool | None:
-    """Whether a trainer for this run (examples/train_selfplay.py --name <run>) is running now, looked
-    up at most every 10 s; None if it can't be told. While it isn't, the page shows no "Next result"
-    time (user 2026-12-11: none while training is stopped)."""
+def training_state(run: str) -> dict:
+    """{"running": whether a trainer for this run (examples/train_selfplay.py --name <run>) is running now, None if it can't be told,
+    "began": when it was started, "checks": whether the restart tool is at its checks before starting it}, looked up at most every 10 s."""
     at, was = _TRAINING_SEEN.get(run, (0.0, None))
-    if time.time() - at < 10:
+    if was is not None and time.time() - at < 10:
         return was
+    now = {"running": None, "began": None, "checks": False}
     try:
         import psutil
-        now = False
-        for p in psutil.process_iter(["name", "cmdline"]):
+        now["running"] = False
+        for p in psutil.process_iter(["name", "cmdline", "create_time"]):
             try:
                 c = p.info["cmdline"] or []
-                if "python" in (p.info["name"] or "").lower() and any(x.endswith("train_selfplay.py") for x in c) \
-                        and run in [c[i + 1] for i, x in enumerate(c[:-1]) if x == "--name"]:
-                    now = True
-                    break
+                if "python" not in (p.info["name"] or "").lower():
+                    continue
+                of = lambda key: run in [c[i + 1] for i, x in enumerate(c[:-1]) if x == key]          # noqa: E731, B023
+                if any(x.endswith("train_selfplay.py") for x in c) and of("--name"):
+                    now.update(running=True, began=min(p.info["create_time"], now["began"] or 1e18))
+                elif any(x.endswith("restart_at_snapshot.py") for x in c) and of("--run"):
+                    now["checks"] = True
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
     except ImportError:
-        now = None
+        pass
+    now["checks"] = now["checks"] and now["running"] is False          # (it stays up as the parent of the trainer it started)
     _TRAINING_SEEN[run] = (time.time(), now)
     return now
+
+
+def training_running(run: str) -> bool | None:
+    """Whether a trainer for this run is running now, None if it can't be told. While it isn't, the page says so (user 2026-12-27)
+    and shows no result times (user 2026-12-11)."""
+    return training_state(run)["running"]
+
 
 PAGE = Path(__file__).resolve().parent / "viewer.html"
 # the graphs (one array literal), kept apart so an open page swaps in a changed copy without a refresh
@@ -197,6 +208,7 @@ class Recorder:
         with self.lock:
             g = self.games[gid]
             g["frames"].append(json.dumps(frame, separators=(",", ":")))
+            g["info"]["ticks"] = frame.get("tick", 0)
             for t, p in enumerate(frame.get("players") or []):
                 if g["info"].get("decks", ["", ""])[t] != HUMAN_LABEL or g["info"]["shown"][t]:
                     continue
@@ -267,6 +279,7 @@ def follow_run(rec: Recorder, folder: Path):
                     rec.start(gid, {**d["info"], "file": name})
                 elif "end" in d:
                     if gid in rec.games:
+                        rec.games[gid]["info"]["ended"] = f.stat().st_mtime      # (how often battles come: the page's playback speed)
                         rec.finish(gid, d["end"])
                 elif gid in rec.games:
                     rec.add(gid, d)
@@ -458,7 +471,7 @@ class RunStats:
                                           # for its 2 -> 0 drew on 2026-12-14 and the user asked why)
                      # measuring only: what is saved or measured beside training, never what it learns
                      # ("--dump-rows 10 -> 120" drew a line on 2026-12-17 and the user asked why)
-                     "held_exam_every", "held_exam_games",
+                     "held_exam_every", "held_exam_games", "exam_decks", "exam_from",
                      "start_from",    # (a new run's first weights: nothing once it has begun)
                      "micro",         # (the learning batch's pieces: the same step, less memory)
                      "dump_rows", "dump_dir", "dump_max_gb", "measure_every",
@@ -818,7 +831,7 @@ class RunStats:
             log = self.folder / "log.jsonl"
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
-            return {"run": self.folder.name, "training": training_running(self.folder.name),
+            return {"run": self.folder.name, "training": training_running(self.folder.name), "trainer": training_state(self.folder.name),
                     **self._rows_for(since, token), "seq": self.count, "token": self.token,
                     "keep": self.KEEP, "stopped": self._stopped(), "totals": self.totals, "exam": exam, "drift": drift, "rf_exam": yard, "held_exam": held,
                     "stage_starts": self.stage_starts, "frozen": self.frozen, "events": self._events(), "deck_cards": decks_now()["cards"],
@@ -843,6 +856,8 @@ class RunStats:
                     "rf_exam_every": ((self._start_prev or {}).get("settings") or {}).get("rf_exam_every"),
                     "human_share": ((self._start_prev or {}).get("settings") or {}).get("human_share"),
                     "held_exam_every": ((self._start_prev or {}).get("settings") or {}).get("held_exam_every"),
+                    "exam_half": self._half_exam(), "held_exam_due": self._match_due("held_exam", held), "rf_exam_due": self._match_due("rf_exam", yard),
+                    "exam_decks": ((self._start_prev or {}).get("settings") or {}).get("exam_decks"),
                     "newest_snap": self.newest_snap(),
                     "started": started, "updated": updated, "now": time.time()}
 
@@ -860,12 +875,46 @@ class RunStats:
                 continue
             m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
             if m and isinstance(e.get("score"), (int, float)):
-                row = {k: e.get(k) for k in ("player", "games", "score", "ci95", "time")}
+                row = {k: e.get(k) for k in ("player", "games", "score", "ci95", "time", "seconds")}     # (seconds: the next one's time)
                 row["it"] = int(m.group(1)) - 1         # (its update: the same span as the other graphs)
                 if row["it"] in self.at:
                     row["at_s"], row["at_battles"] = self.at[row["it"]]
                 out.append(row)
         return sorted(out, key=lambda e: e["it"])
+
+    def _half_exam(self):
+        """The stage exam training was stopped in the middle of, as {"player", "done", "games"}, None if there is none or training runs
+        (exam_now.json tells of it then). The page keeps its battles in view, without a result time (user 2026-12-27)."""
+        if training_running(self.folder.name) is not False:
+            return None
+        half = sorted((self.folder / "exam_partial").glob("snap_*.jsonl"), key=lambda p: int(re.search(r"snap_0*(\d+)", p.name).group(1)))
+        games = ((self._start_prev or {}).get("settings") or {}).get("exam_games") or 0
+        try:
+            done = half[-1].read_bytes().count(b"\n") if half else 0
+        except OSError:
+            done = 0
+        return {"player": re.match(r"snap_\d+", half[-1].name).group(0) + ".pt", "done": min(done, games), "games": games} if done and games else None
+
+    def _match_due(self, kind: str, played: list):
+        """The extra match (rl.exam.yardstick) begun or due as {"player", "done", "games"}, None if there is none: the one
+        it has battles of, else the newest snapshot at a multiple of its --*-every without a result. It waits while a stage
+        exam plays, and exam_now.json tells of that one only (the page showed nothing for it, user 2026-12-27)."""
+        st = (self._start_prev or {}).get("settings") or {}
+        every, games = st.get(kind + "_every") or 0, st.get(kind + "_games") or 0
+        if not (every > 0 and games > 0):
+            return None
+        done, no = {e["it"] + 1 for e in played}, lambda p: int(re.search(r"snap_0*(\d+)", p.name).group(1))
+        due = [p for p in self.folder.glob("snap_*.pt") if no(p) % every == 0 and no(p) not in done]
+        had = {}
+        for f in (self.folder / ("exam_partial_" + kind.split("_")[0])).glob("snap_*.jsonl"):
+            try:
+                had[no(f)] = f.read_bytes().count(b"\n")
+            except OSError:
+                pass
+        if not due:
+            return None
+        snap = max(due, key=lambda p: (no(p) in had, no(p)))
+        return {"player": snap.name, "done": min(had.get(no(snap), 0), games), "games": games}
 
     def kept_numbers(self, idx: dict) -> dict:
         """The battle list's numbers as the totals count battles: training numbers each battle by all
@@ -907,7 +956,7 @@ class RunStats:
         return max(nums, default=0)
 
     def _usual_exam_s(self) -> float:
-        """How long this run's exams take now: the middle of its last 5 (exam.jsonl "seconds"), else
+        """How long this run's exams take now: the middle of the last 5 that say so (exam.jsonl "seconds"; one played with training stopped doesn't), else
         EXAM_S. (A fixed 20 min put the first estimate of a 12 min exam - 4 battle programs, stage 3 -
         8 min too late, until the exam's own pace took over.) Re-read when the file grows."""
         f = self.folder / "exam.jsonl"
@@ -917,14 +966,14 @@ class RunStats:
             return self.EXAM_S
         if getattr(self, "_exam_s_cache", (None,))[0] != size:
             took = []
-            for ln in f.read_text(encoding="utf-8").splitlines()[-5:]:
+            for ln in f.read_text(encoding="utf-8").splitlines():
                 try:
                     v = json.loads(ln).get("seconds")
                 except ValueError:
                     continue
                 if isinstance(v, (int, float)) and v > 0:
                     took.append(v)
-            took.sort()
+            took = sorted(took[-5:])
             self._exam_s_cache = (size, took[len(took) // 2] if took else self.EXAM_S)
         return self._exam_s_cache[1]
 
@@ -1002,10 +1051,11 @@ def make_handler(rec: Recorder, a):
                 if stats and q.get("v") == ver:
                     # (whether training runs too: a stopped trainer writes no rows, so without it the page
                     # kept the flag from the last new rows and showed "Next result" through a stop)
-                    body = json.dumps({"same": True, "exam_now": stats._exam_now(), "now": time.time(),
+                    body = json.dumps({"same": True, "exam_now": stats._exam_now(), "exam_half": stats._half_exam(), "now": time.time(),
                                        "newest_snap": stats.newest_snap(),
                                        "queue": stats._queue(),          # (the queue file changes on its own)
-                                       "training": training_running(stats.folder.name), "metrics_ver": metrics_ver(), "page_ver": page_ver()})
+                                       "training": training_running(stats.folder.name), "trainer": training_state(stats.folder.name),
+                                       "metrics_ver": metrics_ver(), "page_ver": page_ver()})
                 else:
                     since = int(q["since"]) if q.get("since", "").isdigit() else None
                     body = json.dumps((stats.snapshot(since, q.get("run")) | {"version": ver, "metrics_ver": metrics_ver(), "page_ver": page_ver()})

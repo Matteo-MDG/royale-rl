@@ -1319,6 +1319,11 @@ class ViewerStages(unittest.TestCase):
                 self.assertEqual(html.count(f'"{stage}": '), 5)      # STAGE_EXAM, STAGE_TEXT, FROZEN_FOE, the wins graph's name and text
                 self.assertIn(stage, metrics["win_vs_frozen"])
                 self.assertNotIn(stage, metrics["vs_bot"])
+        # (a stage whose exam can be on human decks, --exam-decks, has a graph for those too: the key + "h")
+        ours, human = metrics["exam_run5_1"], metrics["exam_run5_1h"]
+        self.assertIn('decks: "human:"', human)
+        self.assertEqual(re.search(r'vs: "\w+"', ours).group(0), re.search(r'vs: "\w+"', human).group(0))
+        self.assertEqual(re.findall(r"STAGE_EXAM\[", html), ["STAGE_EXAM["])               # (asked through examKey only)
         self.assertIn("!(+stage <= +m.until)", html)
         from rl.decks import HUMAN_LABEL
         self.assertIn(f'const HUMAN = "{HUMAN_LABEL}";', html)
@@ -1423,6 +1428,152 @@ console.log(Object.keys(els).filter(k => k.startsWith("ev_")).length);"""
         self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace")[-600:])
         self.assertNotEqual(check("\n".join(parts) + "\nconst CARDS = 1;").returncode, 0)           # (the check does see such a mistake)
 
+    def test_every_exam_words_its_counter_alike(self):
+        """The line under an exam ("Snapshot 175: 120/600 battles in · result ~3:49 PM", before it plays "Snapshot 175: result
+        ~3:49 PM") has one source: the held-back decks' said "Next match: snapshot 200, from ~4 PM" (user 2026-12-26, 12-27)."""
+        import json
+        import shutil
+        import subprocess
+        html = viewer_page()
+        server = (ROOT / "tools" / "viewer.py").read_text(encoding="utf-8")       # (how long the last one took, for the next's time)
+        self.assertIn('"seconds")', server[server.index("def _matches("):].split("\n    def ", 1)[0])
+        self.assertEqual([html.count(x) for x in ("battles in`, at", '"Next result"', "Next match", "resultLine(")], [1, 0, 0, 4])
+        self.assertNotIn("resultLine(null", html)                                                   # (always names its snapshot)
+        if not shutil.which("node"):
+            self.skipTest("no node")
+        at = html.index("const resultLine = ")
+        js = "const clock = t => 'T' + t;" + html[at:html.index(";", html.index('.join(" · ")', at)) + 1] + """
+console.log(JSON.stringify([resultLine({sn: 425}, 9), resultLine({sn: 400, done: 74, games: 600}, 9), resultLine({sn: 300, older: true, done: 0, games: 400}, null)]));"""
+        out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True).stdout)
+        self.assertEqual(out, ["Snapshot 425: result ~T9", "Snapshot 400: 74/600 battles in · result ~T9", "Snapshot 300 (older): 0/400 battles in"])
+
+    def test_extra_matches_keep_every_point(self):
+        """The unseen decks graph shows every result, as the exams do: its first was gone 300 updates later (user 2026-12-27)."""
+        html = viewer_page()
+        self.assertEqual(html.count("lastSpan(ser,"), 1)
+        self.assertIn("m.yard ? ser : lastSpan(ser,", html)
+
+    def test_extra_match_ends_when_the_trainer_would_end_it(self):
+        """matchEnd: batches between the stage's exams, one begun always finished. The night of 2026-12-26 as recorded: from
+        1:16:31, a snapshot at 1:24:03, exams of 1283 s, 28.4 min between snapshots: ~160 battles in the first gap, ~280 by
+        the end of the second (273 when training was stopped there)."""
+        import inspect
+        import json
+        import re
+        import shutil
+        import subprocess
+        from rl.exam import yardstick
+        html = viewer_page()
+        self.assertEqual(int(re.search(r"const MATCH_BATCH = (\d+);", html).group(1)), inspect.signature(yardstick).parameters["chunk"].default)
+        if not shutil.which("node"):
+            self.skipTest("no node")
+        code = html[html.index("const MATCH_BATCH"):html.index("// a trend line. data")]
+        ask = lambda **k: json.loads(subprocess.run(["node", "-e", code + f"\nconsole.log(JSON.stringify(matchEnd({json.dumps(k)})))"],  # noqa: E731
+                                                    capture_output=True, text=True, timeout=60, check=True).stdout)
+        night = dict(t=0, next=452, cycle=1704, exam=1283, done=0, per=3.57)
+        gap2 = (452 + 1283, 452 + 1704 + 143)                       # (the second gap, and one batch past its end)
+        self.assertLess(ask(**night, games=160), 452 + 143)
+        self.assertTrue(gap2[0] < ask(**night, games=273) < gap2[1], ask(**night, games=273))
+        self.assertGreater(ask(**night, games=400), gap2[1] + 1283 - 143)
+        self.assertEqual(ask(t=0, next=100, cycle=100, exam=500, done=0, games=400, per=3), None)     # (no time left for it)
+        self.assertEqual(ask(t=0, next=1000, cycle=1000, exam=500, done=30, games=40, per=3), 30)     # (under way)
+        # the afternoon before, from the updates as logged (every 4th one twice as long: the usual update left no gap at all and
+        # the page showed nothing, user 2026-12-27): begun 4:15:26 PM, the next exam 4:19:35, exams of 1458-1604 s, done 6:41:48
+        pace = html[html.index("function updatePace"):html.index("// when an extra match")]
+        rows = [{"steps": s, "sps": 1} for s in ([58, 58, 58, 104] * 25)[:99] + [322]]
+        up = float(subprocess.run(["node", "-e", pace + f"\nconsole.log(updatePace({json.dumps(rows)}))"], capture_output=True, text=True, timeout=60, check=True).stdout)
+        self.assertAlmostEqual(up, 69.2, delta=0.5)
+        self.assertAlmostEqual(ask(t=0, next=249, cycle=25 * up, exam=1539, done=0, games=400, per=2.68), 8782, delta=25 * up)     # (one gap more or less: one slow exam moves it by that)
+
+        # 3:22 PM on 2026-12-27: 360 of 400 played, snapshot 400 saved a minute before, its exam not begun: the rest comes after it
+        js = code + "\nconst nx = due => nextExam(1000, 400, 25, 72, due);\nconsole.log(JSON.stringify([nx(false), nx(true), nextExam(1000, 399, 25, 72, true)," + \
+            " ...[false, true].map(q => matchEnd({t: 1000, next: nx(q), cycle: 1800, exam: 1450, done: 360, games: 400, per: 2.7}))]));"
+        out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=60, check=True).stdout)
+        self.assertEqual(out[:3], [1000 + 24 * 72, 1000 - 72, 1000])
+        self.assertAlmostEqual(out[3], 1108); self.assertAlmostEqual(out[4], 1000 + 1450 + 108)
+        self.assertIn("nextExam(d.now, last.it, SNAP_EVERY, up, due)", html)
+
+    def test_cards_played_fill_their_height(self):
+        """The Cards played list has as many rows as come closest to its height, and they fill it (user 2026-12-27: room for most
+        of one more was left under the last on a tall screen)."""
+        import json
+        import re
+        import shutil
+        import subprocess
+        html = viewer_page()
+        self.assertIn('log.style.setProperty("--row", rowH + "px")', html)
+        self.assertIn("if (log.style.height !== was) lastShown = -1;", html)                         # (also paused, or at a battle's end)
+        if not shutil.which("node"):
+            self.skipTest("no node")
+        js = "\n".join(re.search(rf"^const {k} = .*$", html, re.M).group(0) for k in ("LOG_ROW", "logRows")) + \
+            "\nconsole.log(JSON.stringify([...Array(900).keys()].map(i => [i + 100, ...logRows(i + 100)]).concat([[511, ...logRows(511)]])))"
+        out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=60, check=True).stdout)
+        for high, n, row in out:
+            self.assertAlmostEqual(n * row, high)
+            self.assertTrue(19.2 < row < 24.1, (high, n, row))
+        self.assertEqual(out[-1][1], 24)                                                            # (the user's screen: 23 rows before)
+
+    def test_battles_play_without_standing_still(self):
+        """The page's own choice of battle and speed over the finishing times and lengths recorded on 2026-12-27 (a battle every ~63 s,
+        22-152 s apart; followed live, the picture stood still for 28-74 s in most of them): no wait worth seeing, none skipped,
+        an unfinished one never played while a whole one is there."""
+        import json
+        import re
+        import shutil
+        import subprocess
+        html = viewer_page()
+        self.assertEqual(html.count(".wall"), 3)                                    # (playedAt only: training's speed without its standstills)
+        if not shutil.which("node"):
+            self.skipTest("no node")
+        code = "const TICK_MS = 50, HOLD_MS = 2500;\n" + html[html.index("const BEHIND = "):html.index("async function refreshList()")]
+        gaps = [62, 147, 22, 49, 152, 24, 113, 48, 18, 101, 69, 59, 62, 21, 105, 52, 52, 22, 53, 94, 22, 47]
+        secs = [188, 298, 183, 184, 285, 184, 310, 155, 151, 184, 245, 184, 248, 184, 225, 183, 183, 184, 190, 184, 184, 183]
+        js = code + """
+const G = %s.map((x, i) => ({id: i, file: "f", ended: x[0], ticks: x[1] * 20}));
+const seen = t => playable(G.filter(g => g.ended - 60 <= t).map(g => ({...g, done: g.ended <= t})), null);
+let t = G[5].ended, g = nextBattle(seen(t), null, true), wait = 0, longest = 0, speeds = [], shown = [];
+for (;;) {
+  shown.push(g.id); const v = autoSpeed(seen(t), g); speeds.push(v); t += g.ticks / 20 / v + 2.5;
+  let n = nextBattle(seen(t), g.id, true), w = 0;
+  while (!n && t < G[G.length - 1].ended) { t += 0.5; w += 0.5; n = nextBattle(seen(t), g.id, true); }
+  wait += w; longest = Math.max(longest, w);
+  if (!n || t >= G[G.length - 1].ended) break;
+  if (!n.done) throw new Error("an unfinished battle");
+  g = n;
+}
+const walls = [0, 0.1, 0.4, 72.4, 72.5].map(wall => ({wall})); walls.forEach((f, i) => { f.at = playedAt(f, walls[i - 1]); });
+const one = [{id: 1, file: "a", done: false}], own = [{id: 1, done: false}];
+console.log(JSON.stringify({at: walls.map(f => +f.at.toFixed(3)), noWall: playedAt({tick: 1}, undefined) === undefined, wait, longest, slow: Math.min(...speeds), fast: Math.max(...speeds), skipped: shown.filter((x, i) => i && x !== shown[i - 1] + 1).length,
+  n: shown.length, one: playable(one, null).length, own: playable(own, null).length, none: nextBattle([], null, true), any: autoSpeed(one, one[0]),
+  far: nextBattle([1, 2, 3, 4, 5].map(id => ({id})), 1, true).id, order: nextBattle([1, 2, 3, 4, 5].map(id => ({id})), 1, false).id}));""" % json.dumps(
+            [[1000 + sum(gaps[:i + 1]), x] for i, x in enumerate(secs)])
+        out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=60, check=True).stdout)
+        self.assertEqual([out["at"], out["noWall"]], [[0, 0.1, 0.4, 0.5, 0.6], True])
+        self.assertGreater(out["n"], 12)
+        self.assertLessEqual(out["longest"], 10, out)
+        self.assertLessEqual(out["skipped"], 1, out)
+        self.assertTrue(1 <= out["slow"] and out["fast"] <= 8, out)
+        self.assertEqual([out[k] for k in ("one", "own", "none", "any", "far", "order")], [1, 1, None, 4, 3, 2])
+
+    def test_a_waiting_extra_match_is_still_told(self):
+        """The begun match (its battles so far) while a stage exam plays; else the newest snapshot due; none: None."""
+        import tempfile
+        from tools.viewer import RunStats
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            for n in (100, 200, 300, 350, 400):
+                (run / f"snap_{n:06d}.pt").touch()
+            st = RunStats(run)
+            st._start_prev = {"settings": {"held_exam_every": 100, "held_exam_games": 400}}
+            ask = lambda *had: st._match_due("held_exam", [{"it": n - 1} for n in had])                # noqa: E731
+            self.assertEqual(ask(100, 200), {"player": "snap_000400.pt", "done": 0, "games": 400})
+            (run / "exam_partial_held").mkdir()
+            (run / "exam_partial_held" / "snap_000300_ab.jsonl").write_text("{}\n" * 82)
+            self.assertEqual(ask(100, 200), {"player": "snap_000300.pt", "done": 82, "games": 400})
+            self.assertEqual(ask(100, 200, 300)["player"], "snap_000400.pt")
+            self.assertIsNone(ask(100, 200, 300, 400))
+            self.assertIsNone(st._match_due("rf_exam", []))                                            # (switched off)
+
     def test_distance_lines_are_where_the_pull_changes(self):
         """The two dashed lines of Distance from human play stand exactly where the pull starts to double and to halve."""
         import re
@@ -1453,10 +1604,11 @@ console.log(Object.keys(els).filter(k => k.startsWith("ev_")).length);"""
         for gone in ("Win conditions", "Buildings", "renderSpells", "% of battles`", "of ${famN} lists"):   # (user 2026-12-25)
             self.assertNotIn(gone, html)
         # (one tab for every list, card and ability; the other tabs of a run with human decks don't have them: user 2026-12-25)
-        self.assertIn('deckPicker(grouped ? [FAMS, HUMAN, CARDS_TAB]', html)
+        self.assertIn('deckPicker(grouped ? tabs', html)
+        self.assertIn('[...(d.human_share >= 1 ? [] : [FAMS]), ...(famsLeft || !(d.human_share >= 1) ? [HUMAN] : []), CARDS_TAB]', html)
         self.assertIn('withCards = !grouped || onCards', html)
         card = html[html.index('<div id="cardSec">'):][:260]
-        for part in ("Lists", "Cards played", "Abilities"):
+        for part in ("Wins by list", "Cards played", "Abilities used"):
             self.assertIn(part, card)
         # (run5's wins graphs, on every tab: battles added up until 350, not each update's share averaged - its 20-update
         # points were off by 8 points and a drop from 69% to 58% was luck: 2026-12-26)
@@ -4449,7 +4601,7 @@ class Encoding(unittest.TestCase):
         self.assertEqual(src.count('"newest_snap": '), 2)               # (full answer and unchanged answer)
         html = (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8")
         self.assertIn("newest_snap: r.newest_snap", html)
-        self.assertLess(html.index("d.newest_snap > examined"), html.index("const snapAt = "))
+        self.assertLess(html.index("d.newest_snap > examined"), html.index("snapAt = d.now + "))
 
     def test_old_logs_gathered(self):
         """Logs a trainer or restart tool from before 2026-12-17 still writes in runs/ or runs/logs/ are
@@ -6252,13 +6404,85 @@ class Encoding(unittest.TestCase):
                     self.assertNotIn(mark, page)
                 self.assertIn('{key: "exam8"', page)
                 self.assertIs(again["training"], False)
+                self.assertEqual([x["trainer"]["running"] for x in (first, again)], [False, False])         # (no such run)
             finally:
                 srv.shutdown()
                 srv.server_close()
                 viewer.training_running = old
         page = viewer_page()
         same = page[page.index("if (r.same) {"):][:400]
-        self.assertIn("training: r.training", same)                       # (the page takes it)
+        self.assertIn("training: r.training, trainer: r.trainer", same)   # (the page takes it)
+        self.assertLess(page.index("showState(runState(lastStats"), page.index("if (!flipped && !swapped"))  # (before it leaves early)
+
+    def test_paused_exam_keeps_its_battles_in_view(self):
+        """Training stopped in the middle of a stage exam: the page still says how far it is, without a time (user 2026-12-27)."""
+        import tempfile
+        import types
+        from unittest import mock
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        with tempfile.TemporaryDirectory() as tmp:
+            half = Path(tmp) / "exam_partial"
+            half.mkdir()
+            st = types.SimpleNamespace(folder=Path(tmp), _start_prev={"settings": {"exam_games": 600}})
+            with mock.patch.object(viewer, "training_running", lambda run: False):
+                self.assertIsNone(viewer.RunStats._half_exam(st))
+                (half / "snap_000425_0123456789ab.jsonl").write_text("{}\n" * 179, encoding="utf-8")
+                self.assertEqual(viewer.RunStats._half_exam(st), {"player": "snap_000425.pt", "done": 179, "games": 600})
+            for running in (True, None):                                    # (exam_now.json tells then)
+                with mock.patch.object(viewer, "training_running", lambda run: running):
+                    self.assertIsNone(viewer.RunStats._half_exam(st))
+        page = viewer_page()
+        self.assertEqual((ROOT / "tools" / "viewer.py").read_text(encoding="utf-8").count('"exam_half": '), 2)    # (full answer and unchanged answer)
+        self.assertIn("exam_half: r.exam_half", page)
+        self.assertIn("resultLine({sn: snapOf(half), done: half.done, games: half.games}, null)", page)
+
+    def test_page_says_whether_training_runs(self):
+        """Beside "Training · run5": running, paused, at the checks before a start, starting, or without an update for
+        long (user 2026-12-27: "so i know when it actually is"). The server tells them apart by the programs running."""
+        import json
+        import shutil
+        import subprocess
+        import types
+        from unittest import mock
+        sys.path.insert(0, str(ROOT / "tools"))
+        import psutil
+        import viewer
+        prog = lambda *c, at=5.0: types.SimpleNamespace(info={"name": "python.exe", "cmdline": ["python", "-I", *c], "create_time": at})   # noqa: E731
+        train, tool = prog("examples/train_selfplay.py", "--name", "r9"), prog("tools/restart_at_snapshot.py", "--run", "r9", "--files", "train_selfplay.py")
+        other = prog("examples/train_selfplay.py", "--name", "r8")
+        for procs, want in (([other], [False, None, False]), ([tool, other], [False, None, True]), ([tool, train], [True, 5.0, False]), ([train], [True, 5.0, False])):
+            viewer._TRAINING_SEEN.pop("r9", None)
+            with mock.patch.object(psutil, "process_iter", lambda *a, **k: iter(procs)):
+                self.assertEqual(list(viewer.training_state("r9").values()), want)
+                self.assertIs(viewer.training_running("r9"), want[0])
+        viewer._TRAINING_SEEN.pop("r9", None)
+        if not shutil.which("node"):
+            self.skipTest("no node")
+        html = viewer_page()
+        code = html[html.index("function runState("):html.index("function showState(")]
+        js = code + """
+const at = new Date(2026, 11, 27, 15, 50).getTime() / 1000, T = (running, began, checks) => ({running, began, checks});
+console.log(JSON.stringify([{trainer: T(false), updated: at, now: at + 600}, {trainer: T(false), updated: at, now: at + 86400},
+  {trainer: T(false, null, true), updated: at, now: at + 60}, {trainer: T(false), updated: null, now: at}, {trainer: T(true, at + 60), updated: at, now: at + 90},
+  {trainer: T(true, at - 900), updated: at, now: at + 300}, {trainer: T(true, at - 900), updated: at, now: at + 720},
+  {trainer: T(null), updated: at, now: at}, {updated: at, now: at}].map(d => runState(d, 70))));"""
+        out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True).stdout)
+        self.assertEqual([x and x[1] for x in out], ["Paused", "Paused", "Paused · checks before starting",
+                         "Not started", "Starting", "Running", "No update for 12 min", None, None])
+        self.assertEqual([x and x[0] for x in out], ["off", "off", "off", "off", "on", "on", "off", None, None])
+
+    def test_exam_time_skips_exams_played_alone(self):
+        """Exams played with training stopped (no "seconds": three times as fast) don't stand for how long one takes beside
+        training, however many were filled in last (2026-12-27: eight at once would have left only the fixed guess)."""
+        import json
+        import tempfile
+        sys.path.insert(0, str(ROOT / "tools"))
+        import viewer
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = [{"seconds": v} for v in (900, 1500, 1520, 1480, 1510, 1490)] + [{"seconds_alone": 430}] * 8
+            (Path(tmp) / "exam.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            self.assertEqual(viewer.RunStats(Path(tmp))._usual_exam_s(), 1500)
 
     def test_restart_timing(self):
         """--after-exam restarts as soon as the running exam lands, no snapshot wait (user 2026-12-13:

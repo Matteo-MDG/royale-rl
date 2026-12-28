@@ -179,7 +179,11 @@ def draw_decks(stage, g: int, side: int, balanced: bool = False, frozen: bool = 
     or with `balanced` (a stage where each side draws its own deck) pairing (g // 2) mod n*n.
     "families" (frozen: see is_frozen): every pairing of the families with the opponent's (the 20
     archetypes' main lists when frozen, else every family), the examined player's list - and an
-    opponent's that isn't frozen - taken in turn inside its family, a step on every round."""
+    opponent's that isn't frozen - taken in turn inside its family, a step on every round.
+    "human" with `balanced`: every two decks drawn are played twice, the players changing places (each plays
+    both decks), so an uneven draw tilts nothing."""
+    if balanced and stage.drawn:
+        return stage.sample(random.Random(BASE_SEED + g // 2))
     if balanced and stage.lists and not stage.mirror:
         theirs = stage.mains if frozen and stage.mains else stage.decks
         m = len(theirs)
@@ -720,6 +724,15 @@ def scored(run_dir, opponent: str | None = None, decks: str | None = None) -> se
     return out
 
 
+def _kinds(rows) -> dict:
+    """{type of deck: [score, games]} of the examined player's decks, for battles with real players' decks."""
+    from .decks import HUMAN_LABEL
+    if not any(r.get("deck") == HUMAN_LABEL for r in rows):
+        return {}
+    from .deck_names import count_kinds
+    return {k: [round(v[0], 1), v[1]] for k, v in sorted(count_kinds(rows).items())}
+
+
 def scored_specs(run_dir, opponent: str) -> dict:
     """{snapshot file name: the deck specs it was examined with against `opponent`} (exam.jsonl)."""
     import json
@@ -1158,6 +1171,8 @@ def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 
             "draws": draws, "score": round(score, 4), "ci95": [round(lo, 4), round(hi, 4)],
             "by_matchup": {k: round(v[0] / v[1], 3) for k, v in sorted(by_deck.items())}}
             | ({"by_list": {k: [round(v[0], 1), v[1]] for k, v in sorted(by_list.items())}} if by_list else {})
+            # (real players' decks: by their broad type, [score, games])
+            | ({"by_kind": kinds} if (kinds := _kinds(rows)) else {})
             | ({"plays": round(sum(r["plays"] for r in rows) / len(rows), 1),
                 "waits": round(sum(r["waits"] for r in rows) / len(rows), 1)}
                if rows and all("plays" in r for r in rows) else {})

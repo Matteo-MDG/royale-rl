@@ -3908,15 +3908,16 @@ def ppo_update(net, opt, segs, a, n_actions):
 
 def sym_update(net, opt, segs, a, n_actions):
     """ppo_update for the symmetrical network (rl.symnet.SymNet, run5): the same PPO on the same batch - win part, win
-    estimate, --clip, --target-kl, --half with its audit - without the old run's helpers, side predictions and mirror
-    lessons (the start refuses those), and with:
+    estimate, --clip, --target-kl, --half with its audit - without the old run's helpers and mirror lessons (the start
+    refuses those), and with:
     - each minibatch learned in pieces of --micro decisions, one step for all of them: the same step, in less memory
     - --hold: a penalty for moving away from the human copy (a._hold_net, rl.learn), its strength set by how far it is
     - --ent with --ent-floor: varied choices pushed only while their entropy is below the floor (2026-12-25, as run3's)
     - --value-first: only the win estimate learns (a._value_first, set by the caller)
+    - --aux-damage / --aux-dealt: guesses of the tower health lost in the next 30 s (a._side, rl.learn.SideGuess)
     Returns what ppo_update does; the numbers for the log go into a._times the same way."""
     from rl.env import CELLS
-    from rl.learn import PARTS, choice_logs, hold_kl, next_strength, value_only
+    from rl.learn import PARTS, SideGuess, choice_logs, hold_kl, next_strength, value_only
     from rl.model import card_kinds, masked_dist
     dev = next(net.parameters()).device
     cuda = dev.type == "cuda"
@@ -3947,6 +3948,8 @@ def sym_update(net, opt, segs, a, n_actions):
     adv = (adv - adv.mean()) / float(adv.std() + 1e-8)
     adv, ret = torch.as_tensor(adv, device=dev).float(), torch.as_tensor(ret, device=dev).float()
     n = len(act)
+    side = getattr(a, "_side", None) if not first_only else None
+    guess = {k: torch.as_tensor(np.concatenate([s[k] for s in segs]), device=dev).float() for k in side.heads} if side is not None else {}
     obs["grid"] = torch.zeros(1, 1, 1, 1, device=dev).expand(n, 1, 1, 1)
     full = lambda v: v.float() if v.dtype == torch.float16 else v                # noqa: E731
     rows = lambda ix: {k: full(obs[k][ix]) for k in OBS_KEYS}                    # noqa: E731
@@ -4086,6 +4089,7 @@ def sym_update(net, opt, segs, a, n_actions):
     sums_all, sums_first, sums_more = zeros(5, K + 1), zeros(3, K + 1), zeros(3, K + 1)
     sums_place = zeros(len(getattr(a, "places", None) or {}), 2, K + 1)
     sums_calm, sums_ab, v_sum = zeros(2 + CELLS), zeros(2), zeros(4)
+    s_sum = {k: zeros(4) for k in guess}            # (the first pass: [squared misses, decisions with a target, targets, their squares])
     h_sum = zeros(2, 2, len(PARTS))                 # (the hold: [KL sum, decisions] by pass (first, later) and part)
     g_sums = zeros(2, 5)
     grad_parts_now = (getattr(a, "_measure_n", -1) + 1) % max(1, getattr(a, "measure_every", 1)) == 0
@@ -4104,6 +4108,9 @@ def sym_update(net, opt, segs, a, n_actions):
         for ix, ob_all in minibatches():
             M = len(ix)
             opt.zero_grad()
+            if side is not None:
+                side.opt.zero_grad()
+                g_count = {k: (~torch.isnan(t[ix])).sum().clamp(min=1) for k, t in guess.items()}
             got = zeros(6)                          # (sums over the minibatch: pg, vl, ent, kl, clipped, choice entropy)
             if hold:
                 ref_mb = [x[ix] for x in ref]
@@ -4115,8 +4122,13 @@ def sym_update(net, opt, segs, a, n_actions):
                 j = ix[i:i + piece]
                 mk, ac, ad = mask[j], act[j], adv[j]
                 ob = {k: full(v[i:i + piece]) for k, v in ob_all.items()}
-                with amp():
-                    logits, v = net(ob, mk)
+                summary = [] if side is not None else None
+                net.keep_z = summary
+                try:
+                    with amp():
+                        logits, v = net(ob, mk)
+                finally:
+                    net.keep_z = None               # (never left on the network: it couldn't be copied with it)
                 logits, v = logits.float(), v.float()
                 d = masked_dist(logits, mk)
                 logp = d.log_prob(ac)
@@ -4131,12 +4143,23 @@ def sym_update(net, opt, segs, a, n_actions):
                     h_loss = strength * (kl3.sum(0) / parts_n).sum()
                     h_sum[min(epoch, 1)] += torch.stack([kl3.detach().sum(0), on3.float().sum(0)])
                 loss = vf if first_only else win + vf + (h_loss if hold else 0.0)
+                s_parts = {}
+                for k, t in guess.items():
+                    p_, t_ = side.heads[k](summary[0].float()).squeeze(-1), t[j]
+                    part = {"dmg": a.aux_damage, "dealt": a.aux_dealt}[k] * SideGuess.misses(p_, t_, g_count[k])
+                    s_parts[{"dmg": "damage", "dealt": "dealt"}[k]] = part
+                    loss = loss + part
+                    if epoch == 0:
+                        with torch.no_grad():
+                            ok = ~torch.isnan(t_)
+                            tk = t_[ok]
+                            s_sum[k] += torch.stack([(p_[ok].float() - tk).pow(2).sum(), ok.sum().float(), tk.sum(), tk.pow(2).sum()])
                 if near:
                     loss = loss - a.ent * below * choice_entropy(d.probs).sum() / M
                 if grad_parts_now and grad_parts is None and epoch == 0 and not first_only:
                     try:
                         sc = scaler.get_scale() if half else 1.0
-                        grad_parts = grad_by_part(net, {"win": win, "value": vf, **({"hold": h_loss} if hold else {})}, sc)
+                        grad_parts = grad_by_part(net, {"win": win, "value": vf, **({"hold": h_loss} if hold else {}), **s_parts}, sc)
                         w_parts, win_split = win_split_parts(logp, old_logp[j], ad, ac, d.probs, a.clip, M)
                         win_split.update(grad_by_part(net, w_parts, sc))
                     except Exception as e:          # noqa: BLE001
@@ -4166,9 +4189,13 @@ def sym_update(net, opt, segs, a, n_actions):
             gnorm = torch.nn.utils.clip_grad_norm_(learn, 0.5)
             if half:
                 scaler.step(opt)
+                if side is not None:
+                    scaler.step(side.opt)           # (skipped by itself where a number went wrong, as the network's)
                 scaler.update()
             else:
                 opt.step()
+                if side is not None:
+                    side.opt.step()
             with torch.no_grad():
                 fin = torch.isfinite(gnorm)
                 gz = torch.where(fin, gnorm.float(), zeros(()))
@@ -4216,6 +4243,12 @@ def sym_update(net, opt, segs, a, n_actions):
     a._times |= {"win_err": round((sq / cnt) ** 0.5, 4), "win_r2": round(1 - sq / cnt / var, 4) if var > 0 else None}
     if first_only:
         a._times["value_first"] = 1
+    for k, s_ in s_sum.items():                     # (measured as ppo_update's: the usual miss, the share of the ups and downs explained)
+        (sq, cnt, tot, tot2), nm = s_.tolist(), {"dmg": "aux_dmg", "dealt": "aux_dealt"}[k]
+        if cnt:
+            var = tot2 / cnt - (tot / cnt) ** 2
+            a._times |= {nm + "_err": round((sq / cnt) ** 0.5, 4), nm + "_r2": round(1 - sq / cnt / var, 4) if var > 1e-9 else None,
+                         nm + "_n": round(cnt / n, 4)}
     if hold_t > 0 and hold_net is not None:
         a._times["hold_target"] = hold_t
     if hold:
@@ -5262,7 +5295,7 @@ def sym_refuses(a) -> list:
            "--big-floor-coef": a.big_floor_coef > 0, "--place-floors": bool(a.place_floors), "--xbow-floor": a.xbow_floor > 0,
            "--spell-aim-coef": a.spell_aim_coef > 0, "--new-layer-boost": a.new_layer_boost != 1, "--still-boost": bool(a.still_boost),
            "--mirror": a.mirror > 0, "--sym": bool(a.sym), "--canon": bool(a.canon), "--agree": a.agree > 0, "--teach": a.teach > 0,
-           "--core": bool(a.core), "--aux-damage": a.aux_damage > 0, "--aux-dealt": a.aux_dealt > 0, "--aux-next": a.aux_next > 0,
+           "--core": bool(a.core), "--aux-next": a.aux_next > 0,
            "--aux-where": a.aux_where > 0, "--aux-when": a.aux_when > 0, "--graph-learn": bool(a.graph_learn)}
     return [k for k, on in ask.items() if on]
 
@@ -5696,6 +5729,13 @@ def make_parser():
     ap.add_argument("--skip-forced", type=int, default=0,
                     help="1: a moment with only one possible move (nothing to play or press) isn't asked of the network or learned "
                          "from; what comes in meanwhile counts for the decision before")
+    ap.add_argument("--exam-decks", default="",
+                    help="the stage exams' decks, when not the stage's own: 'human:all' = the decks people play, drawn about as "
+                         "often as they do, each two drawn played twice with the players changing places (user 2026-12-27: 75%% of "
+                         "run5's training is on them and its exam had none). The stage passes on these")
+    ap.add_argument("--exam-from", type=int, default=0,
+                    help="no stage exam for a snapshot saved before this update (so a change of --exam-decks doesn't send every "
+                         "older one of the stage back for another)")
     ap.add_argument("--held-exam-every", type=int, default=0,
                     help="a snapshot saved at a multiple of this many updates also plays the human copy on the decks people "
                          "play that training never uses (held_exam.jsonl; 0: never)")
@@ -5988,10 +6028,10 @@ def main(argv=None):
     if not sym_net and a.opp_real or any(k.startswith("opp_real.") for k in saved_keys):
         from rl.model import ClashNet
         ClashNet.use_opp_real = True    # (the win prediction sees the opponent's real cards: rl.model.OppReal)
-    if a.aux_damage > 0:                # (--aux-damage: the damage-taken prediction built in before the optimizer's groups)
+    if a.aux_damage > 0 and not sym_net:    # (--aux-damage: the damage-taken prediction built in before the optimizer's groups)
         from rl.model import ClashNet
         ClashNet.use_dmg = True
-    if getattr(a, "aux_dealt", 0.0) > 0:    # (--aux-dealt: the damage-dealt prediction, the same way)
+    if getattr(a, "aux_dealt", 0.0) > 0 and not sym_net:    # (--aux-dealt: the damage-dealt prediction, the same way)
         from rl.model import ClashNet
         ClashNet.use_dealt = True
     if a.aux_next > 0:                  # (--aux-next: the opponent's next-play guess, the same way)
@@ -6009,7 +6049,11 @@ def main(argv=None):
     net = make_net().to(a.device)
     learn = sym_update if sym_net else ppo_update
     a._own_batch = True                         # (each batch is learned once and dropped: sym_update may take it apart)
-    a._hold_net = None
+    a._hold_net = a._side = None
+    if sym_net and (a.aux_damage > 0 or a.aux_dealt > 0):       # (beside the network, not in it: rl.learn.SideGuess)
+        from rl.learn import SideGuess
+        a._side = SideGuess(net.d, [k for k, w in (("dmg", a.aux_damage), ("dealt", a.aux_dealt)) if w > 0]).to(a.device)
+        a._side.resume(first.get("side") if resume else None)
     if a.hold > 0:
         from rl.learn import STRENGTH_MIN
         a._hold_net = net_for(torch.load(human, map_location="cpu", weights_only=False)).to(a.device).requires_grad_(False)
@@ -6266,6 +6310,8 @@ def main(argv=None):
           f"reaches {stages[cur['stage']][2]:.0%}; decks {stages[cur['stage']][3]}", flush=True)
     reward_kw = {"tower_damage": a.tower_damage}
     stage = DeckStage.parse(a.decks, CardTable())  # (also fails early on a bad --decks)
+    if a.exam_decks:
+        DeckStage.parse(a.exam_decks, CardTable())
     decks_now = lambda: stages[cur["stage"]][3]   # noqa: E731 (the current stage's decks)
     # a stage against a frozen AI (stage 3): its pass score is the mark for an even pairing (the
     # matchup marks' mirror), its exam balanced (each pairing alike), and --bot-guard applies
@@ -6273,11 +6319,16 @@ def main(argv=None):
     # (and one from before the deck families plays the 20 archetypes' main lists only: rl.exam.is_frozen)
     mains_now = lambda: frozen_now() and not knows_families(stages[cur["stage"]][1])   # noqa: E731
 
+    # what the stage's exams are played on and pass it by: its own decks, unless --exam-decks says others
+    exam_decks_now = lambda: a.exam_decks or decks_now()   # noqa: E731
+
     def balanced_now():
         """Whether this stage's exam gives every pairing the same games: in a stage where each side
         draws its own deck, when the exam's games split evenly over the pairings and sides (192 with
         4 decks, 384 with 8; stage 2's 200 drew them by seed, as before)."""
-        spec = decks_now()
+        spec = exam_decks_now()
+        if spec.startswith("human"):
+            return a.exam_games % 2 == 0            # (each two decks played twice, the players changing places)
         if not spec.startswith(OWN_DECKS):
             return False
         n = len([x for x in spec.partition(":")[2].split("|") if x.strip()])
@@ -6397,6 +6448,7 @@ def main(argv=None):
         while exam_results:
             res = exam_results.pop(0)
             name, opp, need, decks = stages[cur["stage"]]
+            on = exam_decks_now()
             tg = targets_now()
             if tg:
                 need = tg[2]                          # (the matchup marks: see --matchup-mirror)
@@ -6404,7 +6456,7 @@ def main(argv=None):
             # (only an exam on the lists trained with now: one of an older snapshot, on the lists
             # of its time - rl.decks.era_spec - doesn't pass the stage: now_spec is the lists now)
             from rl.decks import now_spec
-            if (res["opponent"] != opp or res.get("decks", decks) not in (decks, now_spec(decks)) or not m
+            if (res["opponent"] != opp or res.get("decks", on) not in (on, now_spec(on)) or not m
                     or int(m.group(1)) - 1 < cur["since"]):
                 continue
             if frozen_now() and a.bot_guard:
@@ -6412,7 +6464,7 @@ def main(argv=None):
                 if vb is None or vb < a.bot_guard:      # (still beating the bot: see --bot-guard)
                     continue
             weakest = deck_scores(res.get("by_matchup"))
-            hist = {**stage_exams(int(m.group(1)), opp, decks), int(m.group(1)): (res["score"], weakest)}
+            hist = {**stage_exams(int(m.group(1)), opp, on), int(m.group(1)): (res["score"], weakest)}
             last_n = [hist[k] for k in sorted(hist)[-max(1, a.deck_pass_exams):]]
             if not overall_met([s for s, _ in last_n], need, a.overall_margin):
                 continue
@@ -6640,8 +6692,8 @@ def main(argv=None):
             # snapshots saved in this stage); a failure is logged and tried again later
             while not exam_stop.is_set():
                 try:
-                    watch_run(run, exam_pipes, exam_stop, decks_now, a.exam_games, a.exam_workers, report=report,
-                              opponent=lambda: stages[cur["stage"]][1], since=lambda: cur["since"],
+                    watch_run(run, exam_pipes, exam_stop, exam_decks_now, a.exam_games, a.exam_workers, report=report,
+                              opponent=lambda: stages[cur["stage"]][1], since=lambda: max(cur["since"], a.exam_from - 1),
                               balanced=balanced_now, between=lambda: rf_yardstick() or held_exam(), pick=exam_pick_now)
                 except Exception as e:          # noqa: BLE001
                     # Ctrl+C reaches the exam's battle programs too: when training is stopping, a
@@ -7583,6 +7635,7 @@ def main(argv=None):
             save_atomic({"net": cpu_state(), "opt": opt.state_dict(), "opt_layout": opt_layout(opt, net),
                          "layer_born": layer_born, "still": still[0], "iteration": it, "value_until": value_until[0],
                          "hold_strength": a._hold_strength if a.hold > 0 else None,
+                         "side": a._side.saved() if a._side is not None else None,
                          "stage": cur["stage"], "stage_name": stages[cur["stage"]][0], "stage_since": cur["since"],
                          "rolled_back": rolled_back, "moved_to": moved_to}, ckpt)
             print(json.dumps(row), flush=True)

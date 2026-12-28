@@ -423,7 +423,14 @@ class Recording(unittest.TestCase):
     """--both-sides and --skip-forced (2026-12-25) on real battles: the same battles are played, and what each side's
     recording says is what happened to that side."""
 
-    def play(self, both, skip, mix, steps=(260, 700)):
+    def test_human_decks_only(self):
+        """--human-share 1 in the workers themselves, against itself and saved AIs: no battle on a family's deck."""
+        for mix in ({"self": 1.0}, {"snapshot": 1.0}):
+            segs, ended, _, _ = self.play(True, True, mix, human=1.0)
+            self.assertGreater(len(ended), 0)
+            self.assertEqual({d for s in segs for x in s for d in x["deck"]} | {e[k] for e in ended for k in ("deck", "opp_deck")}, {"Human decks"})
+
+    def play(self, both, skip, mix, steps=(260, 700), human=None):
         from rl.env import RewardConfig
         old = dict(ts._W)
         ts._W.clear()
@@ -433,7 +440,7 @@ class Recording(unittest.TestCase):
             segs, ended, waits = [], [], 0
             for n in steps:                 # (two pieces: battles go on from one into the next)
                 s, f, crashed, times = ts._rollout((1, ["old.pt"], mix, n, 0, None, 0.0, None, None, None, None, None, None, None, None,
-                                                    0.0, OBS_KEYS, (both, skip)))
+                                                    human or 0.0, OBS_KEYS, (both, skip)))
                 self.assertEqual(crashed, 0)
                 segs.append(s); ended += f; waits += times["forced"]
             return segs, ended, waits, c
@@ -719,6 +726,41 @@ class HumanDecks(unittest.TestCase):
         self.assertEqual(max(w), HUMAN_CAP)
         self.assertLess(sum(sorted(w)[-50:]) / sum(w), 0.15)
 
+    def test_the_exam_on_human_decks(self):
+        """--exam-decks human:all: the same 600 battles every time, each two decks played from both places by the examined AI, the
+        popular ones more often; its result tells the types apart."""
+        import collections
+        from rl.decks import HUMAN_LABEL, DeckStage, human_decks
+        from rl.exam import _kinds, draw_decks
+        st, every = DeckStage.parse("human:all", CARDS), human_decks(CARDS, "all")
+        games = [draw_decks(st, g, g % 2, True) for g in range(600)]
+        self.assertEqual(games, [draw_decks(DeckStage.parse("human:all", CARDS), g, g % 2, True) for g in range(600)])
+        self.assertTrue(all(games[g] == games[g + 1] for g in range(0, 600, 2)))        # (seats alike, the players swap them)
+        self.assertGreater(len({frozenset(d.cards) for p in games for d in p}), 450)
+        many = [d for g in range(0, 40000, 2) for d in draw_decks(st, g, 0, True)]
+        want, got = (collections.Counter() for _ in range(2))
+        for d in every:
+            want.update({c: d.weight for c in d.cards})
+        for d in many:
+            got.update(d.cards)
+        total = sum(d.weight for d in every)
+        self.assertLess(max(abs(got[c] / len(many) - w / total) for c, w in want.items()), 0.015)
+        rows = [{"deck": HUMAN_LABEL, "won": g % 3 == 0, "draw": False, "cards": dict.fromkeys(games[g][g % 2].cards, 0)} for g in range(600)]
+        kinds = _kinds(rows)
+        self.assertEqual((sum(n for _, n in kinds.values()), sum(w for w, _ in kinds.values())), (600, 200))
+        self.assertGreater(len(kinds), 20)
+        self.assertEqual(_kinds([{"deck": "Hog 2.6 Cycle"}]), {})
+
+    def test_the_stage_passes_on_its_exam_decks(self):
+        """Every place of the trainer that picks, plays or counts the stage's exams asks for the exam's decks, not training's."""
+        src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
+        part = lambda name: src[src.index(f"    def {name}("):].split("\n    def ", 1)[0]           # noqa: E731
+        self.assertIn("exam_decks_now()", part("balanced_now"))
+        self.assertIn("watch_run(run, exam_pipes, exam_stop, exam_decks_now,", src)
+        self.assertIn("stage_exams(int(m.group(1)), opp, on)", part("check_stage"))
+        self.assertIn('res.get("decks", on) not in (on, now_spec(on))', part("check_stage"))
+        self.assertNotIn("decks_now()", part("balanced_now").replace("exam_decks_now()", ""))
+
     def test_share_of_battles(self):
         """--human-share: that share of the battles is between two human decks, none held back; the rest are the stage's
         families; and an exam's fixed games never have any."""
@@ -735,6 +777,8 @@ class HumanDecks(unittest.TestCase):
             n += a.label == HUMAN_LABEL
             self.assertFalse({frozenset(a.cards), frozenset(b.cards)} & held)
         self.assertTrue(0.70 < n / 2000 < 0.80)
+        st.human = (st.human[0], 1.0)                       # (--human-share 1, user 2026-12-27: no family is left)
+        self.assertEqual({d.label for i in range(2000) for d in st.sample(rng, i % 2)}, {HUMAN_LABEL})
         self.assertEqual(plain, [draw_decks(st, g, g % 2, True) for g in range(50)])
         only = DeckStage.parse("human:held", CARDS)
         self.assertTrue(all(frozenset(d.cards) in held for g in range(100) for d in draw_decks(only, g, g % 2)))
@@ -843,6 +887,187 @@ class Abilities(unittest.TestCase):
         self.assertEqual(ts.ability_counts(["Monk", "Knight"], {"Knight"}, ["Strange"]), {"Monk": 0, "hero:Knight": 0, "?": 1})
 
 
+class SidePredictions(unittest.TestCase):
+    """--aux-damage / --aux-dealt on the symmetrical network (2026-12-27): guesses kept beside it (rl.learn.SideGuess)."""
+
+    @staticmethod
+    def batch(n=48, lost=None, seed=0):
+        """segments() with the health lost after each decision; lost: a function of the decisions' numbers."""
+        segs = segments(tiny(0), n, seed)
+        rng = np.random.default_rng(seed)
+        for s in segs:
+            k = len(s["act"])
+            x = lost(s["obs"]["scalars"].astype(np.float32)) if lost else rng.random(k)
+            s["dmg"], s["dealt"] = x.astype(np.float32), rng.random(k).astype(np.float32)
+            s["dmg"][::5] = s["dealt"][1::7] = np.nan           # (their 30 s ran past the batch's end)
+        return segs
+
+    @staticmethod
+    def side(net, names=("dmg", "dealt"), seed=None):
+        from rl.learn import SideGuess
+        g = SideGuess(net.d, names)
+        if seed is not None:                    # (as after some learning: they pull on the network from the first step)
+            torch.manual_seed(seed)
+            for h in g.heads.values():
+                torch.nn.init.normal_(h.weight, std=0.3)
+        return g
+
+    def on(self, side, **kw):
+        return settings(**{**dict(aux_damage=1.0, aux_dealt=1.0, _side=side), **kw})
+
+    def test_off_changes_nothing_and_a_fresh_guess_pulls_on_nothing(self):
+        segs, start = self.batch(), tiny(0)
+        nets = [copy.deepcopy(start) for _ in range(3)]
+        learn(nets[0], segs, settings(minibatch=48, epochs=1), lr=0.1, adam=False)
+        learn(nets[1], segs, self.on(None, minibatch=48, epochs=1), lr=0.1, adam=False)
+        g = self.side(start)
+        learn(nets[2], segs, self.on(g, minibatch=48, epochs=1), lr=0.1, adam=False)       # (one step: the guesses are still 0)
+        for k, v in nets[0].state_dict().items():
+            self.assertTrue(torch.equal(v, nets[1].state_dict()[k]), k)
+            self.assertLess(float((v - nets[2].state_dict()[k]).abs().max()), 1e-6, k)
+        self.assertTrue(all(bool(h.weight.any()) for h in g.heads.values()))                # (they learned)
+        self.assertIsNone(nets[2].keep_z)
+        copy.deepcopy(nets[2])
+
+    def test_the_step_is_the_loss_worked_out_by_hand(self):
+        """The network's step with the guesses less its step without them = the gradient of the mean squared miss over the
+        decisions that have a target; in pieces as in one."""
+        segs, start = self.batch(), tiny(0)
+        kw = dict(minibatch=48, epochs=1)
+        for piece in (0, 10):
+            for names in (("dmg",), ("dealt",), ("dmg", "dealt")):
+                g = self.side(start, names, 3)
+                want, by_hand = copy.deepcopy(start), 0.0
+                obs = tens({k: np.concatenate([s["obs"][k] for s in segs]) for k in segs[0]["obs"]})
+                mask = torch.as_tensor(np.unpackbits(np.concatenate([s["mask"] for s in segs]), axis=1)[:, :N_ACTIONS].astype(bool))
+                want.keep_z = z = []
+                want(obs, mask)
+                want.keep_z = None
+                for k, w in (("dmg", 0.7), ("dealt", 0.4)):
+                    if k in names:
+                        t = torch.as_tensor(np.concatenate([s[k] for s in segs]))
+                        ok = ~torch.isnan(t)
+                        by_hand = by_hand + w * (g.heads[k](z[0]).squeeze(-1)[ok] - t[ok]).pow(2).mean()
+                by_hand.backward()
+                got = []
+                clip = torch.nn.utils.clip_grad_norm_
+                try:                                            # (unclipped: clipped steps don't add up)
+                    torch.nn.utils.clip_grad_norm_ = lambda ps, m: clip(ps, 1e9)
+                    for side in (None, copy.deepcopy(g)):
+                        net = copy.deepcopy(start)
+                        learn(net, segs, self.on(side, aux_damage=0.7, aux_dealt=0.4, micro=piece, **kw), lr=1.0, adam=False)
+                        got.append(net)
+                finally:
+                    torch.nn.utils.clip_grad_norm_ = clip
+                moved = 0.0
+                for (k, a), b, w in zip(got[0].named_parameters(), got[1].parameters(), want.parameters()):
+                    grad = torch.zeros_like(a) if w.grad is None else w.grad
+                    self.assertLess(float((a - b - grad).detach().abs().max()), 1e-4 + 1e-3 * float(grad.abs().max()), (k, names, piece))
+                    moved = max(moved, float(grad.abs().max()))
+                self.assertGreater(moved, 1e-3)
+
+    def test_it_learns_and_says_so(self):
+        """What can be read off the inputs is learned (with half precision too), and the log's numbers show it."""
+        lost = lambda x: 0.5 * x[:, 11]                                         # noqa: E731
+        whole = None
+        for half, updates in ((0, 60), (2, 4)):                 # (half precision is slow on the processor: its first updates)
+            net = tiny(0)
+            segs, side = self.batch(48, lost), self.side(net, ("dmg",))
+            segs = [{**s, "obs": {**s["obs"], "scalars": s["obs"]["scalars"].copy()}} for s in segs]
+            rng = np.random.default_rng(4)
+            for s in segs:                      # (its own towers' share: spread out)
+                s["obs"]["scalars"][:, 11] = rng.random(len(s["act"]))
+                s["dmg"] = np.where(np.isnan(s["dmg"]), np.nan, lost(s["obs"]["scalars"])).astype(np.float32)
+            a = self.on(side, aux_dealt=0.0, half=half, half_audit=0, minibatch=24, epochs=1, measure_every=1000)
+            seen = []
+            np.random.seed(0)
+            torch.manual_seed(0)
+            opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+            for _ in range(updates):
+                ts.sym_update(net, opt, segs, a, N_ACTIONS)
+                seen.append(a._times["aux_dmg_r2"])
+                if len(seen) == 1:              # (measured on the first update only here)
+                    self.assertIn("damage", a._times["grad_parts"])
+            if half:
+                for x, y in zip(seen, whole):
+                    self.assertAlmostEqual(x, y, delta=0.01)
+            else:
+                whole = seen
+                self.assertGreater(seen[-1], 0.5, seen[::8])
+                self.assertLess(seen[0], 0.1)
+            self.assertAlmostEqual(a._times["aux_dmg_n"], np.mean([(~np.isnan(s["dmg"])).mean() for s in segs]), places=3)
+            self.assertNotIn("aux_dealt_r2", a._times)
+            json.dumps(a._times)
+
+    def test_no_targets_and_only_the_win_estimate(self):
+        segs, net = self.batch(), tiny(0)
+        for s in segs:
+            s["dmg"][:] = np.nan
+        g = self.side(net, seed=1)
+        a = self.on(g)
+        learn(net, segs, a)
+        self.assertTrue(all(torch.isfinite(p).all() for p in [*net.parameters(), *g.parameters()]))
+        self.assertNotIn("aux_dmg_r2", a._times)
+        before = copy.deepcopy(g.state_dict())
+        learn(net, segs, self.on(g, _value_first=True))         # (--value-first: they wait too)
+        self.assertTrue(all(torch.equal(v, before[k]) for k, v in g.state_dict().items()))
+        for s in segs:                          # (targets that never came are an error, not silence)
+            del s["dmg"]
+        with self.assertRaises(KeyError):
+            learn(net, segs, a)
+
+    def test_targets_of_both_sides_with_forced_moments(self):
+        """What the workers write down (--both-sides, --skip-forced): each side's decisions get the health its own and the
+        other's towers lose in the 30 s after them, whatever moments without a choice lie between."""
+        share = lambda side, sec: max(0.0, 1 - (0.004 if side else 0.01) * sec)          # noqa: E731
+        end, now = 100, [0]
+        b = types.SimpleNamespace(tower_fraction=lambda t: share(t, now[0]), towers=[1], crashed=False, played=[[], []], sent=[[], []],
+                                  tick=0, abilities=[[], []])
+        deck = types.SimpleNamespace(label="x", source="x")
+        env = types.SimpleNamespace(battle=b, decks=[deck, deck], enc=types.SimpleNamespace(vocab=types.SimpleNamespace(card_id={})))
+        seen = lambda sec: [{"scalars": np.array([0.0] * 11 + [share(t, sec), share(1 - t, sec)], np.float32)} for t in (0, 1)]      # noqa: E731
+        s, had = {"env": env}, ts._W.get("keep")
+        ts._W["keep"] = ("scalars",)
+        try:
+            recs, asked = [ts._new_record(), ts._new_record()], [[], []]
+            for sec in range(end):
+                s["obs"], s["info"], b.tick = seen(sec), [{"t_ms": sec * 1000}] * 2, sec * 20
+                now[0] = sec + 1
+                for t in (0, 1):
+                    free = (sec + t) % 3 != 0           # (the others: one possible move, not written down)
+                    if free:
+                        asked[t].append(sec)
+                    ts._record(s, recs[t], t, (0, 0.0, 0.0) if free else None, [np.ones(8, bool)] * 2, [0.0, 0.0], sec == end - 1,
+                               [{"t_ms": (sec + 1) * 1000}] * 2, (b.tick, [0, 0], [0, 0]))
+        finally:
+            ts._W.pop("keep") if had is None else ts._W.__setitem__("keep", had)
+        for t in (0, 1):
+            tr = recs[t]["traj"]
+            self.assertEqual(len(tr["dmg"]), len(asked[t]))
+            for sec, mine, other in zip(asked[t], tr["dmg"], tr["dealt"]):
+                to = min(sec + 30, end)
+                self.assertAlmostEqual(mine, share(t, sec) - share(t, to), places=5)
+                self.assertAlmostEqual(other, share(1 - t, sec) - share(1 - t, to), places=5)
+            self.assertFalse(recs[t]["dmg_wait"] or recs[t]["dealt_wait"])
+
+    def test_kept_beside_the_network(self):
+        """The trainer's file carries the guesses and still opens as the same network; one added later leaves the other as it was."""
+        from rl.learn import SideGuess
+        net = tiny(0)
+        g = self.side(net, seed=2)
+        learn(net, self.batch(), self.on(g))
+        with tempfile.TemporaryDirectory() as tmp:
+            torch.save({"net": net.state_dict(), "iteration": 3, "side": g.saved()}, Path(tmp) / "t.pt")
+            st = torch.load(Path(tmp) / "t.pt", weights_only=False)
+        self.assertTrue(alike(net, net_for(st)) and list(net.state_dict()) == list(tiny(0).state_dict()))
+        again = SideGuess(net.d, ("dmg", "dealt")).resume(st["side"])
+        self.assertTrue(all(torch.equal(v, again.state_dict()[k]) for k, v in g.state_dict().items()))
+        self.assertEqual(len(again.opt.state), 4)
+        one = SideGuess(net.d, ("dmg",)).resume(st["side"])
+        self.assertTrue(torch.equal(one.heads["dmg"].weight, g.heads["dmg"].weight) and not one.opt.state)
+        self.assertFalse(bool(SideGuess(net.d, ("dmg",)).resume(None).heads["dmg"].weight.any()))
+
+
 class Start(unittest.TestCase):
     def test_refused_settings(self):
         """A setting the symmetrical network's learning step doesn't do is refused, not ignored: each loss the old step has
@@ -850,7 +1075,7 @@ class Start(unittest.TestCase):
         a = ts.make_parser().parse_args([])
         self.assertEqual(ts.sym_refuses(a), [])
         for name in ("card_floor", "ability_floor", "calm_tile_coef", "save_floor", "big_floor_coef", "xbow_floor", "spell_aim_coef",
-                     "mirror", "sym", "canon", "agree", "teach", "aux_damage", "aux_dealt", "aux_next", "aux_where", "aux_when",
+                     "mirror", "sym", "canon", "agree", "teach", "aux_next", "aux_where", "aux_when",
                      "graph_learn", "core", "new_layer_boost"):
             b = copy.copy(a)
             self.assertTrue(hasattr(b, name), name)

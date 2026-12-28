@@ -52,6 +52,8 @@ envs_per_worker
 epochs
 eval_every
 eval_games
+exam_decks
+exam_from
 exam_games
 exam_pick
 exam_workers
