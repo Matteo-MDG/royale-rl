@@ -2026,7 +2026,7 @@ class Encoding(unittest.TestCase):
     def test_next_play_guess(self):
         """--aux-next: the opponent's next-play output is built only when asked for (ClashNet.use_next),
         changes no move and no value, is read only while learning, loads from a network without it and
-        is dropped by one without it; each decision's answer is the opponent's next card within 5 s (0:
+        is dropped by one without it; each decision's answer is the opponent's next card within 10 s (0:
         none, -1: the battle ended first), and the loss skips decisions with none."""
         sys.path.insert(0, str(ROOT / "examples"))
         import torch
@@ -2059,7 +2059,7 @@ class Encoding(unittest.TestCase):
         self.assertGreater(float(withn.trunk[0].weight.grad.abs().sum()), 0)     # (it shapes the decision vector)
         plain.load_state_dict(withn.state_dict())                      # (a network without it ignores it)
         self.assertFalse(any(k.startswith("nxt.") for k in plain.state_dict()))
-        # answers: the opponent's first play after the decision, if within 5 s; none in 5 s: 0; the
+        # answers: the opponent's first play after the decision, if within NEXT_AHEAD_MS; none by then: 0; the
         # battle over first: -1; the rest wait
         ahead = t.NEXT_AHEAD_MS // TICK_MS
         ids = {"Knight": 5, "Fireball": 9}

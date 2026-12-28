@@ -68,7 +68,15 @@
   button, select { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer; }
   button:hover, select:hover { border-color: var(--muted); background: var(--hover); }
   select option { background: var(--panel); color: var(--ink); }
-  input[type=checkbox], input[type=range] { accent-color: var(--blue); }
+  select option:checked { background: var(--blue-soft); color: var(--ink); }    /* (the battle playing, the speed chosen: the line above hid the browser's own mark) */
+  input[type=range] { accent-color: var(--blue); }
+  /* (drawn here: with accent-color the browser picks the mark's color itself, dark on this blue. User 2026-12-27: white) */
+  input[type=checkbox] { appearance: none; box-sizing: border-box; width: 13px; height: 13px; border: 1px solid var(--muted); border-radius: 2.5px;
+                         background: var(--panel) center / 11px 11px no-repeat; cursor: pointer; }
+  input[type=checkbox]:hover { border-color: var(--ink); }
+  input[type=checkbox]:checked { border-color: var(--blue); background-color: var(--blue);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.2 6.3 4.8 8.9 9.8 3.4' fill='none' stroke='white' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+  input[type=checkbox]:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
   .log { font-size: 12px; overflow: hidden; }   /* (its height: fitLog, down to the battle column's bottom) */
   .log div { box-sizing: border-box; height: var(--row, 21.6px); line-height: calc(var(--row, 21.6px) - 1px); border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .log .t0 { color: var(--blue); } .log .t1 { color: var(--red); }
@@ -2777,13 +2785,13 @@ async function pollStats(cached) {
       if (m.key === "aux_next_acc") {
         // (--aux-next: what always guessing the commonest answer gets - in the tooltip, not a dashed
         // line: those are for floors, ceilings and goals, user 2026-12-11)
-        // (in the line under the graph since 2026-12-27)
+        // (not in a line under the graph: user 2026-12-27)
         const base = avgOf(rows, "aux_next_base", 10);
-        if (typeof base === "number") subText.push(`always guessing the commonest: ${pct(base)}`);
+        if (typeof base === "number") note += ` Always guessing the commonest gets ${pct(base)}.`;
       }
       if (m.key === "aux_where_acc" || m.key === "aux_when_acc") {
         const base = avgOf(rows, m.key.replace("_acc", "_base"), 10);
-        if (typeof base === "number") subText.push(`always guessing the commonest: ${pct(base)}`);
+        if (typeof base === "number") note += ` Always guessing the commonest gets ${pct(base)}.`;
       }
       // an added layer's own learning rate (training logs it: layer_lr_x and its schedule; before
       // ~11720 only the units on tiles', as tiles_lr_x)

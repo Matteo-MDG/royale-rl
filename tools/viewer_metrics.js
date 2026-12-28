@@ -98,15 +98,15 @@
       "The same guess for the opponent's towers: how much of their health it takes in the next 30 s, and the " +
       "share of that it explains. Higher: it tells pushes that will land from ones that will be stopped."},
     // (--aux-next, built 2026-12-11: off until turned on - the graphs show once the run logs them)
-    {key: "aux_next_acc", col: 2, sub: true, optional: true, label: "Opponent's next card guessed", avg: 10, fmt: v => pct(v), desc:
-      "How often it guesses right which card the opponent plays in the next 5 s, or none. " +
-      "Above the line's number, it reads the opponent's cycle."},
+    {key: "aux_next_acc", col: 2, optional: true, label: "Opponent's next card", avg: 10, fmt: v => pct(v), desc:
+      "How often it guesses right which card the opponent plays in the next 10 s, or none. " +
+      "Better than always guessing the commonest: it reads the opponent's cycle."},
     // (--aux-where / --aux-when, from ~27420: the same guess's where and when, each beside always guessing
     // the commonest answer - in the tooltip)
-    {key: "aux_where_acc", col: 2, sub: true, optional: true, label: "— where it plays next", avg: 10, fmt: v => pct(v), desc:
+    {key: "aux_where_acc", col: 2, optional: true, label: "Where opponent plays next", avg: 10, fmt: v => pct(v), desc:
       "How often it guesses right where the opponent's next play lands (a card, or a champion's ability: " +
       "where it stands): which lane, and their back, their side of the bridge or across. Plays within 10 s."},
-    {key: "aux_when_acc", col: 2, sub: true, optional: true, label: "— when it plays next", avg: 10, fmt: v => pct(v), desc:
+    {key: "aux_when_acc", col: 2, optional: true, label: "When opponent plays next", avg: 10, fmt: v => pct(v), desc:
       "How often it guesses right how soon the opponent plays next, a card or a champion's ability: under 1 s, " +
       "1-2, 2-5, 5-10 or over 10 s."},
     // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions
@@ -114,14 +114,14 @@
     // (the two as shares, user 2026-12-09; the KL and policy loss graphs go once these are logged)
     // (no line under it: the Gradient size graph folded in 2026-12-11, then its push shares dropped too, user
     // "i dont think i will really need to know that info")
-    {key: "move_change", col: 2, optional: true, label: "Update size", avg: 10, fmt: v => pct(v), desc:
+    {key: "move_change", optional: true, label: "Update size", avg: 10, fmt: v => pct(v), desc:
       "How much one update changed its behavior: how far each move's chance moved on average (10%: " +
       "40% became 36% or 44%). Small on purpose; near 0: it stopped learning."},
     {key: "kl0", gone: "move_change", label: "Update size (KL)", avg: 10, fmt: v => v.toFixed(4), desc:
       "How much one update changed its behavior. Kept small on purpose so it can't throw away what it learned. Near 0 would mean it has stopped learning."},
     {key: "clip0", label: "Clipped share", avg: 10, fmt: v => pct(v), desc:
       "Share of decisions where the update hit PPO's step limit. Up to ~20% is normal; much more means the steps are too big."},
-    {key: "pg_right", optional: true, label: "Moves pushed the right way", avg: 10, fmt: v => pct(v), desc:
+    {key: "pg_right", col: 2, optional: true, label: "Moves pushed the right way", avg: 10, fmt: v => pct(v), desc:
       "Of the push each update gives (moves that went better than expected made more likely, worse ones " +
       "less), the share that moved the chances the right way, each move counted by how much better or " +
       "worse it went. 50%: no better than chance."},

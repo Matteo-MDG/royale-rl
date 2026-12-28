@@ -156,7 +156,7 @@ CHANGES = {
     "roll-back-21900": "Rolled back to snapshot 21900: move-choice lessons back to 0.5, no 3-elixir aim, no pre-tower-fall tile searches",
     "aux-damage": "Also learns to predict the tower damage it takes in the next 30 s (shapes what it sees, not a reward)",
     "aux-dealt": "Also learns to predict the tower damage it deals in the next 30 s (the damage-taken guess's pair)",
-    "aux-next": "Also learns to guess the opponent's next card in the next 5 s (shapes what it sees, never picks moves)",
+    "aux-next": "Also learns to guess the opponent's next card in the next 10 s (shapes what it sees, never picks moves)",
     "lower-share-floors": "Behind decks played more: even floor 32% of battles (was 80%), pairing floor 16% (was 32%)",
     "rf-own-handover": "Replayed losses to RoyaleFish get their own start time, moved by their own wins",
     "tile-fall-search": "A third of tile searches go to its plays in the 15 s before one of its towers fell",
@@ -731,7 +731,7 @@ def aux_damage_loss(pred, tgt):
 # --aux-next: each decision's answer is the card the opponent plays next if that comes within
 # NEXT_AHEAD_MS of battle (its vocabulary id), 0 if it plays nothing in that time, -1 where it can't be
 # told (the battle ended first, or the segment did: the waiting ones are left out)
-NEXT_AHEAD_MS = 5000
+NEXT_AHEAD_MS = 10000           # (5000 to 2026-12-27: as far as --aux-where now, the timing is --aux-when's; user)
 
 
 def settle_next(wait: list, out: list, played_op: list, now_tick: int, card_id, final: bool = False) -> None:
@@ -3851,7 +3851,7 @@ def ppo_update(net, opt, segs, a, n_actions):
         teach_out["aux_dealt_n"] = round(n_ / n, 4)
     if nxt_on and x_sum[2]:
         # (--aux-next, first pass: its cross-entropy, how often its likeliest guess was the answer, and
-        # the same for always guessing the batch's commonest answer - mostly "none in 5 s" - to beat;
+        # the same for always guessing the batch's commonest answer - mostly "none" while it looked 5 s ahead - to beat;
         # the share of decisions with an answer, and of those the share where the opponent played)
         have = nxt[nxt >= 0]
         teach_out["aux_next_ce"] = round(float(x_sum[0]) / x_sum[2], 4)
@@ -4325,7 +4325,7 @@ def sym_update(net, opt, segs, a, n_actions):
             have = guess[k][guess[k] >= 0]
             a._times |= {nm + "_ce": round(sq / cnt, 4), nm + "_acc": round(tot / cnt, 4), nm + "_n": round(cnt / n, 4),
                          nm + "_base": round(float(torch.bincount(have).max()) / len(have), 4)}
-            if k == "next":                         # (the share where the opponent played within 5 s)
+            if k == "next":                         # (the share where the opponent played within NEXT_AHEAD_MS)
                 a._times[nm + "_play"] = round(float((have > 0).float().mean()), 4)
         elif cnt:
             var = tot2 / cnt - (tot / cnt) ** 2
@@ -5470,7 +5470,7 @@ def make_parser():
                          "their timing can depend on which lane is pushed (user 2026-12-13). 0 = none")
     ap.add_argument("--aux-next", type=float, default=0.0,
                     help="weight of the opponent's next-play guess: from the decision vector the move picker reads, "
-                         "it learns which card the opponent plays in the next 5 s, or none (0: off, the network has "
+                         "it learns which card the opponent plays in the next 10 s, or none (0: off, the network has "
                          "no such output; the answers are recorded either way)")
     ap.add_argument("--sym", type=int, default=0,
                     help="1: the left-right symmetric network - each decision also read with its view flipped "

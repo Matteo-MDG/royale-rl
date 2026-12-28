@@ -1155,7 +1155,7 @@ class SidePredictions(unittest.TestCase):
 
     def test_targets_of_both_sides_with_forced_moments(self):
         """What the workers write down (--both-sides, --skip-forced): each side's decisions get the health its own and the
-        other's towers lose in the 30 s after them, and the other side's next play - its card (within 5 s), its area in their
+        other's towers lose in the 30 s after them, and the other side's next play - its card and its area in their
         own view (within 10 s) and how soon - whatever moments without a choice lie between."""
         from rl.engine import ARENA_H, ARENA_W
         share = lambda side, sec: max(0.0, 1 - (0.004 if side else 0.01) * sec)          # noqa: E731
@@ -1199,7 +1199,7 @@ class SidePredictions(unittest.TestCase):
                 self.assertAlmostEqual(other, share(1 - t, sec) - share(1 - t, to), places=5)
             for sec, *got in zip(asked[t], tr["nxt"], tr["nwhere"], tr["nwhen"]):
                 to = at - sec if sec <= at else 99
-                want = [(9, 7)[t] if to <= 5 else 0 if sec < end - 5 else -1, area[t] if to < 10 else -1,
+                want = [(9, 7)[t] if to <= 10 else 0 if sec < end - 10 else -1, area[t] if to < 10 else -1,
                         sum(to >= x for x in (1, 2, 5, 10)) if to < 99 or sec < end - 10 else -1]
                 self.assertEqual(got, want, (t, sec))
             self.assertFalse(any(recs[t][k] for k in ("dmg_wait", "dealt_wait", "nxt_wait", "ww_wait")))
