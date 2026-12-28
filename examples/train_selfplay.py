@@ -1603,14 +1603,14 @@ def unit_attn_effect(net, obs, mask, n: int = 512):
     ob = {k: obs[k][idx].float() if obs[k].dtype == torch.float16 else obs[k][idx] for k in OBS_KEYS}
     ob["grid"] = ob["grid"].contiguous(memory_format=torch.channels_last)
     with torch.no_grad():
-        p1 = masked_dist(net(ob, mask[idx])[0], mask[idx]).probs
+        p1 = odds_of(net, ob, mask[idx])
         if sym:
             net.units_apart = True
         else:
             real = att.forward
             att.forward = lambda u, present: u
         try:
-            p0 = masked_dist(net(ob, mask[idx])[0], mask[idx]).probs
+            p0 = odds_of(net, ob, mask[idx])
         finally:
             if sym:
                 net.units_apart = False
@@ -1744,6 +1744,27 @@ INPUT_NUMBERS = {"use_towers": list(range(3, 13)),        # crowns, each tower's
                  "use_elixir": [0]}                       # its own elixir
 
 
+MEASURE_PIECE = 0                       # (the two measuring passes: this many rows at a time, 0: all at once)
+
+
+def measure_piece(a) -> int:
+    """How many rows the measuring passes take at a time in this update (--measure-piece; 0: all). Below zero, to compare the
+    two ways beside each other: every other measured update in pieces of that size, the ones between all at once."""
+    k = getattr(a, "measure_piece", 0) or 0
+    if k >= 0:
+        return k
+    return -k if (a._measure_n // max(1, getattr(a, "measure_every", 1))) % 2 else 0
+
+
+def odds_of(net, ob, m):
+    """Each row's move odds, MEASURE_PIECE rows at a time: a row's odds don't depend on the others, and a pass over
+    fewer rows needs that much less of the graphics card's memory at once (2026-12-27)."""
+    from rl.model import masked_dist
+    k = MEASURE_PIECE or len(m)
+    out = [masked_dist(net({q: v[i:i + k] for q, v in ob.items()}, m[i:i + k])[0], m[i:i + k]).probs for i in range(0, len(m), k)]
+    return out[0] if len(out) == 1 else torch.cat(out)
+
+
 def input_use(net, obs, mask, n: int = 512, act=None) -> dict:
     """How much the AI's choices depend on each part of what it sees, on n of the batch's
     decisions: each part knocked out in turn (set to what it reads with nothing there) and the
@@ -1791,7 +1812,7 @@ def _input_use(net, obs, mask, n: int, act=None) -> dict:
     zero = lambda k: torch.zeros_like(ob[k])                                     # noqa: E731
     out = {}
     with torch.no_grad():
-        run = lambda o: masked_dist(net(o, m)[0], m).probs                       # noqa: E731
+        run = lambda o: odds_of(net, o, m)                                       # noqa: E731
         p1 = run(ob)
         def moved(p):
             d = 0.5 * (p1 - p).abs().sum(-1)
@@ -4217,6 +4238,8 @@ def sym_update(net, opt, segs, a, n_actions):
     if a._measure_n % every == 0:
         if cuda:
             torch.cuda.empty_cache()                # (the learning passes' spare memory back first: see ppo_update)
+        global MEASURE_PIECE
+        MEASURE_PIECE = measure_piece(a)
         try:
             a._attn_effect = unit_attn_effect(net, obs, mask)
             a._input_use = input_use(net, obs, mask, act=act)
@@ -4228,6 +4251,7 @@ def sym_update(net, opt, segs, a, n_actions):
             print(f"measuring passes skipped this update: GPU out of memory ({str(e).splitlines()[0][:120]})", flush=True)
     per_pass = (n + a.minibatch - 1) // a.minibatch
     a._times = {"prep_s": round(t_prep, 2), "learn_s": round(t_learn, 2), "measure_s": round(lap(), 2), "measure_every": every,
+                **({"measure_piece": measure_piece(a)} if getattr(a, "measure_piece", 0) and a._measure_n % every == 0 else {}),
                 "probe_s": round(t_probe, 2), "passes": round(len(stats) / max(1, per_pass), 2), "stopped_early": int(too_far), **probe}
     for (tot, top, over, cnt, bad), nm in zip(g_sums.tolist(), ("grad0", "grad1")):
         if cnt:
@@ -5745,6 +5769,10 @@ def make_parser():
                          "(what the AI saw, its move, the battle's result) to --dump-dir, for tools/ceiling_test.py; 0: off")
     ap.add_argument("--dump-dir", default="", help="where --dump-rows saves (a folder outside runs/, e.g. experiments/...)")
     ap.add_argument("--dump-max-gb", type=float, default=8.0, help="--dump-rows stops saving once its folder holds this much")
+    ap.add_argument("--measure-piece", type=int, default=0,
+                    help="the Layers numbers (--measure-every) from passes over this many rows at a time, which need less of the "
+                         "graphics card's memory at once; the numbers are the same. 0: all 512 at once; -N: N at a time on every "
+                         "other measured update, to compare their times (logged: measure_piece, measure_s)")
     ap.add_argument("--measure-every", type=int, default=2,
                     help="measure how much the AI uses each input (the viewer's Layers) every this many updates "
                          "(1: every update; each time ~2.6 s, 2026-12-03)")

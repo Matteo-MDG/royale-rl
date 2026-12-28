@@ -843,6 +843,39 @@ class Layers(unittest.TestCase):
         with torch.no_grad():
             self.assertTrue(torch.equal(want, net(tens(obs), torch.as_tensor(mask))[0]))
 
+    def test_measured_in_pieces_gives_the_same_numbers(self):
+        """The Layers numbers with MEASURE_PIECE rows at a time are the ones of all rows at once (2026-12-27)."""
+        from unittest import mock
+        net = tiny(4)
+        obs, mask = rows(24)
+        t, m = tens(obs), torch.as_tensor(mask)
+        act = torch.as_tensor([int(np.flatnonzero(r)[-1 if i % 2 else 0]) for i, r in enumerate(mask)])
+        def measured(piece):
+            sizes, real = [], net.forward
+            def seen(o, k):
+                sizes.append(len(k))
+                return real(o, k)
+            with mock.patch.object(ts, "MEASURE_PIECE", piece), mock.patch.object(net, "forward", seen):
+                torch.manual_seed(5)
+                return {**ts.input_use(net, t, m, act=act), "attn": ts.unit_attn_effect(net, t, m)}, max(sizes)
+        import types
+        turn = lambda k, n: ts.measure_piece(types.SimpleNamespace(measure_piece=k, measure_every=4, _measure_n=n))   # noqa: E731
+        self.assertEqual([turn(-128, n) for n in (0, 4, 8, 12)], [0, 128, 0, 128])   # (below zero: turn about)
+        self.assertEqual([turn(128, n) for n in (0, 4)] + [turn(0, 4)], [128, 128, 0])
+        said, a = [], settings(measure_piece=-7, epochs=1)              # (through a real update, and into the log's row)
+        for _ in range(2):
+            learn(net, segments(net, 24), a)
+            said.append((a._times["measure_piece"], ts.MEASURE_PIECE, a._input_use is not None))
+        ts.MEASURE_PIECE = 0
+        self.assertEqual(said, [(0, 0, True), (7, 7, True)])
+        (whole, most), (pieces, piece) = measured(0), measured(7)
+        self.assertEqual((most, piece), (24, 7))
+        flat = lambda d: {k + str(i): x for k, v in d.items() for i, x in enumerate(v.values() if isinstance(v, dict) else v if isinstance(v, tuple) else [v])}   # noqa: E731
+        a, b = flat(whole), flat(pieces)
+        self.assertEqual(a.keys(), b.keys())
+        for k in a:
+            self.assertAlmostEqual(a[k], b[k], delta=2e-4, msg=k)
+
 
 class Abilities(unittest.TestCase):
     # the unit that carries each card's button, read from the game for all 26 (2026-12-25, watch/button_units.py)

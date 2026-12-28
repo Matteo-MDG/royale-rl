@@ -84,6 +84,7 @@ matchup_prior
 matchup_source
 max_engines
 measure_every
+measure_piece
 micro
 minibatch
 mirror

@@ -51,7 +51,6 @@
   .card .c { color: var(--elixir); font-weight: 700; margin-right: 4px; }
   .card.next { border-style: dashed; }
   .card .evo { color: #c45cff; margin-right: 3px; }      /* an evo-slot card's diamond (full: its next play evolves) */
-  .card.evo-full { border-color: #c45cff; }
   .card .hero { color: #e0a800; margin-right: 3px; }     /* a hero-slot card */
   canvas { display: block; max-width: 100%; }
   /* one height whatever the status says (1 or 2 lines): the board's size is fitted to what is left
@@ -115,6 +114,7 @@
   .train .gcol { min-width: 0; }               /* one of a group's two fixed columns (col: 2) */
   /* which deck the Progress graphs show */
   #train.cardsOnly > :not(.deckpick):not(#cardSec), #train.noCards > #cardSec { display: none; }     /* the Decks & cards tab */
+  #train.layersOnly > :not(.deckpick):not(#laySec), #train.noLayers > #laySec { display: none; }   /* the Layers tab */
   .deckpick { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0 0; }
   .deckpick[hidden] { display: none; }
   .deckpick button { padding: 2px 9px; font-size: 12px; border-radius: 999px; color: var(--muted); }
@@ -588,13 +588,12 @@ function evoCount(t, card, tick, before = false) {
 // a card's mark in the hand: a diamond for an evo slot (full when its next play evolves), a star for a hero
 function markOf(t, card, tick) {
   const f = formOf(t, card);
-  if (f === "h") return [`<span class="hero">★</span>Hero `, " · hero slot: plays as its hero, with the hero's ability", ""];
+  if (f === "h") return [`<span class="hero">★</span>Hero `, " · hero slot: plays as its hero, with the hero's ability"];
   const n = f === "e" && evoCount(t, card, tick);
-  if (!n) return ["", "", ""];
+  if (!n) return ["", ""];
   const st = n[0] % (n[1] + 1), full = st === n[1];
   return [`<span class="evo">${full ? "◆" : "◇"}</span>`,
-          ` · evo slot: every ${["", "", "2nd", "3rd"][n[1] + 1] || `${n[1] + 1}th`} play is evolved; ${full ? "the next one is" : `${st} of ${n[1]} cycles done`}`,
-          full ? " evo-full" : ""];
+          ` · evo slot: every ${["", "", "2nd", "3rd"][n[1] + 1] || `${n[1] + 1}th`} play is evolved; ${full ? "the next one is" : `${st} of ${n[1]} cycles done`}`];
 }
 // a play's mark in the log and on the board: an evo-slot card shows its diamond (the game shows it as
 // the card lands), its evolved plays say so. tick: a landed play's (the log); sent: a play sent then,
@@ -1064,9 +1063,9 @@ function panels(F) {
     // the bar: the battle's own elixir, as the game shows it - a card takes its elixir when it
     // lands, ~1 s after it is placed, so it stays full until then (user 2026-12-02)
     const e = Math.max(0, Math.min(10, p.elixir));
-    const cards = p.hand.map((c, i) => { const [m, tip, cls] = markOf(t, c, F.tick);
-      return `<span class="card ${p.ready[i] ? "ready" : ""}${cls}" id="hc${t}_${i}" data-tip="${esc(nameOf(c) + tip)}"><span class="c">${p.cost[i] ?? ""}</span>${m}${esc(nameOf(c))}</span>`; }).join("");
-    const nm = p.next ? markOf(t, p.next, F.tick) : ["", "", ""];
+    const cards = p.hand.map((c, i) => { const [m, tip] = markOf(t, c, F.tick);
+      return `<span class="card ${p.ready[i] ? "ready" : ""}" id="hc${t}_${i}" data-tip="${esc(nameOf(c) + tip)}"><span class="c">${p.cost[i] ?? ""}</span>${m}${esc(nameOf(c))}</span>`; }).join("");
+    const nm = p.next ? markOf(t, p.next, F.tick) : ["", ""];
     const next = p.next ? `<span class="card next muted" data-tip="next: ${esc(nameOf(p.next) + nm[1])}">${nm[0]}${esc(nameOf(p.next))}</span>` : "";
     const tower = ((info.towers || [])[t]) || "";
     $("p" + t).innerHTML = `<div class="row"><span class="who t${t}">${t ? "Top" : "Bottom"}: ${esc(info.names[t])}</span>
@@ -1336,6 +1335,8 @@ const FAMS = "Deck families";
 // that run's fourth tab: every deck type, card and ability of all its battles together, and nothing else; the other
 // tabs don't have those sections (user 2026-12-25)
 const CARDS_TAB = "Decks & cards";
+const LAYERS_TAB = "Layers";                     // (what the AI pays attention to: its own tab beside those, user 2026-12-27)
+let firstTab = "All decks";                       // (the tab of everything together; "Overview" when training plays one kind of deck)
 const inPick = (d, deck) => !deck || d === deck || (deck === FAMS && d !== HUMAN);
 function addUp(a, b) {
   if (a === undefined || a === null) return b && typeof b === "object" ? addUp(Array.isArray(b) ? [] : {}, b) : b;
@@ -1637,6 +1638,7 @@ function buildTrain() {
   for (const [gi, [group, ms, gdesc]] of order) {
     if (group === "Speed")
       html += `<div id="endSec">${dyn("How battles end", "end")}</div>`;
+    if (group === "Layers") html += `<div id="laySec">`;
     html += `<h3 id="grph_${gi}">${group}` + (gdesc ? `<span class="info" tabindex="0" aria-label="What this section shows" ` +
       `data-tip="${esc(gdesc)}">?</span>` : "") + `</h3><div class="next" id="grpn_${gi}"></div><div class="grid2" id="grp_${gi}">`;
     const cell = m => `<div class="metric"><span class="name">${m.label}<span class="info" id="md_${m.key}" ` +
@@ -1651,7 +1653,7 @@ function buildTrain() {
     else
       html += ms.map(cell).join("");
     html += `</div>`;
-    if (group === "Layers") html += `<div id="cardSec"><div id="listSec" hidden>${dyn("Wins by list", "list")}</div>` + dyn("Cards played", "card") + dyn("Abilities used", "champ") + `</div>`;
+    if (group === "Layers") html += `</div><div id="cardSec"><div id="listSec" hidden>${dyn("Wins by list", "list")}</div>` + dyn("Cards played", "card") + dyn("Abilities used", "champ") + `</div>`;
   }
   $("train").innerHTML = html;
   for (const c of document.querySelectorAll(".metric canvas")) {
@@ -1692,16 +1694,18 @@ const dn = k => FAMNAME[k] || k;
 var LISTNAME = {};
 function ln(k) { return LISTNAME[k] || k; }
 let deckSel = (() => { try { return localStorage.getItem("deckSel") || ""; } catch (e) { return ""; } })();
+// (one deck alone would only repeat the first tab; Decks & cards never does, also as the only other one: 2026-12-27)
+const tabsShown = decks => decks.length > 1 || decks.includes(CARDS_TAB);
 function deckPicker(decks, shares, pairs) {
   const box = $("deckPick"), sel = decks.includes(deckSel) ? deckSel : "";
-  box.hidden = decks.length < 2;
+  box.hidden = !tabsShown(decks);
   // each deck's share of the training battles now, on its button: its pairings added up once
   // pairing shares run (pair_weights), until then the deck shares (deck_weights)
   if (pairs) {
     shares = {};
     for (const [p, v] of Object.entries(pairs)) shares[p.split(" vs ")[0]] = (shares[p.split(" vs ")[0]] || 0) + v;
   }
-  const key = decks.join("|") + JSON.stringify(shares || {}) + JSON.stringify(pairs || {});
+  const key = firstTab + decks.join("|") + JSON.stringify(shares || {}) + JSON.stringify(pairs || {});
   if (box._key !== key) {
     box._key = key;
     // with --deck-focus, each deck's share of the training battles now (exams stay even)
@@ -1709,9 +1713,11 @@ function deckPicker(decks, shares, pairs) {
     // tooltips: only what the page doesn't show already (the share is on the button, each pairing's
     // share under its graph with the deck picked; user 2026-12-02)
     const own = k => dn(k) !== k ? `Its main list: ${k}. ` : "";
-    const tip = k => !k ? "Every deck together, and the graphs that are one number for all decks"
+    const tip = k => !k ? (firstTab === "Overview" ? "Every battle together: results, how it learns and what it pays attention to"
+        : "Every deck together, and the graphs that are one number for all decks")
       : k === HUMAN ? "Battles between real players' decks, thousands of them, counted together"
       : k === FAMS ? "Battles between our own 27 deck families, counted together"
+      : k === LAYERS_TAB ? "What the AI pays attention to when it picks a move, over all battles"
       : k === CARDS_TAB ? "Its wins with each type of deck, and how often it plays each card and ability, over all battles"
       : !share(k) ? own(k)
       : pairs ? own(k) + "The number: its share of the training battles now, its pairings added up. A pairing further below its " +
@@ -1719,7 +1725,7 @@ function deckPicker(decks, shares, pairs) {
       : own(k) + "The number: its share of the training battles now, by its recent exams until every deck has enough battles " +
         "against the bot, then by pairing (exams stay even)";
     box.innerHTML = ["", ...decks].map(k => `<button type="button" data-deck="${esc(k)}"${tip(k) ? ` data-tip="${tip(k)}"` : ""
-      }>${k ? esc(dn(k)) + share(k) : "All decks"}</button>`).join("");
+      }>${k ? esc(dn(k)) + share(k) : firstTab}</button>`).join("");
     for (const b of box.querySelectorAll("button")) b.addEventListener("click", () => {
       deckSel = b.dataset.deck;
       try { localStorage.setItem("deckSel", deckSel); } catch (e) { /* not kept: fine */ }
@@ -2390,15 +2396,19 @@ async function pollStats(cached) {
     }
     const grouped = decks.has(HUMAN);
     if (grouped) rows.forEach(groupFamilies);
-    // (every battle on human decks - --human-share 1, user 2026-12-27: no families' tab, and once none of their battles are left
-    // on the graphs no human decks' one either, it would be All decks again)
-    const famsLeft = rows.some(r => Object.keys(r.deck_stats || {}).some(k => k !== HUMAN));
-    const tabs = [...(d.human_share >= 1 ? [] : [FAMS]), ...(famsLeft || !(d.human_share >= 1) ? [HUMAN] : []), CARDS_TAB];
+    // (every battle on human decks - --human-share 1, user 2026-12-27: no tab for families or for human decks, which would
+    // only repeat the first one, "Overview" then)
+    const oneKind = grouped && d.human_share >= 1, tabs = [...(oneKind ? [] : [FAMS, HUMAN]), LAYERS_TAB, CARDS_TAB];
+    firstTab = oneKind ? "Overview" : "All decks";
     const tab = deckPicker(grouped ? tabs : [...decks].sort((a, b) => dn(a).localeCompare(dn(b))), last && normShares(last.deck_weights), last && last.pair_weights);
     // (the Decks & cards tab: every deck together, its own sections only; not drawn where they are hidden)
-    const onCards = tab === CARDS_TAB, pick = onCards ? "" : tab, withCards = !grouped || onCards;
+    const onCards = tab === CARDS_TAB, onLayers = tab === LAYERS_TAB, pick = onCards || onLayers ? "" : tab, withCards = !grouped || onCards;
+    // (whether a section of graphs is on this tab: Layers on its own where the run has these tabs)
+    const onTab = group => !onCards && (!grouped || (group === "Layers") === onLayers);
     $("train").classList.toggle("cardsOnly", onCards);
     $("train").classList.toggle("noCards", !withCards);
+    $("train").classList.toggle("layersOnly", onLayers);
+    $("train").classList.toggle("noLayers", !onTab("Layers"));
     // (the families' other cards ride along with the decks' own for the card graphs)
     if (d.deck_cards) Object.defineProperty(d.deck_cards, "_more", {value: d.family_cards || {}, enumerable: false, configurable: true});
     // drawn in the page's own order (buildTrain: Battles right after Progress; Matchups and Cards
@@ -2418,13 +2428,13 @@ async function pollStats(cached) {
                              renderLists(rows, pick, d.stage_starts, d.events, d.family_lists, d.pair_window);
                              renderCards(rows, pick, d.stage_starts, d.events, d.deck_cards, d.family_list_cards);
                              renderChamps(rows, pick, d.stage_starts, d.events, d.deck_cards, d.family_list_cards, d.champions); };
-    const endsSec = () => { if (!onCards) renderEnds(rows, pick, d.stage_starts, d.events); };
+    const endsSec = () => { if (onTab("ends")) renderEnds(rows, pick, d.stage_starts, d.events); };
     let prevGroup = null;
     for (const [group, ms] of pageOrder) {
       if (prevGroup === "Layers" && !await section("cards", cardsSec)) return;
       if (group === "Speed" && !await section("ends", endsSec)) return;
       prevGroup = group;
-      if (onCards) continue;
+      if (!onTab(group)) continue;
      for (const m of ms) {
       if (!await breather()) return;
       let v, ser, goal = m.line, note = "", what = "", wait, lineName = m.line !== undefined ? m.lineName || "Needs" : m.lineName, tagText = "";
@@ -2838,7 +2848,7 @@ async function pollStats(cached) {
       const any = [...box.querySelectorAll(".metric")].some(e => !e.hidden);
       box.hidden = !any;
       $("grpn_" + gi).textContent = any ? ""
-        : pick && ms.some(m => m._allOnly) ? "One number for all decks together: pick All decks above to see these."
+        : pick && ms.some(m => m._allOnly) ? `One number for all decks together: pick ${firstTab} above to see these.`
         : pick ? `Nothing measured for ${dn(pick)} here yet.` : "Nothing measured yet.";
     });
     // (any section whose neighbouring group is missing: drawn now)

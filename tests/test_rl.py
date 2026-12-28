@@ -1605,7 +1605,7 @@ console.log(JSON.stringify({at: walls.map(f => +f.at.toFixed(3)), noWall: played
             self.assertNotIn(gone, html)
         # (one tab for every list, card and ability; the other tabs of a run with human decks don't have them: user 2026-12-25)
         self.assertIn('deckPicker(grouped ? tabs', html)
-        self.assertIn('[...(d.human_share >= 1 ? [] : [FAMS]), ...(famsLeft || !(d.human_share >= 1) ? [HUMAN] : []), CARDS_TAB]', html)
+        self.assertIn('tabs = [...(oneKind ? [] : [FAMS, HUMAN]), LAYERS_TAB, CARDS_TAB]', html)
         self.assertIn('withCards = !grouped || onCards', html)
         card = html[html.index('<div id="cardSec">'):][:260]
         for part in ("Wins by list", "Cards played", "Abilities used"):
@@ -6436,6 +6436,29 @@ class Encoding(unittest.TestCase):
         self.assertEqual((ROOT / "tools" / "viewer.py").read_text(encoding="utf-8").count('"exam_half": '), 2)    # (full answer and unchanged answer)
         self.assertIn("exam_half: r.exam_half", page)
         self.assertIn("resultLine({sn: snapOf(half), done: half.done, games: half.games}, null)", page)
+
+    def test_tabs_show_and_playable_cards_look_alike(self):
+        """The tab row shows whenever a tab adds something to the first one: with Decks & cards alone too (2026-12-27: it was
+        hidden). A card that can be played has the same green outline whether plain, evolved or a hero."""
+        import json
+        import shutil
+        import subprocess
+        html = viewer_page()
+        css = [ln.strip() for ln in html.splitlines() if ln.strip().startswith(".card") and "border-color" in ln]
+        self.assertEqual(css, [".card.ready { opacity: 1; border-color: var(--ok); }"])
+        self.assertIn("box.hidden = !tabsShown(decks);", html)
+        if not shutil.which("node"):
+            self.skipTest("no node")
+        code = "".join(ln + "\n" for ln in html.splitlines() if ln.startswith(("const CARDS_TAB =", "const tabsShown =")))
+        js = code + 'console.log(JSON.stringify([[], ["Hog EQ"], [CARDS_TAB], ["Hog EQ", "LavaLoon"], ["Deck families", "Human decks", CARDS_TAB]].map(tabsShown)));'
+        out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True).stdout)
+        self.assertEqual(out, [False, False, True, True, True])
+        # (each section of graphs is on exactly one of the tabs, and all together in a run without them)
+        line = next(ln for ln in html.splitlines() if "const onTab = group =>" in ln)
+        js = "const at = (grouped, onCards, onLayers) => {" + line + 'return ["Progress", "Layers", "ends"].map(onTab)};' \
+            "console.log(JSON.stringify([at(true, false, false), at(true, true, false), at(true, false, true), at(false, false, false)]));"
+        out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True).stdout)
+        self.assertEqual(out, [[True, False, True], [False, False, False], [False, True, False], [True, True, True]])
 
     def test_page_says_whether_training_runs(self):
         """Beside "Training · run5": running, paused, at the checks before a start, starting, or without an update for

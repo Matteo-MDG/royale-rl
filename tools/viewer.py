@@ -474,7 +474,7 @@ class RunStats:
                      "held_exam_every", "held_exam_games", "exam_decks", "exam_from",
                      "start_from",    # (a new run's first weights: nothing once it has begun)
                      "micro",         # (the learning batch's pieces: the same step, less memory)
-                     "dump_rows", "dump_dir", "dump_max_gb", "measure_every",
+                     "dump_rows", "dump_dir", "dump_max_gb", "measure_every", "measure_piece",
                      "rf_exam_every", "rf_exam_games", "rf_half", "eval_every", "eval_games", "exam_pick", "half_audit",
                      "allow_helpers",     # (a permission to use a setting, the setting's own line says it: "--allow-helpers
                                           # -> ent" drew a line on 2026-12-25 and the user asked what it means)
