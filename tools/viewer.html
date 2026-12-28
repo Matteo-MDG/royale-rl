@@ -2396,6 +2396,8 @@ async function pollStats(cached) {
     // the file isn't in order): its exam on the lists it trained with (the tag in its deck spec is
     // that snapshot's deck era: deck_eras, rl.decks.DECK_CHANGES), else the one run last
     const snapOf = e => +((String(e.player).match(/snap_0*(\d+)/) || [])[1] || 0);
+    // a snapshot a roll back left behind (rl/lineage.py): its exams stay on the graph, but the last few that count skip it
+    const dropped = e => (d.gaps || []).some(([a, at]) => a < snapOf(e) && snapOf(e) <= at);
     const examSeries = m => {
       const mine = d.exam.filter(e => typeof e.score === "number" && examOf(m, e.opponent, e.decks));
       const eraOf = u => Math.max(0, ...(d.deck_eras || []).filter(x => x <= u));
@@ -2481,7 +2483,7 @@ async function pollStats(cached) {
         const sm = metricByKey(examKey(stage)), each = last && last.pass_each;
         const over = last && last.pass_over > 1 ? last.pass_over : 1;
         if (sm && each && typeof each === "object") {
-          const ex = examSeries(sm), names = Object.keys(each);
+          const ex = examSeries(sm).filter(x => !dropped(x)), names = Object.keys(each);
           const at = (x, k) => (deckScore(x, k) ?? -1) >= each[k] - 1e-9;
           const ys = ex.map((x, i) => names.filter(k => ex.slice(Math.max(0, i - over + 1), i + 1).some(y => at(y, k))).length);
           ser = {ys, xs: ex};
@@ -2549,8 +2551,9 @@ async function pollStats(cached) {
         // the stage passes on its last few exams (training logs how many: pass_over): overall, their
         // average against the pass mark (under the name); with a deck picked, its best of them
         const over = examKey(stage) === m.key && last && last.pass_over > 1 ? last.pass_over : 0;
-        if (over && ex.length) {
-          const lastN = ser.ys.slice(-over);
+        const lastOf = xs => xs.filter(([x]) => !dropped(x)).slice(-over).map(([, y]) => y);
+        if (over && ex.some(x => !dropped(x))) {
+          const lastN = lastOf(ex.map(x => [x, x.score]));
           tagText = `last ${over} averaged: ${pct(lastN.reduce((s, y) => s + y, 0) / lastN.length)}`;
           lineName = `Pass mark, for the last ${over} averaged`;
         }
@@ -2577,8 +2580,8 @@ async function pollStats(cached) {
           if (each) { goal = each; lineName = `${dn(deck)} needs`; }
           else if (m.n) { goal = undefined; lineName = undefined; }      // (a stage with no mark for each deck: run5's)
           // a deck needs its line in just one of the last few exams: its best of them, under the name
-          if (over && dx.length) {
-            const lastN = ser.ys.slice(-over);
+          if (over && dx.some(([x]) => !dropped(x))) {
+            const lastN = lastOf(dx);
             tagText = each || !m.n ? `best of last ${over}: ${pct(Math.max(...lastN))}`
                                    : `last ${over} averaged: ${pct(lastN.reduce((s, y) => s + y, 0) / lastN.length)}`;
           }

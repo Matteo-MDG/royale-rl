@@ -40,6 +40,7 @@ from rl.decks import ARCHETYPES, DECK_CHANGES, HUMAN_LABEL, changes_in, to_inter
 from rl.cards import CardTable  # noqa: E402
 from rl.replay import display_names  # noqa: E402
 from rl.deck_names import HumanDecks  # noqa: E402
+from rl.lineage import gap_of  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))      # (python -I leaves this folder out)
 import deck_types  # noqa: E402
 
@@ -49,7 +50,7 @@ _TRAINING_SEEN = {}
 
 def training_state(run: str) -> dict:
     """{"running": whether a trainer for this run (examples/train_selfplay.py --name <run>) is running now, None if it can't be told,
-    "began": when it was started, "checks": whether the restart tool is at its checks before starting it}, looked up at most every 10 s."""
+    "began": when it was started, "checks": whether the checks before a start are running, by the restart tool or on their own}, looked up at most every 10 s."""
     at, was = _TRAINING_SEEN.get(run, (0.0, None))
     if was is not None and time.time() - at < 10:
         return was
@@ -65,7 +66,8 @@ def training_state(run: str) -> dict:
                 of = lambda key: run in [c[i + 1] for i, x in enumerate(c[:-1]) if x == key]          # noqa: E731, B023
                 if any(x.endswith("train_selfplay.py") for x in c) and of("--name"):
                     now.update(running=True, began=min(p.info["create_time"], now["began"] or 1e18))
-                elif any(x.endswith("restart_at_snapshot.py") for x in c) and of("--run"):
+                elif (any(x.endswith("restart_at_snapshot.py") for x in c) and of("--run")
+                      or any(x.replace("\\", "/").endswith(("watch/rehearse.py", "watch/restart_checks.py")) for x in c)):
                     now["checks"] = True
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
@@ -298,6 +300,10 @@ _STAGE_SETS = {"with-1.5": ["0.5", "1", "1.5", "2"], "with-3": ["0.5", "1", "1.5
                "run5": ["1"], "run5-2": ["1", "2"]}
 
 
+# how many times the --weights scale each prediction's setting is (rl/learn.py WEIGHTS, without loading PyTorch here)
+_PER_WEIGHT = {"vf": 8.0, "aux_damage": 100.0, "aux_dealt": 100.0, "aux_next": 1.0, "aux_where": 1.0, "aux_when": 1.0}
+
+
 def _stages_line(a, b) -> str:
     """A --stages change in words: the stages added (or dropped) by name."""
     names = lambda v: _STAGE_SETS.get(str(v)) or [x.split("=", 1)[0].strip() for x in str(v).split(",")]  # noqa: E731
@@ -371,6 +377,7 @@ class RunStats:
         self.totals = {"updates": 0, "battles": 0, "decisions": 0, "seconds": 0.0, "refused": 0, "crashed": 0}
         # each roll back's update and the battles it dropped from the count (for the battle list's numbers)
         self.battle_drops: list[tuple] = []
+        self.gaps: list[tuple] = []         # each roll back: (snapshot it went back to, at which update)
         self.at: dict = {}          # update -> (training seconds, battles) by its end
         self.at_dec: dict = {}      # update -> decisions by its end (for a roll back: _rolled_back)
         # each number's own last KEEP updates that had it (now only read for the numbers that
@@ -453,8 +460,9 @@ class RunStats:
                "hold_max": lambda a, b: (f"Pull towards human play fixed at {b:g}" if b <= 0.03 else f"Pull towards human play: at most {b:g}"
                                          if b < 3 else "Pull towards human play adjusts itself again"),
                "hold_share": lambda a, b: f"Human-taught AI asked about {a:.0%} → {b:.0%} of each batch",
-               **{k: (lambda a, b, t=t: f"{t}: {'on' if not a else 'off' if not b else f'weight {a:g} → {b:g}'}")
-                  for k, t in (("aux_damage", "Predicts tower damage taken"), ("aux_dealt", "Predicts tower damage dealt"),
+               # (every weight on the one scale of --weights, which the settings don't use: rl/learn.py WEIGHTS; a test compares)
+               **{k: (lambda a, b, t=t, per=_PER_WEIGHT[k]: f"{t}: {'on' if not a else 'off' if not b else f'weight {a / per:g} → {b / per:g}'}")
+                  for k, t in (("vf", "Win prediction"), ("aux_damage", "Predicts tower damage taken"), ("aux_dealt", "Predicts tower damage dealt"),
                                ("aux_next", "Predicts the opponent's next card"), ("aux_when", "Predicts when the opponent plays"),
                                ("aux_where", "Predicts where the opponent plays"))},
                "human_share": lambda a, b: f"Battles between decks people play: {a:.0%} → {b:.0%}",
@@ -611,6 +619,8 @@ class RunStats:
         time, battles and decisions go back to what the weights it went back to had (snap_N is saved
         after update N-1), so they count only the training behind the network in use; the updates
         dropped no longer count (user 2026-12-04). The update count carries on, as in training."""
+        if gap_of(d):
+            self.gaps.append(gap_of(d))
         m = re.search(r"snap_0*(\d+)", str(d["rolled_back"]))
         if not m:
             return
@@ -854,7 +864,7 @@ class RunStats:
             return {"run": self.folder.name, "training": training_running(self.folder.name), "trainer": training_state(self.folder.name),
                     **self._rows_for(since, token), "seq": self.count, "token": self.token,
                     "keep": self.KEEP, "stopped": self._stopped(), "totals": self.totals, "exam": exam, "drift": drift, "rf_exam": yard, "held_exam": held,
-                    "stage_starts": self.stage_starts, "frozen": self.frozen, "events": self._events(), "deck_cards": decks_now()["cards"],
+                    "stage_starts": self.stage_starts, "frozen": self.frozen, "gaps": self.gaps, "events": self._events(), "deck_cards": decks_now()["cards"],
                     "family_cards": decks_now()["family_cards"], "family_lists": decks_now()["family_lists"],
                     "family_list_cards": decks_now()["family_list_cards"],
                     "family_names": decks_now()["family_names"], "list_names": decks_now()["list_names"],

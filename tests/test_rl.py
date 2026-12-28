@@ -6536,7 +6536,9 @@ class Encoding(unittest.TestCase):
         prog = lambda *c, at=5.0: types.SimpleNamespace(info={"name": "python.exe", "cmdline": ["python", "-I", *c], "create_time": at})   # noqa: E731
         train, tool = prog("examples/train_selfplay.py", "--name", "r9"), prog("tools/restart_at_snapshot.py", "--run", "r9", "--files", "train_selfplay.py")
         other = prog("examples/train_selfplay.py", "--name", "r8")
-        for procs, want in (([other], [False, None, False]), ([tool, other], [False, None, True]), ([tool, train], [True, 5.0, False]), ([train], [True, 5.0, False])):
+        alone, check = prog("watch\\rehearse.py"), prog("C:/x/watch/restart_checks.py")        # (checks on their own, 2026-12-28: it said only "Paused")
+        for procs, want in (([other], [False, None, False]), ([tool, other], [False, None, True]), ([tool, train], [True, 5.0, False]), ([train], [True, 5.0, False]),
+                            ([other, alone], [False, None, True]), ([train, alone], [True, 5.0, False]), ([check], [False, None, True])):
             viewer._TRAINING_SEEN.pop("r9", None)
             with mock.patch.object(psutil, "process_iter", lambda *a, **k: iter(procs)):
                 self.assertEqual(list(viewer.training_state("r9").values()), want)

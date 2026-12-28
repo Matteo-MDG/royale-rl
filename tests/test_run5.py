@@ -828,6 +828,41 @@ class HumanDecks(unittest.TestCase):
         self.assertIn('res.get("decks", on) not in (on, now_spec(on))', part("check_stage"))
         self.assertNotIn("decks_now()", part("balanced_now").replace("exam_decks_now()", ""))
 
+    def test_the_viewer_says_weights_on_the_one_scale(self):
+        """A weight's line on the graphs is what --weights said (damage 0.01 -> 0.03, not the setting's 1 -> 3), for all six."""
+        import viewer
+        from rl.learn import WEIGHTS
+        self.assertEqual(viewer._PER_WEIGHT.keys(), {s for s, _ in WEIGHTS.values()})
+        for s, per in WEIGHTS.values():
+            self.assertAlmostEqual(viewer._PER_WEIGHT[s], per)
+            self.assertIn("weight 0.01 \u2192 0.03", viewer.RunStats._LABELS[s](0.01 * per, 0.03 * per))
+
+    def test_the_last_exams_skip_dropped_snapshots(self):
+        """A roll back's dropped snapshots don't count in the average a stage passes on: the trainer's own list and what the viewer gets."""
+        import re
+        import textwrap
+        import viewer
+        from rl.lineage import dropped
+        back = lambda at, frm: {"note": "network rolled back", "rolled_back": f"rollback_snap_{frm:06d}.pt", "at_update": at, "from_update": frm}   # noqa: E731
+        old = {"note": "network rolled back", "rolled_back": "snap_000010.pt", "at_update": 20}      # (an old note: no from_update)
+        exam = lambda n, s: {"player": f"runs/x/snap_{n:06d}.pt", "opponent": "o", "decks": "human:", "by_matchup": {"a vs b": s}, "score": s}      # noqa: E731
+        src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
+        body = "    def stage_exams(" + src.split("    def stage_exams(", 1)[1].split("\n    def ", 1)[0]
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d)
+            (run / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in (old, back(690, 625), back(790, 575))), encoding="utf-8")
+            (run / "exam.jsonl").write_text("".join(json.dumps(exam(n, n / 1000)) + "\n" for n in (10, 15, 20, 550, 575, 600, 625, 650, 700, 775, 800)), encoding="utf-8")
+            space = {"json": json, "re": re, "run": run, "cur": {"since": 0}, "log_lines": ts.log_lines, "deck_scores": ts.deck_scores}
+            exec(textwrap.dedent(body), space)
+            self.assertEqual(sorted(space["stage_exams"](800, "o", "human:")), [10, 550, 575, 800])
+            self.assertEqual(len(space["stage_exams"](800, "o", "human:", every_line=True)), 11)
+            stats = viewer.RunStats(run)
+            stats._read_log()
+        self.assertEqual(stats.gaps, [(10, 20), (625, 690), (575, 790)])
+        self.assertEqual([n for n in (575, 576, 790, 791) if dropped(n, stats.gaps)], [576, 790])
+        self.assertIn("(d.gaps || []).some(([a, at]) => a < snapOf(e) && snapOf(e) <= at)",
+                      (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8"))
+
     def test_share_of_battles(self):
         """--human-share: that share of the battles is between two human decks, none held back; the rest are the stage's
         families; and an exam's fixed games never have any."""

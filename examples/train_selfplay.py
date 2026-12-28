@@ -6551,11 +6551,13 @@ def main(argv=None):
         note(f"{why}; stage {nxt[0]} begins: against {opp_text(nxt[1])} until an exam reaches {nxt[2]:.0%}, "
              f"decks {nxt[3]}", stage=nxt[0], at_update=start)
 
-    def stage_exams(upto: int, opp: str, decks: str) -> dict:
+    def stage_exams(upto: int, opp: str, decks: str, every_line: bool = False) -> dict:
         """{snapshot number: (overall score, {deck: score})} of this stage's exams so far (exam.jsonl: snapshots saved
-        in this stage, up to number `upto`, against its opponent on the lists trained with now)."""
+        in this stage, up to number `upto`, against its opponent on the lists trained with now), without the
+        snapshots a roll back dropped (user 2026-12-28); with them too when `every_line`."""
         from rl.decks import now_spec
-        f, out = run / "exam.jsonl", {}
+        from rl.lineage import dropped, gaps_in
+        f, out, gaps = run / "exam.jsonl", {}, [] if every_line else gaps_in(log_lines(run / "log.jsonl"))
         for ln in f.read_text(encoding="utf-8").splitlines() if f.exists() else []:
             try:
                 e = json.loads(ln)
@@ -6563,7 +6565,8 @@ def main(argv=None):
                 continue
             m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
             if (m and e.get("opponent") == opp and e.get("decks") in (decks, now_spec(decks)) and e.get("by_matchup")
-                    and cur["since"] <= int(m.group(1)) - 1 and int(m.group(1)) <= upto):
+                    and cur["since"] <= int(m.group(1)) - 1 and int(m.group(1)) <= upto
+                    and not dropped(int(m.group(1)), gaps)):
                 out[int(m.group(1))] = (e["score"], deck_scores(e["by_matchup"]))
         return out
 
@@ -7749,7 +7752,7 @@ def main(argv=None):
                 league = (league + [str(snap)])[-20:]
                 if a.snapshot_keep_every:
                     _, s_opp, _, s_decks = stages[cur["stage"]]
-                    ex = stage_exams(it + 1, s_opp, s_decks)
+                    ex = stage_exams(it + 1, s_opp, s_decks, every_line=True)    # (the best one's file stays, dropped or not)
                     keep = {Path(a.roll_back).name} if a.roll_back else set()
                     if ex:
                         keep.add(f"snap_{max(ex, key=lambda k: ex[k][0]):06d}.pt")
