@@ -772,9 +772,11 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
     pick: how both sides' moves are picked ("split0.1": as the AI plays for real, stage 8 on; None
     or "": sampled as in training), or a function giving it; a bot opponent plays as it does. The
     result keeps the plain names (what the viewer, the stage check and scored_specs go by) and
-    says the pick in "pick"."""
+    says the pick in "pick". A snapshot with an averaged copy (rl.averaged) plays as that copy, and
+    the result says so in "averaged"."""
     import re
     from pathlib import Path
+    from .averaged import plays_as
     from .decks import era_spec
     run = Path(run_dir)
     deck_spec = decks
@@ -796,7 +798,7 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
                 if spec_of(s) not in done.get(s.name, ()) and update_of(s) >= first]
         # half-done exams (from before a restart): a matching one goes first, the rest are stale
         pdir = run / "exam_partial"
-        keep = {s.stem + "_" + partial_key(at(s), at(opp), spec_of(s), games, even) + ".jsonl": s for s in todo}
+        keep = {s.stem + "_" + partial_key(at(plays_as(s)), at(opp), spec_of(s), games, even) + ".jsonl": s for s in todo}
         for f in (list(pdir.glob("*.jsonl")) if pdir.exists() else []):
             if f.name not in keep:
                 f.unlink(missing_ok=True)
@@ -808,13 +810,13 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
             if between is None or not between():
                 stop.wait(30)
             continue
-        spec = spec_of(todo[0])
-        partial = pdir / (todo[0].stem + "_" + partial_key(at(todo[0]), at(opp), spec, games, even) + ".jsonl")
+        spec, player = spec_of(todo[0]), plays_as(todo[0])
+        partial = pdir / (todo[0].stem + "_" + partial_key(at(player), at(opp), spec, games, even) + ".jsonl")
         clock = {"started": time.time()}
         tell = lambda n: _progress(run, {"player": todo[0].name, "opponent": opp, "decks": spec, "games": games,  # noqa: E731
                                          "done": n, "started": clock["started"]})
         try:
-            res = exam(at(todo[0]), at(opp), spec, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=even,
+            res = exam(at(player), at(opp), spec, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=even,
                        partial=partial, clock=clock)
         except ExamStopped:
             _progress(run, None)
@@ -822,6 +824,8 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
         res["seconds"] = round(time.time() - clock["started"])   # how long it took, resumed or not (the viewer's estimates)
         if how:
             res.update(player=str(todo[0]), opponent=opp, pick=how)
+        if player != todo[0]:
+            res.update(player=str(todo[0]), averaged=True)
         record(res, run)
         partial.unlink(missing_ok=True)
         report(res)
@@ -844,6 +848,7 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
     import json
     import re
     from pathlib import Path
+    from .averaged import plays_as
     run = Path(run_dir)
     if every <= 0 or stop.is_set():
         return False
@@ -862,9 +867,9 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
         return False
     # (one already begun is finished before a newer one starts: until 2026-12-26 the next snapshot due threw
     # its battles away, and with little time between the stage's exams none might ever have been finished)
-    name_of = lambda p: p.stem + "_" + partial_key(at(p), at(opponent), decks, games, True, YARD_FILES) + ".jsonl"  # noqa: E731
+    name_of = lambda p: p.stem + "_" + partial_key(at(plays_as(p)), at(opponent), decks, games, True, YARD_FILES) + ".jsonl"  # noqa: E731
     snap = next((p for p in todo if (pdir / name_of(p)).exists()), todo[0])
-    partial = pdir / name_of(snap)
+    partial, player = pdir / name_of(snap), plays_as(snap)
     for f in (list(pdir.glob("*.jsonl")) if pdir.exists() else []):
         if f.name != partial.name:
             f.unlink(missing_ok=True)
@@ -872,7 +877,7 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
     tell = lambda n: _progress(run, {"waiting": True, "yardstick": {"player": snap.name, "games": games, "done": n, "log": log,  # noqa: E731
                                                                     "started": clock["started"]}})
     try:
-        res = exam(at(snap), at(opponent), decks, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=decks.startswith("vs:"),
+        res = exam(at(player), at(opponent), decks, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=decks.startswith("vs:"),
                    partial=partial, clock=clock, limit=chunk)
     except ExamStopped:
         return False
@@ -881,6 +886,8 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
     res["seconds"] = round(time.time() - clock["started"])
     if pick:
         res.update(player=str(snap), opponent=opponent, pick=pick)
+    if player != snap:
+        res.update(player=str(snap), averaged=True)
     record(res, run, log)
     partial.unlink(missing_ok=True)
     return True

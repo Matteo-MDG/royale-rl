@@ -95,6 +95,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "averaged-exams": "Exams play the average of its last 8 snapshots",
     "real-elixir": "The win prediction sees the opponent's real elixir (it had the count a player can keep)",
     "area-times": "Time left on 42 areas the AI couldn't see: hero and evo areas (Ice Wizard's freeze, evo Zap, evo Giant's rage...), Suspicious Bush",
     "hero-numbers": "Game numbers (HP, damage, speed...) for hero troops, their shots and 4 evo areas: they read as zeros",
@@ -5200,9 +5201,14 @@ def keep_milestones(run: Path) -> list:
         if dest.exists():
             continue
         out_dir.mkdir(exist_ok=True)
+        from rl.averaged import file_of
+        avg, avg_to = file_of(run / snap), dest.with_name(dest.stem + "_averaged.pt")
+        if avg.exists():                            # (what played the exam: stage_opponent)
+            shutil.copy2(avg, avg_to)
         shutil.copy2(run / snap, dest)
         with (out_dir / "index.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps({"file": dest.name, "run": run.name, "passed": row["passed"], "snapshot": snap,
+            f.write(json.dumps({"file": dest.name, **({"averaged": avg_to.name} if avg.exists() else {}),
+                                "run": run.name, "passed": row["passed"], "snapshot": snap,
                                 "score": float(m.group(2)) / 100, "at_update": row.get("at_update"),
                                 "passed_at": row.get("time"), "kept": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
         made.append(dest)
@@ -5315,6 +5321,14 @@ def stage_winner(run: Path, stage: str) -> Path:
         if r.get("run") == run.name and str(r.get("passed")) == stage and (index.parent / r["file"]).exists():
             return index.parent / r["file"]
     raise SystemExit(f"winner@{stage}: no kept snapshot of {run.name} that passed stage {stage} in {index}")
+
+
+def stage_opponent(run: Path, stage: str) -> Path:
+    """Who a "winner@2" stage plays: the averaged copy of the snapshot that passed stage 2, the AI that played that exam
+    (rl.averaged), or the snapshot itself when it has none. The next stage's training starts from the snapshot either way."""
+    w = stage_winner(run, stage)
+    avg = w.with_name(w.stem + "_averaged.pt")
+    return avg if avg.exists() else w
 
 
 def stage_left(moved_on, cur: dict, start: int, names: list, passed_at: dict, entered: int):
@@ -6216,7 +6230,7 @@ def main(argv=None):
             opp = str(human)
         if opp.strip().startswith("winner@"):
             winner_of[len(stages)] = opp.strip().split("@", 1)[1]
-            opp = str(stage_winner(run, winner_of[len(stages)]))
+            opp = str(stage_opponent(run, winner_of[len(stages)]))
         DeckStage.parse(decks, CardTable())         # (fails early on a bad deck spec)
         stages.append((name.strip(), opp.strip(), float(score), decks))
     cur = {"stage": 0, "since": 0}
@@ -6642,7 +6656,7 @@ def main(argv=None):
             # kept copy), not the one it was looked up as at the start (2026-12-04: stage 5 passed again)
             for k, of in winner_of.items():
                 if of == name:
-                    new = str(stage_winner(run, of))
+                    new = str(stage_opponent(run, of))
                     if new != stages[k][1]:
                         stages[k] = (stages[k][0], new, stages[k][2], stages[k][3])
                         if k == cur["stage"]:
@@ -7743,6 +7757,13 @@ def main(argv=None):
                 row["crashed"] = crashed
             if (it + 1) % a.snapshot_every == 0:
                 snap = run / f"snap_{it + 1:06d}.pt"
+                if not a.smoke:                     # (first: the exam starts as soon as it sees the snapshot)
+                    from rl.averaged import make as make_averaged
+                    from rl.lineage import gaps_in
+                    try:
+                        make_averaged(run, cpu_state(), it + 1, gaps_in(log_lines(run / "log.jsonl")), make_net, save_atomic)
+                    except Exception as e:          # noqa: BLE001 (training goes on; this exam plays the plain snapshot)
+                        problem(f"no averaged copy of snapshot {it + 1}: {type(e).__name__}: {e}")
                 save_atomic(cpu_state(), snap)
                 if not a.smoke and (run / "drift_states.npz").exists():
                     # (and again at each snapshot, not only at the start: a watcher that died since is

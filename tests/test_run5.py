@@ -862,6 +862,72 @@ class HumanDecks(unittest.TestCase):
             self.assertAlmostEqual(viewer._PER_WEIGHT[s], per)
             self.assertIn("weight 0.01 \u2192 0.03", viewer.RunStats._LABELS[s](0.01 * per, 0.03 * per))
 
+    def test_the_averaged_copy(self):
+        """A snapshot's averaged copy: the last 8 the run kept (none a roll back dropped, one from before the win prediction's newest
+        input read into today's shapes), and it plays the exam under the snapshot's name; a snapshot without one plays itself."""
+        import threading
+        import rl.averaged as av
+        import rl.exam as ex
+        fresh = lambda: SymNet(*ids(), "tiny")          # noqa: E731
+        with tempfile.TemporaryDirectory() as d:
+            run, nets = Path(d) / "runs" / "x", {}
+            run.mkdir(parents=True)
+            for n in range(25, 351, 25):
+                torch.manual_seed(n)
+                nets[n] = fresh().state_dict()
+                if n < 350:
+                    torch.save({**nets[n], "v.0.weight": nets[n]["v.0.weight"][:, :-1]} if n == 100 else nets[n], run / f"snap_{n:06d}.pt")
+            gaps = [(150, 230)]                     # (went back to 150 at update 230: 175-225 are dropped)
+            want = [75, 100, 125, 150, 250, 275, 300, 325, 350][-8:]
+            f = av.make(run, nets[350], 350, gaps, fresh, ts.save_atomic)
+            self.assertEqual((f, sorted(p.name for p in f.parent.iterdir())), (run / "averaged/avg_000350.pt", ["avg_000350.pt"]))
+            got = torch.load(f, weights_only=True)
+            fresh().load_state_dict(got)
+            nets[100]["v.0.weight"][:, -1] = 0
+            for k, v in got.items():
+                mean = torch.stack([nets[n][k].double() for n in want]).mean(0)
+                self.assertTrue(torch.allclose(v.double(), mean, atol=1e-6), k)
+            # after a roll back it goes on from the snapshot returned to, and never reaches far back for old ones
+            for n in (325, 500, 550, 575, 600, 775, 800):
+                (Path(d) / f"snap_{n:06d}.pt").touch()
+            self.assertEqual([av.number(p) for p in av.members(d, 800, [(625, 690), (575, 790)])], [500, 550, 575, 800])
+            same = av.average([nets[350]] * 8)
+            self.assertTrue(all(torch.equal(same[k], nets[350][k]) for k in same))
+            with self.assertRaises(ValueError):
+                av.average([nets[350], {**nets[350], "v.0.weight": nets[350]["v.0.weight"][:, :-1]}])
+            # the exam: 350 plays as its average, 325 (without one) as itself, both under their own names
+            torch.save(nets[350], run / "snap_000350.pt")
+            stop, asked = threading.Event(), []
+
+            def exam(player, opponent, *a, **k):
+                asked.append((player, k["partial"].name))
+                if len(asked) == 2:
+                    stop.set()
+                return {"player": player, "opponent": opponent, "decks": "human:all", "score": .5}
+            for how in ("split0.1", ""):
+                stop.clear()
+                asked.clear()
+                (run / "exam.jsonl").unlink(missing_ok=True)
+                with mock.patch.object(ex, "exam", exam):
+                    ex.watch_run(run, [], stop, "human:all", 4, 1, opponent="heuristic", since=lambda: 320, report=lambda r: None, pick=how)
+                rows = [json.loads(x) for x in (run / "exam.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual([Path(x.split("@")[0]).name for x, _ in asked], ["avg_000350.pt", "snap_000325.pt"])
+                self.assertEqual([(Path(r["player"]).name, r.get("averaged")) for r in rows], [("snap_000350.pt", True), ("snap_000325.pt", None)])
+                self.assertEqual(ex.scored(run), {"snap_000350.pt", "snap_000325.pt"})
+            stop.clear()
+            with mock.patch.object(ex, "exam", lambda player, *a, **k: asked.append((player, "")) or {"player": player, "score": .5}):
+                ex.yardstick(run, [], stop, "human_copy.pt", "human:held", 4, 1, 50, log=ex.HELD_LOG, pick="split0.1")
+            row = json.loads((run / ex.HELD_LOG).read_text(encoding="utf-8"))
+            self.assertEqual((Path(asked[-1][0].split("@")[0]).name, Path(row["player"]).name, row["averaged"]), ("avg_000350.pt", "snap_000350.pt", True))
+            # a half-done exam of the plain snapshot is never gone on with as the averaged one
+            self.assertNotEqual(ex.partial_key(str(av.plays_as(run / "snap_000350.pt")), "o", "d", 4, True), ex.partial_key("snap_000350.pt", "o", "d", 4, True))
+            # the pass: the snapshot is kept to train on from, its averaged copy is who the next stage plays
+            (run / "log.jsonl").write_text(json.dumps({"note": "stage 2 passed (snap_000350.pt: 66.0% against x); the last stage", "passed": "2", "at_update": 351}) + "\n", encoding="utf-8")
+            self.assertEqual([p.name for p in ts.keep_milestones(run)], ["x_stage2_passed_snap000350.pt"])
+            self.assertEqual((ts.stage_winner(run, "2").name, ts.stage_opponent(run, "2").name), ("x_stage2_passed_snap000350.pt", "x_stage2_passed_snap000350_averaged.pt"))
+            ts.stage_opponent(run, "2").unlink()
+            self.assertEqual(ts.stage_opponent(run, "2").name, "x_stage2_passed_snap000350.pt")
+
     def test_the_last_exams_skip_dropped_snapshots(self):
         """A roll back's dropped snapshots don't count in the average a stage passes on: the trainer's own list and what the viewer gets."""
         import re

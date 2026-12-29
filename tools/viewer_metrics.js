@@ -13,7 +13,7 @@
     {key: "exam_run5_1", exam: "frozen", vs: "run5_stage1", decks: "families:", n: 27, label: "Exam vs its stage 1 self", fmt: v => pct(v), desc:
       "Each snapshot against its frozen stage 1 self (snapshot {snap2}), on our 27 deck families, both playing as for real. Passes when the last 3 exams average the dashed line."},
     {key: "exam_run5_1h", exam: "frozen", vs: "run5_stage1", decks: "human:", label: "Exam vs its stage 1 self", fmt: v => pct(v), desc:
-      "Each snapshot against its frozen stage 1 self (snapshot {snap2}), on the decks people play, both playing as for real. Passes when the last 3 exams average the dashed line."},
+      "Each snapshot against its frozen stage 1 self (snapshot {snap2}), on the decks people play, both playing as for real. Since the line that says so, the average of its last 8 snapshots plays. Passes when the last 3 exams average the dashed line."},
     {key: "held_exam", yard: "score", log: "held_exam", optional: true, label: "Unseen decks vs human-taught AI", fmt: v => pct(v), desc:
       "Its score against the human-taught AI on real players' decks kept out of its training. Rising with the exam: it gets better at the game, not just at the decks it practices."},
     {key: "exam8", exam: "frozen", vs: "stage7", decks: "families:", n: 27, starts: "8", label: "Exam vs its stage 7 self", fmt: v => pct(v), desc:
