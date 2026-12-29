@@ -95,6 +95,7 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "real-elixir": "The win prediction sees the opponent's real elixir (it had the count a player can keep)",
     "area-times": "Time left on 42 areas the AI couldn't see: hero and evo areas (Ice Wizard's freeze, evo Zap, evo Giant's rage...), Suspicious Bush",
     "hero-numbers": "Game numbers (HP, damage, speed...) for hero troops, their shots and 4 evo areas: they read as zeros",
     "special-damage": "Damage the AI couldn't see: evo Blowdart Goblin's poison clouds, evo Executioner's axe; poisoned units count as hurt",

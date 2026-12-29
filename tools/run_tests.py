@@ -11,6 +11,8 @@ usage: python -I tools/run_tests.py [--workers 4] [--gpu] [names...]
   names: test files, classes or tests to run (as unittest takes them: Encoding, Encoding.test_slot_scorer);
   none: every test of tests/test_rl.py, tests/test_decks.py and tests/test_search_lessons.py
   --gpu: let the tests see the GPU (default: hidden, CUDA_VISIBLE_DEVICES=-1, as the usual CPU run)
+  --resume: go on where the last such run stopped or failed: the tests that failed first (and no others while one of them still
+  does), then those that haven't passed on what is there now; the rest are left out (tools/passed.py says what counts)
 """
 from __future__ import annotations
 
@@ -68,6 +70,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--gpu", action="store_true", help="let the tests see the GPU")
+    ap.add_argument("--resume", action="store_true", help="only what hasn't passed on this code yet, what failed first")
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
     files = [n for n in a.names if n.endswith(".py")] or list(FILES)
@@ -75,6 +78,60 @@ def main():
     ids = [(f, i) for f in files for i in test_ids(f, names)]
     if not ids:
         raise SystemExit("no tests found")
+    a.code = None
+    if a.resume and a.gpu:
+        raise SystemExit("--resume is for the run without the graphics card")
+    if not a.resume:
+        sys.exit(0 if play(ids, a) else 1)
+    sys.path.insert(0, str(ROOT / "tools"))
+    import passed
+    a.code = passed.Code()
+    failed, others, done = passed.split(a.code, ids)
+    print(f"{len(done)} of {len(ids)} tests passed before on what they use, {len(failed)} failed last time, {len(others)} others to run", flush=True)
+    if spy := os.environ.get("ROYALE_GPU_SPY"):          # (what tools/gpu_spy.py noted of those that are left out)
+        Path(spy).mkdir(parents=True, exist_ok=True)
+        was = passed.load()
+        (Path(spy) / "kept.json").write_text(json.dumps({t: was[f"{f}::{t}"]["gpu"] for f, t in done if "gpu" in was[f"{f}::{t}"]}), encoding="utf-8")
+    for part, what in ((failed, "those that failed last time"), (others, "the others")):
+        if part:
+            print(f"{what}:", flush=True)
+            if not play(part, a):
+                sys.exit(1)
+    print(f"all {len(ids)} tests have passed: {len(done)} before, {len(failed) + len(others)} now -> OK", flush=True)
+
+
+def note(a, procs, final=False):
+    """--resume: keep what has passed so far, so that a run stopped halfway loses nothing."""
+    import passed
+    for p in procs:
+        if "proc" not in p or p.get("kept") == "all" or not p["notes"].exists():
+            continue
+        size = p["notes"].stat().st_size
+        if not final and size == p.get("kept"):
+            continue
+        if not a.code.same():                   # (changed while they ran: which code passed isn't known)
+            if not a.__dict__.get("told"):
+                a.told = True
+                print("  the code was changed while the tests ran: from here on none is kept", flush=True)
+            return
+        new = passed.results(a.code, p["f"], p["notes"])
+        if spy := os.environ.get("ROYALE_GPU_SPY"):
+            f = Path(spy) / f"{p['proc'].pid}.json"
+            try:
+                got = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+            except ValueError:
+                got = {}
+            for k in new:
+                if (t := k.split("::")[1]) in got:
+                    new[k]["gpu"] = sorted(set(got[t]) | set(got.get("import", [])))
+        if final and p["proc"].returncode != 0 and all(x["ok"] for x in new.values()):
+            new = {k: {**x, "ok": False, "key": ""} for k, x in new.items()}      # (it failed outside its tests: none of them counts)
+        passed.keep(new)
+        p["kept"] = "all" if final else size
+
+
+def play(ids, a) -> bool:
+    """Run (file, test) pairs. -> whether every one went well."""
     times = json.loads(TIMES.read_text(encoding="utf-8")) if TIMES.exists() else {}
     groups = share_out(ids, times, max(1, min(a.workers, len(ids))))
     threads = max(1, (os.cpu_count() or 4) // len(groups))
@@ -90,8 +147,9 @@ def main():
             by_file.setdefault(f, []).append(i)
         for f, tests in by_file.items():
             log = out_dir / f"worker{k}_{Path(f).stem}.log"
-            cmd = [sys.executable, "-I", str(ROOT / f), "-v", "--durations", "0", *tests]
-            procs.append({"k": k, "f": f, "n": len(tests), "log": log, "cmd": cmd})
+            notes = log.with_suffix(".notes")
+            cmd = [sys.executable, "-I", *([str(ROOT / "tools/passed.py"), str(notes)] if a.code else []), str(ROOT / f), "-v", "--durations", "0", *tests]
+            procs.append({"k": k, "f": f, "n": len(tests), "log": log, "cmd": cmd, "notes": notes})
     # (a worker's files one after another, the workers side by side)
     running = {}
     queue = {k: [p for p in procs if p["k"] == k] for k in range(len(groups))}
@@ -110,6 +168,8 @@ def main():
         launch(k)
     while running:
         time.sleep(1)
+        if a.code:
+            note(a, procs)
         for k, p in list(running.items()):
             if p["proc"].poll() is not None:
                 p["fh"].close()
@@ -117,6 +177,8 @@ def main():
                 print(f"  process {k + 1}: {p['n']} tests of {p['f']} done in {p['secs']:.0f} s "
                       f"({'ok' if p['proc'].returncode == 0 else 'FAILED'})", flush=True)
                 launch(k)
+    if a.code:
+        note(a, procs, final=True)
     wall = time.time() - t0
     ran = fail = err = skip = 0
     bad = []
@@ -145,7 +207,7 @@ def main():
         print("".join(blocks) if blocks else text[-3000:])
     print(f"\nRan {ran} tests in {wall:.0f} s ({wall / 60:.1f} min): {ran - fail - err - skip} passed, {fail} failed, "
           f"{err} errors, {skip} skipped -> {'OK' if not bad else 'FAILED'}")
-    sys.exit(0 if not bad else 1)
+    return not bad
 
 
 if __name__ == "__main__":

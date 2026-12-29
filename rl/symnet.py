@@ -24,7 +24,7 @@ import torch.nn as nn
 import torch.nn.functional as Fn
 
 from .env import (ABILITY, ABILITY2, CELLS, CL_F, CLV_F, FX_F, MAX_SHOTS, MAX_UNITS, N_ACTIONS, N_SCALARS, N_SLOTS, N_STATES,
-                  N_TAG_BITS, OPP_KINDS,
+                  N_TAG_BITS, OPP_COUNT, OPP_KINDS,
                   PLAY_BASE, PLAY_F, RECENT_PLAYS, SAVE_BASE, SAVES, SHOT_F, UNIT_F, UNIT_STATE, US_F, H, W)
 from .mirror import PLAY_WHERE, PLAY_X, SHOT_X, UNIT_X, _cells, mirror_obs, slot_corner
 from .model import SLOT_COST, SLOT_READY, card_corners, far_below, stat_tables
@@ -111,7 +111,7 @@ def mlp(a, b, c):
     return nn.Sequential(nn.Linear(a, b), nn.GELU(), nn.Linear(b, c))
 
 
-WIDENS = ("unit.0.weight", "unit_num.0.weight", "card_num.0.weight")     # the layers that read inputs which may be added to (widen)
+WIDENS = ("unit.0.weight", "unit_num.0.weight", "card_num.0.weight", "v.0.weight")     # the layers that read inputs which may be added to (widen)
 
 
 class SymNet(nn.Module):
@@ -156,7 +156,7 @@ class SymNet(nn.Module):
         self.kind = mlp(d, d, ABILITY2 + len(SAVES) - N_SLOTS)           # waits, ability | bank, save for the ability
         self.button = mlp(d, d, 1)                                       # with two buttons ready: which (a unit's own score)
         self.slot = mlp(d, d, 2)                                         # play it, save up for it
-        self.v = mlp(d + len(OPP_KINDS) + ID_F, d, 1)
+        self.v = mlp(d + len(OPP_KINDS) + ID_F + 1, d, 1)
         self.real_emb = nn.Embedding(n_cards + 1, ID_F, padding_idx=0)   # (the opponent's real cards: the win estimate only)
         with torch.no_grad():
             for m in (self.kind[-1], self.slot[-1], self.v[-1]):
@@ -276,6 +276,8 @@ class SymNet(nn.Module):
             cuts = [(ID_F + FX_F + N_TAG_BITS + 8 + US_F - new, new)]
         elif name == "unit_num.0.weight":
             cuts = [(had, cols - had)]
+        elif name == "v.0.weight":              # (the opponent's real elixir, read last: 2026-12-28)
+            cuts = [(want - 1, 1)]
         else:
             cuts = [(own + had, cols - had), (own + 2 * had, cols - had)]
         if w.shape[1] + sum(n for _, n in cuts) != want or any(n < 0 for _, n in cuts):
@@ -374,7 +376,9 @@ class SymNet(nn.Module):
             opp = z.new_zeros(B, len(OPP_KINDS)) if opp is None else opp.float()
             real = o.get("opp_real")
             real = z.new_zeros(B, ID_F) if real is None else self.real_emb(real).sum(1) / 2.8
-            v = self.v(torch.cat([z, opp, real], -1)).squeeze(-1)
+            # (their real elixir, for the win estimate only; rows saved before it: the count both players can keep)
+            elixir = o["opp_elixir"] if "opp_elixir" in o else o["scalars"][:, OPP_COUNT:OPP_COUNT + 1]
+            v = self.v(torch.cat([z, opp, real, elixir.to(z.dtype)], -1)).squeeze(-1)
         return logits, v
 
     # The move server's recorded graphs have fixed sizes: it records each twice, once cut to SHORT rows, used when every decision

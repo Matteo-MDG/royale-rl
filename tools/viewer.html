@@ -2785,6 +2785,12 @@ async function pollStats(cached) {
         note += ` Typical at lr ${lrOf(cur.lr)} (since ${cur.from}): ${val(cur)}.`;
       }
       // (no line under Ability presses: user 2026-12-12 dropped "could press at / pressed on / floor")
+      if (m.push) {
+        // (how hard this guess pushes the network beside the win push: training measures it every few updates)
+        const g = rows.map(r => r.grad_parts).filter(p => p && p.win && p.win[0] > 0 && p[m.push]);
+        const share = ps => ps.reduce((a, p) => a + p[m.push][0], 0) / ps.reduce((a, p) => a + p.win[0], 0);
+        if (g.length) subText.push(`push ${pct(share(g.slice(-5)))} of the win push`);      // (the last 5 measured: one alone jumps around)
+      }
       if (m.key === "aux_next_acc") {
         // (--aux-next: what always guessing the commonest answer gets - in the tooltip, not a dashed
         // line: those are for floors, ceilings and goals, user 2026-12-11)

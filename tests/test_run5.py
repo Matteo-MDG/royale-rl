@@ -108,6 +108,31 @@ class NewInputs(unittest.TestCase):
         with self.assertRaises(ValueError):
             new.widen("card_num.0.weight", old["card_num.0.weight"][:, 1:], had)
 
+    def test_real_elixir_for_the_win_prediction_only(self):
+        """(2026-12-28) The win prediction reads the opponent's real elixir, the moves never do; a network (and what the
+        optimizer keeps) from before it gets zeros there and predicts exactly as it did; rows without it use the count."""
+        from rl.env import OPP_COUNT
+        net, (obs, mask) = tiny(4), rows(12, 7)
+        ob, m = tens(obs), torch.as_tensor(mask)
+        other = {**ob, "opp_elixir": 1 - ob["opp_elixir"]}
+        sd = net.state_dict()
+        old = SymNet(*ids(), "tiny").eval()
+        old.load_state_dict({**sd, "v.0.weight": sd["v.0.weight"][:, :-1]})
+        with torch.no_grad():
+            (l1, v1), (l2, v2) = net(ob, m), net(other, m)
+            (l3, v3), (l4, v4) = old(ob, m), old(other, m)
+            none = net({k: v for k, v in ob.items() if k != "opp_elixir"}, m)[1]
+            count = net({**ob, "opp_elixir": ob["scalars"][:, OPP_COUNT:OPP_COUNT + 1]}, m)[1]
+        self.assertTrue(torch.equal(l1, l2) and torch.equal(l1, l3) and torch.equal(l3, l4))
+        self.assertGreater(float((v1 - v2).abs().min()), 0)
+        self.assertTrue(torch.equal(v3, v4) and torch.equal(none, count))
+        self.assertFalse(bool(old.v[0].weight[:, -1].any()))
+        self.assertTrue(torch.equal(old.v[0].weight[:, :-1], sd["v.0.weight"][:, :-1]))
+        kept = torch.rand_like(sd["v.0.weight"][:, :-1])                      # (Adam's averages)
+        self.assertTrue(torch.equal(net.widen("v.0.weight", kept, 0)[:, :-1], kept))
+        with self.assertRaises(ValueError):
+            net.widen("v.0.weight", kept[:, 1:], 0)
+
     def test_taught_ais_play_as_before(self):
         """Both human-taught AIs, with the network cut back to the columns they were taught on and with the new ones."""
         import rl.model as M

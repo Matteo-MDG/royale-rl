@@ -1710,6 +1710,12 @@ class LaneDefense(unittest.TestCase):
         for k in lined(lines):
             row = next(l for l in lines if '{key: "%s",' % k in l)
             self.assertIn("sub: true", row, k)
+        # (each prediction's push goes under it: a part training measures, by its name in the log)
+        pushes = [l for l in lines if ' push: "' in l and "{key:" in l]
+        self.assertEqual({re.search(r'push: "(\w+)"', l).group(1) for l in pushes},
+                         {"value", "damage", "dealt", "next_play", "next_where", "next_when"})
+        for l in pushes:
+            self.assertIn("sub: true", l)
 
     def test_switched_off_feature_has_no_graphs(self):
         # a feature the start command turns off takes its viewer graphs and section with it (user
@@ -9008,6 +9014,7 @@ class WithBackend(unittest.TestCase):
             for t in (0, 1):
                 np.testing.assert_array_equal(obs[t]["opp_real"],
                                               np.concatenate([obs[1 - t]["hand"], obs[1 - t]["cycle"]]))
+                self.assertAlmostEqual(float(obs[t]["opp_elixir"][0]), env.battle.players[1 - t].elixir / 10, places=5)
             m = env.action_masks()
             obs, _, done, _ = env.step([int(rng.choice(np.flatnonzero(m[t]))) if rng.random() < 0.3 else 0
                                         for t in (0, 1)])

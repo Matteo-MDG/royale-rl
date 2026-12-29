@@ -84,29 +84,30 @@
       "How far its choices have moved from the human-taught AI it started from (0 = the same): the furthest of three parts, listed under the graph: whether to play or wait, which card, and which spot. Pull: how hard training holds it back. With two dashed lines it doubles above the upper one and halves below the lower one; without them it is fixed."},
     {key: "cards_low", col: 2, optional: true, label: "Cards under the floor", avg: 10, fmt: v => v.toFixed(1), desc:
       "How many of its cards it plays less often than the card floor. Those are pushed back up so it keeps trying them; above it, wins alone decide. Falling toward 0 is good."},
+    // (push: the learning step's part whose size beside the win push goes under the graph, user 2026-12-28)
     // (--aux-damage, 2026-12-07: off until asked for - the graph shows once the run logs it)
     // (the win prediction measured the damage prediction's way - user 2026-12-09: both alike)
-    {key: "win_r2", optional: true, label: "Win prediction", avg: 10, fmt: v => pct(v), desc:
+    {key: "win_r2", optional: true, sub: true, push: "value", label: "Win prediction", avg: 10, fmt: v => pct(v), desc:
       "How well it guesses who will win from here: the share of the ups and downs of the result it learns " +
       "toward that its guess explains (0%: no better than always guessing the average). The same measure as " +
       "the damage-taken prediction's."},
-    {key: "aux_dmg_r2", optional: true, label: "Damage-taken prediction", avg: 10, fmt: v => pct(v), desc:
+    {key: "aux_dmg_r2", optional: true, sub: true, push: "damage", label: "Damage-taken prediction", avg: 10, fmt: v => pct(v), desc:
       "Beside who will win, it guesses how much of its towers' health it loses in the next 30 s. The share of " +
       "that it explains (0%: no better than always guessing the average). Higher: it sees counter-pushes coming."},
     // (--aux-dealt, 2026-12-19: the damage-taken guess's pair)
-    {key: "aux_dealt_r2", optional: true, label: "Damage-dealt prediction", avg: 10, fmt: v => pct(v), desc:
+    {key: "aux_dealt_r2", optional: true, sub: true, push: "dealt", label: "Damage-dealt prediction", avg: 10, fmt: v => pct(v), desc:
       "The same guess for the opponent's towers: how much of their health it takes in the next 30 s, and the " +
       "share of that it explains. Higher: it tells pushes that will land from ones that will be stopped."},
     // (--aux-next, built 2026-12-11: off until turned on - the graphs show once the run logs them)
-    {key: "aux_next_acc", col: 2, optional: true, label: "Opponent's next card", avg: 10, fmt: v => pct(v), desc:
+    {key: "aux_next_acc", col: 2, optional: true, sub: true, push: "next_play", label: "Opponent's next card", avg: 10, fmt: v => pct(v), desc:
       "How often it guesses right which card the opponent plays in the next 10 s, or none. " +
       "Better than always guessing the commonest: it reads the opponent's cycle."},
     // (--aux-where / --aux-when, from ~27420: the same guess's where and when, each beside always guessing
     // the commonest answer - in the tooltip)
-    {key: "aux_where_acc", col: 2, optional: true, label: "Where opponent plays next", avg: 10, fmt: v => pct(v), desc:
+    {key: "aux_where_acc", col: 2, optional: true, sub: true, push: "next_where", label: "Where opponent plays next", avg: 10, fmt: v => pct(v), desc:
       "How often it guesses right where the opponent's next play lands (a card, or a champion's ability: " +
       "where it stands): which lane, and their back, their side of the bridge or across. Plays within 10 s."},
-    {key: "aux_when_acc", col: 2, optional: true, label: "When opponent plays next", avg: 10, fmt: v => pct(v), desc:
+    {key: "aux_when_acc", col: 2, optional: true, sub: true, push: "next_when", label: "When opponent plays next", avg: 10, fmt: v => pct(v), desc:
       "How often it guesses right how soon the opponent plays next, a card or a champion's ability: under 1 s, " +
       "1-2, 2-5, 5-10 or over 10 s."},
     // (the unit layer's graph - attn_moved - is in "Layers"; attn_top, the share of decisions

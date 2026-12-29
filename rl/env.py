@@ -335,11 +335,14 @@ N_STATES = 16                          # unit states (unit_bits[..., 1]): 0 idle
 # "opp_real" (the opponent's real hand, its next card and its cycle, as "hand" + "cycle" are for
 # itself) is the same: the win prediction's only (user 2026-12-10), the policy never reads it. In a
 # search's battle copy it is the opponent's guessed cards there
+# "opp_elixir" (the opponent's real elixir, as "scalars" has its own; user 2026-12-28): the win prediction's only too.
+# The policy reads the count a player can keep (OpponentView), in "scalars"
+OPP_COUNT = 24                         # (the counted elixir's place in "scalars")
 # "read": the direction the battle is read in (READ_DIR): +1 mirrored, -1 as it is, 0 not settled (the
 # one-pass symmetric network works it out itself). Not an input: only which way round the others are read
 OBS_KEYS = ("grid", "units", "unit_ids", "hand", "cycle", "opp", "scalars", "opp_kind", "plays", "play_ids",
             "unit_fx", "unit_bits", "unit_state", "shots", "shot_ids", "card_live", "tower_kind", "deck", "card_level",
-            "opp_real", "read")
+            "opp_real", "opp_elixir", "read")
 OPP_KINDS = ("heuristic", "random", "self", "snapshot")
 
 
@@ -947,7 +950,7 @@ class Encoder:
         if view is not None:
             for i, c in enumerate(view.cards()):
                 opp[i] = self.vocab.card_id.get(c, 0) if c else 0
-            sc[24] = view.elixir / 10.0
+            sc[OPP_COUNT] = view.elixir / 10.0
             sc[25] = len(view.order) / 8.0
         sc[26] = float(b.tick >= b.FIRST_PLAY_TICK)
         # (not which side it plays, true blue / red: a player isn't shown that - it was an input from
@@ -980,6 +983,7 @@ class Encoder:
                 play_ids[:len(pids)] = pids
         return {"grid": grid, "units": units, "unit_ids": ids, "hand": hand, "cycle": cycle, "opp": opp,
                 "scalars": sc, "opp_kind": np.zeros(len(OPP_KINDS), np.float32), "opp_real": self.real_cards(b, 1 - team),
+                "opp_elixir": np.array([b.players[1 - team].elixir / 10.0], np.float32),
                 "read": np.zeros(1, np.float32),                # (the env's: TwoPlayerEnv._obs)
                 "plays": plays, "play_ids": play_ids, "unit_fx": unit_fx, "unit_bits": unit_bits,
                 "unit_state": unit_state, "shots": shots, "shot_ids": shot_ids,
@@ -1268,6 +1272,7 @@ def observation_space(enc: Encoder) -> spaces.Dict:
         "scalars": spaces.Box(-np.inf, np.inf, (N_SCALARS,), np.float32),
         "opp_kind": spaces.Box(0, 1, (len(OPP_KINDS),), np.float32),
         "opp_real": spaces.Box(0, len(enc.vocab.cards), (8,), np.int64),
+        "opp_elixir": spaces.Box(0, 1, (1,), np.float32),
         "read": spaces.Box(-1, 1, (1,), np.float32),
         "plays": spaces.Box(0, 1, (MAX_PLAYS, PLAY_F), np.float32),
         "play_ids": spaces.Box(0, len(enc.vocab.cards), (MAX_PLAYS,), np.int64),
