@@ -40,7 +40,7 @@ from rl.decks import ARCHETYPES, DECK_CHANGES, HUMAN_LABEL, changes_in, to_inter
 from rl.cards import CardTable  # noqa: E402
 from rl.replay import display_names  # noqa: E402
 from rl.deck_names import HumanDecks  # noqa: E402
-from rl.averaged import judge, plays_as  # noqa: E402
+from rl.averaged import REACH, SURE, WHOLE, counted, plays_as  # noqa: E402
 from rl.lineage import gap_of  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))      # (python -I leaves this folder out)
 import deck_types  # noqa: E402
@@ -77,6 +77,45 @@ def training_state(run: str) -> dict:
     now["checks"] = now["checks"] and now["running"] is False          # (it stays up as the parent of the trainer it started)
     _TRAINING_SEEN[run] = (time.time(), now)
     return now
+
+
+CHECKS_LOG = Path(__file__).resolve().parents[1] / "watch" / "logs" / "restart_checks.log"
+
+
+def checks_end(log: Path = CHECKS_LOG):
+    """When the checks running before a start should be done (seconds since 1970), None while it can't be told: as long as the newest
+    passed ones with about as many tests to run took (not those with the nearest count: 2026-12-29 that was a run with a practice match
+    in it, 9 min longer; tools/restart_at_snapshot.py writes the log; user 2026-12-29)."""
+    try:
+        with log.open("rb") as f:
+            f.seek(max(0, log.stat().st_size - 400_000))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    clock = lambda s, how: time.mktime(time.strptime(s, how))           # noqa: E731
+    past, now = [], None                                                # (now: the last one begun, until its end is there)
+    for ln in lines:
+        if m := re.match(r"(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d [AP]M) check \d+: ", ln):
+            now = {"day": m[1], "t": clock(f"{m[1]} {m[2]}", "%Y-%m-%d %I:%M:%S %p"), "n": None}
+        elif now and (m := re.search(r"(\d+) failed last time, (\d+) others to run", ln)):
+            now["n"] = int(m[1]) + int(m[2])
+        elif now and ln.startswith("using the rehearsal"):              # (all but the human games passed before)
+            now["n"] = 0
+        elif now and (m := re.match(r"(\d\d:\d\d:\d\d [AP]M) check (passed|failed)", ln)):
+            took = (clock(f"{now['day']} {m[1]}", "%Y-%m-%d %I:%M:%S %p") - now["t"]) % 86400       # (one may go past midnight)
+            if m[2] == "passed" and now["n"] is not None:
+                past.append((now["n"], took))
+            now = None
+    if not now or now["n"] is None:
+        return None
+    near = [took for n, took in past if abs(n - now["n"]) <= max(5, .15 * now["n"])]
+    return now["t"] + near[-1] if near else None
+
+
+def trainer_now(run: str) -> dict:
+    """training_state for the page, with when the checks before a start should be done."""
+    t = training_state(run)
+    return {**t, "checks_end": checks_end() if t["checks"] else None}
 
 
 def training_running(run: str) -> bool | None:
@@ -380,7 +419,7 @@ class RunStats:
         self.battle_drops: list[tuple] = []
         self.gaps: list[tuple] = []         # each roll back: (snapshot it went back to, at which update)
         self.at: dict = {}          # update -> (training seconds, battles) by its end
-        self.swapped = 0            # the update training last went on from its averaged copy (rl.averaged)
+        self.swaps: list = []       # the updates training went on from its averaged copy (rl.averaged)
         self.at_dec: dict = {}      # update -> decisions by its end (for a roll back: _rolled_back)
         # each number's own last KEEP updates that had it (now only read for the numbers that
         # stopped before the kept rows: _stopped). Kept as (update, value, at_s, at_battles), not the
@@ -657,8 +696,8 @@ class RunStats:
                     if d.get("rolled_back"):
                         self._rolled_back(d)
                     if d.get("swapped_in"):     # (rl.averaged: training went on from the averaged copy)
-                        self.swapped = int(d.get("at_update") or 0)
-                        self.events.append({"it": self.swapped, "what": "Swapped in the averaged AI"})
+                        self.swaps.append(int(d.get("at_update") or 0))
+                        self.events.append({"it": self.swaps[-1], "what": "Swapped in the averaged AI"})
                     m = re.search(r"stage (\S+) (?:begins: against|now plays) the frozen \S*?snap0*(\d+)", d["note"])
                     if m:
                         self.frozen[m.group(1)] = int(m.group(2))
@@ -869,12 +908,16 @@ class RunStats:
             log = self.folder / "log.jsonl"
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
-            return {"run": self.folder.name, "training": training_running(self.folder.name), "trainer": training_state(self.folder.name),
+            return {"run": self.folder.name, "training": training_running(self.folder.name), "trainer": trainer_now(self.folder.name),
                     **self._rows_for(since, token), "seq": self.count, "token": self.token,
                     "keep": self.KEEP, "stopped": self._stopped(), "totals": self.totals, "exam": exam, "drift": drift, "rf_exam": yard, "held_exam": held,
-                    # (its averaged copy against itself: the matches, what they say together, the one begun or due)
-                    "avg_match": avg, "avg_match_sum": judge(self.folder, self.gaps, self.swapped),
+                    # (its averaged copy against itself: what the matches say together, and the one begun or due)
+                    "avg_match": self._together(avg),
                     "avg_match_every": ((self._start_prev or {}).get("settings") or {}).get("avg_match_every"),
+                    "avg_match_first": self._first_match(),
+                    "avg_match_games": ((self._start_prev or {}).get("settings") or {}).get("avg_match_games"),
+                    "avg_match_per": next(((r.get("seconds_alone") or r["seconds"]) / r["games"] for r in avg[::-1]
+                                           if (r.get("seconds_alone") or r["seconds"]) and r["games"]), None),     # (seconds a battle)
                     "avg_match_due": self._match_due("avg_match", avg),
                     "stage_starts": self.stage_starts, "frozen": self.frozen, "gaps": self.gaps, "events": self._events(), "deck_cards": decks_now()["cards"],
                     "family_cards": decks_now()["family_cards"], "family_lists": decks_now()["family_lists"],
@@ -918,11 +961,29 @@ class RunStats:
             m = re.search(r"snap_0*(\d+)", str(e.get("player", "")))
             if m and isinstance(e.get("score"), (int, float)):
                 row = {k: e.get(k) for k in ("player", "games", "score", "ci95", "time", "seconds")}     # (seconds: the next one's time)
+                row.update({k: e[k] for k in ("pairs", "seconds_alone") if k in e})
                 row["it"] = int(m.group(1)) - 1         # (its update: the same span as the other graphs)
                 if row["it"] in self.at:
                     row["at_s"], row["at_battles"] = self.at[row["it"]]
                 out.append(row)
         return sorted(out, key=lambda e: e["it"])
+
+    def _together(self, rows: list) -> list:
+        """The averaged AI's matches (avg_match.jsonl) as the graph draws them: each point is the newest battles a proof takes,
+        as rl.averaged.judge adds them up - one match, or the three of 400 of 2026-12-29 (user: one point for the three)."""
+        out = []
+        for r in rows:
+            n = r["it"] + 1
+            swap = max((s for s in self.swaps if s < n), default=0)
+            last = counted([q["pairs"] for q in rows if q.get("pairs") and q["it"] <= r["it"] and (not swap or q["it"] + 1 > swap + REACH)
+                    and not any(a < q["it"] + 1 <= at for a, at in self.gaps)])
+            k, s, sq = (sum(p[i] for p in last) for i in range(3))
+            if 2 * k < WHOLE or r.get("pairs") is not last[-1]:
+                continue
+            m, err = s / k, (max(sq / k - (s / k) ** 2, 1e-4) / (k - 1)) ** 0.5
+            out.append({x: r[x] for x in r if x not in ("pairs", "seconds", "seconds_alone")}
+                       | {"score": m, "games": 2 * k, "matches": len(last), "ci95": [m - 1.96 * err, m + 1.96 * err], "need": 0.5 + SURE * err})
+        return out
 
     def _half_exam(self):
         """The stage exam training was stopped in the middle of, as {"player", "done", "games"}, None if there is none or training runs
@@ -937,6 +998,10 @@ class RunStats:
             done = 0
         return {"player": re.match(r"snap_\d+", half[-1].name).group(0) + ".pt", "done": min(done, games), "games": games} if done and games else None
 
+    def _first_match(self) -> int:
+        """The averaged AI's matches play only later than this update: REACH after the last swap, as the trainer's do."""
+        return self.swaps[-1] + REACH if self.swaps else 0
+
     def _match_due(self, kind: str, played: list):
         """The extra match (rl.exam.yardstick) begun or due as {"player", "done", "games"}, None if there is none: the one
         it has battles of, else the newest snapshot at a multiple of its --*-every without a result. It waits while a stage
@@ -945,9 +1010,10 @@ class RunStats:
         every, games = st.get(kind + "_every") or 0, st.get(kind + "_games") or 0
         if not (every > 0 and games > 0):
             return None
+        first = self._first_match() if kind == "avg_match" else 0
         done, no = {e["it"] + 1 for e in played}, lambda p: int(re.search(r"snap_0*(\d+)", p.name).group(1))
         due = [p for p in self.folder.glob("snap_*.pt") if no(p) % every == 0 and no(p) not in done
-               and (kind != "avg_match" or plays_as(p) != p)]          # (no averaged copy: no match)
+               and no(p) > first and (kind != "avg_match" or plays_as(p) != p)]          # (no averaged copy: no match)
         had = {}
         for f in (self.folder / ("exam_partial_" + kind.split("_")[0])).glob("snap_*.jsonl"):
             try:
@@ -1097,7 +1163,7 @@ def make_handler(rec: Recorder, a):
                     body = json.dumps({"same": True, "exam_now": stats._exam_now(), "exam_half": stats._half_exam(), "now": time.time(),
                                        "newest_snap": stats.newest_snap(),
                                        "queue": stats._queue(),          # (the queue file changes on its own)
-                                       "training": training_running(stats.folder.name), "trainer": training_state(stats.folder.name),
+                                       "training": training_running(stats.folder.name), "trainer": trainer_now(stats.folder.name),
                                        "metrics_ver": metrics_ver(), "page_ver": page_ver()})
                 else:
                     since = int(q["since"]) if q.get("since", "").isdigit() else None

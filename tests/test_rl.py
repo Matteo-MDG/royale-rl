@@ -1428,6 +1428,71 @@ console.log(Object.keys(els).filter(k => k.startsWith("ev_")).length);"""
         self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace")[-600:])
         self.assertNotEqual(check("\n".join(parts) + "\nconst CARDS = 1;").returncode, 0)           # (the check does see such a mistake)
 
+    def test_the_averaged_matches_are_one_score(self):
+        """The averaged AI's graph: every point is all matches so far together, none before the third, and anew after a swap (user
+        2026-12-29); the same score and proof as rl.averaged.judge, which decides the swap."""
+        import json
+        import tempfile
+        from rl.averaged import MATCH_LOG, judge
+        from tools.viewer import RunStats
+        with tempfile.TemporaryDirectory() as d:
+            put = lambda by: (Path(d) / MATCH_LOG).write_text("".join(json.dumps(       # noqa: E731
+                {"player": f"snap_{n:06d}.pt", "games": 400, "score": s, "pairs": [200, 200 * s, 200 * (s * s + .1)]}) + "\n" for n, s in by), encoding="utf-8")
+            st = RunStats(Path(d))
+            pts = lambda: st._together(st._matches(MATCH_LOG))              # noqa: E731
+            put([(1150, .53), (1125, .5)])
+            self.assertEqual(pts(), [])
+            # (after a swap none is due before 200 updates later, as the trainer plays them: the page said 1200, user 2026-12-29)
+            (Path(d) / "averaged").mkdir()
+            for n in (1200, 1300, 1400):
+                (Path(d) / f"snap_{n:06d}.pt").touch()
+                (Path(d) / "averaged" / f"avg_{n:06d}.pt").touch()
+            st._start_prev = {"settings": {"avg_match_every": 100, "avg_match_games": 400}}
+            due = lambda: (st._match_due("avg_match", []) or {}).get("player")                 # noqa: E731
+            self.assertEqual(due(), "snap_001400.pt")
+            st.swaps = [1169]
+            self.assertEqual((due(), st._first_match()), ("snap_001400.pt", 1369))
+            (Path(d) / "snap_001400.pt").unlink()
+            self.assertIsNone(due())
+            st.swaps = []
+            put([(1150, .53), (1125, .5), (1100, .56), (1200, .57), (1500, .6), (1600, .6), (1700, .6)])
+            p, j = pts(), judge(d)
+            self.assertEqual([x["it"] + 1 for x in p], [1150, 1200, 1500, 1600, 1700])
+            self.assertAlmostEqual(p[0]["score"], .53)
+            for k, name in (("score", "score"), ("games", "battles"), ("matches", "matches"), ("need", "need")):
+                self.assertAlmostEqual(p[-1][k], j[name], msg=k)
+            st.swaps = [1250]
+            self.assertEqual([(x["it"] + 1, x["matches"]) for x in pts()], [(1150, 3), (1200, 3), (1700, 3)])
+            st.gaps = [(1550, 1650)]                                        # (1600 was dropped by a roll back)
+            self.assertEqual([x["it"] + 1 for x in pts()], [1150, 1200])
+
+    def test_result_times_count_the_pause_for_the_averaged_match(self):
+        """Training waits while the averaged AI plays its snapshot, before that one's exam: its own result time, and every result
+        behind it comes that much later, none before it does (user 2026-12-29)."""
+        import json
+        import shutil
+        import subprocess
+        html = viewer_page()
+        self.assertEqual(html.count("avgM.held("), 3)                    # (both ways a stage exam comes next, and the extra exams)
+        if not shutil.which("node"):
+            self.skipTest("no node")
+        cut = lambda a: html[html.index(a):html.index("\n}\n", html.index(a)) + 3]                # noqa: E731
+        js = "const snapOf = e => e.sn;" + cut("function avgMatch(") + cut("function runState(") + """
+const base = {now: 1000, it: 1489, up: 60, every: 300, first: 1369, games: 1200, per: .8, y: null, due: null, eta: 0};
+const say = (o, ...t) => { const m = avgMatch({...base, ...o}); return [m.sn, m.at, ...t.map(x => m.held(x))]; };
+const now = {now: 1000, updated: 990, trainer: {running: true}};
+console.log(JSON.stringify([
+  say({}, 1500, 1700), say({it: 1168}, 5000),
+  say({y: {sn: 1500, done: 300, games: 1200, started: 700}}, 1100), say({y: {sn: 1500, done: 0, games: 1200, started: 1000}}, 1100),
+  say({due: {sn: 1500, done: 0}, eta: 1200}, 1100, 2000), say({every: 0}, 1100),
+  runState(now, 60), runState({...now, updated: 100, exam_now: {waiting: true, yardstick: {log: "avg_match.jsonl"}}}, 60),
+  runState({...now, exam_now: {waiting: true, yardstick: {log: "held_exam.jsonl"}}}, 60)]));"""
+        out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True).stdout)
+        self.assertEqual(out[0], [1500, 2560, 1500, 2660])          # (saved in 10 updates at 1600, 960 s of battles)
+        self.assertEqual(out[1][0], 1500)                           # (none before 200 updates after the swap at 1169)
+        self.assertEqual(out[2:6], [[1500, 1900, 2000], [1500, 1960, 2060], [1500, 2160, 1100, 2960], [0, None, 1100]])
+        self.assertEqual(out[6:], [["on", "Running"], ["off", "Paused · averaged vs normal AI"], ["on", "Running"]])
+
     def test_a_starts_first_update_is_out_of_the_speed_graphs(self):
         """The first update after a start waits for every battle to begin, ~3x as long: marked, and out of every speed graph (user
         2026-12-28). The updates after it, and the run's totals, count it as before."""
@@ -6584,6 +6649,20 @@ class Encoding(unittest.TestCase):
                 self.assertEqual(list(viewer.training_state("r9").values()), want)
                 self.assertIs(viewer.training_running("r9"), want[0])
         viewer._TRAINING_SEEN.pop("r9", None)
+        # (when the checks end: as long as the newest passed ones about as large took, past midnight too; not told before their size is)
+        import tempfile
+        import time
+        run = lambda day, at, n, end="": f"{day} {at} check 1: python x\n" + (f"3 of 9 tests passed before, 1 failed last time, {n} others to run\n" if n is not None else "") + end  # noqa: E731
+        past = (run("2026-12-27", "11:58:00 PM", 340, "12:10:00 AM check passed\n") + run("2026-12-28", "01:00:00 AM", 350, "01:06:00 AM check passed\n") +
+                run("2026-12-28", "02:00:00 AM", 349, "02:01:00 AM check failed (exit 1)\n") + run("2026-12-28", "03:00:00 AM", 12, "03:00:40 AM check passed\n"))
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "x.log"
+            self.assertIsNone(viewer.checks_end(log))
+            for new, want in ((run("2026-12-29", "01:00:00 AM", 352), "01:06:00"), (run("2026-12-29", "01:00:00 AM", 14), "01:00:40"),
+                              (run("2026-12-29", "01:00:00 AM", None), None), (run("2026-12-29", "01:00:00 AM", 150), None), ("", None)):
+                log.write_text(past + new, encoding="utf-8")
+                end = viewer.checks_end(log)
+                self.assertEqual(end and time.strftime("%H:%M:%S", time.localtime(end)), want)
         if not shutil.which("node"):
             self.skipTest("no node")
         html = viewer_page()
@@ -6593,11 +6672,13 @@ const at = new Date(2026, 11, 27, 15, 50).getTime() / 1000, T = (running, began,
 console.log(JSON.stringify([{trainer: T(false), updated: at, now: at + 600}, {trainer: T(false), updated: at, now: at + 86400},
   {trainer: T(false, null, true), updated: at, now: at + 60}, {trainer: T(false), updated: null, now: at}, {trainer: T(true, at + 60), updated: at, now: at + 90},
   {trainer: T(true, at - 900), updated: at, now: at + 300}, {trainer: T(true, at - 900), updated: at, now: at + 720},
-  {trainer: T(null), updated: at, now: at}, {updated: at, now: at}].map(d => runState(d, 70))));"""
+  {trainer: T(null), updated: at, now: at}, {updated: at, now: at},
+  ...[300, -40].map(s => ({trainer: {...T(false, null, true), checks_end: at + s}, updated: at, now: at}))].map(d => runState(d, 70))));"""
         out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True).stdout)
         self.assertEqual([x and x[1] for x in out], ["Paused", "Paused", "Paused · checks before starting",
-                         "Not started", "Starting", "Running", "No update for 12 min", None, None])
-        self.assertEqual([x and x[0] for x in out], ["off", "off", "off", "off", "on", "on", "off", None, None])
+                         "Not started", "Starting", "Running", "No update for 12 min", None, None,
+                         "Paused · checks before starting · done ~3:55 PM", "Paused · checks before starting · done soon"])
+        self.assertEqual([x and x[0] for x in out], ["off", "off", "off", "off", "on", "on", "off", None, None, "off", "off"])
 
     def test_deck_types_no_longer_played_have_no_graph(self):
         """Wins by list leaves out a deck type with no battle in the newest 50 updates (2026-12-27: Rune Giant's graph stood still

@@ -4,9 +4,10 @@ snapshots' 54.9%). It is what plays whenever the AI isn't training - exams, matc
 snapshot, which knows nothing of it. <run>/averaged/avg_NNNNNN.pt beside <run>/snap_NNNNNN.pt: an ordinary saved AI.
 
 Is it better? (--avg-match-every, user 2026-12-28: "test every now and then and auto swap it in if its proven better") Now and then
-the averaged copy of a snapshot plays the snapshot itself, every two decks twice with the players changing places (avg_match.jsonl).
-judge() adds the matches up; once the averaged one is proven better, training goes on from the newest averaged copy (a swap), and
-the count starts anew with snapshots REACH updates later, whose average no longer holds anything from before it.
+the averaged copy of a snapshot plays the snapshot itself, every two decks twice with the players changing places (avg_match.jsonl),
+while training waits: the whole match at once, on the newest AI, judged by itself (user 2026-12-29: "in case averaging helped at one
+of the updates but didnt later or vice versa"). When it proves the averaged one better, training goes on from the newest averaged copy
+(a swap); the next match is of a snapshot REACH updates later or more, whose average no longer holds anything from before the swap.
 
 Imports torch only when it averages: the exam, which only asks for the file, reads this too."""
 import json
@@ -19,9 +20,8 @@ REACH = 200                 # (and no further back than this many updates of tra
 
 
 MATCH_LOG = "avg_match.jsonl"
-SURE = 2.4                  # (standard errors above 50% a proof takes: looked at after every match, 12 matches in a row take an average
-                            # that is no better for better 4 times in 100; with the usual 1.96, 11 times)
-LEAST, RECENT = 3, 12       # (matches a proof takes at least; older ones than the last 12 say little about today's AI)
+SURE = 2.4                  # (standard errors above 50% a proof takes: an average that is no better passes a match 1 time in 100)
+WHOLE = 1200                # (battles a proof takes, the newest ones: one match, or as many of the 400-battle ones of before 2026-12-29)
 
 
 def number(p) -> int:
@@ -53,8 +53,18 @@ def members(run, upto: int, gaps, last: int = LAST) -> list:
     return sorted(kept, key=number)[-last:]
 
 
+def counted(pairs: list) -> list:
+    """Of the matches' "pairs", oldest first, the ones that count: the newest, and older ones only until there are WHOLE battles."""
+    n = 0
+    for i in range(len(pairs) - 1, -1, -1):
+        n += 2 * pairs[i][0]
+        if n >= WHOLE:
+            return pairs[i:]
+    return pairs
+
+
 def judge(run, gaps=(), swapped: int = 0) -> dict:
-    """What the matches so far say: {"matches", "battles", "score", "need": the score that would be a proof, "better"}. Only those of
+    """What the newest WHOLE battles say: {"matches", "battles", "score", "need": the score that would be a proof, "better"}. Only those of
     snapshots the run kept and from REACH updates after the last swap on (made at update `swapped`; 0: none yet)."""
     from .lineage import dropped
     f, rows = Path(run) / MATCH_LOG, {}
@@ -66,13 +76,13 @@ def judge(run, gaps=(), swapped: int = 0) -> dict:
                 rows[n] = e["pairs"]
         except (ValueError, KeyError, AttributeError):
             continue                                # (a line cut short)
-    last = [rows[n] for n in sorted(rows)[-RECENT:]]
+    last = counted([rows[n] for n in sorted(rows)])
     k, s, q = (sum(p[i] for p in last) for i in range(3))       # (pairs of battles, their mean scores added up, those squared)
     if k < 2:
         return {"matches": len(last), "battles": 2 * k, "score": s / k if k else None, "need": None, "better": False}
     score, var = s / k, max(q / k - (s / k) ** 2, 1e-4) * k / (k - 1)
     need = 0.5 + SURE * (var / k) ** 0.5
-    return {"matches": len(last), "battles": 2 * k, "score": score, "need": need, "better": len(last) >= LEAST and score > need}
+    return {"matches": len(last), "battles": 2 * k, "score": score, "need": need, "better": 2 * k >= WHOLE and score > need}
 
 
 def newest(run, gaps=(), upto: int = 10 ** 9):

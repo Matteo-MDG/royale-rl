@@ -759,7 +759,7 @@ def record(res: dict, run_dir, log: str = "exam.jsonl"):
 
 
 def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: int = 200, workers: int = 2,
-              opponent="heuristic", report=print, since=None, balanced=False, between=None, pick=None):
+              opponent="heuristic", report=print, since=None, balanced=False, between=None, pick=None, ahead=None):
     """Score every snapshot of a run as it appears, newest first (so the score shown is current;
     older ones are filled in afterwards), on a running policy server. Until `stop` is set.
     opponent / decks: a player spec / deck spec, or a function giving it (read before each exam:
@@ -769,6 +769,7 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
     (rl.decks.era_spec: the spec as it was at its update, tagged with that deck era), so a change
     to the lists doesn't send the older snapshots back for another exam. between: called whenever
     no stage exam is left to run and after each one (the RoyaleFish yardstick, yardstick()).
+    ahead: called before each stage exam and each `between`, whether it played anything (then again, until it has nothing left).
     pick: how both sides' moves are picked ("split0.1": as the AI plays for real, stage 8 on; None
     or "": sampled as in training), or a function giving it; a bot opponent plays as it does. The
     result keeps the plain names (what the viewer, the stage check and scored_specs go by) and
@@ -781,6 +782,8 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
     run = Path(run_dir)
     deck_spec = decks
     while not stop.is_set():
+        if ahead is not None and ahead():
+            continue
         opp = opponent() if callable(opponent) else opponent
         decks = deck_spec() if callable(deck_spec) else deck_spec
         first = since() if since else 0
@@ -853,7 +856,8 @@ HELD_LOG = "held_exam.jsonl"            # (on the human decks training never use
 
 
 def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, workers: int, every: int,
-              first: int = 0, chunk: int = 40, log: str = YARD_LOG, pick: str = "", against_itself: bool = False) -> bool:
+              first: int = 0, chunk: int = 40, log: str = YARD_LOG, pick: str = "", against_itself: bool = False,
+              begun=None) -> bool:
     """A match apart from the stage's exams, to measure against something outside the run: the
     newest snapshot of a run saved at a multiple of `every` updates (from update `first`) that
     `log` (rf_exam.jsonl) doesn't have yet plays `opponent` ("royalefish:<model>") on `decks` ("vs:its
@@ -863,7 +867,7 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
     exam_now.json still says the stage's exams are waiting (it isn't one), with the match's progress. pick: as
     watch_run's, for both sides. against_itself: the opponent is the snapshot, its averaged copy plays (one without a copy is
     left out), every two decks twice with the players changing places, other decks for each snapshot; its result has "pairs", what
-    rl.averaged.judge adds up."""
+    rl.averaged.judge adds up. begun: called when there is something to play, right before it is."""
     import json
     import re
     from pathlib import Path
@@ -896,6 +900,8 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
     clock = {"started": time.time()}
     tell = lambda n: _progress(run, {"waiting": True, "yardstick": {"player": snap.name, "games": games, "done": n, "log": log,  # noqa: E731
                                                                     "started": clock["started"]}})
+    if begun is not None:
+        begun()
     try:
         res = exam(at(player), at(opponent), decks, games, workers, pipes=pipes, stop=stop, progress=tell,
                    balanced=against_itself or decks.startswith("vs:"), partial=partial, clock=clock, limit=chunk,

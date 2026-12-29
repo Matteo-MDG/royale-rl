@@ -1527,6 +1527,19 @@ const MATCH_BATCH = 40;
 // when the exam that comes next is due: at the next snapshot, or already (due: one is saved, its exam starts once the batch being
 // played is done; the page then took it for played and had the match end within minutes, 2026-12-27)
 const nextExam = (now, it, every, up, due) => now + (due ? -((it + 1) % every) : (every - (it + 1) % every) % every) * up;
+// the averaged AI's match, which plays as soon as its snapshot is saved, before that one's exam, while training waits (user 2026-12-29).
+// it: the last update, up: seconds an update, per: seconds a battle, y: the match being played, due: one saved but not begun,
+// eta: when the exam being played ends -> {sn, at: its snapshot and when its result comes, held(t): t with the pause that comes before it}
+function avgMatch({now, it, up, every, first, games, per, y, due, eta}) {
+  if (y) {
+    const left = (y.games - y.done) * (y.done >= 20 && y.started ? (now - y.started) / y.done : per);
+    return {sn: snapOf(y), at: now + left, held: t => t + left};
+  }
+  if (!(every > 0 && games > 0)) return {sn: 0, at: null, held: t => t};
+  const sn = due ? snapOf(due) : Math.ceil(Math.max(it + 2, (first || 0) + 1) / every) * every;
+  const from = due ? Math.max(now, eta || 0) : now + (sn - it - 1) * up, long = (games - ((due && due.done) || 0)) * per;
+  return {sn, at: from + long, held: t => from < t ? t + long : t};
+}
 function matchEnd({t, next, cycle, exam, from = 0, done, games, per}) {
   for (let i = 0; i < 200; i++) {
     while (t >= from - 1 && t < next) {
@@ -2273,8 +2286,12 @@ function runState(d, usual) {
   const t = d.trainer || {}, ago = d.updated ? d.now - d.updated : 0;
   if (typeof t.running !== "boolean") return null;                                       // (can't be told)
   if (!t.running) {
-    return ["off", t.checks ? "Paused · checks before starting" : d.updated ? "Paused" : "Not started"];
+    // (when they should be done, from how long the last such checks took: user 2026-12-29)
+    const at = s => new Date(s * 1000).toLocaleTimeString("en-US", {hour: "numeric", minute: "2-digit", hour12: true});
+    const end = !t.checks || !t.checks_end ? "" : t.checks_end > d.now + 20 ? ` · done ~${at(t.checks_end)}` : " · done soon";
+    return ["off", t.checks ? "Paused · checks before starting" + end : d.updated ? "Paused" : "Not started"];
   }
+  if (d.exam_now && (d.exam_now.yardstick || {}).log === "avg_match.jsonl") return ["off", "Paused · averaged vs normal AI"];
   if (t.began && !(d.updated > t.began + 30)) return ["on", "Starting"];                  // (no update of its own yet)
   return ago > Math.max(600, 5 * (usual || 0)) ? ["off", `No update for ${Math.round(ago / 60)} min`] : ["on", "Running"];
 }
@@ -2369,13 +2386,13 @@ async function pollStats(cached) {
       const stageFrom = Math.max(0, ...(d.stage_starts || []).map(s => s.it));
       const examined = Math.max(0, ...d.exam.filter(e => examOf(m, e.opponent, e.decks)).map(snapOf));
       if (x && x.waiting && d.newest_snap > examined && d.newest_snap - 1 >= stageFrom)
-        return {at: d.now + 15 + EXAM_S, sn: d.newest_snap, why: `the snapshot saved at update ${d.newest_snap} is about to start its exam, ` +
+        return {at: avgM.held(d.now + 15 + EXAM_S), sn: d.newest_snap, why: `the snapshot saved at update ${d.newest_snap} is about to start its exam, ` +
                                               `which takes ${examMin}`};
       const lastRes = Math.max(0, ...d.exam.map(e => e.time ? Date.parse(e.time.replace(" ", "T")) / 1000 : 0));
       if (!x && lastRes + EXAM_S > d.now)        // (a run from before exam_now.json: assume one is running)
         return {at: lastRes + EXAM_S, sn: d.newest_snap, why: `an exam takes ${examMin}`};
       const left = (SNAP_EVERY - (last.it + 1) % SNAP_EVERY) % SNAP_EVERY, snapAt = d.now + left * perUpdate;
-      return {at: snapAt + EXAM_S, sn: last.it + 1 + left, why: (snapAt - d.now < 30 ? "a snapshot was just saved" :
+      return {at: avgM.held(snapAt + EXAM_S), sn: last.it + 1 + left, why: (snapAt - d.now < 30 ? "a snapshot was just saved" :
                                          `the next snapshot is saved in about ${dur(snapAt - d.now)}`) +
                                         `, then its exam takes ${examMin}`};
     };
@@ -2386,10 +2403,14 @@ async function pollStats(cached) {
     // when an extra match ends (matchEnd), with the average of the last 100 updates and of the last 5 exams: the time between
     // the exams is only a few minutes, so one more or less moves the end by an hour
     const longPace = updatePace(rows.slice(-100)), examAvg = took.length ? took.reduce((a, s) => a + s, 0) / took.length : EXAM_S;
+    const avgM = avgMatch({now: d.now, it: last ? last.it : 0, up: longPace, every: d.avg_match_every, first: d.avg_match_first,
+                           games: d.avg_match_games, per: d.avg_match_per || 0.8, due: d.avg_match_due, eta: d.exam_now && !d.exam_now.waiting ? d.exam_now.eta : 0,
+                           y: d.exam_now && (d.exam_now.yardstick || {}).log === "avg_match.jsonl" ? d.exam_now.yardstick : null});
     const extraEnd = (done, games, per, from) => {
       const x = d.exam_now, up = longPace, due = !!(x && x.waiting) && d.newest_snap > Math.max(0, ...d.exam.map(snapOf));
-      return matchEnd({t: x && !x.waiting && x.eta ? x.eta : d.now, next: nextExam(d.now, last.it, SNAP_EVERY, up, due),
+      const end = matchEnd({t: x && !x.waiting && x.eta ? x.eta : d.now, next: nextExam(d.now, last.it, SNAP_EVERY, up, due),
                        cycle: SNAP_EVERY * up, exam: examAvg, from, done, games, per});
+      return end && avgM.held(end);
     };
     // the decks of the current stage (from its exams and the training log), for the picker
     // (the decks training draws now when the log says so - deck_weights - so a deck swapped out
@@ -2529,19 +2550,18 @@ async function pollStats(cached) {
         const stageGames = (d.exam[d.exam.length - 1] || {}).games || 600, games = (y && y.games) || (e && e.games) || stageGames;
         const per = e && e.seconds > 0 && e.games ? e.seconds / e.games : EXAM_S / stageGames;
         let txt = "";
-        if (y && y.games && last && perUpdate) {
+        if (file === "avg_match") {
+          // (played with training stopped by hand: its time too; one not begun then has none)
+          const at = d.training === false && y !== y0 ? null : avgM.at;
+          if (last && (y || (at && d.training !== false))) txt = resultLine(y && (y === y0 || y.done) ? {sn: snapOf(y), done: y.done || 0, games: y.games} : {sn: avgM.sn}, at);
+          if (e) note = ` Latest: ${e.games.toLocaleString()} battles; ${pct(e.need)} is a proof.`;
+        } else if (y && y.games && last && perUpdate) {
           const at = d.training === false ? null : extraEnd(y.done, y.games, per, 0);
           txt = resultLine(y.done || !at ? {sn: snapOf(y), done: y.done, games: y.games} : {sn: snapOf(y)}, at) +
                 (at || d.training === false ? "" : " · waiting for time between exams");
         } else if (last && perUpdate && (d[file + "_every"] || 0) > 0 && d.training !== false) {
           const ev = d[file + "_every"], at = Math.ceil((last.it + 2) / ev) * ev;
           txt = resultLine({sn: at}, extraEnd(0, games, per, d.now + (at - last.it - 1) * longPace));
-        }
-        if (file === "avg_match") {
-          // (no time: it plays only what the two exams before it leave over; what the matches say together instead)
-          const s = d.avg_match_sum || {};
-          txt = y && y.games && last ? resultLine(y.done ? {sn: snapOf(y), done: y.done, games: y.games} : {sn: snapOf(y)}, null) : "";
-          if (s.battles) tagText = `${pct(s.score)} of ${s.battles} battles` + (s.need ? `, needs ${pct(s.need)}` : "");
         }
         nxEl.hidden = !txt; nxEl.textContent = txt;
       } else if (m.exam) {
@@ -2861,7 +2881,7 @@ async function pollStats(cached) {
         !!(m.needs && !rows.some(r => r[m.needs] !== undefined)) ||
         !!(m.gone && rows.some(r => r[m.gone] != null)) || noChamp ||              // (replaced by another graph, once that one is logged)     // (a sub-graph: only with its parent)
         !!(m.optional && (deck ? !rows.some(r => r[m.key] !== undefined) && !(m.exam && examKey(stage) === m.key)
-                               : (v === null || v === undefined) && examKey(stage) !== m.key));   // (a setting the run has off: nothing logged)
+                               : (v === null || v === undefined) && examKey(stage) !== m.key && !(m.yard && $("mn_" + m.key).textContent)));   // (a setting the run has off: nothing logged)
       el.textContent = v === null || v === undefined ? "–" : typeof v === "string" ? v : m.fmt(v);
       el.classList.toggle("eta", typeof v === "string");
       el.classList.toggle("bad", !!(m.bad && v !== null && m.bad(v)));

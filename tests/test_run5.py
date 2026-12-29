@@ -929,8 +929,8 @@ class HumanDecks(unittest.TestCase):
             self.assertEqual(ts.stage_opponent(run, "2").name, "x_stage2_passed_snap000350.pt")
 
     def test_the_averaged_copy_plays_its_snapshot(self):
-        """--avg-match-every: the averaged copy against the snapshot itself, every two decks twice and other decks each time; the matches
-        count together, only a proof swaps it in, once, and nothing from before a swap or a roll back counts towards the next."""
+        """--avg-match-every: the averaged copy against the snapshot itself, every two decks twice and other decks each time; the newest
+        1,200 battles count, only a proof swaps it in, once, and nothing from before a swap or a roll back counts towards the next."""
         import random
         import threading
         import rl.averaged as av
@@ -971,10 +971,66 @@ class HumanDecks(unittest.TestCase):
             self.assertIsNone(ts.swap_due(run, 1410, 1210, [None]))             # (only 1400 is later than 200 updates after that swap)
             self.assertEqual(av.judge(run, [], 1210)["matches"], 0)
             self.assertEqual(av.judge(run, [(1250, 1350)])["matches"], 2)       # (1300 was dropped by a roll back)
+            with (run / av.MATCH_LOG).open("a", encoding="utf-8") as f:         # (a whole match of today's counts alone, good or bad)
+                f.write("\n" + json.dumps({"player": "x/snap_001500.pt", "pairs": [600, 300, 210]}) + "\n")
+            self.assertEqual([av.judge(run)[k] for k in ("matches", "battles", "score", "better")], [1, 1200, .5, False])
             matches({1200: .5, 1300: .52, 1400: .5})
             self.assertIsNone(ts.swap_due(run, 1410, 0, [None]))
             (run / av.MATCH_LOG).unlink()
             self.assertEqual((av.judge(run)["battles"], ts.swap_due(run, 1410, 0, [None])), (0, None))
+
+    def test_training_waits_while_the_averaged_match_plays(self):
+        """The whole match is played ahead of its snapshot's exam and training stands still only while it is; a match that fails, or an
+        exam thread that died, doesn't hold training up (user 2026-12-29)."""
+        import re
+        import textwrap
+        import threading
+        import time
+        import rl.exam as ex
+        order, stop, on, held = [], threading.Event(), threading.Event(), []
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d)
+            (run / "averaged").mkdir()
+            (run / "snap_001500.pt").touch()
+            (run / "averaged/avg_001500.pt").touch()
+
+            def play(player, opponent, decks, games, workers, **kw):
+                order.append((Path(player.split("@")[0]).name, games, kw.get("limit"), on.is_set()))
+                if len(order) == 1:                                             # (it breaks once: training goes on, then it plays)
+                    raise RuntimeError("a broken engine")
+                if len(order) == 3:
+                    stop.set()
+                    raise ex.ExamStopped
+                time.sleep(.3)
+                return {"player": player, "opponent": opponent, "decks": decks, "games": games, "score": .5, "wins": 1, "losses": 1, "draws": 0}
+            src = (ROOT / "examples" / "train_selfplay.py").read_text(encoding="utf-8")
+            body = textwrap.dedent("        def avg_match(" + src.split("        def avg_match(", 1)[1].split("\n        def ", 1)[0])
+            a = type("A", (), {"avg_match_every": 300, "avg_match_games": 1200, "exam_workers": 14})
+            space = {"a": a, "run": run, "exam_pipes": [], "exam_stop": stop, "swapped_at": [1169], "REACH": 200, "match_on": on,
+                     "exam_pick_now": lambda: "split0.1"}
+            exec(body, space)
+
+            def loop():
+                while not stop.is_set():
+                    try:
+                        ex.watch_run(run, [], stop, "human:all", 600, 14, opponent="human.pt", pick="split0.1", ahead=space["avg_match"])
+                    except RuntimeError:
+                        held.append(on.is_set())
+            with mock.patch.object(ex, "exam", play), mock.patch.object(ex, "pairs_of", lambda p: [600, 300, 210]):
+                th = threading.Thread(target=loop, daemon=True)
+                th.start()
+                t = time.time()
+                while len(order) < 2 and time.time() - t < 10:
+                    time.sleep(.01)
+                waited = ts.wait_while(on, th, .01)
+                th.join(10)
+            self.assertEqual(order, [("avg_001500.pt", 1200, 1200, True)] * 2 + [("avg_001500.pt", 600, None, False)])
+            self.assertEqual((held, .1 < waited < 5), ([False], True))
+        self.assertEqual(ts.wait_while(on, th), 0)
+        on.set()
+        self.assertLess(ts.wait_while(on, th, .01), 1)                          # (its thread is gone: nobody would clear it)
+        loop_top = src[src.index("        for it in range(start, start + a.iterations):"):]
+        self.assertRegex(loop_top, re.compile(r"wait_while\(match_on, exam_thread\).*?t_prev \+ waited, None.*?swap_due\(", re.S))
 
     def test_the_last_exams_skip_dropped_snapshots(self):
         """A roll back's dropped snapshots don't count in the average a stage passes on: the trainer's own list and what the viewer gets."""

@@ -17,7 +17,7 @@
     {key: "held_exam", yard: "score", log: "held_exam", optional: true, label: "Unseen decks vs human-taught AI", fmt: v => pct(v), desc:
       "Its score against the human-taught AI on real players' decks kept out of its training. Rising with the exam: it gets better at the game, not just at the decks it practices."},
     {key: "avg_match", yard: "score", log: "avg_match", optional: true, label: "Averaged vs normal AI", fmt: v => pct(v), desc:
-      "The average of its last 8 snapshots against the snapshot itself. Once the matches together prove the average better, training goes on from it."},
+      "The average of its last 8 snapshots against the snapshot itself, 1,200 battles while training waits. If that proves the average better, training goes on from it."},
     {key: "exam8", exam: "frozen", vs: "stage7", decks: "families:", n: 27, starts: "8", label: "Exam vs its stage 7 self", fmt: v => pct(v), desc:
       "Stage 8's score against its frozen stage 7 self (snapshot {snap8}): every family against every family once a side (1458 games), both sides playing as for real. Passes when the last 3 exams average the dashed line, every family meets its mark once and the Bot check holds."},
     {key: "exam7", exam: "frozen", vs: "stage6", decks: "families:", n: 27, starts: "7", label: "Exam vs its stage 6 self", fmt: v => pct(v), desc:

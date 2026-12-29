@@ -5150,6 +5150,16 @@ def save_atomic(obj, path: Path):
 STAGE_SNAP = re.compile(r"\((snap_\d+\.pt): ([\d.]+)%")
 
 
+def wait_while(on, thread, stop_sleep=0.5) -> float:
+    """Training stands still while `on` (a threading.Event) is set, as long as the thread that clears it lives -> for how many seconds."""
+    t = time.time()
+    if not on.is_set():
+        return 0.0
+    while on.is_set() and thread is not None and thread.is_alive():
+        time.sleep(stop_sleep)                  # (Ctrl-C gets through)
+    return time.time() - t
+
+
 def swap_due(run: Path, it: int, swapped: int, seen: list):
     """--avg-match-every: (the averaged copy training should go on from at update `it`, what proved it), or None. Looked at when a
     match has landed since the last look (seen: [avg_match.jsonl's size then]); swapped: the update of the last swap, 0: none."""
@@ -5871,10 +5881,10 @@ def make_parser():
                          "play that training never uses (held_exam.jsonl; 0: never)")
     ap.add_argument("--held-exam-games", type=int, default=400)
     ap.add_argument("--avg-match-every", type=int, default=0,
-                    help="every this many updates the averaged copy of the snapshot plays the snapshot itself, in the time the exams "
-                         "leave; once the matches together prove it better, training goes on from the newest averaged copy "
+                    help="every this many updates the averaged copy of the snapshot plays the snapshot itself while training waits; "
+                         "when that proves it better, training goes on from the newest averaged copy "
                          "(rl/averaged.py; avg_match.jsonl; 0: never)")
-    ap.add_argument("--avg-match-games", type=int, default=400)
+    ap.add_argument("--avg-match-games", type=int, default=1200)
     ap.add_argument("--dump-rows", type=int, default=0,
                     help="measuring only: save this many randomly picked decisions of each rollout piece every update "
                          "(what the AI saw, its move, the battle's result) to --dump-dir, for tools/ceiling_test.py; 0: off")
@@ -6813,6 +6823,7 @@ def main(argv=None):
     a._move_lock = server.lock          # (held while the learning pass is recorded: --graph-learn)
     exam_stop = threading.Event()
     exam_thread = None
+    match_on = threading.Event()        # (--avg-match-every: the averaged AI's match is being played, training waits)
     exam_results: list = []             # exam results not looked at yet by the stage check
     stop_now = [None]                   # (--stop-after-pass: the stage just passed, the loop then ends)
     gap_alarm = collections.deque(maxlen=3)     # (the last probes' unexplained share, see the loop's end)
@@ -6852,8 +6863,13 @@ def main(argv=None):
                 return False
             from rl.averaged import MATCH_LOG
             from rl.exam import yardstick
-            return yardstick(run, exam_pipes, exam_stop, "", "human:all", a.avg_match_games, a.exam_workers, a.avg_match_every,
-                             first=swapped_at[0] + REACH if swapped_at[0] else 0, log=MATCH_LOG, pick=exam_pick_now(), against_itself=True)
+            # (as soon as its snapshot is saved, before that one's exam, the whole match at once with training waiting: wait_while)
+            try:
+                return yardstick(run, exam_pipes, exam_stop, "", "human:all", a.avg_match_games, a.exam_workers, a.avg_match_every,
+                                 first=swapped_at[0] + REACH if swapped_at[0] else 0, chunk=a.avg_match_games, log=MATCH_LOG,
+                                 pick=exam_pick_now(), against_itself=True, begun=match_on.set)
+            finally:
+                match_on.clear()
 
         def exam_pick_now():
             # --exam-pick: "auto" = as the AI plays for real from run3's stage 8 on, sampled before; run5's stages
@@ -6874,7 +6890,7 @@ def main(argv=None):
                 try:
                     watch_run(run, exam_pipes, exam_stop, exam_decks_now, a.exam_games, a.exam_workers, report=report,
                               opponent=lambda: stages[cur["stage"]][1], since=lambda: max(cur["since"], a.exam_from - 1),
-                              balanced=balanced_now, between=lambda: rf_yardstick() or held_exam() or avg_match(), pick=exam_pick_now)
+                              balanced=balanced_now, between=lambda: rf_yardstick() or held_exam(), pick=exam_pick_now, ahead=avg_match)
                 except Exception as e:          # noqa: BLE001
                     # Ctrl+C reaches the exam's battle programs too: when training is stopping, a
                     # battle that died with it isn't a problem
@@ -7252,6 +7268,9 @@ def main(argv=None):
         srv_prev: dict = {}                     # the move server's counters at the last update (rl/infer.py timing)
         srv_served = 0                          # and the moves it had answered then
         for it in range(start, start + a.iterations):
+            waited = wait_while(match_on, exam_thread)
+            if waited:                          # (the pause is no part of the update's time, nor of what ran beside its battles)
+                t_prev, t1_prev = t_prev + waited, None
             t0 = time.time()
             if stage_roll[0]:                   # (a stage passed while training on: see --stage-start-roll-back)
                 frm = roll_back_to(stage_roll[0], it)
