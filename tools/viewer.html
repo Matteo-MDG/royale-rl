@@ -130,7 +130,7 @@
   .deckpick button[aria-pressed="true"] { color: var(--ink); background: var(--blue-soft); border-color: var(--blue); }
   .deckpick .dshare { font-size: 11px; opacity: .8; margin-left: 2px; }
   /* while a deck is picked: "all decks" on a graph that isn't split by deck, "X-Bow deck" on one card's graph */
-  .metric .name[data-tag]::after { content: attr(data-tag); display: block; white-space: nowrap; font-weight: 400; font-size: 11px; color: var(--muted); }
+  .metric .name[data-tag]::after { content: attr(data-tag); display: block; margin-top: 3px; white-space: nowrap; font-weight: 400; font-size: 11px; color: var(--muted); }
   .metric { display: grid; grid-template-columns: minmax(0, 1fr) auto 96px; gap: 2px 8px; align-items: center;
             padding: 5px 0; border-bottom: 1px solid var(--line); }
   .metric .name { font-weight: 600; font-size: 13px; }
@@ -2334,8 +2334,10 @@ async function pollStats(cached) {
     $("trainName").textContent = "· " + d.run;
     showState(runState(d, updatePace((d.rows || []).slice(-20))));
     // (wt_moves: the share of the workers' time spent waiting for their moves, from worker_time)
+    // (the first update after a start is left out of the speed graphs: it waits for every battle to begin, user 2026-12-28)
     const rows = d.rows.map(r => ({...r, wt_moves: r.worker_time ? r.worker_time.moves : undefined,
-                                   bph: r.episodes && r.sps ? r.episodes / (r.steps / r.sps) * 3600 : undefined}));
+                                   bph: r.episodes && r.sps ? r.episodes / (r.steps / r.sps) * 3600 : undefined,
+                                   ...(r.first ? {bph: undefined, sps: undefined, update_s: undefined, wait_s: undefined, wt_moves: undefined} : {})}));
     const t = d.totals, last = rows[rows.length - 1];
     const ago = d.updated ? d.now - d.updated : null;
     $("trainHead").textContent = `update ${last ? last.it : 0} · ${t.battles.toLocaleString()} battles · ` +
@@ -2534,6 +2536,12 @@ async function pollStats(cached) {
         } else if (last && perUpdate && (d[file + "_every"] || 0) > 0 && d.training !== false) {
           const ev = d[file + "_every"], at = Math.ceil((last.it + 2) / ev) * ev;
           txt = resultLine({sn: at}, extraEnd(0, games, per, d.now + (at - last.it - 1) * longPace));
+        }
+        if (file === "avg_match") {
+          // (no time: it plays only what the two exams before it leave over; what the matches say together instead)
+          const s = d.avg_match_sum || {};
+          txt = y && y.games && last ? resultLine(y.done ? {sn: snapOf(y), done: y.done, games: y.games} : {sn: snapOf(y)}, null) : "";
+          if (s.battles) tagText = `${pct(s.score)} of ${s.battles} battles` + (s.need ? `, needs ${pct(s.need)}` : "");
         }
         nxEl.hidden = !txt; nxEl.textContent = txt;
       } else if (m.exam) {

@@ -1327,7 +1327,7 @@ class ViewerStages(unittest.TestCase):
         self.assertIn("!(+stage <= +m.until)", html)
         from rl.decks import HUMAN_LABEL
         self.assertIn(f'const HUMAN = "{HUMAN_LABEL}";', html)
-        for key in ("hold_far", "held_exam"):                       # (hidden for a run without them)
+        for key in ("hold_far", "held_exam", "avg_match"):                       # (hidden for a run without them)
             self.assertIn("optional: true", metrics[key])
 
 
@@ -1428,6 +1428,38 @@ console.log(Object.keys(els).filter(k => k.startsWith("ev_")).length);"""
         self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace")[-600:])
         self.assertNotEqual(check("\n".join(parts) + "\nconst CARDS = 1;").returncode, 0)           # (the check does see such a mistake)
 
+    def test_a_starts_first_update_is_out_of_the_speed_graphs(self):
+        """The first update after a start waits for every battle to begin, ~3x as long: marked, and out of every speed graph (user
+        2026-12-28). The updates after it, and the run's totals, count it as before."""
+        import json
+        import re
+        import shutil
+        import subprocess
+        import tempfile
+        from tools.viewer import RunStats
+        upd = lambda it, sps: {"it": it, "episodes": 2, "steps": 100, "sps": sps, "update_s": 5, "wait_s": 1}      # noqa: E731
+        start = lambda it: {"start": it, "settings": {"name": "x"}, "changes": {}}      # noqa: E731
+        with tempfile.TemporaryDirectory() as d:
+            # (3 was begun twice: the first of the two starts trained nothing)
+            (Path(d) / "log.jsonl").write_text("\n".join(json.dumps(r) for r in [
+                start(0), upd(0, 1), upd(1, 10), upd(2, 10), start(3), start(3), upd(3, 1), upd(4, 10)]) + "\n", encoding="utf-8")
+            st = RunStats(Path(d))
+            st._read_log()
+            rows = list(st.rows)
+            self.assertEqual([r["it"] for r in rows if r.get("first")], [0, 3])
+            self.assertEqual(st.totals["seconds"], 230)
+        html, node = viewer_page(), shutil.which("node")
+        if not node:
+            self.skipTest("no node")
+        code = re.search(r"const rows = d\.rows\.map\(.*?\}\)\);\n", html, re.S).group(0)
+        speed = re.findall(r'\{key: "(\w+)"', re.search(r'\["Speed", \[(.*?)\n  \], ', html, re.S).group(1))
+        self.assertIn("bph", speed)
+        js = f"const d = {json.dumps({'rows': [r | {'worker_time': {'moves': .5}} for r in rows]})}; {code} console.log(JSON.stringify(rows));"
+        r = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr[-600:])
+        for x in json.loads(r.stdout):
+            self.assertEqual([k for k in speed if k in x], [] if x["it"] in (0, 3) else speed, x["it"])
+
     def test_every_exam_words_its_counter_alike(self):
         """The line under an exam ("Snapshot 175: 120/600 battles in · result ~3:49 PM", before it plays "Snapshot 175: result
         ~3:49 PM") has one source: the held-back decks' said "Next match: snapshot 200, from ~4 PM" (user 2026-12-26, 12-27)."""
@@ -1437,7 +1469,7 @@ console.log(Object.keys(els).filter(k => k.startsWith("ev_")).length);"""
         html = viewer_page()
         server = (ROOT / "tools" / "viewer.py").read_text(encoding="utf-8")       # (how long the last one took, for the next's time)
         self.assertIn('"seconds")', server[server.index("def _matches("):].split("\n    def ", 1)[0])
-        self.assertEqual([html.count(x) for x in ("battles in`, at", '"Next result"', "Next match", "resultLine(")], [1, 0, 0, 4])
+        self.assertEqual([html.count(x) for x in ("battles in`, at", '"Next result"', "Next match", "resultLine(")], [1, 0, 0, 5])
         self.assertNotIn("resultLine(null", html)                                                   # (always names its snapshot)
         if not shutil.which("node"):
             self.skipTest("no node")
@@ -4495,9 +4527,10 @@ class Encoding(unittest.TestCase):
         checks = (ROOT / "watch" / "restart_checks.py").read_text(encoding="utf-8")
         self.assertNotIn("put_back()", checks)
 
-    def test_a_running_training_is_stopped_for_rehearsed_code_only(self):
+    def test_a_running_training_is_stopped_for_tested_code_only(self):
         """2026-12-28: training was stopped for code of which only some tests had run; another one failed, and it stood still. While
-        it runs, the restart tool takes new files only when a rehearsal passed every test on exactly them."""
+        it runs, the restart tool takes new files only when a rehearsal passed every test on exactly them, or its --check will test them
+        (the checks no longer run beside training, user the same day)."""
         import contextlib, importlib.util, io, tempfile
         from unittest import mock
         spec = importlib.util.spec_from_file_location("rs_unreh", ROOT / "tools" / "restart_at_snapshot.py")
@@ -4521,7 +4554,8 @@ class Encoding(unittest.TestCase):
                 finally:
                     sys.argv = old
             self.assertIn("not rehearsed (code differs)", go(True, "code differs"))
-            self.assertEqual([go(True, ""), go(False, "code differs"), go(True, "code differs", "--unrehearsed")], [0, 0, 0])
+            self.assertEqual([go(True, ""), go(False, "code differs"), go(True, "code differs", "--unrehearsed"),
+                              go(True, "code differs", "--check", "x")], [0, 0, 0, 0])
         rs = importlib.util.module_from_spec(spec); spec.loader.exec_module(rs)
         with mock.patch.dict(sys.modules):                      # (what it asks the rehearsal's stamp)
             import types

@@ -5150,6 +5150,21 @@ def save_atomic(obj, path: Path):
 STAGE_SNAP = re.compile(r"\((snap_\d+\.pt): ([\d.]+)%")
 
 
+def swap_due(run: Path, it: int, swapped: int, seen: list):
+    """--avg-match-every: (the averaged copy training should go on from at update `it`, what proved it), or None. Looked at when a
+    match has landed since the last look (seen: [avg_match.jsonl's size then]); swapped: the update of the last swap, 0: none."""
+    from rl.averaged import MATCH_LOG, judge, newest
+    from rl.lineage import gaps_in
+    f = run / MATCH_LOG
+    if not f.exists() or f.stat().st_size == seen[0]:
+        return None
+    seen[0] = f.stat().st_size
+    gaps = gaps_in(log_lines(run / "log.jsonl"))
+    j = judge(run, gaps, swapped)
+    p = newest(run, gaps, it) if j["better"] else None
+    return (p, j) if p is not None else None
+
+
 def log_lines(path: Path):
     """A log's lines one at a time, not the whole file in memory (run3's log.jsonl was 770 MB on
     2026-12-08, and a start read it whole ~10 times: ~1.5 GB each). Nothing when it doesn't exist."""
@@ -5855,6 +5870,11 @@ def make_parser():
                     help="a snapshot saved at a multiple of this many updates also plays the human copy on the decks people "
                          "play that training never uses (held_exam.jsonl; 0: never)")
     ap.add_argument("--held-exam-games", type=int, default=400)
+    ap.add_argument("--avg-match-every", type=int, default=0,
+                    help="every this many updates the averaged copy of the snapshot plays the snapshot itself, in the time the exams "
+                         "leave; once the matches together prove it better, training goes on from the newest averaged copy "
+                         "(rl/averaged.py; avg_match.jsonl; 0: never)")
+    ap.add_argument("--avg-match-games", type=int, default=400)
     ap.add_argument("--dump-rows", type=int, default=0,
                     help="measuring only: save this many randomly picked decisions of each rollout piece every update "
                          "(what the AI saw, its move, the battle's result) to --dump-dir, for tools/ceiling_test.py; 0: off")
@@ -6297,6 +6317,10 @@ def main(argv=None):
         sym_as_asked(at)
         return int(snap_at.group(1)) if snap_at else None
 
+    from rl.averaged import REACH
+    swapped_at = [0]                    # (--avg-match-every: the update training last went on from an averaged copy; in trainer.pt)
+    match_seen = [None]                 # (avg_match.jsonl's size when it was last judged)
+
     value_until = [a.value_first]       # (--value-first: the first update that teaches the moves too; kept in trainer.pt)
     stage_roll = [None]                 # (--stage-start-roll-back done at this start / due in the run: the snapshot)
     if ckpt.exists() and not a.smoke:
@@ -6358,6 +6382,7 @@ def main(argv=None):
         start = st["iteration"] + 1
         still[0] = st.get("still")
         rolled_back = st.get("rolled_back")
+        swapped_at[0] = int(st.get("swapped_at") or 0)
         if a.roll_back and a.roll_back != rolled_back:
             # the network as a saved snapshot had it (once: trainer.pt keeps which), with fresh
             # optimizer history; the update count, stage and logs carry on
@@ -6821,6 +6846,15 @@ def main(argv=None):
             return yardstick(run, exam_pipes, exam_stop, str(human), "human:held", a.held_exam_games, a.exam_workers,
                              a.held_exam_every, log=HELD_LOG, pick=exam_pick_now())
 
+        def avg_match():
+            # --avg-match-every: the averaged copy against its own snapshot, on every deck people play (rl.averaged.judge)
+            if not a.avg_match_every:
+                return False
+            from rl.averaged import MATCH_LOG
+            from rl.exam import yardstick
+            return yardstick(run, exam_pipes, exam_stop, "", "human:all", a.avg_match_games, a.exam_workers, a.avg_match_every,
+                             first=swapped_at[0] + REACH if swapped_at[0] else 0, log=MATCH_LOG, pick=exam_pick_now(), against_itself=True)
+
         def exam_pick_now():
             # --exam-pick: "auto" = as the AI plays for real from run3's stage 8 on, sampled before; run5's stages
             # count from 1 again and always play as for real
@@ -6840,7 +6874,7 @@ def main(argv=None):
                 try:
                     watch_run(run, exam_pipes, exam_stop, exam_decks_now, a.exam_games, a.exam_workers, report=report,
                               opponent=lambda: stages[cur["stage"]][1], since=lambda: max(cur["since"], a.exam_from - 1),
-                              balanced=balanced_now, between=lambda: rf_yardstick() or held_exam(), pick=exam_pick_now)
+                              balanced=balanced_now, between=lambda: rf_yardstick() or held_exam() or avg_match(), pick=exam_pick_now)
                 except Exception as e:          # noqa: BLE001
                     # Ctrl+C reaches the exam's battle programs too: when training is stopping, a
                     # battle that died with it isn't a problem
@@ -7226,6 +7260,16 @@ def main(argv=None):
                      stage_start=True, **({"from_update": frm} if frm is not None else {}))
                 stage_roll[0] = None
                 if pending:                     # (the batch already out was played by the network before: dropped)
+                    pool.gather()
+                    pending = None
+            due = swap_due(run, it, swapped_at[0], match_seen) if a.avg_match_every else None
+            if due:                             # (proven better: training goes on from it. The optimizer keeps its history: the
+                p, j = due                      # weights move less than between two snapshots a few hundred updates apart)
+                net.load_state_dict(torch.load(p, map_location="cpu", weights_only=True))
+                swapped_at[0] = it
+                note(f"training goes on from {p.name}, the average of its last snapshots: {j['score']:.1%} of {j['battles']} battles "
+                     f"against the snapshots themselves ({j['need']:.1%} is a proof)", swapped_in=p.name, at_update=it)
+                if pending:
                     pool.gather()
                     pending = None
             res = batch(pending, it)
@@ -7795,7 +7839,7 @@ def main(argv=None):
                          "hold_strength": a._hold_strength if a.hold > 0 else None,
                          "side": a._side.saved() if a._side is not None else None,
                          "stage": cur["stage"], "stage_name": stages[cur["stage"]][0], "stage_since": cur["since"],
-                         "rolled_back": rolled_back, "moved_to": moved_to}, ckpt)
+                         "rolled_back": rolled_back, "moved_to": moved_to, "swapped_at": swapped_at[0]}, ckpt)
             print(json.dumps(row), flush=True)
             log.write(json.dumps(row) + "\n")
             log.flush()

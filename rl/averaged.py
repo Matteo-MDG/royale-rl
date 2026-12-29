@@ -3,13 +3,25 @@ Learning wanders a little from snapshot to snapshot; in the average much of that
 snapshots' 54.9%). It is what plays whenever the AI isn't training - exams, matches, the phone. Training goes on from the plain
 snapshot, which knows nothing of it. <run>/averaged/avg_NNNNNN.pt beside <run>/snap_NNNNNN.pt: an ordinary saved AI.
 
+Is it better? (--avg-match-every, user 2026-12-28: "test every now and then and auto swap it in if its proven better") Now and then
+the averaged copy of a snapshot plays the snapshot itself, every two decks twice with the players changing places (avg_match.jsonl).
+judge() adds the matches up; once the averaged one is proven better, training goes on from the newest averaged copy (a swap), and
+the count starts anew with snapshots REACH updates later, whose average no longer holds anything from before it.
+
 Imports torch only when it averages: the exam, which only asks for the file, reads this too."""
+import json
 import re
 from pathlib import Path
 
 LAST = 8
 REACH = 200                 # (and no further back than this many updates of training that was kept: old files are thinned out, so right
                             # after a roll back "the last 8" of run5 at 800 would have been 325, 500 and 800)
+
+
+MATCH_LOG = "avg_match.jsonl"
+SURE = 2.4                  # (standard errors above 50% a proof takes: looked at after every match, 12 matches in a row take an average
+                            # that is no better for better 4 times in 100; with the usual 1.96, 11 times)
+LEAST, RECENT = 3, 12       # (matches a proof takes at least; older ones than the last 12 say little about today's AI)
 
 
 def number(p) -> int:
@@ -39,6 +51,36 @@ def members(run, upto: int, gaps, last: int = LAST) -> list:
     kept = [p for p in Path(run).glob("snap_*.pt")
             if number(p) <= upto and not dropped(number(p), gaps) and back[number(p)] <= REACH]
     return sorted(kept, key=number)[-last:]
+
+
+def judge(run, gaps=(), swapped: int = 0) -> dict:
+    """What the matches so far say: {"matches", "battles", "score", "need": the score that would be a proof, "better"}. Only those of
+    snapshots the run kept and from REACH updates after the last swap on (made at update `swapped`; 0: none yet)."""
+    from .lineage import dropped
+    f, rows = Path(run) / MATCH_LOG, {}
+    for ln in f.read_text(encoding="utf-8").splitlines() if f.exists() else []:
+        try:
+            e = json.loads(ln)
+            n = number(e["player"])
+            if e.get("pairs") and not dropped(n, gaps) and (not swapped or n > swapped + REACH):
+                rows[n] = e["pairs"]
+        except (ValueError, KeyError, AttributeError):
+            continue                                # (a line cut short)
+    last = [rows[n] for n in sorted(rows)[-RECENT:]]
+    k, s, q = (sum(p[i] for p in last) for i in range(3))       # (pairs of battles, their mean scores added up, those squared)
+    if k < 2:
+        return {"matches": len(last), "battles": 2 * k, "score": s / k if k else None, "need": None, "better": False}
+    score, var = s / k, max(q / k - (s / k) ** 2, 1e-4) * k / (k - 1)
+    need = 0.5 + SURE * (var / k) ** 0.5
+    return {"matches": len(last), "battles": 2 * k, "score": score, "need": need, "better": len(last) >= LEAST and score > need}
+
+
+def newest(run, gaps=(), upto: int = 10 ** 9):
+    """The newest averaged copy of a snapshot the run kept, or None."""
+    from .lineage import dropped
+    every = [(int(p.stem[4:]), p) for p in (Path(run) / "averaged").glob("avg_*.pt")]
+    every = [(n, p) for n, p in every if n <= upto and not dropped(n, gaps)]
+    return max(every)[1] if every else None
 
 
 def average(states: list) -> dict:

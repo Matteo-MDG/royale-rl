@@ -297,7 +297,7 @@ def main() -> int:
                     help="stop and start right away (a running exam is called off and picked up again later)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--unrehearsed", action="store_true",
-                    help="stop a running training for --files although watch/rehearse.py hasn't passed on them")
+                    help="stop a running training for --files that no rehearsal passed and no --check will test")
     a = ap.parse_args()
     # (user 2026-12-21: "in general when theres a pause to training that will result in a big change dont
     # automatically start it back up" - a chain that would start training on its own after such a pause is
@@ -326,8 +326,11 @@ def main() -> int:
     if a.files and not a.unrehearsed and trainer_running():
         why = unrehearsed(src, a.files)
         if why:
-            raise SystemExit(f"these files are not rehearsed ({why}): run  python -I watch/rehearse.py --root {src}  first, beside "
-                             "training. Nothing stopped, nothing started. (--unrehearsed goes ahead without)")
+            # (user 2026-12-28: the checks never run beside training, they slow it down: the restart runs them, training stopped)
+            if not a.check:
+                raise SystemExit(f"these files are not rehearsed ({why}) and there is no --check to test them with training stopped. "
+                                 "Nothing stopped, nothing started. (--unrehearsed goes ahead without)")
+            print(f"not rehearsed ({why}): --check tests these files once training has stopped", flush=True)
     it = last_update(run)
     snap = None
     if a.now:

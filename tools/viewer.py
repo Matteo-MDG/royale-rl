@@ -40,6 +40,7 @@ from rl.decks import ARCHETYPES, DECK_CHANGES, HUMAN_LABEL, changes_in, to_inter
 from rl.cards import CardTable  # noqa: E402
 from rl.replay import display_names  # noqa: E402
 from rl.deck_names import HumanDecks  # noqa: E402
+from rl.averaged import judge, plays_as  # noqa: E402
 from rl.lineage import gap_of  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))      # (python -I leaves this folder out)
 import deck_types  # noqa: E402
@@ -379,6 +380,7 @@ class RunStats:
         self.battle_drops: list[tuple] = []
         self.gaps: list[tuple] = []         # each roll back: (snapshot it went back to, at which update)
         self.at: dict = {}          # update -> (training seconds, battles) by its end
+        self.swapped = 0            # the update training last went on from its averaged copy (rl.averaged)
         self.at_dec: dict = {}      # update -> decisions by its end (for a roll back: _rolled_back)
         # each number's own last KEEP updates that had it (now only read for the numbers that
         # stopped before the kept rows: _stopped). Kept as (update, value, at_s, at_battles), not the
@@ -488,6 +490,7 @@ class RunStats:
                      # measuring only: what is saved or measured beside training, never what it learns
                      # ("--dump-rows 10 -> 120" drew a line on 2026-12-17 and the user asked why)
                      "held_exam_every", "held_exam_games", "exam_decks", "exam_from",
+                     "avg_match_every", "avg_match_games",    # (its swaps draw their own lines)
                      "start_from",    # (a new run's first weights: nothing once it has begun)
                      "micro",         # (the learning batch's pieces: the same step, less memory)
                      "dump_rows", "dump_dir", "dump_max_gb", "measure_every", "measure_piece",
@@ -653,6 +656,9 @@ class RunStats:
                     self.notes = (self.notes + [d | {"after_update": self.totals["updates"]}])[-5:]
                     if d.get("rolled_back"):
                         self._rolled_back(d)
+                    if d.get("swapped_in"):     # (rl.averaged: training went on from the averaged copy)
+                        self.swapped = int(d.get("at_update") or 0)
+                        self.events.append({"it": self.swapped, "what": "Swapped in the averaged AI"})
                     m = re.search(r"stage (\S+) (?:begins: against|now plays) the frozen \S*?snap0*(\d+)", d["note"])
                     if m:
                         self.frozen[m.group(1)] = int(m.group(2))
@@ -674,6 +680,8 @@ class RunStats:
             t["crashed"] += d.get("crashed", 0) or 0
             # where in the run this update ends: training time (pauses don't count) and battles
             d["at_s"], d["at_battles"] = round(t["seconds"]), t["battles"]
+            if d["it"] == (self._start_prev or {}).get("start"):
+                d["first"] = True                   # (a start's first update waits for every battle to begin: ~3x as long)
             self.at[d["it"]] = (d["at_s"], d["at_battles"])
             self.at_dec[d["it"]] = t["decisions"]
             if d.get("stage") is not None and d["stage"] != self._stage:
@@ -798,7 +806,7 @@ class RunStats:
         """Which state of the run's logs (log.jsonl, exam.jsonl, drift.jsonl, rf_exam.jsonl, held_exam.jsonl) a snapshot shows:
         their sizes."""
         out = []
-        for name in ("log.jsonl", "exam.jsonl", "drift.jsonl", "rf_exam.jsonl", "held_exam.jsonl"):
+        for name in ("log.jsonl", "exam.jsonl", "drift.jsonl", "rf_exam.jsonl", "held_exam.jsonl", "avg_match.jsonl"):
             try:
                 out.append(str((self.folder / name).stat().st_size))
             except OSError:
@@ -857,13 +865,17 @@ class RunStats:
             drift.sort(key=lambda e: str(e.get("player")))
             # its matches apart from the stage's exams (rl.exam.yardstick): against full-strength RoyaleFish
             # (--rf-exam-every), and on the held-back human decks (--held-exam-every)
-            yard, held = self._matches("rf_exam.jsonl"), self._matches("held_exam.jsonl")
+            yard, held, avg = self._matches("rf_exam.jsonl"), self._matches("held_exam.jsonl"), self._matches("avg_match.jsonl")
             log = self.folder / "log.jsonl"
             started = log.stat().st_ctime if log.exists() else None
             updated = log.stat().st_mtime if log.exists() else None
             return {"run": self.folder.name, "training": training_running(self.folder.name), "trainer": training_state(self.folder.name),
                     **self._rows_for(since, token), "seq": self.count, "token": self.token,
                     "keep": self.KEEP, "stopped": self._stopped(), "totals": self.totals, "exam": exam, "drift": drift, "rf_exam": yard, "held_exam": held,
+                    # (its averaged copy against itself: the matches, what they say together, the one begun or due)
+                    "avg_match": avg, "avg_match_sum": judge(self.folder, self.gaps, self.swapped),
+                    "avg_match_every": ((self._start_prev or {}).get("settings") or {}).get("avg_match_every"),
+                    "avg_match_due": self._match_due("avg_match", avg),
                     "stage_starts": self.stage_starts, "frozen": self.frozen, "gaps": self.gaps, "events": self._events(), "deck_cards": decks_now()["cards"],
                     "family_cards": decks_now()["family_cards"], "family_lists": decks_now()["family_lists"],
                     "family_list_cards": decks_now()["family_list_cards"],
@@ -934,7 +946,8 @@ class RunStats:
         if not (every > 0 and games > 0):
             return None
         done, no = {e["it"] + 1 for e in played}, lambda p: int(re.search(r"snap_0*(\d+)", p.name).group(1))
-        due = [p for p in self.folder.glob("snap_*.pt") if no(p) % every == 0 and no(p) not in done]
+        due = [p for p in self.folder.glob("snap_*.pt") if no(p) % every == 0 and no(p) not in done
+               and (kind != "avg_match" or plays_as(p) != p)]          # (no averaged copy: no match)
         had = {}
         for f in (self.folder / ("exam_partial_" + kind.split("_")[0])).glob("snap_*.jsonl"):
             try:

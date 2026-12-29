@@ -831,12 +831,29 @@ def watch_run(run_dir, pipes, stop, decks: str = "mirror:Hog 2.6 Cycle", games: 
         report(res)
 
 
+def pairs_of(partial) -> list:
+    """[pairs, the sum of their mean scores, the sum of those squared] of a finished balanced match's file: each two decks' two
+    battles, the players changing places, count as one (a lopsided pairing gives 1 and 0: that is no luck, and isn't counted as any)."""
+    import json
+    by, seen = defaultdict(list), set()
+    for ln in partial.read_text(encoding="utf-8").splitlines():
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if r["game"] not in seen:
+            seen.add(r["game"])
+            by[r["game"] // 2].append(r["won"] + 0.5 * r["draw"])
+    m = [sum(v) / 2 for v in by.values() if len(v) == 2]
+    return [len(m), sum(m), sum(x * x for x in m)]
+
+
 YARD_LOG = "rf_exam.jsonl"
 HELD_LOG = "held_exam.jsonl"            # (on the human decks training never uses: rl.decks "human:held")
 
 
 def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, workers: int, every: int,
-              first: int = 0, chunk: int = 40, log: str = YARD_LOG, pick: str = "") -> bool:
+              first: int = 0, chunk: int = 40, log: str = YARD_LOG, pick: str = "", against_itself: bool = False) -> bool:
     """A match apart from the stage's exams, to measure against something outside the run: the
     newest snapshot of a run saved at a multiple of `every` updates (from update `first`) that
     `log` (rf_exam.jsonl) doesn't have yet plays `opponent` ("royalefish:<model>") on `decks` ("vs:its
@@ -844,7 +861,9 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
     goes on at the next call, from exam_partial_rf/ - as after a restart, and before a newer snapshot's), so a new snapshot's
     stage exam never waits for more than those -> whether any were played. While it runs
     exam_now.json still says the stage's exams are waiting (it isn't one), with the match's progress. pick: as
-    watch_run's, for both sides."""
+    watch_run's, for both sides. against_itself: the opponent is the snapshot, its averaged copy plays (one without a copy is
+    left out), every two decks twice with the players changing places, other decks for each snapshot; its result has "pairs", what
+    rl.averaged.judge adds up."""
     import json
     import re
     from pathlib import Path
@@ -861,15 +880,16 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
         except (ValueError, KeyError):
             pass
     todo = [s for s in sorted(run.glob("snap_*.pt"), reverse=True)
-            if no(s) % every == 0 and no(s) - 1 >= first and s.name not in done]
+            if no(s) % every == 0 and no(s) - 1 >= first and s.name not in done and not (against_itself and plays_as(s) == s)]
     pdir = run / ("exam_partial_rf" if log == YARD_LOG else "exam_partial_" + log.split("_")[0])
     if not todo:
         return False
     # (one already begun is finished before a newer one starts: until 2026-12-26 the next snapshot due threw
     # its battles away, and with little time between the stage's exams none might ever have been finished)
-    name_of = lambda p: p.stem + "_" + partial_key(at(plays_as(p)), at(opponent), decks, games, True, YARD_FILES) + ".jsonl"  # noqa: E731
+    foe = lambda p: str(p) if against_itself else opponent      # noqa: E731
+    name_of = lambda p: p.stem + "_" + partial_key(at(plays_as(p)), at(foe(p)), decks, games, True, YARD_FILES) + ".jsonl"  # noqa: E731
     snap = next((p for p in todo if (pdir / name_of(p)).exists()), todo[0])
-    partial, player = pdir / name_of(snap), plays_as(snap)
+    partial, player, opponent = pdir / name_of(snap), plays_as(snap), foe(snap)
     for f in (list(pdir.glob("*.jsonl")) if pdir.exists() else []):
         if f.name != partial.name:
             f.unlink(missing_ok=True)
@@ -877,8 +897,9 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
     tell = lambda n: _progress(run, {"waiting": True, "yardstick": {"player": snap.name, "games": games, "done": n, "log": log,  # noqa: E731
                                                                     "started": clock["started"]}})
     try:
-        res = exam(at(player), at(opponent), decks, games, workers, pipes=pipes, stop=stop, progress=tell, balanced=decks.startswith("vs:"),
-                   partial=partial, clock=clock, limit=chunk)
+        res = exam(at(player), at(opponent), decks, games, workers, pipes=pipes, stop=stop, progress=tell,
+                   balanced=against_itself or decks.startswith("vs:"), partial=partial, clock=clock, limit=chunk,
+                   **({"first": no(snap) // every * games} if against_itself else {}))
     except ExamStopped:
         return False
     if res is None:                             # (more of it left: on at the next call)
@@ -888,6 +909,8 @@ def yardstick(run_dir, pipes, stop, opponent: str, decks: str, games: int, worke
         res.update(player=str(snap), opponent=opponent, pick=pick)
     if player != snap:
         res.update(player=str(snap), averaged=True)
+    if against_itself:
+        res["pairs"] = pairs_of(partial)
     record(res, run, log)
     partial.unlink(missing_ok=True)
     return True
@@ -1110,13 +1133,14 @@ def _run_games(player, opponent, decks, games, workers, pipes=None, stop=None, p
 
 def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 Cycle", games: int = 200,
          workers: int = 4, pipes=None, stop=None, progress=None, balanced: bool = False, partial=None,
-         clock=None, limit=None) -> dict:
+         clock=None, limit=None, first: int = 0) -> dict:
     """Score `player` against `opponent` over the fixed games. Draws count half. pipes / stop /
     progress: see _run_games; balanced: see the top. partial: a file (see the top) the games are
     written to as they end, and read back first: those already there aren't played again. clock:
     {"started": time}, moved back by the time the earlier part took (so a resumed exam's pace and
     duration are its whole own). limit (with partial): play at most this many of the games still
-    missing; with more than that missing -> None (the rest another time, from the partial file)."""
+    missing; with more than that missing -> None (the rest another time, from the partial file). first:
+    its games are first .. first + games - 1 (other games than the exams' own: other decks drawn)."""
     import json
     rows, spent = [], 0.0
     if partial is not None:
@@ -1133,7 +1157,7 @@ def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 
                     r = json.loads(ln)
                 except ValueError:
                     continue                        # (a line cut short when the run stopped)
-                if isinstance(r.get("game"), int) and 0 <= r["game"] < games and r["game"] not in seen:
+                if isinstance(r.get("game"), int) and first <= r["game"] < first + games and r["game"] not in seen:
                     seen.add(r["game"])
                     rows.append(r)
                     spent = max(spent, float(r.get("elapsed", 0.0)))
@@ -1151,7 +1175,7 @@ def exam(player: str, opponent: str = "heuristic", decks: str = "mirror:Hog 2.6 
 
     if progress is not None:
         progress(len(rows))
-    todo = [g for g in range(games) if g not in have]
+    todo = [g for g in range(first, first + games) if g not in have]
     if limit is not None and partial is not None and len(todo) > limit:
         _run_games(player, opponent, decks, todo[:limit], workers, pipes, stop,
                    (lambda n: progress(resumed + n)) if progress is not None else None, balanced, keep)

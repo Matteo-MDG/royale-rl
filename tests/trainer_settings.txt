@@ -66,6 +66,8 @@ half
 half_audit
 held_exam_every
 held_exam_games
+avg_match_every
+avg_match_games
 help
 hold
 hold_max

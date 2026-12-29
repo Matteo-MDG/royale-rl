@@ -928,6 +928,54 @@ class HumanDecks(unittest.TestCase):
             ts.stage_opponent(run, "2").unlink()
             self.assertEqual(ts.stage_opponent(run, "2").name, "x_stage2_passed_snap000350.pt")
 
+    def test_the_averaged_copy_plays_its_snapshot(self):
+        """--avg-match-every: the averaged copy against the snapshot itself, every two decks twice and other decks each time; the matches
+        count together, only a proof swaps it in, once, and nothing from before a swap or a roll back counts towards the next."""
+        import random
+        import threading
+        import rl.averaged as av
+        import rl.exam as ex
+        with tempfile.TemporaryDirectory() as d:
+            run, stop, asked = Path(d), threading.Event(), []
+            (run / "averaged").mkdir()
+            for n in (1100, 1200, 1225):
+                (run / f"snap_{n:06d}.pt").touch()
+            (run / "averaged/avg_001200.pt").touch()
+            (run / "averaged/avg_001225.pt").touch()
+
+            def games(player, opponent, decks, todo, workers, pipes, stop, progress, balanced, on_row):
+                asked.append((Path(player.split("@")[0]).name, Path(opponent.split("@")[0]).name, list(todo), balanced))
+                rows = [{"game": g, "deck": "a", "opp_deck": "b", "won": g % 4 != 1, "lost": g % 4 == 1, "draw": False} for g in todo]
+                for r in rows:
+                    on_row(r)
+                return rows
+            go = lambda: ex.yardstick(run, [], stop, "", "human:all", 8, 1, 100, chunk=4, log=av.MATCH_LOG, pick="split0.1", against_itself=True)  # noqa: E731
+            with mock.patch.object(ex, "_run_games", games):
+                self.assertEqual([go(), go(), go()], [True, True, False])       # (1100 has no averaged copy: no match)
+            self.assertEqual(asked, [("avg_001200.pt", "snap_001200.pt", list(range(96, 100)), True),
+                                     ("avg_001200.pt", "snap_001200.pt", list(range(100, 104)), True)])
+            row = json.loads((run / av.MATCH_LOG).read_text(encoding="utf-8"))
+            self.assertEqual((Path(row["player"]).name, row["score"], row["pairs"]), ("snap_001200.pt", .75, [4, 3.0, 2.5]))
+
+            def matches(by):
+                (run / av.MATCH_LOG).write_text("".join(json.dumps({"player": f"x/snap_{n:06d}.pt", "pairs": [200, 200 * s, 200 * (s * s + .1)]})
+                                                        + "\n" for n, s in by.items()) + '{"player": "cut sh', encoding="utf-8")
+            matches({1200: .6, 1300: .6})                                       # (two matches prove nothing, however good)
+            self.assertFalse(av.judge(run)["better"])
+            matches({1200: .56, 1300: .56, 1400: .56})
+            j = av.judge(run)
+            self.assertTrue(j["better"] and j["battles"] == 1200 and abs(j["score"] - .56) < 1e-9 and .52 < j["need"] < .54, j)
+            seen = [None]
+            p, _ = ts.swap_due(run, 1410, 0, seen)
+            self.assertEqual((p.name, ts.swap_due(run, 1411, 0, seen)), ("avg_001225.pt", None))        # (one look at each result)
+            self.assertIsNone(ts.swap_due(run, 1410, 1210, [None]))             # (only 1400 is later than 200 updates after that swap)
+            self.assertEqual(av.judge(run, [], 1210)["matches"], 0)
+            self.assertEqual(av.judge(run, [(1250, 1350)])["matches"], 2)       # (1300 was dropped by a roll back)
+            matches({1200: .5, 1300: .52, 1400: .5})
+            self.assertIsNone(ts.swap_due(run, 1410, 0, [None]))
+            (run / av.MATCH_LOG).unlink()
+            self.assertEqual((av.judge(run)["battles"], ts.swap_due(run, 1410, 0, [None])), (0, None))
+
     def test_the_last_exams_skip_dropped_snapshots(self):
         """A roll back's dropped snapshots don't count in the average a stage passes on: the trainer's own list and what the viewer gets."""
         import re
