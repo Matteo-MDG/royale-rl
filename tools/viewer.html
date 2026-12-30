@@ -529,7 +529,7 @@ function timePie(X, Y, r, left, col) {
 // the other side), "healing" (Heal Spirit, Battle Healer: a "+" rather than a ring); null for the rest
 // (invisibility has its own look)
 function buffKind(name) {
-  if (/^Poison/.test(name)) return "poisoned";
+  if (/Poison/.test(name)) return "poisoned";
   if (/Snare|bear_trap/i.test(name)) return "snared";
   if (/Curse/i.test(name)) return "cursed";
   if (/Heal/i.test(name)) return "healing";
@@ -537,6 +537,43 @@ function buffKind(name) {
   if (s === undefined) return null;
   if (s <= -100) return /Freeze/.test(name) && !/Zap/.test(name) ? "frozen" : "stunned";
   return s < 0 ? "slowed" : s > 0 ? "raged" : null;
+}
+// an ability on its unit while it lasts: its buff -> its full time in ms, measured in the game (0: it lasts until something ends it)
+const ABILITY_MS = {ArcherQueenRapid: 3500, BossBandit_ability_buff: 1000, goblinstein_doctor_aura: 1250, ShieldBoostMonk: 4000,
+  BerserkerHero_buff: 3500, BowlerHero_ability_buff: 7300, ElectroWizardHero_Ability_Buff: 3000, Knight_hero_AbilitySelfBuff: 5000,
+  WizardHeroAbilityBuff: 3500, ValkyrieHero_Damage_Reduction_Buff: 0};
+const ABILITY_COL = "#ffd23f", ABILITY_WAIT = 20, ABILITY_POP = 14;      // (ticks from the press until the game starts it; the burst after)
+// a unit's counters, a row each above its health bar (rl/replay.py gauges; battles from run5's restart after update 1500): damage
+// stages (orange, the next one filling), hits until a special attack (purple; all lit = the next attack is it: white edges), daggers
+// and long shots left (light blue), souls (a number), cooking (a yellow bar), darts stuck in it (green)
+const GAUGE_COL = {stage: "#ff8a2b", next: "#c45cff", ammo: "#7fe3ff", souls: "#c9a2ff", cook: "#ffd23f", dart: "#8be04e"};
+function gaugeParts([kind, v, top]) {                          // -> how full each little box is, 0 to 1
+  const n = kind === "cook" ? 1 : top, x = kind === "cook" ? v / top : v;
+  return Array.from({length: n}, (_, i) => Math.max(0, Math.min(1, x - i)));
+}
+function drawGauges(gs, X, Y, w) {
+  for (const g of gs) {
+    const [kind, v, top] = g, h = 4;
+    if (kind === "souls") {
+      ctx.font = `700 ${Math.max(9, S * 0.5)}px system-ui`; ctx.textAlign = "center"; ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.8)";
+      ctx.strokeText(v, X, Y); ctx.fillStyle = GAUGE_COL.souls; ctx.fillText(v, X, Y);
+      Y -= Math.max(9, S * 0.5) + 1; continue;
+    }
+    const parts = gaugeParts(g), gap = parts.length > 1 ? 1.5 : 0, bw = (Math.min(w, parts.length === 1 && kind === "next" ? 7 : w) - gap * (parts.length - 1)) / parts.length;
+    const x0 = X - (bw * parts.length + gap * (parts.length - 1)) / 2, ready = kind === "next" && v >= top;
+    parts.forEach((f, i) => {
+      const x = x0 + i * (bw + gap);
+      ctx.fillStyle = "rgba(0,0,0,.6)"; ctx.fillRect(x, Y - h, bw, h);
+      ctx.fillStyle = GAUGE_COL[kind]; ctx.fillRect(x, Y - h, bw * f, h);
+      if (ready) { ctx.strokeStyle = "#fff"; ctx.lineWidth = 1; ctx.strokeRect(x - 0.5, Y - h - 0.5, bw + 1, h + 1); }
+    });
+    Y -= h + 2;
+  }
+}
+// the unit whose button was pressed: named by its card or by itself; of two alike the last placed one (it has the button)
+function pressed(units, team, who) {
+  const key = who === "Goblinstein" ? "goblinstein_doctor" : who.replace(/ /g, "");
+  return units.filter(u => u[1] === team && u[2] === key).reduce((a, u) => !a || u[0] > a[0] ? u : a, null);
 }
 const BUFF_COL = {frozen: "#8fd8ff", stunned: "#ffe14d", slowed: "#4d8dff", raged: "#c45cff",
                   poisoned: "#8be04e", snared: "#2fae5a", cursed: "#ff5fb8"};
@@ -580,7 +617,7 @@ function isSpellShot(n) {
 }
 // an evolved or hero unit's name (Knight_EV1 -> Evo Knight, GiantHero -> Hero Giant), else null
 function formName(n) {
-  const evo = /^(.+)_EV\d+$/.exec(n), hero = /^(.+)Hero$/.exec(n);
+  const evo = /^(.+)_EV\d+(?:_2|_Dig)?$/.exec(n), hero = /^(.+)Hero(?:_BearForm|_Walking)?$/.exec(n);
   if (evo && NAMES[evo[1]]) return "Evo " + NAMES[evo[1]];
   if (hero && NAMES[hero[1]]) return "Hero " + NAMES[hero[1]];
   return null;
@@ -636,6 +673,8 @@ function drawLabel(text, X, Y, size = 0.42, italic = false) {
 }
 
 const UNDERGROUND = 6;          // a unit's state while it digs (Miner, Goblin Drill)
+const LANE_SWITCH = 7;          // Mighty Miner's, digging to the other side with his ability
+const digs = state => state === UNDERGROUND || state === LANE_SWITCH;
 // a digger's route between two recorded positions (frames are 4-10 ticks apart, a Miner digs ~0.65
 // tiles a tick). The engine digs along the forward axis first and then at 45 degrees, and crosses the
 // river through the middle of a bridge (x 4.3 or 13.7 tiles, y 16): measured tick by tick, this
@@ -744,15 +783,15 @@ function draw(F, N, frac, Pv, fi = 0) {
     if (goneBy && frac > 0 && !goneBy.has(id)) continue;
     const col = team ? red : blue;
     // a digger moves along its route to its next recorded position, not straight there
-    const nx = state === UNDERGROUND && nextPos.get(id);
+    const nx = digs(state) && nextPos.get(id);
     let leg = null;
     if (nx) { leg = [[u[3], u[4]], ...digLeg([u[3], u[4]], [nx[3], nx[4]])]; [x, y] = alongPath(leg, frac); }
     const X = px(x), Y = py(y);
-    if (state === UNDERGROUND) {
-      // a Miner / Goblin Drill digging: what a player sees is the dirt trail, not the unit
+    if (digs(state)) {
+      // a Miner / Goblin Drill / Mighty Miner digging: what a player sees is the dirt trail, not the unit
       // its recorded positions while it digs (found once, then extended as frames arrive), the
       // trail drawn through those up to this frame and on to where it is now
-      const at = k => P.frames[k] && P.frames[k].units.find(v => v[0] === id && v[10] === UNDERGROUND);
+      const at = k => P.frames[k] && P.frames[k].units.find(v => v[0] === id && digs(v[10]));
       let dp = digPath.get(id);
       if (!dp || fi < dp.from || (fi > dp.to && dp.open)) {
         let j = fi;
@@ -761,7 +800,10 @@ function draw(F, N, frac, Pv, fi = 0) {
         while (k + 1 < P.frames.length && k - j < 600 && at(k + 1)) k++;
         const pts = [];
         for (let f = j; f <= k; f++) { const v = at(f); if (v) pts.push([f, v[3], v[4]]); }
-        dp = {from: j, to: k, open: k + 1 >= P.frames.length, pts};
+        // (Mighty Miner: from where he stood, and he comes up at the same spot on the other side of the arena)
+        const stood = state === LANE_SWITCH && j > 0 && P.frames[j - 1].units.find(v => v[0] === id);
+        if (stood) pts.unshift([j, stood[3], stood[4]]);
+        dp = {from: j, to: k, open: k + 1 >= P.frames.length, pts, up: stood ? [18000 - stood[3], stood[4]] : null};
         digPath.set(id, dp);
       }
       ctx.strokeStyle = "rgba(122,78,40,.75)"; ctx.lineWidth = Math.max(4, 0.45 * S); ctx.lineCap = "round"; ctx.lineJoin = "round";
@@ -779,6 +821,10 @@ function draw(F, N, frac, Pv, fi = 0) {
       }
       ctx.lineTo(X, Y); ctx.stroke(); ctx.lineJoin = "miter";
       ctx.setLineDash([]); ctx.lineCap = "butt";
+      if (dp.up) {
+        ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.arc(px(dp.up[0]), py(dp.up[1]), 0.6 * S, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+      }
       ctx.fillStyle = "#7a4e28"; ctx.strokeStyle = col; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.ellipse(X, Y, 0.45 * S, 0.3 * S, 0, 0, 7); ctx.fill(); ctx.stroke();
       if (showNames) drawLabel(labelOf(name), X, Y + 0.3 * S + 11);
@@ -843,6 +889,13 @@ function draw(F, N, frac, Pv, fi = 0) {
         if (k === "frozen") { ctx.fillStyle = "rgba(170,225,255,.45)"; ctx.beginPath(); ctx.arc(X, Y, half, 0, 7); ctx.fill(); }
       });
     }
+    // its ability while it lasts: a gold ring that empties as the time runs out
+    const mine = st && st[3].find(b => b[0] in ABILITY_MS);
+    if (mine) {
+      const full = ABILITY_MS[mine[0]], left = full ? Math.max(0, Math.min(1, (mine[1] - (now - F.tick) * 50) / full)) : 1, r = half + 7;
+      ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.35)"; ctx.beginPath(); ctx.arc(X, Y, r, 0, 7); ctx.stroke();
+      ctx.strokeStyle = ABILITY_COL; ctx.beginPath(); ctx.arc(X, Y, r, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * left); ctx.stroke();
+    }
     // healing (Heal Spirit, Battle Healer): a green "+" by its top right
     if (st && st[3].some(b => buffKind(b[0]) === "healing")) {
       const c = Math.max(3, half * 0.45), hx = X + half * 0.8, hy = Y - half * 0.8;
@@ -877,9 +930,11 @@ function draw(F, N, frac, Pv, fi = 0) {
       ctx.fillText(tags.includes("a") ? "!" : "z z", X + half * 0.55, Y - half * 0.45);
     }
     if (state === 4 && SIZE.deploy && SIZE.deploy[name]) {
-      // still landing: a clock that empties as its deploy time runs out
-      const f0 = firstFrame("d" + id, fi, f => f.units.some(v => v[0] === id && v[10] === 4));
-      const left = 1 - (now - P.frames[f0].tick) * 50 / SIZE.deploy[name];
+      // still landing: a clock that empties as its deploy time runs out (looked up again when it can't be that landing: Mighty
+      // Miner lands a second time where he comes up)
+      const landed = () => 1 - (now - P.frames[firstFrame("d" + id, fi, f => f.units.some(v => v[0] === id && v[10] === 4))].tick) * 50 / SIZE.deploy[name];
+      let left = landed();
+      if (left < -0.2 || left > 1) { since.delete("d" + id); left = landed(); }
       timePie(X, Y, Math.max(5, half * 0.6), left, "rgba(255,255,255,.85)");
     }
     if (state !== 4 && SIZE.life && SIZE.life[name]) {
@@ -889,6 +944,7 @@ function draw(F, N, frac, Pv, fi = 0) {
       const left = 1 - (now - P.frames[f0].tick) * 50 / SIZE.life[name];
       timePie(X, Y, Math.max(5, half * 0.7), left, "rgba(170,225,255,.95)");
     }
+    if (u[13] && state !== 4) drawGauges(u[13], X, Y - half - (st && st[2] > 0 && st[1] > 0 ? 15 : 10), Math.max(2 * half, S * 1.3));
     if (mhp > 0) {
       const w = Math.max(2 * half, S * 0.9), f = Math.max(0, Math.min(1, hp / mhp));
       ctx.fillStyle = "rgba(0,0,0,.45)"; ctx.fillRect(X - w / 2, Y - half - 6, w, 4);
@@ -908,6 +964,26 @@ function draw(F, N, frac, Pv, fi = 0) {
     }
     ctx.globalAlpha = 1;
   }
+  // an ability pressed: a gold ring that closes in on its unit until the game starts it (~1 s), then a burst
+  for (const [tk, team, who, , ab] of P.allPlays) {
+    const age = now - tk;
+    if (!ab || age < 0 || age > ABILITY_WAIT + ABILITY_POP) continue;
+    const key = `a${team}:${tk}`;
+    if (!since.has(key)) {
+      const f = P.frames.findLast((g, i) => i <= fi && g.tick <= tk) || F, u = pressed(f.units, team, who) || pressed(F.units, team, who);
+      if (u) since.set(key, u[0]);
+    }
+    const u = byId.get(since.get(key));
+    if (!u || (goneBy && frac > 0 && !goneBy.has(u[0]))) continue;
+    const [x, y] = pos(u), X = px(x), Y = py(y), r = Math.max(3, (SIZE.radius[u[2]] || 0.5) * 0.9 * S);
+    const pop = age > ABILITY_WAIT, k = pop ? (age - ABILITY_WAIT) / ABILITY_POP : age / ABILITY_WAIT;
+    if (pop) {
+      setA(0.45 * (1 - k)); ctx.fillStyle = ABILITY_COL; ctx.beginPath(); ctx.arc(X, Y, r + 1.8 * k * S, 0, 7); ctx.fill();
+    }
+    setA(pop ? 1 - k : 0.35 + 0.65 * k); ctx.strokeStyle = ABILITY_COL; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(X, Y, pop ? r + 1.8 * k * S : r + 3 + 1.8 * (1 - k) * S, 0, 7); ctx.stroke();
+  }
+  setA(1);
   if ($("fx").checked && F.fx) drawFx(F, N, frac, Pv, fi);
   ctx.globalAlpha = 1;
 }
@@ -1114,7 +1190,10 @@ function nextBattle(list, id, keepUp) {
 }
 // the steady speed for battle g: 1x to 8x, 4x while the time between battles can't be told
 function autoSpeed(list, g) {
-  const at = list.filter(x => x.ended).slice(-11).map(x => x.ended), gap = (at[at.length - 1] - at[0]) / (at.length - 1);
+  // (without the time training was paused: one far longer than the usual gap would have slowed the next ten battles to 1x)
+  const at = list.filter(x => x.ended).slice(-11).map(x => x.ended), each = at.slice(1).map((t, i) => t - at[i]);
+  const usual = [...each].sort((a, b) => a - b)[each.length >> 1], kept = each.filter(x => x <= 5 * Math.max(usual, 10));
+  const gap = kept.reduce((s, x) => s + x, 0) / kept.length;
   if (!(gap >= 10 && gap <= 600) || !g.ticks || !g.done) return 4;
   const waiting = list.filter(x => x.id > g.id && x.done).length;
   const secs = Math.max(5, gap * STRETCH[Math.min(waiting, STRETCH.length - 1)] - HOLD_MS / 1000);
@@ -1924,7 +2003,7 @@ function renderLists(rows, deck, stageStarts, events, familyLists, pairWindow) {
   rows_now = rows;
   // (updates from before list_all count their battles against the frozen copy: the line keeps its past)
   const since = (rows.find(r => r.list_all) || {}).it, all = since !== undefined;
-  const any = rows.some(r => r.list_all || r.list_frozen);
+  const any = rows.some(r => r.list_all || r.list_frozen || r.human_rules || r.human_kinds);     // (human decks: counted by type)
   $("listSec").hidden = !any;
   if (!any) return;
   const lists = !deck ? [] : (familyLists && familyLists[deck]) || [];

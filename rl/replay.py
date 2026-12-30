@@ -8,6 +8,7 @@ started, so the viewer can replay it at the pace training played it), then {"end
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -33,7 +34,8 @@ def load_starts(path) -> dict:
             continue
         r = json.loads(line)
         r["decks"] = tuple(DeckEntry(**d) for d in r["decks"])
-        r["plays"] = [tuple(p) for p in r["plays"]]
+        # (one copy of each card name: every worker holds all the records)
+        r["plays"] = [(p[0], p[1], sys.intern(p[2]), *p[3:]) for p in r["plays"]]
         out.setdefault((r["decks"][0].label, r["decks"][1].label), []).append(r)
     return out
 
@@ -49,15 +51,62 @@ def _status(u):
     return [u.flags, u.shield, u.shield_max, [[n, ms] for n, ms in u.buffs]]
 
 
+RAMP_MS = {"InfernoTower": 2000, "InfernoDragon": 2000, "MightyMiner": 2000}   # (each damage stage; rl/effects.json "ramp")
+_VARS: dict = {}
+
+
+def gauges(u) -> list:
+    """The counters a player sees on a unit, for the viewer: [[kind, value, top]...], each measured in the game (watch/gauge_true.py,
+    2026-12-29). "stage": damage stages, 1 to top, the fraction = how far to the next one (Inferno Tower / Dragon, Mighty Miner, Little
+    Prince, the hero Mini P.E.K.K.A's levels, the evolved Giant's rage); "next": hits counted toward a special attack, which comes at
+    top; "ammo": the Dagger Duchess's daggers, the evolved Musketeer's long shots; "souls"; "cook": the Royal Chef's next pancakes, of
+    1000; "dart": the evolved Dart Goblin's darts on it (its poison is strongest from 7)."""
+    if not _VARS:
+        from .env import UNIT_VARS, _java_hash
+        _VARS.update({_java_hash(n): n for n in UNIT_VARS})
+    v = {_VARS.get(h): n for h, n in u.variables}
+    t = (tuple(u.timers) + (-1,) * 21)[:21]
+    out = []
+    ms = u.clock if u.name in RAMP_MS and u.state == 2 else -1
+    if v.get("InfernoDragon_EV1_AttackCount", 0) > 0:          # (evolved: kept from target to target; a hit every 400 ms)
+        ms = (v["InfernoDragon_EV1_AttackCount"] + 1) * 400
+    if ms > 0:
+        out.append(["stage", round(min(3.0, 1 + ms / 2000), 2), 3])
+    if v.get("LP_AttackCount", 0) > 0:                         # (faster from his 4th and 7th shot in a row)
+        out.append(["stage", round(min(3.0, 1 + v["LP_AttackCount"] / 3), 2), 3])
+    if t[5] > 0 and t[7] > 0:                                  # (a bar that fills up to a level)
+        out.append(["stage", round(min(float(t[7]), max(0, t[6]) + min(0.99, max(0, t[4]) / t[5])), 2), t[7]])
+    if v.get("giant_evo_started_rage"):
+        out.append(["stage", min(3, max(1, v.get("giant_evo_current_attack_sequence", 0))), 3])
+    if u.enchant >= 0 and u.enchant_n > 1:                     # (a Rune Giant's: the attack made at enchant_n - 1)
+        out.append(["next", min(u.enchant, u.enchant_n - 1), u.enchant_n - 1])
+    if "MegaKnight_EV1_Do_Uppercut_Counter" in v:
+        out.append(["next", v["MegaKnight_EV1_Do_Uppercut_Counter"] % 2, 1])
+    if "Princess_EV1_attack_count" in v:                       # (her 1st, 3rd, 5th... volley freezes)
+        out.append(["next", 1 - v["Princess_EV1_attack_count"] % 2, 1])
+    if "AngryBarbarian_EV_has_projectile" in v:                # (the weapon to throw: in hand or not)
+        out.append(["next", int(v["AngryBarbarian_EV_has_projectile"] > 0), 1])
+    if t[15] > 0 and t[14] >= 0:
+        out.append(["ammo", t[14], t[15]])
+    if v.get("SkeletonKing_ResurrectCharges", 0) > 0:
+        out.append(["souls", v["SkeletonKing_ResurrectCharges"], 10])
+    if t[18] >= 0:
+        out.append(["cook", min(1000, t[18]), 1000])
+    if v.get("BlowdartEvo_Hits", 0) > 0:
+        out.append(["dart", min(7, v["BlowdartEvo_Hits"]), 7])
+    return out
+
+
 def frame_of(env, plays: list) -> dict:
-    """units: [id, team, name, x, y, hp, max_hp, air, building, tower, state, target, status]
-    (status: _status), sent: the plays sent in the last 40 ticks as [tick, team, card, x, y].
+    """units: [id, team, name, x, y, hp, max_hp, air, building, tower, state, target, status], and gauges(u) as a 14th
+    where it has any (from run5's restart after 1500). (status: _status), sent: the plays sent in the last 40 ticks as [tick, team, card, x, y].
     Pieces with no HP at all (death bombs on their fuse, the Lumberjack's Rage bottle, a falling
     Skeleton Barrel: battle.bombs) are units too, with hp -1 (from run3 ~16150)."""
     b = env.battle
     tower_ids = {tw.id for tw in b.towers}
     units = [[u.id, u.team, u.name, u.x, u.y, u.hp, u.max_hp, int(u.air), int(u.building),
-              int(u.id in tower_ids), u.state, u.target, _status(u)] for u in b.units + getattr(b, "bombs", [])]
+              int(u.id in tower_ids), u.state, u.target, _status(u)] + ([g] if (g := gauges(u)) else [])
+             for u in b.units + getattr(b, "bombs", [])]
     sent = [[s[0], t, s[1], s[2], s[3]] for t in (0, 1) for s in getattr(b, "sent", [[], []])[t]
             if b.tick - s[0] <= 40]
     players = []

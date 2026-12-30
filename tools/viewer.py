@@ -196,7 +196,11 @@ def decks_now() -> dict:
 decks_now()
 SPELL_KEYS = [k for k in CARD_KEYS if CardTable().kind(k) == "spell"]
 _FX = json.loads((Path(__file__).resolve().parent / "effect_radius.json").read_text(encoding="utf-8"))
-RADIUS, ROLL, LIFE, BUFF_SPEED = _FX["radius"], _FX.get("roll", {}), _FX.get("life", {}), _FX.get("buff_speed", {})
+RADIUS, ROLL, LIFE = _FX["radius"], _FX.get("roll", {}), _FX.get("life", {})
+# every buff that slows, speeds up or stops a unit, by the game's own data (2026-12-29: the viewer's own list had missed 23 of them,
+# the hero Ice Wizard's slow and the Electro Dragon's stun among them)
+BUFF_SPEED = {**{k: v["speed"] for k, v in json.loads((Path(__file__).resolve().parents[1] / "rl" / "effects.json").read_text(
+    encoding="utf-8"))["buffs"].items() if v.get("speed")}, **_FX.get("buff_speed", {})}
 # (box: an area shaped as a rectangle, [half width, half height] in tiles; hide: the game's helper areas,
 # never shown - both from tools/fill_effects.py, 2026-12-18)
 BOX, MARK = _FX.get("box", {}), _FX.get("marker", [])

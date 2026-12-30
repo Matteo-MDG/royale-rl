@@ -645,8 +645,12 @@ class EngineBattle:
                     sent = [e for e in self.sent[u.team] if len(e) > 4 and e[4] and u.name.startswith(e[1])]
                     if sent:
                         self.dig_target[u.id] = (sent[-1][2], sent[-1][3])
-            alive_units = {u.id for u in units}
-            self.dig_target = {i: t for i, t in self.dig_target.items() if i in alive_units}
+                # Mighty Miner digging with his ability: he always comes up at the same spot on the other side of the arena
+                # (measured from 13 spots, 2026-12-29: exact, a building there or not)
+                elif u.state == 7 and u.id not in self.dig_target and u.id in before:
+                    self.dig_target[u.id] = (ARENA_W - before[u.id][0], before[u.id][1])
+            digging = {u.id for u in units if u.state in (6, 7)}          # (up again: his next dig goes elsewhere)
+            self.dig_target = {i: t for i, t in self.dig_target.items() if i in digging}
             alive_fx = {e[0] for e in effects}
             self.fx_born = {i: self.fx_born.get(i, self.tick) for i in alive_fx}
             self.fx_target = {i: t for i, t in self.fx_target.items() if i in alive_fx}

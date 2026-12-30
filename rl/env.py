@@ -178,6 +178,8 @@ N_ACTIONS = PLAY_BASE + N_SLOTS * CELLS
 DRAW_ROWS = 1024
 MAX_UNITS = 64
 UNDERGROUND = 6                        # unit state while travelling underground (Miner, Goblin Drill)
+LANE_SWITCH = 7                        # Mighty Miner's, digging to the other side with his ability (no card on its way)
+DIGS = (UNDERGROUND, LANE_SWITCH)
 GRID_C = 10
 UNIT_F = 25
 # HP read into the inputs at most this much: the engine gives helper objects huge HP (the hero
@@ -786,7 +788,7 @@ class Encoder:
             cat = 3 if u.tower else 2 if u.building else 1 if u.air else 0
             for c in cols:
                 col = self.view_col(team, c)
-                if u.state != UNDERGROUND and u.hp > 0 and u.name not in FILLER_HP:     # underground: no HP shown
+                if u.state not in DIGS and u.hp > 0 and u.name not in FILLER_HP:     # underground: no HP shown
                     grid[(0 if own else 4) + cat, row, col] += share * min(u.hp, HP_CAP) / 1000.0
                 grid[8 if own else 9, row, col] += share
             rows.append((0 if own else 1, abs(vy - king_y), u, vy, own))
@@ -837,7 +839,8 @@ class Encoder:
             # it by a bridge, so many targets share the same path), not its target or its HP - to
             # EITHER player (2026-12-20, user: neither sees an underground Miner's or drill's health
             # or where it comes up; until then its owner was shown all of it)
-            under = u.state == UNDERGROUND
+            # (Mighty Miner's dig the same, and where he comes up: in plain sight, the same spot on the other side; 2026-12-29)
+            under = u.state in DIGS
             hidden = under
             # (a King Tower asleep - inactive, or waiting to switch on - has the enemy's right-hand princess
             # tower as its target in the engine, though it shoots nothing: not shown, 2026-12-14, as it told
@@ -1882,7 +1885,7 @@ class _Base:
             had = {u.id for u in self.battle.units if u.team == team and u.name == lands} if lands else set()
             reach = spell_reach(card)
             foes = [u for u in self.battle.units if u.team != team]
-            blind = not any(u.hp > 0 and u.state != UNDERGROUND and not u.tower and (reach is None or can_hit(reach, u))
+            blind = not any(u.hp > 0 and u.state not in DIGS and not u.tower and (reach is None or can_hit(reach, u))
                             and self._in_spell_area(team, card, x, y, u, 0.5) for u in foes)
             self.spell_pending[team].append({"card": card, "x": x, "y": y, "t": self.battle.tick, "n": n, "had": had,
                                              "blind": blind, "board": {u.id for u in foes}})
@@ -1933,7 +1936,7 @@ class _Base:
         if card not in self.SPELL_AREA:
             return
         inside = lambda u, pad: self._in_spell_area(team, card, x, y, u, pad)     # noqa: E731
-        foes = [u for u in self.battle.units if u.team != team and u.hp > 0 and u.state != UNDERGROUND] + list(killed)
+        foes = [u for u in self.battle.units if u.team != team and u.hp > 0 and u.state not in DIGS] + list(killed)
         # only the units it can hit (game data: The Log, Barbarian Barrel and Earthquake don't hit
         # air units; user 2026-12-06 - before ~20400 every unit in its area counted)
         reach = spell_reach(card)
@@ -2475,14 +2478,21 @@ class TwoPlayerEnv(_Base):
         game refuses it: not the same battle after all - and the players take over there.
         -> whether every play up to `until` was made. chunk: run at most that many ticks at a time
         (the same battle), so replay_fell - the tick each team's first tower fell, None if none
-        did - is known to within chunk ticks (else only to the next play)."""
+        did - is known to within chunk ticks (else only to the next play). An ability press is
+        (tick, team, "*", button, 0): button 0 or 1 of ability_buttons (human games: watch/human_starts_file.py)."""
         b, far, i = self.battle, 10 ** 9, 0
         self.replay_fell = [None, None]
         while not b.over and b.tick < until:
             while i < len(plays) and plays[i][0] <= b.tick:
                 _, team, card, col, row = plays[i]
-                col = self.enc.view_col(team, col)         # (logged in the arena's columns)
                 i += 1
+                if card == "*":
+                    if not self._mask(team)[ABILITY + col]:
+                        self.busy = [b.tick, b.tick]
+                        return False
+                    self._apply(team, ABILITY + col)
+                    continue
+                col = self.enc.view_col(team, col)         # (logged in the arena's columns)
                 hand = list(b.players[team].hand[:N_SLOTS])
                 if card not in hand or not self._mask(team)[play_action(hand.index(card), col, row)]:
                     self.busy = [b.tick, b.tick]

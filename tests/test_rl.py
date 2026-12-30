@@ -1642,6 +1642,8 @@ const walls = [0, 0.1, 0.4, 72.4, 72.5].map(wall => ({wall})); walls.forEach((f,
 const one = [{id: 1, file: "a", done: false}], own = [{id: 1, done: false}];
 console.log(JSON.stringify({at: walls.map(f => +f.at.toFixed(3)), noWall: playedAt({tick: 1}, undefined) === undefined, wait, longest, slow: Math.min(...speeds), fast: Math.max(...speeds), skipped: shown.filter((x, i) => i && x !== shown[i - 1] + 1).length,
   n: shown.length, one: playable(one, null).length, own: playable(own, null).length, none: nextBattle([], null, true), any: autoSpeed(one, one[0]),
+  paused: [0, 600, 3600, 10800].map(p => { const l = [...Array(15).keys()].map(i => ({id: i, file: "f", done: true, ticks: 3600, ended: 1000 + 65 * i + (i > 12 ? p : 0)}));
+    return autoSpeed(l, l[14]).toFixed(2); }),
   far: nextBattle([1, 2, 3, 4, 5].map(id => ({id})), 1, true).id, order: nextBattle([1, 2, 3, 4, 5].map(id => ({id})), 1, false).id}));""" % json.dumps(
             [[1000 + sum(gaps[:i + 1]), x] for i, x in enumerate(secs)])
         out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=60, check=True).stdout)
@@ -1651,6 +1653,7 @@ console.log(JSON.stringify({at: walls.map(f => +f.at.toFixed(3)), noWall: played
         self.assertLessEqual(out["skipped"], 1, out)
         self.assertTrue(1 <= out["slow"] and out["fast"] <= 8, out)
         self.assertEqual([out[k] for k in ("one", "own", "none", "any", "far", "order")], [1, 1, None, 4, 3, 2])
+        self.assertEqual(len(set(out["paused"])), 1, out["paused"])                 # (a pause in training doesn't change it: 2026-12-29)
 
     def test_a_waiting_extra_match_is_still_told(self):
         """The begun match (its battles so far) while a stage exam plays; else the newest snapshot due; none: None."""
@@ -6715,6 +6718,24 @@ console.log(JSON.stringify([{trainer: T(false), updated: at, now: at + 600}, {tr
         self.assertEqual(shown(new, "[at(rows[0], 'Miner'), at(rows[0], 'Hog Control'), at(rows[10], 'Hog Control'), at(rows[10], 'Miner')]"),
                          [[1, 2], None, [1, 2], [0.5, 1]])
 
+    def test_deck_win_graphs_show_whichever_way_battles_are_counted(self):
+        """Wins by list shows when the updates the page holds have battles counted by deck type only (2026-12-29: it hid itself once
+        the last update with our own lists, 422, was too old to be loaded)."""
+        import json
+        import re
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node isn't installed")
+        html = (Path(__file__).parent.parent / "tools" / "viewer.html").read_text(encoding="utf-8")
+        line = re.search(r"  const any = rows\.some\([^\n]*\n", html).group(0)
+        for key, want in (("list_all", True), ("list_frozen", True), ("human_rules", True), ("human_kinds", True), ("steps", False)):
+            js = f"const rows = [{{it: 1}}, {json.dumps({'it': 2, key: {'Miner': [1, 2]}})}];\n{line}console.log(JSON.stringify(any));"
+            out = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=30)
+            self.assertEqual(out.returncode, 0, out.stderr[-500:])
+            self.assertIs(json.loads(out.stdout), want, key)
+
     def test_predictions_have_plain_names_on_the_graphs(self):
         """Every side prediction switched on shows in words, not as its command option (2026-12-27: '--aux-damage 0.0 -> 1.0')."""
         import re
@@ -6996,6 +7017,114 @@ console.log(JSON.stringify([{trainer: T(false), updated: at, now: at + 600}, {tr
         known = set((ROOT / "tests" / "trainer_settings.txt").read_text(encoding="utf-8").split())
         now = {x.dest for x in ap._actions}
         self.assertEqual(now - known, set(), "new settings: a helper for HELPERS, or plain? then add them to tests/trainer_settings.txt")
+
+    def test_every_slow_stun_and_poison_has_a_look(self):
+        """Each buff that by the game's data slows, speeds up, stops or poisons a unit gets its ring in the viewer (2026-12-29: 23 had
+        none, as the viewer kept a list of its own)."""
+        import json
+        import shutil
+        import subprocess
+        from tools.viewer import BUFF_SPEED
+        buffs = json.loads((Path(__file__).parent.parent / "rl" / "effects.json").read_text(encoding="utf-8"))["buffs"]
+        want = [k for k, v in buffs.items() if v.get("speed") or "Poison" in k]
+        self.assertGreater(len(want), 60)
+        self.assertEqual([k for k in want if buffs[k].get("speed") and BUFF_SPEED.get(k) != buffs[k]["speed"]], [])
+        if not shutil.which("node"):
+            self.skipTest("no node")
+        html = viewer_page()
+        js = f"const BUFF_SPEED = {json.dumps(BUFF_SPEED)};" + html[html.index("function buffKind("):html.index("// an ability on its unit while it lasts")]
+        js += f"console.log(JSON.stringify({json.dumps(want)}.map(buffKind)));"
+        kinds = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=60, check=True).stdout)
+        look = dict(zip(want, kinds))
+        self.assertEqual([k for k in want if look[k] is None], [])
+        self.assertEqual([look[k] for k in ("BlowdartPoisonBuff", "IceWizardHeroSlow", "electro_dragon_hit_buff")], ["poisoned", "slowed", "stunned"])
+
+    def test_counters_on_units_are_recorded_and_drawn(self):
+        """The counters a player sees on a unit (damage stages, hits until a special attack, daggers, souls, cooking) are recorded with the
+        values measured in the game, only on units that have one, and the viewer fills its boxes by them (user 2026-12-29)."""
+        import json
+        import re
+        import shutil
+        import subprocess
+        from types import SimpleNamespace
+        from rl.env import _java_hash
+        from rl.replay import frame_of, gauges
+
+        def unit(name, var=(), t=None, **kw):
+            timers = [-1] * 21
+            for k, v in (t or {}).items():
+                timers[k] = v
+            u = Unit(70, 0, name, 9000, 9000, 100, 100, state=kw.pop("state", 2), timers=tuple(timers),
+                     variables=tuple((_java_hash(n), v) for n, v in var))
+            for k, v in kw.items():
+                setattr(u, k, v)
+            return u
+        inf, lp, mk = "InfernoDragon_EV1_AttackCount", "LP_AttackCount", "MegaKnight_EV1_Do_Uppercut_Counter"
+        for u, want in (
+                (unit("InfernoTower", clock=1950), ["stage", 1.98, 3]), (unit("InfernoTower", clock=2050), ["stage", 2.02, 3]),
+                (unit("MightyMiner", clock=9000), ["stage", 3.0, 3]), (unit("InfernoDragon_EV1", [(inf, 4)], clock=100), ["stage", 2.0, 3]),
+                (unit("InfernoDragon_EV1", [(inf, 9)], state=1), ["stage", 3.0, 3]), (unit("LittlePrince", [(lp, 3)]), ["stage", 2.0, 3]),
+                (unit("LittlePrince", [(lp, 14)]), ["stage", 3.0, 3]), (unit("MiniPekkaHero", t={4: 11000, 5: 22000, 6: 1, 7: 3}), ["stage", 1.5, 3]),
+                (unit("Golem", enchant=2, enchant_n=3), ["next", 2, 2]), (unit("MegaKnight_EV1", [(mk, 1)]), ["next", 1, 1]),
+                (unit("Princess_EV1", [("Princess_EV1_attack_count", 4)]), ["next", 1, 1]), (unit("DaggerDuchess", t={14: 5, 15: 8}), ["ammo", 5, 8]),
+                (unit("SkeletonKing", [("SkeletonKing_ResurrectCharges", 6)]), ["souls", 6, 10]), (unit("ChefTowerKing", t={18: 500}), ["cook", 500, 1000])):
+            self.assertEqual(gauges(u), [want], u.name)
+        for u in (unit("InfernoTower", clock=3000, state=1), unit("Knight", clock=3000), unit("LittlePrince", [(lp, 0)])):
+            self.assertEqual(gauges(u), [], u.name)
+        b = FakeBattle()
+        b.units = list(b.units) + [unit("InfernoTower", clock=2000)]
+        rows = frame_of(SimpleNamespace(battle=b), [])["units"]
+        self.assertEqual([len(r) for r in rows], [13] * (len(rows) - 1) + [14])
+        html = viewer_page()
+        colors = set(re.findall(r"(\w+): \"#", re.search(r"const GAUGE_COL = \{(.*?)\};", html).group(1)))
+        src = (Path(__file__).parent.parent / "rl" / "replay.py").read_text(encoding="utf-8")
+        self.assertEqual(colors, set(re.findall(r'out\.append\(\["(\w+)"', src)))              # (every kind recorded has its color)
+        if not shutil.which("node"):
+            self.skipTest("no node")
+        js = html[html.index("function gaugeParts("):html.index("function drawGauges(")]
+        js += 'console.log(JSON.stringify([["stage", 1.5, 3], ["cook", 250, 1000], ["ammo", 2, 3]].map(gaugeParts)));'
+        out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=60, check=True).stdout)
+        self.assertEqual(out, [[1, 0.5, 0], [0.25], [1, 1, 0]])
+
+    def test_an_ability_shows_on_the_unit_that_pressed_it(self):
+        """The viewer finds the unit whose ability was pressed (of two alike the last placed one, Goblinstein's doctor), takes Mighty
+        Miner's dig for one, and every ability it draws a clock for is a buff the game has (2026-12-29)."""
+        import json
+        import re
+        import shutil
+        import subprocess
+        html = viewer_page()
+        ms = re.search(r"const ABILITY_MS = \{(.*?)\};", html, re.S).group(1)
+        names = re.findall(r"(\w+): \d+", ms)
+        self.assertGreaterEqual(len(names), 10)
+        known = json.dumps(json.loads((Path(__file__).parent.parent / "rl" / "effects.json").read_text(encoding="utf-8")))
+        self.assertEqual([n for n in names if f'"{n}"' not in known], [])
+        if not shutil.which("node"):
+            self.skipTest("no node")
+        js = html[html.index("function pressed("):html.index("const BUFF_COL")] + "\n".join(
+            re.search(rf"^const {k} = .*$", html, re.M).group(0) for k in ("UNDERGROUND", "LANE_SWITCH", "digs")) + """
+const U = [[5, 0, "MightyMiner"], [9, 0, "MightyMiner"], [11, 1, "MightyMiner"], [3, 1, "goblinstein_doctor"], [4, 1, "GoblinMonster"]];
+const id = (t, n) => (pressed(U, t, n) || [null])[0];
+console.log(JSON.stringify([id(0, "Mighty Miner"), id(0, "MightyMiner"), id(1, "Mighty Miner"), id(1, "Goblinstein"), id(0, "Monk"), [1, 6, 7, 10].map(digs)]));"""
+        out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=60, check=True).stdout)
+        self.assertEqual(out, [9, 9, 11, 3, None, [False, True, True, False]])
+
+    def test_mighty_miner_digs_like_a_miner(self):
+        """Mighty Miner digging with his ability (state 7) is shown to both players as a Miner underground is: no health, not where
+        he aims; and where he comes up, which is in plain sight (user 2026-12-29)."""
+        from rl.env import ARENA_W, LANE_SWITCH
+        enc, b = Encoder(CARDS), FakeBattle()
+        u = Unit(70, 0, "MightyMiner", 6000, 11500, 2000, 2250, state=1); b.units = list(b.units) + [u]
+        row = lambda t: (lambda o: o["units"][list(o["unit_ids"]).index(enc.vocab.unit("MightyMiner"))])(enc.observe(b, t))    # noqa: E731
+        for t in (0, 1):
+            self.assertEqual((float(row(t)[24]), float(row(t)[2]) > 0), (0.0, True))
+        full = enc.observe(b, 0)["grid"][:8].sum()
+        u.state, u.target, b.dig_target = LANE_SWITCH, b.units[0].id, {70: (14500, 11500)}
+        for t in (0, 1):
+            r = row(t)
+            self.assertEqual([float(v) for v in r[[2, 3, 8, 16, 18, 24]]], [0, 0, 0, 1, 0, 1])
+            self.assertAlmostEqual(float(r[17]), 8500 / ARENA_W, places=5)
+        self.assertLess(enc.observe(b, 0)["grid"][:8].sum(), full)
 
     def test_evo_drill_next_spots(self):
         """The evolved Goblin Drill's next two spots: the game's rule, shown to both players from when it is first up (never before),
@@ -10765,6 +10894,44 @@ class WithBackend(unittest.TestCase):
                 self.assertEqual(list(got), [("hog", "pump")])
                 self.assertEqual(got[("hog", "pump")][0]["decks"][1], PUMP)
                 self.assertEqual(got[("hog", "pump")][0]["plays"], plays)
+        finally:
+            env.close()
+
+    def test_recorded_ability_pressed_again(self):
+        """A record's ability presses (tick, team, "*", button, 0) are made again too (starts from human games): the same battle at
+        the take-over, the press among them, and a press that can't be made ends the replay there."""
+        from rl.agents import HeuristicAgent
+        from rl.decks import DeckEntry
+        from rl.env import TwoPlayerEnv
+        queen = DeckEntry(["ArcherQueen", "Knight", "Archer", "Fireball", "Zap", "Cannon", "Skeletons", "Musketeer"], "archetype", "queen")
+        env = TwoPlayerEnv(seed=2)
+        state = lambda b: (b.tick, [tw.hp for tw in b.towers], sorted((u.name, u.x, u.y, u.hp) for u in b.units),   # noqa: E731
+                           [round(p.elixir, 3) for p in b.players], [len(x) for x in b.abilities])
+        try:
+            obs, info = env.reset(seed=22, decks=(queen, queen))
+            b, bots, plays = env.battle, (HeuristicAgent(seed=3), HeuristicAgent(seed=4)), []
+            while b.tick < 4000 and not b.over and (sum(p[2] == "*" for p in plays) < 2 or b.tick < plays[-1][0] + 60):
+                m, acts = env.action_masks(), [WAIT, WAIT]
+                for t in (0, 1):
+                    if not info[t]["acting"]:
+                        continue
+                    if m[t][ABILITY]:
+                        acts[t] = ABILITY
+                        plays.append((b.tick, t, "*", 0, 0))
+                        continue
+                    acts[t] = bots[t](obs[t], m[t], info[t])
+                    if acts[t] >= PLAY_BASE:
+                        slot, cell = divmod(int(acts[t]) - PLAY_BASE, CELLS)
+                        plays.append((b.tick, t, b.players[t].hand[slot], env.enc.view_col(t, cell % W), cell // W))
+                obs, _, _, info = env.step(acts)
+            self.assertGreaterEqual(sum(p[2] == "*" for p in plays), 2)
+            want = state(b)
+            env.reset(seed=22, decks=(queen, queen), start={"plays": plays, "until": want[0]})
+            self.assertTrue(env.start_matched)
+            self.assertEqual(state(env.battle), want)
+            env.reset(seed=22, decks=(queen, queen), start={"plays": [(200, 0, "*", 0, 0)] + plays, "until": want[0]})
+            self.assertFalse(env.start_matched)
+            self.assertEqual(env.started_at, 200)
         finally:
             env.close()
 

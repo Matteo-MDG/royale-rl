@@ -95,6 +95,8 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "dig-tesla": "The AI is told when a Tesla is hidden, and sees Mighty Miner's dig like a Miner's",
+    "bomb-spots": "Allowed spots fixed: next to leftover bombs, and for a mirrored Goblin Drill or Tesla",
     "averaged-exams": "Exams play the average of its last 8 snapshots",
     "real-elixir": "The win prediction sees the opponent's real elixir (it had the count a player can keep)",
     "area-times": "Time left on 42 areas the AI couldn't see: hero and evo areas (Ice Wizard's freeze, evo Zap, evo Giant's rage...), Suspicious Bush",
