@@ -1133,6 +1133,11 @@ class ViewerEffects(unittest.TestCase):
         size = json.loads((ROOT / "tools" / "unit_size.json").read_text(encoding="utf-8"))
         self.assertEqual(fill_effects.fill_units(copy.deepcopy(size), links), [], "run python -I tools/fill_effects.py")
         self.assertEqual(size["life"]["IceWizardHero_IceCube"], 5000)
+        # every building of the game's has its footprint, evolved and hero ones too, and no bomb has one
+        # (2026-12-31: the reworked Goblin Hut and the evolved Cannon, Tesla... were drawn as troops)
+        for name, side in (("GoblinHut_Rework", 3), ("Cannon_EV1", 3), ("Tesla_EV1", 2), ("Mortar_EV1", 3), ("GoblinDrill_EV1", 2),
+                           ("GoblinCage_EV1_TEMPNAME", 3), ("TombstoneHero", 3), ("KingTower", 4), ("GiantSkeletonBomb", None), ("RageBottle", None)):
+            self.assertEqual(size["tiles"].get(name), side, name)
         self.assertIn("SIZE.life[name]", (ROOT / "tools" / "viewer.html").read_text(encoding="utf-8"))
 
     def test_ai_sees_every_area_time_the_viewer_has(self):
@@ -1142,7 +1147,11 @@ class ViewerEffects(unittest.TestCase):
         import json
         view = json.loads((ROOT / "tools" / "effect_radius.json").read_text(encoding="utf-8"))["life"]
         ai = json.loads((ROOT / "rl" / "effects.json").read_text(encoding="utf-8"))["area_life"]
-        self.assertEqual({k: v for k, v in view.items() if ai.get(k) != v}, {}, "run python -I tools/make_effects.py")
+        # (the ones the game ends by an event have no time left to tell: exactly those, as "for ever". 2026-12-30)
+        sys.path.insert(0, str(ROOT / "tools"))
+        from make_effects import NO_CLOCK
+        self.assertEqual({k: v for k, v in (view | {n: 999999 for n in NO_CLOCK}).items() if ai.get(k) != v}, {},
+                         "run python -I tools/make_effects.py")
         buffs = json.loads((ROOT / "rl" / "effects.json").read_text(encoding="utf-8"))["buffs"]
         self.assertEqual(buffs["BlowdartPoisonBuff"].get("dot"), 1)      # (its area does the damage)
 
@@ -2968,6 +2977,48 @@ class Encoding(unittest.TestCase):
         m = UnitAttn()
         torch.nn.init.normal_(m.out.weight)
         self.assertFalse(bool(torch.isnan(m(torch.randn(2, 64, 64), torch.zeros(2, 64, dtype=torch.bool))).any()))
+
+    def test_mirror_is_named_after_what_it_copies(self):
+        """A Mirror copies the last card down when it runs: sent right behind another card it is that one, not
+        the card that was last down when it was sent (2026-12-30)."""
+        import types
+        from rl.engine import MIRROR
+        from rl.env import PlayHistory
+        b = types.SimpleNamespace(tick=100, played=[[(50, "Log", 2)], []], refused=[], units=[])
+        h = PlayHistory(CARDS)
+        h.update(b)
+        h.sent(b, 0, "Archer", "Archer", 3500, 8500)
+        b.tick = 105
+        h.sent(b, 0, MIRROR, "Log", 14500, 8500)                    # (the battle still says Log: Archer isn't down yet)
+        self.assertEqual([r[1] for r in h.seen_by(0, 105)][:2], ["Archer", "Archer"])
+        b.tick = 126
+        b.played[0] += [(120, "Archer", 3), (125, MIRROR, 4)]
+        h.update(b)
+        for t in (0, 1):
+            self.assertEqual(h.seen_by(t, 126)[0][1:3] + (h.seen_by(t, 126)[0][6],), ("Archer", 14500, True))
+        # the card before it refused: it copies what was really down
+        h.sent(b, 0, "Giant", "Giant", 3500, 8500)
+        h.sent(b, 0, MIRROR, "Archer", 14500, 9500)
+        b.tick = 150
+        b.refused.append((146, 0, "Giant", 1))
+        b.played[0].append((147, MIRROR, 4))
+        h.update(b)
+        self.assertEqual(h.seen_by(1, 150)[0][1], "Archer")
+
+    def test_hero_abilities_that_speed_up_attacks_say_so(self):
+        """(2026-12-30) The Bowler's and Electro Wizard's: told as faster attacks, as the game's attack clocks
+        run; the ice block and the rocket's mark end by an event, so no time left is told for them."""
+        from rl.env import Effects, FX, FX_F
+        fx, i = Effects(), FX.index
+        for name, more in (("BowlerHero_ability_buff", 0.3), ("ElectroWizardHero_Ability_Buff", 2.6)):
+            out, u = np.zeros(FX_F, np.float32), Unit(1, 0, "Knight", 9000, 9000, 100, 100)
+            u.buffs = ((name, 1000),)
+            fx.unit(out, u)
+            self.assertAlmostEqual(float(out[i("hit_faster")]), more, places=4)
+        for name in ("IceWizardHero_FreezeAeo", "goblin_machine_rocket_target_signal"):
+            out = np.zeros(FX_F, np.float32)
+            fx.area(out, name, 500.0)
+            self.assertEqual((float(out[i("area_left")]), float(out[i("area_secs")])), (0.0, 0.0))
 
     def test_play_history_as_each_player_saw_it(self):
         """Both sides' plays with their place and age: its own from the moment it is sent, the
@@ -7002,7 +7053,7 @@ console.log(JSON.stringify([{trainer: T(false), updated: at, now: at + 600}, {tr
                    "snapshot-focus": "--snapshot-focus 2", "new-layer-boost": "--new-layer-boost 5", "still-boost": "--still-boost a,b", "mirror": "--mirror 1",
                    "sym": "--sym 1", "canon": "--canon 1", "agree": "--agree 1", "teach": "--teach 1", "real-starts": "--real-start-share 0.1",
                    "loss-starts": "--loss-start-share 0.1", "bot-guard": "--bot-guard 0.75", "bot": "--opponents self:0.9,heuristic:0.1",
-                   "royalefish": "--stage-opponents 7=self:0.9,royalefish:0.1"}
+                   "royalefish": "--stage-opponents 7=self:0.9,royalefish:0.1", "others": "--opponents self:0.9,v275:0.1"}
         self.assertEqual(set(turn_on), {n for n, _ in T.HELPERS})
         for name, flags in turn_on.items():
             self.assertEqual(T.helpers_on(ap.parse_args(flags.split())), [name])

@@ -80,6 +80,11 @@ def ramps() -> dict:
 # nothing: marked as hurting all the same (2026-12-20: units in the evo Blowdart Goblin's poison read as
 # "some other effect")
 HURTS = {"BlowdartPoisonBuff": {"dot": 1}}
+# hero abilities that speed up attacks from the ability itself, not from the buff that marks them: measured in
+# the game (2026-12-30, watch/own_stage.py: their attack clocks run at 1.3 and 3.6 times the time)
+FASTER = {"BowlerHero_ability_buff": {"hit": 130}, "ElectroWizardHero_Ability_Buff": {"hit": 360}}
+# areas the game takes away by an event (the ice thaws, the rocket lands), not by a clock: no time left is told
+NO_CLOCK = ("IceWizardHero_FreezeAeo", "goblin_machine_rocket_target_signal")
 
 
 def what_it_does(row: dict) -> dict:
@@ -122,8 +127,8 @@ def main():
     doc = {"about": "What the AI is told about the effects on a unit, from the game's data: written by "
                     "tools/make_effects.py (see its notes for each field).",
            "tags": tags,
-           "buffs": {n: {**what_it_does(resolved(n, buffs)), **HURTS.get(n, {})} for n in sorted(buffs)},
-           "area_life": json.loads((ROOT / "tools/effect_radius.json").read_text(encoding="utf-8"))["life"],
+           "buffs": {n: {**what_it_does(resolved(n, buffs)), **HURTS.get(n, {}), **FASTER.get(n, {})} for n in sorted(buffs)},
+           "area_life": json.loads((ROOT / "tools/effect_radius.json").read_text(encoding="utf-8"))["life"] | {n: 999999 for n in NO_CLOCK},
            "ramp": ramps(),
            "deploy": json.loads((ROOT / "tools/unit_size.json").read_text(encoding="utf-8"))["deploy"]}
     out = ROOT / "rl" / "effects.json"

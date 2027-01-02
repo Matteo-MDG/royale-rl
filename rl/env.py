@@ -1422,18 +1422,22 @@ class PlayHistory:
     def sent(self, b: EngineBattle, team: int, card: str, real: str | None, x: int, y: int):
         """`team` just sent hand card `card` (playing as `real`: a Mirror's copy) to (x, y)."""
         real = real or card
+        if card == MIRROR:                           # (it copies the last card down when it RUNS: one still on its way goes first)
+            real = next((e[8] for e in self.log[::-1] if e[0] == team and e[5] is None and e[8] != MIRROR), real)
         digs = bool(self.table is not None and self.table.transit(real) and self.table.kind(real) != "spell")
         self.log.append([team, real, x, y, b.tick, None, digs and card != MIRROR, False, card, None])
 
     def update(self, b: EngineBattle):
         """After each run of the battle: which plays landed, which never will, which diggers came up."""
         for t in (0, 1):
-            for tick, card, _ in b.played[t][self._n[t]:]:
+            for at, (tick, card, _) in enumerate(b.played[t][self._n[t]:], self._n[t]):
                 e = next((e for e in self.log if e[0] == t and e[5] is None and e[8] == card), None)
                 if e is None:                           # (not sent through the env: no place known)
                     e = [t, card, None, None, tick, None, False, False, card, None]
                     self.log.append(e)
                 e[5] = tick
+                if card == MIRROR:                      # (what it really copied: the card down just before it)
+                    e[1] = next((c for _, c, _ in b.played[t][:at][::-1] if c != MIRROR), e[1])
                 e[9] = self._count[t].get(card, 0)
                 self._count[t][card] = e[9] + 1
             self._n[t] = len(b.played[t])

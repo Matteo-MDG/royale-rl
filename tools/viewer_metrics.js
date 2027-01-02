@@ -82,8 +82,8 @@
     // (first in the other column, away from Choice entropy's floor: right under it, whose line was whose was hard to tell, user 2026-12-26)
     {key: "hold_far", col: 2, optional: true, sub: true, goalKey: "hold_target",
      // (where the pull changes: rl/learn.py next_strength, 1.5 times the logged aim and a 1.5th of it. Two lines, user 2026-12-26)
-     goalLines: aim => [{at: 1.5 * aim, name: "Pull doubles above"}, {at: aim / 1.5, name: "Pull halves below"}], label: "Distance from human play", avg: 10, fmt: v => v.toFixed(3), desc:
-      "How far its choices have moved from the human-taught AI it started from (0 = the same): the furthest of three parts, listed under the graph: whether to play or wait, which card, and which spot. Pull: how hard training holds it back. With two dashed lines it doubles above the upper one and halves below the lower one; without them it is fixed."},
+     goalLines: aim => [{at: 1.5 * aim, name: "Pull doubles above"}, {at: aim / 1.5, name: "Pull halves below"}], label: "Distance from its pull", avg: 10, fmt: v => v.toFixed(3), desc:
+      "How far its choices are from the AI it's pulled toward (0 = the same): the human-taught AI at first, later its own recent self. The furthest of three parts, listed under the graph: play or wait, card, and spot. Pull: how hard training holds it back. With two dashed lines it doubles above the upper one and halves below the lower one; without them it is fixed."},
     {key: "cards_low", col: 2, optional: true, label: "Cards under the floor", avg: 10, fmt: v => v.toFixed(1), desc:
       "How many of its cards it plays less often than the card floor. Those are pushed back up so it keeps trying them; above it, wins alone decide. Falling toward 0 is good."},
     // (push: the learning step's part whose size beside the win push goes under the graph, user 2026-12-28)

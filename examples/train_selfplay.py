@@ -65,6 +65,8 @@ _ONE_HOT = {k: np.eye(len(OPP_KINDS), dtype=np.float32)[i] for i, k in enumerate
 _ONE_HOT[None] = np.zeros(len(OPP_KINDS), np.float32)
 _ONE_HOT["frozen"] = _ONE_HOT["snapshot"]        # (a fixed saved AI: to the win prediction, a snapshot)
 _ONE_HOT["royalefish"] = _ONE_HOT["snapshot"]    # (RoyaleFish, --real-start-rf: another fixed AI)
+OTHERS = ("golemsmash", "lightning", "v275")      # (other people's AIs in the opponent mix: rl/others.py KINDS)
+_ONE_HOT |= {k: _ONE_HOT["snapshot"] for k in OTHERS}
 
 
 def _as_kept(ob: dict) -> dict:
@@ -95,6 +97,8 @@ def opp_text(spec: str) -> str:
 # first appears (and where a setting changed). Only changes to training itself: not what is
 # logged or measured, not the viewer. Add an entry with every such change; never reuse an id.
 CHANGES = {
+    "recent-self": "Goes on from the AI that was pulled toward its own recent self from 1505 to 1700, and keeps that pull",
+    "ability-inputs": "Mirror named after what it copies, hero Bowler's and Electro Wizard's abilities read as faster attacks, 2 deploy times fixed",
     "dig-tesla": "The AI is told when a Tesla is hidden, and sees Mighty Miner's dig like a Miner's",
     "bomb-spots": "Allowed spots fixed: next to leftover bombs, and for a mirrored Goblin Drill or Tesla",
     "averaged-exams": "Exams play the average of its last 8 snapshots",
@@ -584,7 +588,7 @@ def _make_net(vocab):
     return ClashNet(len(vocab.units), len(vocab.cards))
 
 
-def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, real=None, teach=None, infer_conn=None,
+def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, real=None, teach=None, others=None, infer_conn=None,
                  rf_conn=None):
     from rl.cards import CardTable
     from rl.decks import DeckStage
@@ -616,6 +620,9 @@ def _worker_init(wid, seed, reward_kw, n_envs, deck_spec, watch_dir=None, real=N
         # --real-start-rf: in battles begun from a RoyaleFish record RoyaleFish plays on (its tables
         # and stun buffs: real[4]), handing over shortly before the AI's first tower fell (real[3])
         _W["rf"] = {"conn": rf_conn, "tables": real[4][0], "stun": real[4][1], "back": tuple(real[3])}
+    if others:                              # (other people's AIs in the mix: where their networks answer)
+        from rl.others import Others
+        _W["others"] = Others(data, others)
     if teach is not None:                   # --teach: learner card plays handed to the search teachers (rl/teach.py)
         from rl.teach import TeachLink
         _W["teach"] = TeachLink(*teach)
@@ -644,6 +651,8 @@ def _pick_opponent(league, mix):
         return "heuristic", HeuristicAgent(seed=rng.randrange(2 ** 31))
     if kind == "royalefish":                    # (a whole battle against RoyaleFish: _new_episode sets it up)
         return ("royalefish", None) if "rf" in _W else ("self", None)
+    if kind in OTHERS:                          # (a whole battle against that AI: _new_episode sets it up)
+        return (kind, None) if "others" in _W else ("self", None)
     if kind.startswith("random"):
         # "random@0.2": plays a random card on 20% of its decisions (plain "random": 5%)
         p = float(kind.split("@")[1]) if "@" in kind else 0.05
@@ -853,6 +862,8 @@ def _new_episode(s, league, mix):
     s.pop("waits", None)
     s.pop("big", None)
     s.pop("fell", None)
+    s.pop("their", None)
+    s.pop("broke", None)
     # (--teach-tile-fall: its recent card plays, and how many towers it had lost, to tell a fall)
     s["recent"], s["lost_n"] = collections.deque(maxlen=12), 0
     s["side"] = _W["rng"].randrange(2)
@@ -917,6 +928,9 @@ def _new_episode(s, league, mix):
             if not rf_plays(decks[1 - s["side"]].label):
                 decks = tuple(decks[t] if t == s["side"] else _W["rng"].choice(known) for t in (0, 1))
             s["rf_play"] = True
+    elif opp[0] in OTHERS:
+        two = _W["others"].decks(opp[0], _W["stage"], _W["rng"], s["side"], decks)
+        opp, decks = (opp, two) if two is not None else (("self", None), decks)     # (no deck it plays: against itself instead)
     s["obs"], s["info"] = s["env"].reset(seed=seed, decks=decks, start=start)
     if start and s["env"].battle.over:         # (the record ended before the take-over: a whole battle instead)
         seed = _W["rng"].randrange(2 ** 31)
@@ -933,6 +947,8 @@ def _new_episode(s, league, mix):
                                             random.Random(_W["rng"].randrange(2 ** 31)))
         s["rf_agent"].reset(s["env"].history, _W["rf"].get("handicap", 0.0))
         s["opp_kind"], s["opp"] = "royalefish", s["rf_agent"]
+    elif opp[0] in OTHERS:
+        s["opp"] = _W["others"].player(s, opp[0], _W["rng"], s["env"].history)
     s["ep_ret"] = 0.0
     if "writer" in s:
         env = s["env"]
@@ -1099,7 +1115,7 @@ def _rollout(args):
     from rl import engine as _eng
     spent = lambda: (_eng.TIMES["engine"], _eng.TIMES["parse"], _OBS_T["obs"])      # noqa: E731
     base = spent()
-    t_x = {"forced": 0, "mask": 0.0, "bot": 0.0, "new": 0.0, "new_in": [0.0, 0.0, 0.0]}
+    t_x = {"forced": 0, "mask": 0.0, "bot": 0.0, "moves": 0.0, "new": 0.0, "new_in": [0.0, 0.0, 0.0]}
 
     def ask(i):
         """Send the request for battle i's next moves (answered in order; see the loop below):
@@ -1127,6 +1143,11 @@ def _rollout(args):
         parts = [("play", [_as_kept(s["obs"][t]) for t in play], [mask[t] for t in play])]
         if snap:
             parts.append((s["opp"], [s["obs"][op]], [mask[op]]))
+        if s["opp_kind"] in OTHERS and acting[op] and "their" not in s and not s.get("broke"):
+            # (another AI starts thinking now, on a thread of its own, while the other battles go on; a move
+            # left over from the last batch still stands: the battle hasn't moved since)
+            s["thinker"].ask(s["opp"], s["obs"][op], mask[op], s["info"][op])
+            s["their"] = s["env"].battle.tick
         t_s = time.perf_counter()
         if play or snap:
             client.send(parts, slot=i)
@@ -1146,13 +1167,42 @@ def _rollout(args):
     # steps ask nothing).
     asked_out: list = []
     asked_free: list = []
+    late: list = []             # (battles whose network's answer has come while the other AI there still thinks)
+    thinking = lambda i: "their" in slots[i] and slots[i]["thinker"].busy      # noqa: E731
+
+    def next_up():
+        """With other people's AIs in the mix: the next battle whose moves are all there -> (battle, its answer, the rest).
+        The same turn as without them, but one whose opponent still thinks is passed over."""
+        from multiprocessing.connection import wait
+        other = _W["others"]
+        while True:
+            j = next((j for j, (i, _) in enumerate(late) if not thinking(i)), None)
+            if j is not None:
+                i, (a, *more_) = late.pop(j)
+                return i, a, more_
+            j = next((j for j, i in enumerate(asked_free) if not thinking(i)), None)
+            come = bool(asked_out) and client.conn.poll()
+            if j is not None and not come:
+                return asked_free.pop(j), ((), (), ()), []
+            if come:
+                i, (a, *more_) = asked_out.pop(0), client.recv()
+                if not thinking(i):
+                    return i, a, more_
+                late.append((i, (a, *more_)))
+                continue
+            t_a = time.perf_counter()
+            wait([other.wake] + ([client.conn] if asked_out else []))
+            t_x["moves" if asked_out else "bot"] += time.perf_counter() - t_a
+            other.drain()
     for i in range(len(slots)):
         ask(i)
     timing = os.environ.get("CRTIMING")         # (debug) where a worker's time goes
     t_wait = t_step = 0.0
     for _ in range(max(1, n_steps // len(slots))):
         for _ in slots:
-            if asked_free and not (asked_out and client.conn.poll()):
+            if "others" in _W:
+                i, (pa, pl, pv), rest = next_up()
+            elif asked_free and not (asked_out and client.conn.poll()):
                 i, (pa, pl, pv), rest = asked_free.pop(0), ((), (), ()), []
             else:
                 i = asked_out.pop(0)
@@ -1196,6 +1246,13 @@ def _rollout(args):
                 t_o = time.perf_counter()
                 moves[op] = s["opp"](s["obs"][op], mask[op], s["info"][op])
                 t_x["bot"] += time.perf_counter() - t_o
+            elif s["opp_kind"] in OTHERS and acting[op]:
+                if s.get("broke"):                                  # (the bot plays this one on)
+                    moves[op] = s["opp"](s["obs"][op], mask[op], s["info"][op])
+                elif s.pop("their") != s["env"].battle.tick:
+                    raise RuntimeError(f"{s['opp_kind']}'s move is for another moment of the battle")
+                else:
+                    moves[op] = _W["others"].answer(s, s["obs"][op], mask[op], s["info"][op], _W["rng"])
             t_c = time.perf_counter()
             b_ = s["env"].battle
             # (--aux-next: the battle as this decision saw it, and its ability presses: --aux-where / --aux-when)
@@ -1280,6 +1337,8 @@ def _rollout(args):
                                      # its P.E.K.K.As: plays, with an enemy troop on its half, placed on one
                                      "roles": s["env"].role_summary(me),
                                      "loss_start": s.get("loss_start", False),
+                                     # (its opponent, another AI, met something it can't handle: the bot played on)
+                                     "broke": s.get("broke", False),
                                      # (begun from a RoyaleFish record: how its side did now, a draw
                                      # half, and in the record)
                                      "rf_now": (None if s.get("rf_side") is None else
@@ -1341,6 +1400,7 @@ def _rollout(args):
     eng, par, ob = (x - b - n for x, b, n in zip(spent(), base, t_x["new_in"]))
     times = {"moves": t_wait, "engine": eng, "parse": par, "obs": ob, "rules": max(0.0, t_step - eng - par - ob),
              "mask": t_x["mask"], "bot": t_x["bot"], "send": t_ask[0], "new": t_x["new"]}
+    times["moves"] += t_x["moves"]
     times["other"] = max(0.0, time.perf_counter() - t_all - sum(times.values()))
     times["ship"], times["idle"] = _W.pop("ship", 0.0), _W.pop("idle", 0.0)      # (since its last batch)
     times["forced"] = t_x["forced"]     # (--skip-forced: moments with one possible move, how many)
@@ -5406,7 +5466,8 @@ HELPERS = (
     ("real-starts", lambda a: a.real_start_share > 0), ("loss-starts", lambda a: a.loss_start_share > 0),
     ("bot-guard", lambda a: a.bot_guard > 0),
     ("bot", lambda a: bool(re.search(r"\b(heuristic|random)\b", f"{a.opponents};{a.stage_opponents}"))),
-    ("royalefish", lambda a: "royalefish" in f"{a.opponents};{a.stage_opponents}"))
+    ("royalefish", lambda a: "royalefish" in f"{a.opponents};{a.stage_opponents}"),
+    ("others", lambda a: any(k in f"{a.opponents};{a.stage_opponents}" for k in OTHERS)))
 
 
 def helpers_on(a) -> list:
@@ -5858,6 +5919,9 @@ def make_parser():
                          "choices the hold aims at, 0 = no hold. Its strength doubles or halves after each update to keep there")
     ap.add_argument("--hold-max", type=float, default=3.0,
                     help="--hold's strength never goes above this; 0.03 (its lowest): it stays fixed there, however far the AI moves")
+    ap.add_argument("--hold-to", choices=("human", "recent"), default="human",
+                    help="whom --hold pulls towards: the human copy, or this run's own recent self (its newest averaged copy, "
+                         "exchanged at every snapshot); the distance measured is then the one from there")
     ap.add_argument("--hold-share", type=float, default=1.0,
                     help="ask the human copy about this share of each batch's decisions, other random ones each update: the "
                          "hold and the distance go by those (its pass over all of them takes ~a fifth of an update)")
@@ -6042,6 +6106,8 @@ def make_parser():
                          "RFServer: every 25th round compared with full precision, odds that move by more than 0.05 or a "
                          "number that is not finite turn it off for good; rf_half_gap logged). Measured 2026-12-07: "
                          "no faster at its batch sizes beside training, so off by default")
+    ap.add_argument("--others-threads", type=int, default=2,
+                    help="with golemsmash in the opponent mix: the processor threads its network answers on")
     ap.add_argument("--royalefish", "--real-start-rf", dest="real_start_rf", default="",
                     help="a RoyaleFish model (../RoyaleFish/models/<name>.pt, rl/royalefish.py). With 'royalefish' in "
                          "the opponent mix (--opponents / --stage-opponents, e.g. royalefish:0.1) it is an opponent in "
@@ -6227,6 +6293,13 @@ def main(argv=None):
         from rl.learn import STRENGTH_MIN
         a._hold_net = net_for(torch.load(human, map_location="cpu", weights_only=False)).to(a.device).requires_grad_(False)
         a._hold_strength = STRENGTH_MIN
+        if a.hold_to == "recent":
+            from rl.averaged import into_newest
+            from rl.lineage import gaps_in
+            to = into_newest(a._hold_net, run, gaps_in(log_lines(run / "log.jsonl")), first["iteration"] + 1 if resume else 0)
+            if to is None:
+                ap.error("--hold-to recent: this run has no averaged copy of a snapshot yet")
+            print(f"the pull goes towards its own recent self: {to.name}", flush=True)
     # parameter groups: the network, then each layer that can be added switched off (ADDED_LAYERS),
     # which learns faster for a while after it goes in (layer_boost)
     from rl.model import ADDED_LAYERS
@@ -6723,11 +6796,15 @@ def main(argv=None):
     if rf_on:                           # --real-start-rf: RoyaleFish's tables for the workers (plain lists)
         from rl.royalefish import build_tables, rf_dir_of, stun_buffs
         rf_extra = (build_tables(rf_dir_of(a.real_start_rf)), stun_buffs())
+    from rl.others import Networks, kinds_in
+    other_kinds = kinds_in(a.opponents, a.stage_opponents)      # (other people's AIs: their networks, in a program of their own)
+    others = Networks(other_kinds, a.device, gs_threads=a.others_threads) if other_kinds else None
     pool = Workers(a.workers, (a.seed, reward_kw, a.envs_per_worker, a.decks,
                                str(run / "live") if a.watch else None,
                                (a.real_starts, a.real_start_share, a.loss_start_share,
                                 tuple(int(x) for x in a.loss_start_back.split(",")), rf_extra),
-                               (teach_want, teach_q, teach_want_choice, teach_want_low, teach_want_fall) if a.teach > 0 else None), a.stall_timeout, problem,
+                               (teach_want, teach_q, teach_want_choice, teach_want_low, teach_want_fall) if a.teach > 0 else None,
+                               others.doors if others else None), a.stall_timeout, problem,
                    rf=rf_on)
     exam_pipes: list = []               # the exam's workers' pipes, served alongside the training workers'
     teachers: list = []                 # --teach: {"proc", "out" (its labels), "iconn" (its move requests)}
@@ -7511,6 +7588,10 @@ def main(argv=None):
             # the battles begun part way (--real-starts, --loss-start-share): their shares logged, and
             # nothing else measured from them - the win rates, pairing scores (the pass marks and
             # pairing shares follow them) and battle numbers count whole battles only
+            if others is not None:              # (other people's AIs: [looks, looks a pass, ms a pass] this update; and their battles that broke)
+                row["others"] = others.how()
+                row["others_broke"] = sum(1 for e in eps if e.get("broke"))
+                eps = [e for e in eps if not e.get("broke")]
             if rf_server is not None:           # (--real-start-rf: RoyaleFish's decisions this update)
                 row["rf_moves"], rf_served[0] = rf_server.served - rf_served[0], rf_server.served
                 if rf_server.audits:            # (--rf-half: the largest odds change of this update's checks)
@@ -7826,7 +7907,11 @@ def main(argv=None):
                     from rl.averaged import make as make_averaged
                     from rl.lineage import gaps_in
                     try:
-                        make_averaged(run, cpu_state(), it + 1, gaps_in(log_lines(run / "log.jsonl")), make_net, save_atomic)
+                        gaps = gaps_in(log_lines(run / "log.jsonl"))
+                        make_averaged(run, cpu_state(), it + 1, gaps, make_net, save_atomic)
+                        if a.hold > 0 and a.hold_to == "recent":        # (its recent self moves along with it)
+                            from rl.averaged import into_newest
+                            into_newest(a._hold_net, run, gaps, it + 1)
                     except Exception as e:          # noqa: BLE001 (training goes on; this exam plays the plain snapshot)
                         problem(f"no averaged copy of snapshot {it + 1}: {type(e).__name__}: {e}")
                 save_atomic(cpu_state(), snap)
@@ -7904,6 +7989,8 @@ def main(argv=None):
         if rf_server is not None:
             rf_server.stop()
         pool.close()                            # the workers' backend processes end with them
+        if others is not None:
+            others.stop()
         if eval_env is not None:
             eval_env.close()
 

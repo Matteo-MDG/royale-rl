@@ -116,7 +116,34 @@ def fill_units(size: dict, links: dict | None = None) -> list:
         if table.get(troop) != ms:
             table[troop] = ms
             added.append(("unit life", troop, ms))
+    for key, src in zip(("radius", "tiles", "deploy"), game_units()):
+        table = size.setdefault(key, {})
+        for name, v in sorted(src.items()):
+            if name not in table:
+                table[name] = v
+                added.append(("unit " + key, name, v))
     return added
+
+
+def game_units() -> tuple[dict, dict, dict]:
+    """Every unit's collision radius (tiles), every building's square footprint (tiles a side) and every
+    unit's deploy time (ms), evolved and hero ones too (a value they don't state is their base unit's). A building: marked as one and with
+    hitpoints (a death bomb or a rage bottle has none, and stays round). Its side: 0.5 -> 2, 0.6 and 1 -> 3,
+    1.4 -> 4. (2026-12-31: the reworked Goblin Hut and every evolved or hero building were drawn as troops.)"""
+    sys.path.insert(0, str(ROOT / "tools"))
+    from make_card_stats import Data
+    data, radius, tiles, deploy = Data(ROOT), {}, {}, {}
+    for table in ("characters", "buildings"):
+        for name in data.t[table]:
+            r = data.row(table, name)
+            rad = float(r.get("CollisionRadius") or 0)
+            if float(r.get("DeployTime") or 0) > 0:
+                deploy.setdefault(name, int(float(r["DeployTime"])))
+            if rad > 0:
+                radius.setdefault(name, round(rad / 1000, 3))
+                if r.get("IsBuilding") and float(r.get("Hitpoints") or 0) > 0:
+                    tiles.setdefault(name, -int(-rad // 500) + 1)
+    return radius, tiles, deploy
 
 
 def fill(fx: dict) -> list:

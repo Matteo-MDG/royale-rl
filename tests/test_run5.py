@@ -498,6 +498,39 @@ class Recording(unittest.TestCase):
             ts._W.clear()
             ts._W.update(old)
 
+    def test_other_ais_are_known_and_need_their_program(self):
+        """Other people's AIs in the mix (rl/others.py): the trainer and the players name the same ones, a mix's are found, each
+        counts as a saved AI for the win prediction, and where their networks' program doesn't run the AI plays itself."""
+        from rl.others import KINDS, kinds_in
+        self.assertEqual(ts.OTHERS, KINDS)
+        self.assertEqual(kinds_in("self:0.8,golemsmash:0.15,v275:0.05", "2=self:0.9,lightning:0.1"), list(KINDS))
+        self.assertEqual(kinds_in("self:0.65,stage:0.15,snapshot:0.2", ""), [])
+        for k in KINDS:
+            np.testing.assert_array_equal(ts._ONE_HOT[k], ts._ONE_HOT["snapshot"])
+            with mock.patch.dict(ts._W, {"rng": random.Random(1)}, clear=True):
+                self.assertEqual(ts._pick_opponent([], {k: 1.0}), ("self", None))
+                ts._W["others"] = object()
+                self.assertEqual(ts._pick_opponent([], {k: 1.0}), (k, None))
+
+    def test_a_slow_opponent_does_not_hold_up_the_rest(self):
+        """A battle's opponent thinks on a thread of its own: the call returns at once, the move comes when it is done, a move
+        can't be asked for twice, and what went wrong in it is raised where the move is taken."""
+        import time
+        from rl.others import Thinker
+        told = []
+        t = Thinker(lambda: told.append(1))
+        t0 = time.perf_counter()
+        t.ask(lambda x: time.sleep(0.2) or x + 1, 4)
+        self.assertLess(time.perf_counter() - t0, 0.1)
+        self.assertTrue(t.busy)
+        with self.assertRaises(RuntimeError):
+            t.ask(lambda x: x, 1)
+        self.assertEqual(t.get(), 5)
+        t.ask(lambda x: 1 // x, 0)
+        with self.assertRaises(ZeroDivisionError):
+            t.get()
+        self.assertEqual(t.get.__self__.out, None)
+
     def test_same_battles_right_rewards(self):
         mix = {"self": 1.0}
         plain, b0, n0, _ = self.play(False, False, mix)
@@ -887,6 +920,13 @@ class HumanDecks(unittest.TestCase):
             for k, v in got.items():
                 mean = torch.stack([nets[n][k].double() for n in want]).mean(0)
                 self.assertTrue(torch.allclose(v.double(), mean, atol=1e-6), k)
+            # (--hold-to recent: the pull's network becomes the newest averaged copy, none from after the update asked about or dropped)
+            pull = net_for({"net": nets[25]}).requires_grad_(False)
+            self.assertIsNone(av.into_newest(pull, run, gaps, 349))
+            self.assertIsNone(av.into_newest(pull, run, [(325, 360)], 400))
+            self.assertTrue(all(torch.equal(v, nets[25][k]) for k, v in pull.state_dict().items()))
+            self.assertEqual(av.into_newest(pull, run, gaps, 350), f)
+            self.assertTrue(all(torch.equal(v, got[k]) for k, v in pull.state_dict().items()))
             # after a roll back it goes on from the snapshot returned to, and never reaches far back for old ones
             for n in (325, 500, 550, 575, 600, 775, 800):
                 (Path(d) / f"snap_{n:06d}.pt").touch()

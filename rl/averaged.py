@@ -93,6 +93,15 @@ def newest(run, gaps=(), upto: int = 10 ** 9):
     return max(every)[1] if every else None
 
 
+def into_newest(net, run, gaps, upto: int):
+    """Puts the newest averaged copy up to snapshot `upto` into `net` (--hold-to recent) and returns its file, or None (net as it was)."""
+    import torch
+    f = newest(run, gaps, upto)
+    if f is not None:
+        net.load_state_dict(torch.load(f, map_location="cpu", weights_only=True))
+    return f
+
+
 def average(states: list) -> dict:
     """Saved AIs of the same shapes averaged, weight by weight; what isn't a number with decimals is the newest one's."""
     import torch

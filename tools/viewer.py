@@ -504,6 +504,7 @@ class RunStats:
                "hold": lambda a, b: (f"May move from human play: {a:g} → {b:g}" if b else "Hold to human play off"),
                "hold_max": lambda a, b: (f"Pull towards human play fixed at {b:g}" if b <= 0.03 else f"Pull towards human play: at most {b:g}"
                                          if b < 3 else "Pull towards human play adjusts itself again"),
+               "hold_to": lambda a, b: "Pulled towards " + ("its own recent self" if b == "recent" else "human play"),
                "hold_share": lambda a, b: f"Human-taught AI asked about {a:.0%} → {b:.0%} of each batch",
                # (every weight on the one scale of --weights, which the settings don't use: rl/learn.py WEIGHTS; a test compares)
                **{k: (lambda a, b, t=t, per=_PER_WEIGHT[k]: f"{t}: {'on' if not a else 'off' if not b else f'weight {a / per:g} → {b / per:g}'}")
@@ -518,7 +519,7 @@ class RunStats:
     # --snapshot-focus went live at 24451 with no line, user asked why)
     _ADDED_ON = {"snapshot_focus"}
     _NOT_TRAINING = {"name", "iterations", "watch", "smoke", "stall_timeout", "timing", "exam_workers", "exam_games",
-                     "device", "max_engines", "overlap", "tf32", "seed",
+                     "device", "max_engines", "overlap", "tf32", "seed", "others_threads",
                      "free_gpu_cache", "snapshot_keep_every", "snapshot_keep_last",
                      "move_to",       # (a stage moved to by hand: the stage's own line marks it)
                      "stop_after_pass",   # (when training stops by itself: changes nothing it learns)

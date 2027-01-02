@@ -606,7 +606,22 @@ const NOHP_NAMES = {BalloonBomb: "Balloon bomb", GiantSkeletonBomb: "Giant Skele
   SkeletonContainer: "Skeleton Barrel", SkeletonContainerNew: "Skeleton Barrel", HealBottle: "Heal bottle",
   CloneBottle: "Clone bottle", InvisibilityBottle: "Invisibility bottle", VinesBottle: "Vines bottle", VineSpellBottle: "Vines bottle"};
 // a hero's pieces with no card name of their own
-const SIDE_NAMES = {IceWizardHero_IceCube: "Ice cube", IceWizardHero_FreezeAeo: "Ice Wizard's freeze"};
+const SIDE_NAMES = {IceWizardHero_IceCube: "Ice cube", IceWizardHero_FreezeAeo: "Ice Wizard's freeze",
+  GoblinCage_EV1_GoblinBrawler: "Evo Goblin Brawler", TombstoneHero_Monster_Passive: "Tombstone monster", TombstoneHero_Monster_Active: "Tombstone monster",
+  TombstoneHeroSkeleton: "Skeleton", Graveyard_rework_Skeleton: "Skeleton", SkeletonKingSkeleton: "Skeleton", BarrelGoblin: "Goblin", GoblinDummy: "Goblin",
+  GoblinCurseGoblin: "Goblin", GoblinHero_Flag_Building: "Goblin flag", BalloonHero_Bomb: "Balloon bomb", goblinstein_doctor: "Goblinstein's doctor",
+  RageBarbarianEvoGhost: "Evo Lumberjack's ghost", DeliveryRecruit: "Royal Recruit", Recruit: "Royal Recruit", PhoenixNoRespawn: "Phoenix", GoblinDrillDig: "Goblin Drill", SpearGoblinGiant: "Spear Goblin", SpearGoblinGiant_EV1: "Spear Goblin", GoblinHut_Rework_SpearGoblin: "Spear Goblin", Recruit_EV1: "Evo Royal Recruit",
+  Witch_EV1_Healing_Skeleton: "Skeleton", Witch_EV1_Skeleton_Interval: "Skeleton", IceWizardHeroFloatingCube: "Ice cube"};
+// a unit with no name above: its card's (GoblinHut_Rework -> Goblin Hut), else the game's own name in words, never the raw name
+const UNIT_TAGS = /_(EV\d+|TEMPNAME|rework|dummy|visual|broken|summon|left|right|character|mounted|normal|grounded|base|mini|\d+)(?=_|$)/gi;
+function unitName(n) {
+  const words = q => q.replace(/_/g, " ").replace(/([a-z])([A-Z0-9])/g, "$1 $2").replace(/^./, c => c.toUpperCase());
+  const evo = /_EV\d/i.test(n) ? "Evo " : "";
+  let key = n.replace(UNIT_TAGS, ""), hero = "";
+  if (/Hero$/.test(key)) { hero = "Hero "; key = key.slice(0, -4); }
+  if (!NAMES[key] && /_/.test(key)) key = key.replace(/(^|_)([a-z])/g, (_, a, c) => c.toUpperCase());        // (electro_dragon)
+  return evo + hero + (NAMES[key] || SIDE_NAMES[key] || words(key));
+}
 // is a shot a spell card's own (FireballSpell, LogProjectileRolling, GoblinBarrelSpell_EV1, RoyalDeliveryProjectile)?
 // By the name's first word against the spell cards, not by a word anywhere in it: DartBarrellProjectile
 // (Flying Machine), PhoenixFireball and GoblinMachineRocketProjectile are troop shots
@@ -662,7 +677,7 @@ function labelOf(n) {
   const base = n.replace(/(ProjectileRolling|ProjectileReRolling|Projectile|Rolling|Spell|_rework|_AeO|AOE|Area)$/i, "");
   // a spell card's own projectile or area, or a spirit leaping at its target (the spirit itself)
   if (base !== n && NAMES[base] && (SPELLS.has(base) || /Spirits?$/.test(base))) return NAMES[base];
-  return n;
+  return SIZE.radius[n] !== undefined ? unitName(n) : n;
 }
 
 // a label under (dy > 0) or over (dy < 0) a point, readable on any background
